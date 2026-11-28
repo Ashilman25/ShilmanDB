@@ -224,8 +224,7 @@ void ScanSource::Prepare(QueryContext& ctx) {
     for (size_t c = 0; c < n; ++c) rows_decoded_[c].store(0, std::memory_order_relaxed);
 }
 
-// Walks as today's index scan does: from low, stopping at the first key past high.
-// With 2+ threads the range is cut into pieces, each walked by one pool task.
+// Walks the range like today's index scan; with 2+ threads and 4+ frames, in pieces.
 // Positions sort as (group, offset), so each group's pages are read in file order.
 void ScanSource::FindMatches(QueryContext& ctx) {
     const IndexInfo* index = ctx.catalog->GetIndex(bounds_->index);
@@ -242,8 +241,12 @@ void ScanSource::FindMatches(QueryContext& ctx) {
         out.push_back((static_cast<uint64_t>(pos.row_group) << 32) | pos.offset);
     };
 
+    // Each walker pins one page at a time, so walkers stay within half the pool.
     std::vector<Value> cuts;
-    if (ctx.threads > 1 && ctx.pool != nullptr) cuts = tree.SplitKeys(bounds_->low.value_or(Value()), bounds_->high.value_or(Value()), ctx.threads);
+    if (ctx.threads > 1 && ctx.pool != nullptr) {
+        const size_t pieces = std::min<size_t>(ctx.threads, std::max<size_t>(1, ctx.bpm->GetPoolSize() / 2));
+        cuts = tree.SplitKeys(bounds_->low.value_or(Value()), bounds_->high.value_or(Value()), pieces);
+    }
 
     std::vector<uint64_t> found;
     if (cuts.empty()) {
@@ -301,9 +304,8 @@ std::unique_ptr<LocalState> ScanSource::MakeLocal() const {
     return l;
 }
 
-// Every single-column conjunct runs before every multi-column one, whatever the
-// written order; each narrows the survivors. Then the handed-up columns, survivors only.
-// Counts are added once per morsel, so several workers can share them.
+// Single-column conjuncts run before multi-column ones, whatever the order; each narrows the survivors.
+// Then the survivors' handed-up columns; counts add once per morsel, so workers can share them.
 void ScanSource::StartMorsel(size_t morsel, LocalState& local) const {
     auto& l = static_cast<Local&>(local);
     const size_t group = groups_[morsel];

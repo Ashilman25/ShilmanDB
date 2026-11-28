@@ -1084,4 +1084,43 @@ TEST_F(BTreeIndexTest, ForEachEntryOverLeavesEmptiedByDeletes) {
     ExpectNoPins(*bundle.bpm, "for each entry after deletes");
 }
 
+TEST_F(BTreeIndexTest, FullPoolThrowsInsteadOfCrashing) {
+    // Every frame holds a page of the test's own, so no tree page can be read in.
+    auto bundle = MakeBPM(8);
+    BTreeIndex index(bundle.bpm.get(), TypeId::BIGINT);
+    ASSERT_NO_FATAL_FAILURE(FillTwoLevels(index, *bundle.bpm));
+    bundle.bpm->DropAllPages();
+    std::vector<page_id_t> held(bundle.bpm->GetPoolSize());
+    for (page_id_t& pid : held) ASSERT_NE(bundle.bpm->NewPage(&pid), nullptr);
+
+    const std::string text = "no free frame for index page " + std::to_string(index.GetRootPageId());
+    const std::vector<std::pair<std::string, std::function<void()>>> ops = {
+        {"point lookup", [&] { (void)index.PointLookup(Value(int64_t{10})); }},
+        {"range scan", [&] { (void)index.Begin(Value(int64_t{10})); }},
+        {"full scan", [&] { (void)index.Begin(); }},
+        {"for each entry", [&] { index.ForEachEntry(Value(), [](const Value&, const RID&) { return true; }); }},
+        {"split keys", [&] { (void)index.SplitKeys(Value(), Value(), 4); }},
+    };
+    for (const auto& [name, op] : ops) {
+        std::string error = "no throw";
+        try {
+            op();
+        } catch (const DatabaseException& e) {
+            error = e.what();
+        }
+        EXPECT_EQ(error, text) << name;
+        for (size_t f = 0; f < bundle.bpm->GetPoolSize(); ++f) {
+            EXPECT_EQ(bundle.bpm->GetPage(static_cast<frame_id_t>(f)).GetPinCount(), 1) << name << ": frame " << f;
+        }
+    }
+
+    // With the frames given back, the tree reads as before.
+    for (const page_id_t pid : held) (void)bundle.bpm->UnpinPage(pid, false);
+    ExpectNoPins(*bundle.bpm, "after the full pool");
+    EXPECT_EQ(ScanRange(index, std::nullopt, std::nullopt).size(), static_cast<size_t>(kDamageKeys));
+    ASSERT_EQ(index.PointLookup(Value(int64_t{1234})).size(), 1u);
+    EXPECT_EQ(index.PointLookup(Value(int64_t{1234}))[0], RID(1234, 0));
+    ExpectNoPins(*bundle.bpm, "after reading");
+}
+
 }  // namespace shilmandb

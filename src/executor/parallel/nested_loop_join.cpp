@@ -70,9 +70,8 @@ public:
     // Keeps the worker's buffers, arena and all, until Finalize.
     void Combine(std::unique_ptr<LocalState> local) override { parts_.push_back(std::move(local)); }
 
-    // Joins every worker's rows into one set the operator reads. Every count pools into one
-    // reservation off the floors; refused, each leaves its floor as far as the shared pool
-    // allows. The operator then holds the only reference.
+    // Joins every worker's rows into one set only the operator holds, pooled off the floors.
+    // Refused, each part leaves its floor as far as the shared pool allows.
     void Finalize(QueryContext& ctx) override {
         RightRows& out = out_.Mutable();
         out.store = ColumnStore(slots_.size());

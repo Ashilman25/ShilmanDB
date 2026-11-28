@@ -154,7 +154,7 @@ protected:
         db_.reset();
         tpch_.reset();
         std::filesystem::remove(file_);
-        for (const char* other : {"_tpch", "_dup", "_dup.tbl", "_damaged", "_damaged.tbl"}) std::filesystem::remove(file_ + other);
+        for (const char* other : {"_tpch", "_dup", "_dup.tbl", "_damaged", "_damaged.tbl", "_small", "_small.tbl"}) std::filesystem::remove(file_ + other);
     }
 
     // ix, indexed on k and p, 20 row groups.
@@ -627,6 +627,49 @@ TEST_F(ParallelIndexScanSourceTest, SplitWalkRefusesADamagedIndex) {
     }
     std::filesystem::remove(file);
     std::filesystem::remove(tbl);
+}
+
+TEST_F(ParallelIndexScanSourceTest, SplitWalkOnAPoolSmallerThanTheThreads) {
+    // One row group with an index on k, written with a big pool, read back through tiny ones.
+    const std::string file = file_ + "_small";
+    const std::string tbl = file + ".tbl";
+    std::filesystem::remove(file);
+    {
+        std::string rows;
+        for (int r = 0; r < 60000; ++r) rows += std::to_string(r) + "|" + std::to_string(r % 97) + "\n";
+        std::ofstream(tbl, std::ios::binary) << rows;
+    }
+    {
+        Database db(file, 4096);
+        LoadOptions options;
+        options.storage = StorageKind::COLUMNAR;
+        db.LoadTable("t", Schema({Column("k", ColumnType::Integer()), Column("v", ColumnType::Integer())}), tbl, options);
+        (void)db.GetCatalog()->CreateIndex("t_k", "t", "k");
+    }
+    std::filesystem::remove(tbl);
+
+    const std::string sql = "SELECT COUNT(*), SUM(v) FROM t WHERE k >= 100 AND k <= 59000";
+    for (const size_t frames : {size_t{8}, size_t{4}}) {
+        SCOPED_TRACE(std::to_string(frames) + " frames");
+        Database db(file, frames);
+        Catalog* catalog = db.GetCatalog();
+        catalog->UpdateTableStats("t");
+        db.SetColumnarScanCosts(ForceIndex());
+        ASSERT_NE(FindNode(*ParallelPlan(db, sql), PlanNodeType::INDEX_SCAN), nullptr) << "no index scan";
+        ASSERT_FALSE(catalog->GetIndex("t_k")->index->SplitKeys(Value(int32_t(100)), Value(int32_t(59000)), frames / 2).empty())
+            << "the walk isn't cut into pieces";
+
+        const QueryResult one = Run(db, sql, ExecutionMode::PARALLEL, 1);
+        ASSERT_EQ(one.tuples.size(), 1u);
+        EXPECT_EQ(RowText(one, 0), "58901|2826489|");
+        ExpectPoolIdle(*db.GetBufferPoolManager());
+
+        const QueryResult many = Run(db, sql, ExecutionMode::PARALLEL, 18);
+        EXPECT_EQ(Difference(many, one), "");
+        ExpectPoolIdle(*db.GetBufferPoolManager());
+        EXPECT_NO_THROW(db.GetBufferPoolManager()->DropAllPages());
+    }
+    std::filesystem::remove(file);
 }
 
 }  // namespace

@@ -553,10 +553,8 @@ public:
     // Keeps the worker's buffers, arena and all, until Finalize.
     void Combine(std::unique_ptr<LocalState> local) override { parts_.push_back(std::move(local)); }
 
-    // The rows outlive this pipeline. With no run anywhere, every part's count pools
-    // into one reservation off the floors. Refused, or once a run exists, each part
-    // leaves its floor and what must stay there becomes a run.
-    // With no runs anywhere, the in-memory sort runs.
+    // With no run, parts pool into one reservation; refused, they leave their floors, writing runs.
+    // A run anywhere means leaving the floors too. With no runs, the in-memory sort runs.
     void Finalize(QueryContext& ctx) override {
         assert(std::all_of(parts_.begin(), parts_.end(), [this](const std::unique_ptr<LocalState>& part) {
                    const auto& p = static_cast<const SortLocal&>(*part);
@@ -665,9 +663,8 @@ private:
         }
     }
 
-    // Joins every worker's rows and sorts them; the reservations move with the rows, pooled included.
-    // The joined columns are sized once, and each part's go as they're copied in.
-    // The key values and their strings go once the order is known.
+    // Joins every worker's rows and sorts them; the reservations, pooled included, move with the rows.
+    // Each part's columns go once copied in; the keys go once the order is known.
     void SortInMemory(std::optional<MemoryReservation> pooled) {
         SortedRows& out = out_.Mutable();
         size_t rows = 0;

@@ -835,10 +835,7 @@ public:
     // Keeps the worker's table, arena and all, until Finalize.
     void Combine(std::unique_ptr<LocalState> local) override { parts_.push_back(std::move(local)); }
 
-    // The tables outlive this pipeline, so they pool off their workers' floors,
-    // or leave them part by part, spilling what must stay.
-    // With no spill and room, they merge in memory: into one up to kMergeIntoOneMaxGroups
-    // summed groups, else by hash partition on the pool.
+    // Tables leave the floors, spilling what must; unspilled with room, they merge in memory.
     // Otherwise the source merges them with any runs, one spill partition per morsel.
     void Finalize(QueryContext& ctx) override {
         std::optional<MemoryReservation> pooled = LeaveFloors(ctx);
@@ -883,8 +880,7 @@ private:
     // Combined part i.
     [[nodiscard]] AggLocal& Part(size_t i) { return static_cast<AggLocal&>(*parts_[i]); }
 
-    // Every table's count pools into one reservation. Refused, every part tries to leave
-    // its floor at once; stuck parts spill one at a time, largest first.
+    // Pools every table's count; refused, parts leave their floors, stuck ones spilling largest first.
     // After each spill the rest retry, then the pool. Returns the pool, if any.
     [[nodiscard]] std::optional<MemoryReservation> LeaveFloors(QueryContext& ctx) {
         std::optional<MemoryReservation> pooled = PoolTables(ctx);
@@ -920,9 +916,8 @@ private:
         return PoolParts(ctx.budget, parts_.size(), [this](size_t i) -> AggLocal& { return Part(i); }, [](const AggLocal& p) { return p.counted; });
     }
 
-    // Counts the merge before it's built, off the floor the next pipeline needs: in the
-    // pool, shared grants only, else in its own reservation. Moves the pool out on success.
-    // nullopt, with the pool as it was, when the budget refuses.
+    // Counts the merge, before it's built, in the pool or its own off-floor reservation.
+    // Moves the pool out on success; nullopt, pool unchanged, when the budget refuses.
     [[nodiscard]] static std::optional<MemoryReservation> CountMerge(QueryContext& ctx, std::optional<MemoryReservation>& pooled, size_t estimate) {
         if (pooled) {
             if (!pooled->Grow(estimate)) return std::nullopt;
@@ -950,9 +945,8 @@ private:
         return summed * shape.group_bytes + index + buckets;
     }
 
-    // Merges every part's table in memory; merge counts what the merge adds, by the
-    // estimate, and the tables pooled into it. Then each table counts only its arena;
-    // the table merged into keeps its whole count.
+    // Merges every table in memory; merge counts the estimate plus any tables pooled into it.
+    // Then each table counts only its arena, except the one merged into, which keeps all.
     void MergeInMemory(QueryContext& ctx, size_t partitions, MemoryReservation merge, [[maybe_unused]] size_t estimate) {
         MergedGroups& out = out_.Mutable();
         const GroupShape& shape = *shape_;
@@ -1037,8 +1031,7 @@ private:
     }
 
     // Writes every group to disk by spill partition, then starts a fresh table; refill gives
-    // a global table its one group back, counted from the next batch.
-    // The table stays counted until it's freed, less the room the writer's buffers take.
+    // a global table its group back. It stays counted until freed, less the writer's room.
     void SpillTable(AggLocal& l, bool refill) const {
         const GroupShape& shape = *shape_;
         if (l.table.size > 0) {

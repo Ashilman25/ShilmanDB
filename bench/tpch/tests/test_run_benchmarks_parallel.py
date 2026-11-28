@@ -8,7 +8,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Callable, List
+from typing import Callable, Dict, List, Optional
 
 import pytest
 
@@ -460,3 +460,197 @@ def test_without_columnar_dir_the_files_stay_temporary(tmp_path: Path, monkeypat
     commands = _main_at(monkeypatch, tmp_path / "out", "0.01", "columnar+parallel,columnar+parallel_1thread")
     assert ["--reuse-db" in c for c in commands] == [False, True]
     assert not Path(_flag(commands[0], "--db-file")).parent.exists()
+
+
+# A load_tpch stand-in that keeps every timed run, except the counts in short:
+# {label: {query: runs kept}}. It prints stdout and stderr and exits with status.
+def _fake_runs(commands: List[List[str]], short: Optional[Dict[str, Dict[str, int]]] = None,
+               stdout: str = "", stderr: str = "", status: int = 0):
+    def run(cmd, **kwargs):
+        cmd = [str(c) for c in cmd]
+        commands.append(cmd)
+        results = Path(_flag(cmd, "--results-dir"))
+        kept = (short or {}).get(_label_of(cmd), {})
+        runs = int(_flag(cmd, "--runs"))
+        lines = ["query,run,rows,latency_ms,hits,misses,visits,reads,read_ms"]
+        for q in mod.QUERIES:
+            lines += [f"{q},{r},1,{10 + r}.0,10,1,2,1,0.1" for r in range(kept.get(q, runs))]
+        (results / "latencies.csv").write_text("\n".join(lines) + "\n")
+        (results / "run_info.csv").write_text("key,value\nsf,0.01\neviction,lru\n")
+        if "--reuse-db" not in cmd and Path(_flag(cmd, "--db-file")).is_absolute():
+            Path(_flag(cmd, "--db-file")).write_text("loaded")
+        return mod.subprocess.CompletedProcess(cmd, status, stdout, stderr)
+    return run
+
+
+# Runs main with argv and a stand-in for subprocess.run; returns main's exit code.
+def _main_with(monkeypatch: pytest.MonkeyPatch, fake, *argv: str) -> int:
+    monkeypatch.setattr(mod.subprocess, "run", fake)
+    monkeypatch.setattr(sys, "argv", ["run_benchmarks.py", *argv])
+    return mod.main()
+
+
+def test_each_load_tpch_call_leaves_its_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    argv = ("--sf", "0.01", "--configs", "columnar+parallel", "--parallel-threads", "2",
+            "--skip-correctness", "--output-dir", str(out))
+    commands: List[List[str]] = []
+    fake = _fake_runs(commands, stdout="  idx_part_partkey on part(p_partkey) ... done (12 ms)\n",
+                      stderr="  warmup Q1 failed: boom\n")
+    assert _main_with(monkeypatch, fake, *argv) == 0
+    log = out / "shilmandb_results" / "columnar+parallel" / "log_sf0.01.txt"
+    text = log.read_text()
+    assert text.startswith(f"$ {' '.join(commands[0])}\nexit 0\n")
+    assert "done (12 ms)" in text and "warmup Q1 failed: boom" in text
+    assert "exit 0" in (out / "shilmandb_results" / "columnar+parallel_2thread" / "log_sf0.01.txt").read_text()
+
+    # A failed call leaves its log too, replacing the earlier one for this label
+    fake = _fake_runs(commands, stdout="Loaded 7 tables\n", stderr="Error: could not open the database\n", status=1)
+    assert _main_with(monkeypatch, fake, *argv) == 0
+    text = log.read_text()
+    assert "exit 1" in text and "Error: could not open the database" in text and "Loaded 7 tables" in text
+    assert "done (12 ms)" not in text
+
+
+def test_a_timed_out_call_leaves_its_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake(cmd, **kwargs):
+        raise mod.subprocess.TimeoutExpired(cmd, 5, output=b"Loaded 7 tables\n", stderr=b"still going\n")
+    out = tmp_path / "out"
+    assert _main_with(monkeypatch, fake, "--sf", "0.01", "--configs", "columnar+parallel", "--timeout", "5",
+                      "--skip-correctness", "--output-dir", str(out)) == 0
+    text = (out / "shilmandb_results" / "columnar+parallel" / "log_sf0.01.txt").read_text()
+    assert "timed out after 5s" in text and "Loaded 7 tables" in text and "still going" in text
+
+
+FAILED_RUN = "    run 1: FAILED (12 ms) - out of temp space in /tmp/x while spilling: No space left on device"
+
+
+def test_a_query_short_of_its_runs_is_warned_and_summarized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                           capsys: pytest.CaptureFixture) -> None:
+    out = tmp_path / "out"
+    fake = _fake_runs([], short={"columnar+parallel_spill": {"Q5": 3, "Q19": 0}}, stderr=FAILED_RUN + "\n")
+    assert _main_with(monkeypatch, fake, "--sf", "0.01", "--configs", "columnar+parallel,columnar+parallel_spill",
+                      "--skip-correctness", "--output-dir", str(out)) == 0
+    captured = capsys.readouterr()
+    lines = captured.err.rstrip("\n").splitlines()
+    # Warned once when the call ends, with its stderr;
+    # P kept every run, so its stderr isn't shown
+    assert lines.count("  ! columnar+parallel_spill @ SF=0.01 Q5: 3 of 5 timed runs succeeded") == 1
+    assert lines.count("  ! columnar+parallel_spill @ SF=0.01 Q19: 0 of 5 timed runs succeeded") == 1
+    assert lines.count(f"    {FAILED_RUN}") == 1
+    assert "columnar+parallel @" not in captured.err
+    # Again at the very end
+    assert lines[-3:] == ["! 2 queries kept fewer timed runs than --runs 5:",
+                          "  columnar+parallel_spill @ SF=0.01 Q5: 3 of 5 timed runs",
+                          "  columnar+parallel_spill @ SF=0.01 Q19: 0 of 5 timed runs"]
+    # latencies.csv keeps its columns; the median is over the runs that succeeded
+    rows = _read_dicts(out / "latencies.csv")
+    assert list(rows[0]) == mod.LATENCIES_HEADER
+    q5 = next(r for r in rows if r["config"] == "columnar+parallel_spill" and r["query"] == "Q5")
+    assert q5["median_latency_ms"] == "11.0000"
+
+
+def test_complete_runs_print_no_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                        capsys: pytest.CaptureFixture) -> None:
+    fake = _fake_runs([], stderr="  warmup Q1 failed: boom\n")
+    assert _main_with(monkeypatch, fake, "--sf", "0.01", "--configs", "columnar+parallel,columnar+parallel_spill",
+                      "--skip-correctness", "--output-dir", str(tmp_path / "out")) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_a_failed_call_is_in_the_closing_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                capsys: pytest.CaptureFixture) -> None:
+    fake = _fake_runs([], stderr="Error: could not open the database\n", status=1)
+    assert _main_with(monkeypatch, fake, "--sf", "0.01", "--configs", "columnar+parallel",
+                      "--skip-correctness", "--output-dir", str(tmp_path / "out")) == 0
+    lines = capsys.readouterr().err.rstrip("\n").splitlines()
+    assert "    Error: could not open the database" in lines
+    assert lines[-2:] == ["! 1 ShilmanDB call failed:", "  columnar+parallel @ SF=0.01: load_tpch exited 1, no times kept"]
+
+
+def test_relative_folders_are_made_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _tiny_data(tmp_path / "data")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    compares: List[List[str]] = []
+    monkeypatch.setattr(mod, "compare_output", lambda cmd: compares.append(cmd) or ("", ""))
+    argv = ("--sf", "0.01", "--configs", "columnar+parallel", "--data-dir", str(data),
+            "--columnar-dir", "cols", "--output-dir", "out")
+
+    # load_tpch runs from the repo root, so a relative path would point it somewhere else
+    first: List[List[str]] = []
+    assert _main_with(monkeypatch, _fake_runs(first), *argv) == 0
+    assert Path(_flag(first[0], "--db-file")) == elsewhere / "cols" / "tpch_sf0.01_indexed.db"
+    assert (elsewhere / "cols" / "tpch_sf0.01_indexed.loaded").exists()
+    for flag in ("--shilmandb-dir", "--reference-dir"):
+        assert Path(_flag(compares[0], flag)).is_relative_to(elsewhere / "out")
+
+    # The marker sits beside the file, so the next call reuses the file
+    second: List[List[str]] = []
+    assert _main_with(monkeypatch, _fake_runs(second), *argv) == 0
+    assert "--reuse-db" in second[0]
+
+
+# The SF=100 bar run's argument list, word for word.
+SF100_BAR_ARGV = ["--sf", "100",
+           "--configs", "columnar+parallel,columnar+parallel_1thread,columnar+parallel_spill,"
+                        "columnar+parallel_direct,duckdb_20g",
+           "--parallel-threads", "2,4,6,12", "--columnar-dir", "bench/tpch_data/sf100_db",
+           "--duckdb", "--postgres", "--skip-sqlite", "--skip-correctness",
+           "--output-dir", "bench/results/out_of_core_sf100"]
+
+
+def test_sf100_bar_command_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    # Relative folders land under tmp_path, never in the repo
+    monkeypatch.chdir(tmp_path)
+    data = _tiny_data(tmp_path / "data", "100")
+    monkeypatch.setattr(mod, "DEFAULT_DATA_DIR", data)
+    monkeypatch.setattr(mod, "command_output", lambda cmd: "stub")
+    # The SF=100 load left the indexed file and its marker
+    kept = tmp_path / "bench" / "tpch_data" / "sf100_db"
+    kept.mkdir(parents=True)
+    (kept / "tpch_sf100_indexed.db").write_text("loaded")
+    (kept / "tpch_sf100_indexed.loaded").write_text(
+        json.dumps({"exit_status": 0, "row_counts": {t: 2 for t in QUERY_TABLES}}))
+
+    calls: List[List[str]] = []
+    load_tpch = _fake_runs(calls)
+
+    def fake(cmd, **kwargs):
+        cmd = [str(c) for c in cmd]
+        engine = next((e for e in ("duckdb", "postgres") if cmd[1].endswith(f"run_{e}_benchmarks.py")), None)
+        if engine is None:
+            return load_tpch(cmd, **kwargs)
+        calls.append(cmd)
+        out, configs = Path(_flag(cmd, "--output-dir")), _flag(cmd, "--configs").split(",")
+        rows = [f"100,{q},{c},{r},{r + 5.0}" for c in configs for q in mod.QUERIES for r in (1, 2, 3, 4, 5)]
+        (out / f"{engine}_latencies.csv").write_text("sf,query,config,run,latency_ms\n" + "\n".join(rows) + "\n")
+        (out / f"{engine}_info.csv").write_text("key,value\n")
+        return mod.subprocess.CompletedProcess(cmd, 0)
+
+    assert _main_with(monkeypatch, fake, *SF100_BAR_ARGV) == 0
+    assert capsys.readouterr().err == ""
+
+    ours, engines = calls[:8], calls[8:]
+    assert [_label_of(c) for c in ours] == [
+        "columnar+parallel", "columnar+parallel_1thread", "columnar+parallel_spill", "columnar+parallel_direct",
+        "columnar+parallel_2thread", "columnar+parallel_4thread", "columnar+parallel_6thread", "columnar+parallel_12thread"]
+    for cmd in ours:
+        assert "--reuse-db" in cmd
+        assert Path(_flag(cmd, "--db-file")) == kept / "tpch_sf100_indexed.db"
+        assert _flag_values(cmd, "--pool-size") == [SF100_POOL]
+        assert _flag_values(cmd, "--memory-limit") == [SPILL_LIMIT if "spill" in _label_of(cmd) else SF100_LIMIT]
+        direct = _label_of(cmd) == "columnar+parallel_direct"
+        assert (cmd.count("--direct-io"), cmd.count("--cold")) == ((1, 1) if direct else (0, 0))
+        assert (_flag(cmd, "--warmup"), _flag(cmd, "--runs")) == ("1", "5")
+    assert [_flag_values(c, "--threads") for c in ours] == [[], ["1"], [], [], ["2"], ["4"], ["6"], ["12"]]
+
+    # DuckDB after ShilmanDB, Postgres last, each told its configs
+    assert [c[1].rsplit("/", 1)[-1] for c in engines] == ["run_duckdb_benchmarks.py", "run_postgres_benchmarks.py"]
+    assert [_flag(c, "--configs") for c in engines] == ["duckdb,duckdb_1thread,duckdb_20g", "postgres,postgres_1worker"]
+    assert all(_flag(c, "--sf") == "100" for c in engines)
+    results = tmp_path / "bench" / "results" / "out_of_core_sf100"
+    assert all(Path(_flag(c, "--output-dir")) == results for c in engines)
+    configs = {r["config"] for r in _read_dicts(results / "latencies.csv")}
+    assert {"columnar+parallel_direct", "columnar+parallel_12thread", "duckdb_20g", "postgres_1worker"} <= configs

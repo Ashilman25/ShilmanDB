@@ -25,6 +25,8 @@ HEADER: List[str] = ["query", "P", "P1", "D", "D1", "PG", "PG1", "P_over_PG", "P
 FULL_REPORT_SFS: List[str] = ["100"]
 EXTRA_HEADER: List[str] = ["PS", "PS_over_P", "PS_spill_bytes", "PD", "PD_over_P", "D20", "P_over_D20"]
 MEMORY_HEADER: List[str] = ["config", "pool_size", "memory_limit", "peak_rss_bytes", "spill_bytes_max"]
+# Direct-I/O reads faster than this (us per read) came from the OS file cache
+CACHED_READ_US = 10.0
 
 
 # Loads a script by path once, keeping it in sys.modules for its dataclasses.
@@ -168,6 +170,16 @@ def read_spills(path: Path) -> Dict[str, List[int]]:
     return spills
 
 
+# The queries a sweep config has no median for, one note per config.
+def sweep_notes(medians: Dict[Tuple[str, str], float], queries: List[str], sweep_threads: List[int]) -> List[str]:
+    notes = []
+    for config in (f"columnar+parallel_{n}thread" for n in sweep_threads):
+        absent = [q for q in queries if (q, config) not in medians]
+        if absent:
+            notes.append(f"no {config} for {', '.join(absent)}; those cells are empty")
+    return notes
+
+
 # What the optional configs lack, one note per config.
 def optional_notes(medians: Dict[Tuple[str, str], float], queries: List[str], sf: str, spill_path: Path, spills: Dict[str, List[int]]) -> List[str]:
     notes = []
@@ -181,6 +193,15 @@ def optional_notes(medians: Dict[Tuple[str, str], float], queries: List[str], sf
     if unspilled:
         notes.append(f"{spill_path.name} has no spill_bytes_written for {', '.join(unspilled)}; PS_spill_bytes is empty there")
     return notes
+
+
+# PD's us_per_read text when it is under CACHED_READ_US, else None (also when it has none).
+def cached_direct_reads(info_path: Path) -> Optional[str]:
+    text = runner.read_run_info(info_path).get("us_per_read", "")
+    try:
+        return text if float(text) < CACHED_READ_US else None
+    except ValueError:
+        return None
 
 
 # The bar rows for one SF, in latencies.csv's query order. Raises MissingInput.
@@ -220,7 +241,17 @@ def build_table(results_dir: Path, sf: str) -> BarTable:
                 row.ps_spill = statistics.median_low(spills[q])
         rows.append(row)
 
-    notes = optional_notes(medians, queries, sf, spill_path, spills) if extras else []
+    notes = sweep_notes(medians, queries, sweep_threads)
+    if extras:
+        notes += optional_notes(medians, queries, sf, spill_path, spills)
+        # A cold direct run that read from memory would pass for a disk number
+        info_path = results_dir / runner.RESULTS_DIRS["shilmandb"] / PD / f"run_info_sf{sf}.csv"
+        cached = cached_direct_reads(info_path) if any(r.pd is not None for r in rows) else None
+        if cached is not None:
+            for r in rows:
+                r.pd = None
+            notes.append(f"{PD} has us_per_read {cached} in {info_path.name} (under {CACHED_READ_US:g}): "
+                         "it read from the OS file cache, not the drive, so PD and PD_over_P are empty")
     return BarTable(rows, sweep_threads, bool(extras), notes)
 
 

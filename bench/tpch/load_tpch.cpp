@@ -8,8 +8,14 @@
 #include "tpch/tpch_streams.hpp"
 #include "tpch/tpch_workload.hpp"
 
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include <cerrno>
+#include <cstring>
 #include <iostream>
 #include <fstream>
 #include <iomanip>
@@ -499,6 +505,7 @@ struct RunInfo {
     std::string eviction;
     double planner_read_us;  // the page read cost the planner priced scans with
     size_t memory_limit;     // the limit parallel queries run with; 0 in the other modes
+    double index_build_ms;   // summed build time of the indexes this run created
 };
 
 // The keys every run_info.csv starts with. `reads` are the timed runs' page reads.
@@ -546,10 +553,45 @@ static uint64_t PeakRssBytes() {
 #endif
 }
 
-// The last keys: peak memory, read after the queries, and the parallel memory limit.
+// The last keys: peak memory after the queries, the memory limit, the index build time.
 static void WriteMemoryInfo(std::ostream& ofs, const RunInfo& info) {
     ofs << "peak_rss_bytes," << PeakRssBytes() << "\n"
-        << "memory_limit," << info.memory_limit << "\n";
+        << "memory_limit," << info.memory_limit << "\n"
+        << "index_build_ms," << Fixed(info.index_build_ms, 3) << "\n";
+}
+
+// Throws the step that failed and its file, with errno's text.
+[[noreturn]] static void ThrowErrno(const char* step, const std::string& path) {
+    const int err = errno;
+    throw std::runtime_error(std::string(step) + " " + path + ": " + std::strerror(err));
+}
+
+// Drops a file's pages from the OS file cache: a sync, then an invalidated mapping.
+// Direct I/O still reads a cached page from memory, so cold direct runs need this.
+static void DropFromFileCache(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) ThrowErrno("open", path);
+    struct FdCloser {
+        int fd;
+        ~FdCloser() { ::close(fd); }
+    } closer{fd};
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) ThrowErrno("fstat", path);
+    if (::fsync(fd) != 0) ThrowErrno("fsync", path);
+    const auto size = static_cast<size_t>(st.st_size);
+    if (size == 0) return;
+
+    void* addr = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+    if (addr == MAP_FAILED) ThrowErrno("mmap", path);
+    // MS_SYNC writes back any dirty page before MS_INVALIDATE drops it
+    const int rc = ::msync(addr, size, MS_SYNC | MS_INVALIDATE);
+    const int msync_errno = errno;
+    ::munmap(addr, size);
+    if (rc != 0) {
+        errno = msync_errno;
+        ThrowErrno("msync", path);
+    }
 }
 
 // Writes load_times.csv: one row per table, then a TOTAL row.
@@ -605,20 +647,32 @@ static void WriteMemoryInfo(std::ostream& ofs, const RunInfo& info) {
     return args.results_dir.empty() || WriteLoadTimes(args, loads, total_ms);
 }
 
+// Milliseconds since start.
+static double MsSince(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
 // With --reuse-db and indexes on: builds only the indexes the file doesn't have yet.
-static void CreateMissingIndexes(Database& db) {
+// Returns the summed build time of the ones it created.
+static double CreateMissingIndexes(Database& db) {
     size_t existing = 0;
     size_t created = 0;
+    double build_ms = 0;
     for (const auto& idx : tpch::IndexDescs()) {
         if (db.GetCatalog()->GetIndex(idx.index_name) != nullptr) {
             ++existing;
-        } else if (db.GetCatalog()->CreateIndex(idx.index_name, idx.table_name, idx.column_name) != nullptr) {
+            continue;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        if (db.GetCatalog()->CreateIndex(idx.index_name, idx.table_name, idx.column_name) != nullptr) {
             ++created;
+            build_ms += MsSince(start);
         } else {
             std::cout << "  " << idx.index_name << " on " << idx.table_name << "(" << idx.column_name << ") ... FAILED\n";
         }
     }
     std::cout << "\nIndexes: " << existing << " already in the file, " << created << " created\n";
+    return build_ms;
 }
 
 //Workloads
@@ -963,8 +1017,9 @@ int main(int argc, char* argv[]) {
     }
     const page_id_t db_pages = db.GetDiskManager()->GetNumPages();
 
+    double index_build_ms = 0;
     if (args.create_indexes && args.reuse_db) {
-        CreateMissingIndexes(db);
+        index_build_ms = CreateMissingIndexes(db);
     } else if (args.create_indexes) {
         std::cout << "\nCreating indexes ...\n";
         auto indexes = tpch::IndexDescs();
@@ -972,11 +1027,11 @@ int main(int argc, char* argv[]) {
             std::cout << "  " << idx.index_name << " on " << idx.table_name << "(" << idx.column_name << ") ... " << std::flush;
             auto start = std::chrono::steady_clock::now();
             auto* index_info = db.GetCatalog()->CreateIndex(idx.index_name, idx.table_name, idx.column_name);
-            auto elapsed = std::chrono::steady_clock::now() - start;
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+            const double ms = MsSince(start);
 
             if (index_info) {
-                std::cout << "done (" << ms << " ms)\n";
+                index_build_ms += ms;
+                std::cout << "done (" << static_cast<int64_t>(ms) << " ms)\n";
             } else {
                 std::cout << "FAILED\n";
             }
@@ -1022,7 +1077,7 @@ int main(int argc, char* argv[]) {
     const char* planner_why = args.planner_read_us ? "set by --planner-read-us" : penalty_leads ? "follows the read penalty" : args.direct_io ? "follows direct I/O" : "file cache";
     std::cout << "Planner page read cost: " << Fixed(planner_read_us, 2) << " us (" << planner_why << ")\n";
     const size_t memory_limit = args.exec_mode == ExecutionMode::PARALLEL ? args.memory_limit.value_or(db.GetDefaultMemoryLimit()) : 0;
-    const RunInfo run_info{db_pages, db_pages_total, eviction_name, planner_read_us, memory_limit};
+    const RunInfo run_info{db_pages, db_pages_total, eviction_name, planner_read_us, memory_limit, index_build_ms};
 
     const bool single = args.workload == tpch::Workload::SINGLE;
     bool run_queries = !single || args.verify || !args.trace_path.empty() || !args.results_dir.empty();
@@ -1130,6 +1185,9 @@ int main(int argc, char* argv[]) {
 
         std::cout << "\n--- Timed runs (" << args.timed_runs << ") ---\n";
         if (args.cold) std::cout << "  (--cold: the pool is emptied before every timed run)\n";
+        // A direct read of a page the OS still caches would come from memory
+        const bool drop_file_cache = args.cold && args.direct_io;
+        if (drop_file_cache) std::cout << "  (--cold with --direct-io: the file also leaves the OS file cache before every timed run)\n";
         int passed = 0;
         for (const auto& q : queries) {
             std::cout << "\n  " << q.name << " ...\n";
@@ -1137,12 +1195,21 @@ int main(int argc, char* argv[]) {
             for (int run = 0; run < args.timed_runs; ++run) {
                 bpm->ResetStats();
                 disk->ResetReadStats();
-                // Outside the timed region, so every timed run reads its pages from the file
+                // Outside the timed region: every timed run misses the pool, and with
+                // direct I/O also the OS file cache, so its reads reach the drive
                 if (args.cold) {
                     try {
                         bpm->DropAllPages();
                     } catch (const std::exception& e) {
                         std::cerr << "Error: could not empty the pool: " << e.what() << "\n";
+                        return 1;
+                    }
+                }
+                if (drop_file_cache) {
+                    try {
+                        DropFromFileCache(args.db_file);
+                    } catch (const std::exception& e) {
+                        std::cerr << "Error: could not drop the database file from the OS file cache: " << e.what() << "\n";
                         return 1;
                     }
                 }

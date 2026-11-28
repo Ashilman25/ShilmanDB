@@ -142,6 +142,15 @@ def test_no_rows_at_that_scale_factor_exits_2(tmp_path: Path) -> None:
     assert mod.main(["--results-dir", str(tmp_path), "--sf", "0.1"]) == 2
 
 
+def test_sweep_missing_for_one_query_is_noted(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    _write_fixture(tmp_path)
+    lines = (tmp_path / "latencies.csv").read_text().splitlines(keepends=True)
+    (tmp_path / "latencies.csv").write_text("".join(l for l in lines if not l.startswith("10,Q6,columnar+parallel_2thread,")))
+    assert mod.main(["--results-dir", str(tmp_path), "--sf", "10"]) == 0
+    assert [r["P2"] for r in _read_bar(tmp_path / "bar_sf10.csv")] == ["480.0000", ""]
+    assert capsys.readouterr().err == "note: no columnar+parallel_2thread for Q6; those cells are empty\n"
+
+
 def test_check_mismatch_exits_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                 capsys: pytest.CaptureFixture) -> None:
     _write_fixture(tmp_path)
@@ -294,7 +303,8 @@ def test_bar_sf100_has_spill_direct_and_20g(tmp_path: Path, capsys: pytest.Captu
 
 def test_bar_reports_peak_rss_and_limit(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
     _write_sf100(tmp_path)
-    # A config with no stats file and one with no run info leave those cells empty
+    # A config with no stats file, and one with no run info,
+    # leave those cells empty
     (tmp_path / "parallel_stats_columnar+parallel_1thread_sf100.csv").unlink()
     (tmp_path / "shilmandb_results" / DIRECT / "run_info_sf100.csv").unlink()
     assert mod.main(["--results-dir", str(tmp_path), "--sf", "100"]) == 0
@@ -344,6 +354,51 @@ def test_bar_sf100_spill_missing_for_one_query(tmp_path: Path, capsys: pytest.Ca
     assert (q1["PS"], q1["PS_over_P"], q1["PS_spill_bytes"]) == ("", "", "")
     assert q6["PS"] == "520.0000"
     assert f"no {SPILL} for Q1" in capsys.readouterr().err
+
+
+def test_bar_sf100_sweep_missing_for_one_query(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    _write_sf100(tmp_path)
+    lines = (tmp_path / "latencies.csv").read_text().splitlines(keepends=True)
+    (tmp_path / "latencies.csv").write_text("".join(l for l in lines if not l.startswith(f"100,Q6,{SWEEP2},")))
+    assert mod.main(["--results-dir", str(tmp_path), "--sf", "100"]) == 0
+    q1, q6 = _read_bar(tmp_path / "bar_sf100.csv")
+    assert (q1["P2"], q6["P2"]) == ("6000.0000", "")
+    assert f"note: no {SWEEP2} for Q6; those cells are empty" in capsys.readouterr().err
+
+
+# PD's run_info as load_tpch writes it, with us_per_read set to the given text.
+def _set_direct_us_per_read(folder: Path, value: str) -> None:
+    info = folder / "shilmandb_results" / DIRECT / "run_info_sf100.csv"
+    text = info.read_text().replace("execution_mode,parallel\n", f"execution_mode,parallel\nus_per_read,{value}\n")
+    info.write_text(text)
+
+
+@pytest.mark.parametrize("value", ["2.766", "9.999"])
+def test_bar_sf100_direct_read_from_the_file_cache_is_left_out(tmp_path: Path, capsys: pytest.CaptureFixture,
+                                                              value: str) -> None:
+    _write_sf100(tmp_path)
+    _set_direct_us_per_read(tmp_path, value)
+    assert mod.main(["--results-dir", str(tmp_path), "--sf", "100"]) == 0
+    for row in _read_bar(tmp_path / "bar_sf100.csv"):
+        assert (row["PD"], row["PD_over_P"]) == ("", "")
+        assert row["PS"] != "" and row["D20"] != ""
+    err = capsys.readouterr().err
+    assert f"us_per_read {value}" in err and "read from the OS file cache" in err
+    assert DIRECT in err
+
+
+@pytest.mark.parametrize("value", ["10", "10.000", "89.917", "", "no key", "no file"])
+def test_bar_sf100_direct_from_the_drive_is_shown(tmp_path: Path, capsys: pytest.CaptureFixture, value: str) -> None:
+    _write_sf100(tmp_path)
+    # Without a value the report behaves as it did before the check
+    if value == "no file":
+        (tmp_path / "shilmandb_results" / DIRECT / "run_info_sf100.csv").unlink()
+    elif value != "no key":
+        _set_direct_us_per_read(tmp_path, value)
+    assert mod.main(["--results-dir", str(tmp_path), "--sf", "100"]) == 0
+    q6 = _read_bar(tmp_path / "bar_sf100.csv")[1]
+    assert (q6["PD"], q6["PD_over_P"]) == ("700.0000", f"{700.0 / 400.0:.6f}")
+    assert capsys.readouterr().err == ""
 
 
 def test_bar_sf100_still_needs_the_six_configs(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:

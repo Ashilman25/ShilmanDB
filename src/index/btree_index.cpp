@@ -11,10 +11,22 @@ namespace {
 
 constexpr int kMaxDepth = 64;  // far deeper than any real tree, so a longer descent is a cycle
 
+// Builds and throws the error for a fetch that found every frame pinned.
+[[noreturn]] __attribute__((cold, noinline)) void ThrowNoFreeFrame(page_id_t page_id) {
+    throw DatabaseException("no free frame for index page " + std::to_string(page_id));
+}
+
+// A fetched page's bytes; throws when the pool has no frame to read it into.
+char* FetchData(BufferPoolManager* bpm, page_id_t page_id) {
+    Page* page = bpm->FetchPage(page_id);
+    if (page == nullptr) ThrowNoFreeFrame(page_id);
+    return page->GetData();
+}
+
 // Holds a fetched page and unpins it on scope exit, even after a throw.
 class PagePin {
 public:
-    PagePin(BufferPoolManager* bpm, page_id_t page_id) : bpm_(bpm), page_id_(page_id), data_(bpm->FetchPage(page_id)->GetData()) {}
+    PagePin(BufferPoolManager* bpm, page_id_t page_id) : bpm_(bpm), page_id_(page_id), data_(FetchData(bpm, page_id)) {}
     ~PagePin() { (void)bpm_->UnpinPage(page_id_, dirty_); }
     PagePin(const PagePin&) = delete;
     PagePin& operator=(const PagePin&) = delete;

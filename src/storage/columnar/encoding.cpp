@@ -562,7 +562,8 @@ void WritePlain(char* page, char* data, const ColumnVector& v, const uint32_t* r
                     std::memcpy(page + offset, &ref, sizeof(ref));
                     offset = static_cast<uint16_t>(offset + sizeof(ref));
                 } else {
-                    std::memcpy(page + offset, x.data(), x.size());
+                    // A NULL row's empty view can have a null pointer, which memcpy must not get.
+                    if (!x.empty()) std::memcpy(page + offset, x.data(), x.size());
                     offset = static_cast<uint16_t>(offset + x.size());
                 }
                 std::memcpy(data + 2 * (static_cast<size_t>(i) + 1), &offset, sizeof(offset));

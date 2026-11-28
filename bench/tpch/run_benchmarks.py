@@ -38,6 +38,10 @@ output folder. SF=100 runs only the parallel configs, with a 4 GiB memory limit.
 after the named configs. Every parallel run leaves
 parallel_stats_<label>_sf<sf>.csv in the output folder.
 
+Each load_tpch call's output is kept in shilmandb_results/<label>/log_sf<sf>.txt.
+Failed calls and queries that kept fewer timed runs than --runs are listed
+again at the very end.
+
 """
 
 from __future__ import annotations
@@ -162,7 +166,7 @@ PRIMARY_CONFIGS: Dict[str, List[str]] = {
     # The parallel executor on the indexed columnar file, on every core or one
     "columnar+parallel": [*PARALLEL_FLAGS],
     "columnar+parallel_1thread": [*PARALLEL_FLAGS, "--threads", "1"],
-    # Spilling under a small limit, and cold reads around the file cache
+    # Spilling under a small limit, and cold direct reads from the drive
     "columnar+parallel_spill": [*PARALLEL_FLAGS, "--memory-limit", str(256 << 20)],
     "columnar+parallel_direct": [*PARALLEL_FLAGS, "--direct-io"],
     # SF=100's settings at any scale factor (its pool is in POOL_OVERRIDES)
@@ -233,8 +237,8 @@ def memory_limit_flags(sf: str, config_name: str) -> List[str]:
     return ["--memory-limit", str(MEMORY_LIMITS[sf])]
 
 
-# --cold for a parallel single-query run that reads around the file cache.
-# Workloads never get it: they start from an empty pool already.
+# --cold for a parallel single-query run with direct I/O: load_tpch then empties
+# the pool and the OS file cache before every timed run. Workloads never get it.
 def cold_flags(config_name: str, direct_io: bool) -> List[str]:
     if not is_parallel_config(config_name):
         return []
@@ -741,14 +745,66 @@ def copy_parallel_stats(tmp_path: Path, output_dir: Path, label: str, sf: str) -
         shutil.copyfile(src, output_dir / f"parallel_stats_{label}_sf{sf}.csv")
 
 
-# Run load_tpch once for a (sf, config) in a temp folder and hand that folder to the caller.
+# What the runner's closing lines repeat: ShilmanDB calls that failed, and queries
+# that kept fewer timed runs than asked for.
+@dataclass
+class RunProblems:
+    failed_calls: List[str] = field(default_factory=list)
+    short_queries: List[str] = field(default_factory=list)
+
+    # Lists them again, so the last lines of the output show them.
+    def print_summary(self, timed_runs: int) -> None:
+        if self.failed_calls:
+            n = len(self.failed_calls)
+            eprint(f"! {n} ShilmanDB call{'' if n == 1 else 's'} failed:")
+            for line in self.failed_calls:
+                eprint(f"  {line}")
+        if self.short_queries:
+            n = len(self.short_queries)
+            eprint(f"! {n} quer{'y' if n == 1 else 'ies'} kept fewer timed runs than --runs {timed_runs}:")
+            for line in self.short_queries:
+                eprint(f"  {line}")
+
+
+# The last lines of a load_tpch call's stderr, indented; nothing when it wrote none.
+def print_stderr_tail(stderr: str, lines: int = 40) -> None:
+    tail = stderr.splitlines()[-lines:]
+    if tail:
+        eprint(f"  --- last {lines} lines of stderr ---")
+    for line in tail:
+        eprint(f"    {line}")
+
+
+# A subprocess's output as text; a timeout hands it back as bytes, or None.
+def _output_text(output) -> str:
+    if output is None:
+        return ""
+    return output.decode(errors="replace") if isinstance(output, bytes) else output
+
+
+# Saves one load_tpch call: the command, how it ended, its stdout and its stderr.
+def write_run_log(path: Path, cmd: Sequence[str], ending: str, stdout: str, stderr: str) -> None:
+    path.write_text(f"$ {' '.join(cmd)}\n{ending}\n\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}")
+
+
+# A load_tpch call that exited 0: its temp results folder and its stderr.
+@dataclass
+class LoadTpchCall:
+    folder: Path
+    stderr: str
+
+
+# Run load_tpch once for a (sf, config) in a temp folder; hand the call over.
 # Gives None instead when the run timed out or failed (the reason is printed).
+# log_path, when given, gets the call's output either way.
 @contextmanager
 def load_tpch_run(binary: Path, sf: str, config_name: str, data_dir: Path, pool_size: int, warmup_runs: int,
                   timed_runs: int, timeout_seconds: Optional[int], label: str,
                   extra_flags: Sequence[str],
-                  columnar_files: Optional[ColumnarFiles] = None) -> Iterator[Optional[Path]]:
-    
+                  columnar_files: Optional[ColumnarFiles] = None,
+                  log_path: Optional[Path] = None,
+                  problems: Optional[RunProblems] = None) -> Iterator[Optional[LoadTpchCall]]:
+
     with tempfile.TemporaryDirectory(prefix=f"shilmandb_{label}_sf{sf}_") as tmp:
         tmp_path = Path(tmp)
         db_file = tmp_path / f"tpch_sf{sf}.db"
@@ -786,25 +842,55 @@ def load_tpch_run(binary: Path, sf: str, config_name: str, data_dir: Path, pool_
                 timeout=timeout_seconds,
                 check=False,
             )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as e:
+            if log_path is not None:
+                write_run_log(log_path, cmd, f"timed out after {timeout_seconds}s", _output_text(e.stdout), _output_text(e.stderr))
             eprint(f"  ! TIMEOUT after {timeout_seconds}s")
+            if problems is not None:
+                problems.failed_calls.append(f"{label} @ SF={sf}: timed out after {timeout_seconds}s, no times kept")
             yield None
             return
 
         wall = time.time() - t0
         print(f"  (wall: {elapsed_str(wall)}, exit: {proc.returncode})", flush=True)
+        stderr = _output_text(proc.stderr)
+        if log_path is not None:
+            write_run_log(log_path, cmd, f"exit {proc.returncode}", _output_text(proc.stdout), stderr)
 
         if proc.returncode != 0:
             eprint(f"  ! load_tpch exited {proc.returncode}")
-            eprint("  --- last 40 lines of stderr ---")
-            for line in proc.stderr.splitlines()[-40:]:
-                eprint(f"    {line}")
+            print_stderr_tail(stderr)
+            if problems is not None:
+                problems.failed_calls.append(f"{label} @ SF={sf}: load_tpch exited {proc.returncode}, no times kept")
             yield None
             return
 
         if shared_file is not None and not reuse_db:
             columnar_files.finish_load(shared_file, sf_data_dir, proc.returncode)
-        yield tmp_path
+        yield LoadTpchCall(tmp_path, stderr)
+
+
+# Timed rows per query in a load_tpch latencies.csv; 0 for a query without rows.
+def timed_run_counts(path: Path) -> Dict[str, int]:
+    counts = dict.fromkeys(QUERIES, 0)
+    if path.exists():
+        with path.open(newline="") as f:
+            for row in csv.DictReader(f):
+                counts[row["query"]] = counts.get(row["query"], 0) + 1
+    return counts
+
+
+# Warns about each query short of its timed runs, then shows the call's stderr.
+# A failed run still exits 0, so this is the only sign of it.
+def warn_on_short_queries(lat_csv: Path, label: str, sf: str, timed_runs: int, stderr: str,
+                          problems: Optional[RunProblems]) -> None:
+    short = [(q, n) for q, n in timed_run_counts(lat_csv).items() if n < timed_runs]
+    for q, n in short:
+        eprint(f"  ! {label} @ SF={sf} {q}: {n} of {timed_runs} timed runs succeeded")
+        if problems is not None:
+            problems.short_queries.append(f"{label} @ SF={sf} {q}: {n} of {timed_runs} timed runs")
+    if short:
+        print_stderr_tail(stderr)
 
 
 #spawn load_tpch for one (sf, config) combo
@@ -813,17 +899,21 @@ def run_shilmandb_config(binary: Path, sf: str, config_name: str, data_dir: Path
                          warmup_runs: int, timed_runs: int, timeout_seconds: Optional[int] = None,
                          label: Optional[str] = None,
                          extra_flags: Sequence[str] = (),
-                         columnar_files: Optional[ColumnarFiles] = None) -> Optional[Dict[str, QueryStats]]:
+                         columnar_files: Optional[ColumnarFiles] = None,
+                         problems: Optional[RunProblems] = None) -> Optional[Dict[str, QueryStats]]:
 
     label = label or config_name
     results_parent = output_dir / "shilmandb_results" / label
     results_parent.mkdir(parents=True, exist_ok=True)
 
-    with load_tpch_run(binary, sf, config_name, data_dir, pool_size, warmup_runs, timed_runs, timeout_seconds, label, extra_flags, columnar_files) as tmp_path:
-        if tmp_path is None:
+    with load_tpch_run(binary, sf, config_name, data_dir, pool_size, warmup_runs, timed_runs, timeout_seconds, label, extra_flags,
+                       columnar_files, results_parent / f"log_sf{sf}.txt", problems) as call:
+        if call is None:
             return None
 
+        tmp_path = call.folder
         lat_csv = tmp_path / "latencies.csv"
+        warn_on_short_queries(lat_csv, label, sf, timed_runs, call.stderr, problems)
         if not lat_csv.exists():
             eprint(f"  ! missing {lat_csv}")
             return None
@@ -866,16 +956,18 @@ def run_shilmandb_config(binary: Path, sf: str, config_name: str, data_dir: Path
 def run_workload_config(binary: Path, sf: str, config_name: str, data_dir: Path, output_dir: Path, pool_size: int,
                         warmup_runs: int, timed_runs: int, timeout_seconds: Optional[int], label: str,
                         extra_flags: Sequence[str] = (),
-                        columnar_files: Optional[ColumnarFiles] = None) -> Optional[WorkloadStats]:
+                        columnar_files: Optional[ColumnarFiles] = None,
+                        problems: Optional[RunProblems] = None) -> Optional[WorkloadStats]:
 
     results_parent = output_dir / "shilmandb_results" / label
     results_parent.mkdir(parents=True, exist_ok=True)
 
     with load_tpch_run(binary, sf, config_name, data_dir, pool_size, warmup_runs, timed_runs, timeout_seconds, label, extra_flags,
-                       columnar_files) as tmp_path:
-        if tmp_path is None:
+                       columnar_files, results_parent / f"log_sf{sf}.txt", problems) as call:
+        if call is None:
             return None
 
+        tmp_path = call.folder
         missing = [f"{name}.csv" for name in WORKLOAD_REQUIRED_FILES if not (tmp_path / f"{name}.csv").exists()]
         if missing:
             eprint(f"  ! missing {', '.join(missing)}")
@@ -1025,8 +1117,9 @@ def parse_engine_latencies(path: Path, scale_factors: Sequence[str]) -> Dict[Tup
 
 #Secondary sweeps
 #run baseline config at POOL_SWEEP_SF with each pool size
-def run_pool_size_sweep(binary: Path, data_dir: Path, output_dir: Path, 
-                        pool_sizes: Sequence[int], warmup_runs: int, timed_runs: int) -> Dict[Tuple[str, str, str], QueryStats]:
+def run_pool_size_sweep(binary: Path, data_dir: Path, output_dir: Path,
+                        pool_sizes: Sequence[int], warmup_runs: int, timed_runs: int,
+                        problems: Optional[RunProblems] = None) -> Dict[Tuple[str, str, str], QueryStats]:
     
     sf = POOL_SWEEP_SF
     section(f"Pool-size sweep (SF={sf}, pool_sizes={list(pool_sizes)})")
@@ -1041,7 +1134,7 @@ def run_pool_size_sweep(binary: Path, data_dir: Path, output_dir: Path,
             stats = run_shilmandb_config(
                 binary=binary, sf=sf, config_name=sweep_label,
                 data_dir=data_dir, output_dir=output_dir,
-                pool_size=ps, warmup_runs=warmup_runs, timed_runs=timed_runs,
+                pool_size=ps, warmup_runs=warmup_runs, timed_runs=timed_runs, problems=problems,
             )
             
         finally:
@@ -1057,8 +1150,9 @@ def run_pool_size_sweep(binary: Path, data_dir: Path, output_dir: Path,
 
 
 #run a +learned -like config but with V1 eviction model at each SF
-def run_v1_eviction_sweep(binary: Path, data_dir: Path, output_dir: Path, 
-                          scale_factors: Sequence[str], warmup_runs: int, timed_runs: int) -> Dict[Tuple[str, str, str], QueryStats]:
+def run_v1_eviction_sweep(binary: Path, data_dir: Path, output_dir: Path,
+                          scale_factors: Sequence[str], warmup_runs: int, timed_runs: int,
+                          problems: Optional[RunProblems] = None) -> Dict[Tuple[str, str, str], QueryStats]:
     
     section(f"V1 eviction sweep (SFs: {', '.join(scale_factors)})")
     v1_flags = [
@@ -1077,7 +1171,7 @@ def run_v1_eviction_sweep(binary: Path, data_dir: Path, output_dir: Path,
             stats = run_shilmandb_config(
                 binary=binary, sf=sf, config_name="+learned_v1",
                 data_dir=data_dir, output_dir=output_dir,
-                pool_size=POOL_SIZES[sf], warmup_runs=warmup_runs, timed_runs=timed_runs,
+                pool_size=POOL_SIZES[sf], warmup_runs=warmup_runs, timed_runs=timed_runs, problems=problems,
             )
             if stats is None:
                 eprint(f"  +learned_v1 @ SF={sf} failed — skipping")
@@ -1633,7 +1727,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--pool-sweep", action="store_true", help=f"Also run baseline pool-size sweep at SF={POOL_SWEEP_SF}")
     p.add_argument("--v1-eviction", action="store_true", help="Also run +learned with V1 eviction model per SF")
     p.add_argument("--miss-penalty-us", type=penalty_list, default=[0], help="Comma list of simulated per-read delays in microseconds; every ShilmanDB config runs once per value (default 0)")
-    p.add_argument("--direct-io", action="store_true", help="Read pages around the OS file cache (adds _direct to labels); parallel single-query runs also get --cold. Not with the columnar+parallel_direct config, which does the same")
+    p.add_argument("--direct-io", action="store_true", help="Read pages with direct I/O (macOS F_NOCACHE: new reads skip the OS file cache, but a page it already holds is still read from memory; adds _direct to labels). Parallel single-query runs also get --cold, which empties the pool and drops the file from the OS file cache before every timed run. Not with the columnar+parallel_direct config, which does the same")
     p.add_argument("--pool-fractions", type=fraction_list, default=[], help="Comma list of pool sizes as fractions of the tables' pages (0 to 1]; runs baseline once per fraction per SF (+index for the lookup and mixed workloads)")
     p.add_argument("--policy-timing", action="store_true", help="Also time the eviction policy per query (fills policy_ms)")
     p.add_argument("--eviction-policies", type=eviction_policy_list, default=["lru"], help=f"Comma list of eviction policies from {','.join(EVICTION_POLICIES)}; every ShilmanDB config runs once per policy (default lru). +learned is V2 eviction, so it runs once, not once per policy. single runs start from the pool the load left (warm); the other workloads start from an empty pool (cold)")
@@ -1677,6 +1771,10 @@ def main() -> int:
     if refusal is not None:
         raise SystemExit(f"Error: {refusal}")
 
+    # load_tpch and the other tools run from the repo root, so relative folders would move
+    args.output_dir = args.output_dir.resolve()
+    if args.columnar_dir is not None:
+        args.columnar_dir = args.columnar_dir.resolve()
     output_dir: Path = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1729,6 +1827,7 @@ def main() -> int:
 
     ran_labels: List[str] = []      # every single-query ShilmanDB label that was run, for the correctness check
     workload_records: List[WorkloadStats] = []
+    problems = RunProblems()        # repeated at the very end of the output
 
     def run_single(spec: RunSpec, columnar_files: Optional[ColumnarFiles]) -> None:
         label = config_label(spec.base, spec.penalty, args.direct_io, spec.fraction, eviction=spec.eviction)
@@ -1739,7 +1838,7 @@ def main() -> int:
             pool_size=spec.pool, warmup_runs=args.warmup, timed_runs=args.runs,
             timeout_seconds=args.timeout, label=label,
             extra_flags=option_flags(spec.penalty, args.direct_io, args.policy_timing, spec.eviction) + cold_flags(spec.base, args.direct_io),
-            columnar_files=columnar_files,
+            columnar_files=columnar_files, problems=problems,
         )
         pool_sizes_by_config[(spec.sf, label)] = spec.pool
         if label not in ran_labels:
@@ -1758,7 +1857,7 @@ def main() -> int:
             pool_size=spec.pool, warmup_runs=args.warmup, timed_runs=args.runs,
             timeout_seconds=args.timeout, label=label,
             extra_flags=(workload_flags(spec.workload, args.seed, args.stream_length) + option_flags(spec.penalty, args.direct_io, args.policy_timing, spec.eviction)),
-            columnar_files=columnar_files,
+            columnar_files=columnar_files, problems=problems,
         )
         if stats is None:
             eprint(f"  ! {label} @ SF={spec.sf} failed - skipping")
@@ -1781,7 +1880,7 @@ def main() -> int:
     if args.pool_sweep:
         sweep_records = run_pool_size_sweep(
             binary=args.binary, data_dir=args.data_dir, output_dir=output_dir,
-            pool_sizes=POOL_SWEEP_SIZES, warmup_runs=args.warmup, timed_runs=args.runs,
+            pool_sizes=POOL_SWEEP_SIZES, warmup_runs=args.warmup, timed_runs=args.runs, problems=problems,
         )
         all_records.update(sweep_records)
         for (sf, cfg, _q) in sweep_records:
@@ -1791,7 +1890,7 @@ def main() -> int:
     if args.v1_eviction:
         v1_records = run_v1_eviction_sweep(
             binary=args.binary, data_dir=args.data_dir, output_dir=output_dir,
-            scale_factors=sfs, warmup_runs=args.warmup, timed_runs=args.runs,
+            scale_factors=sfs, warmup_runs=args.warmup, timed_runs=args.runs, problems=problems,
         )
         all_records.update(v1_records)
         for (sf, cfg, _q) in v1_records:
@@ -1868,8 +1967,8 @@ def main() -> int:
             print(f"  stream_correctness -> {output_dir / 'stream_correctness.csv'}")
     if failed_engines:
         eprint(f"! failed: {', '.join(failed_engines)} (exit 3)")
-        return 3
-    return 0
+    problems.print_summary(args.runs)
+    return 3 if failed_engines else 0
 
 
 if __name__ == "__main__":

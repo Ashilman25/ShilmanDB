@@ -689,10 +689,8 @@ private:
         while (!Recount(l) && MarkLargest(l)) SpillMarked(l);
     }
 
-    // The rows outlive this pipeline, so they leave the floors: this thread pools every part's
-    // rows into one reservation, once marked rows are on disk. Refused, each part leaves its
-    // floor; parts still stuck write marked partitions in parallel rounds, and after each
-    // round the rows pool again or more are marked, largest across parts. Returns the pool.
+    // Pools every part's rows off the floors once marked rows hit disk; returns the pool.
+    // Refused, parts leave their floors and spill in rounds, retrying the pool after each.
     [[nodiscard]] std::optional<MemoryReservation> LeaveFloors(QueryContext& ctx) {
         // With nothing marked there's nothing to write first, so the rows pool straight away.
         const bool any_marked = marked_.load(std::memory_order_relaxed) != 0;

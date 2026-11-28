@@ -4,6 +4,7 @@
 #include "storage/columnar/crc32c.hpp"
 #include "storage/columnar/superblock.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -73,7 +74,8 @@ private:
             case 0: return std::numeric_limits<double>::quiet_NaN();
             case 1: return -0.0;
             case 2: return -std::numeric_limits<double>::infinity();
-            default: return -1e12 + 2e12 * (static_cast<double>(Raw()) / 4294967296.0);
+            // An explicit fused multiply-add keeps the draws the same on every compiler.
+            default: return std::fma(2e12, static_cast<double>(Raw()) / 4294967296.0, -1e12);
         }
     }
 

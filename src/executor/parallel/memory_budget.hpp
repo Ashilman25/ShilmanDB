@@ -96,9 +96,8 @@ public:
     // Returns floor bytes in use; loop spill, Shrink(spilled), LeaveFloor() until it returns 0.
     [[nodiscard]] size_t LeaveFloor();
 
-    // Moves the parts' bytes here, held in shared grants only and rounded up once.
-    // All or nothing: false, with nothing changed, when the shared pool can't hold them.
-    // Parts give up grants they no longer need. Afterwards this never takes floor grants.
+    // Moves the parts' bytes here, rounded once, held and grown in shared grants only.
+    // All or nothing: false and unchanged if the shared pool can't; parts drop unneeded grants.
     [[nodiscard]] bool Pool(const std::vector<PoolPart>& parts);
 
 private:
@@ -115,8 +114,7 @@ private:
     bool shared_only_{false}; // holds pooled bytes: grows from the shared pool alone
 };
 
-// Pools every part's counted bytes, bytes_of(part), into one reservation of shared grants,
-// rounded once, and marks each part pooled. A part has `reservation` and `pooled` members.
+// Pools each part's bytes_of(part) into one shared reservation and sets each part's `pooled`.
 // nullopt, with nothing changed, without a budget or when the shared pool refuses.
 template <typename PartAt, typename BytesOf>
 [[nodiscard]] std::optional<MemoryReservation> PoolParts(MemoryBudget* budget, size_t count, PartAt part_at, BytesOf bytes_of) {
