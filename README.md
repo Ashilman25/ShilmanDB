@@ -9,7 +9,7 @@ Numbers on this page are marked by how we know them: *measured* (we ran it), *fr
 
 ## Status
 
-**Today** ShilmanDB's default is a single-threaded row store. It also has an opt-in columnar file format (14a) and, for columnar tables, a parallel vectorized executor (14b) beside the original one. It runs 8 of the 22 TPC-H queries (8 *measured*; TPC-H has 22, *from docs*), and it has been measured on one Mac at SF=1 against SQLite, DuckDB and Postgres, and at SF=10 against DuckDB and Postgres. Every layer is written here, from page I/O up: a buffer pool, B+tree indexes, a hand-written SQL parser, a cost-based planner, and an executor that runs one row at a time, with a vectorized path that runs scans, filters, projections and aggregates a batch of rows at a time. The parallel executor keeps each column as a typed vector from the scan to the result and spreads a query over every core.
+**Today** ShilmanDB's default is a single-threaded row store. It also has an opt-in columnar file format (14a) and, for columnar tables, a parallel vectorized executor (14b) beside the original one; since 14c the parallel executor keeps each query inside a memory limit. It runs 8 of the 22 TPC-H queries (8 *measured*; TPC-H has 22, *from docs*), and it has been measured on one Mac at SF=1 against SQLite, DuckDB and Postgres, and at SF=10 and SF=100 against DuckDB and Postgres. Every layer is written here, from page I/O up: a buffer pool, B+tree indexes, a hand-written SQL parser, a cost-based planner, and an executor that runs one row at a time, with a vectorized path that runs scans, filters, projections and aggregates a batch of rows at a time. The parallel executor keeps each column as a typed vector from the scan to the result and spreads a query over every core. Its joins, aggregates and sorts share a memory limit per query; past it they spill: they write part of their work to temporary files on disk and read it back later, so the query is slower but gives the same answer. It answers its 8 TPC-H queries at SF=100, whose 80.9 GB database file is bigger than this Mac's 64 GiB of memory.
 
 **What it is becoming (in progress; only a first slice of the app is built so far):**
 
@@ -17,11 +17,11 @@ Numbers on this page are marked by how we know them: *measured* (we ran it), *fr
 - One engine with two ways in: an app with a SQL runner and an AI analyst whose answers the database checks, and the Postgres protocol, so Postgres tools can connect to it.
 - Running on your own data, from CSV files and from your own Postgres.
 
-**The production bar** it is aimed at: no size limit (data bigger than memory still works), faster than Postgres on the same machine at SF=10 and SF=100, all 22 TPC-H queries, crash safety, and many users at once. A **scale ladder** measures it: SF=10, then SF=100 (about 100 GB of text, *from docs*, more than this Mac's 64 GiB of memory, *measured*), then SF=1000 on a Linux server.
+**The production bar** it is aimed at: no size limit (data bigger than memory still works), faster than Postgres on the same machine at SF=10 and SF=100, all 22 TPC-H queries, crash safety, and many users at once. A **scale ladder** measures it: SF=10, then SF=100 (114.6 GB of text, *measured*, more than this Mac's 64 GiB of memory, *measured*), then SF=1000 on a Linux server.
 
 The bar and the ladder are goals, not stops. A step that misses them still finishes, and the gap is reported as it is. As I put it when I set them: *"if it doesnt hit the production bar that wont be a stop just get the best we can but yes the production bars are the goals"*.
 
-The speed goal past Postgres is DuckDB's class. DuckDB is a team's years of work, so that is the hardest bar this project has set. Step 7's engine was far from it; the parallel executor (14b) is within 5× of it at SF=10 on these 8 TPC-H queries, on this Mac (next section).
+The speed goal past Postgres is DuckDB's class. DuckDB is a team's years of work, so that is the hardest bar this project has set. Step 7's engine was far from it. At SF=100 the parallel executor (14b, with 14c's memory limit) takes 0.86-2.34× DuckDB's time on these 8 TPC-H queries, on this Mac, and is faster than DuckDB on one of them, Q19 (next section).
 
 ## Where it stands
 
@@ -65,19 +65,36 @@ In plain words, for step 7's baseline (the row-at-a-time and vectorized executor
 
 Every 14b table, the thread sweep and the commands: [docs/benchmarks.md](docs/benchmarks.md#14b-the-parallel-executor).
 
+**Since 14c** (the same executor with 14c's memory limit and speed work, `columnar+parallel`, 18 threads, at `263ce32`; SF=10 run again on 2026-11-27 with step 7's buffer pool, as in 14b, and SF=100 on 2026-11-28 with a 16 GiB buffer pool and a 4 GiB memory limit; DuckDB and Postgres in the same runs; *measured*):
+
+| `columnar+parallel` ÷ | SF=10, range | SF=10, geometric mean | SF=100, range | SF=100, geometric mean |
+|---|---:|---:|---:|---:|
+| `postgres` | 0.021-0.115 | 0.040 | 0.0038-0.0216 | 0.010 |
+| `duckdb` | 1.99-2.63 | 2.36 | 0.86-2.34 | 1.69 |
+
+- **SF=100:** the database file with its indexes is 80.9 GB, bigger than this Mac's 64 GiB of memory. The parallel executor is faster than `postgres` on all 8 queries (46-262× faster) and within DuckDB's 10× goal on all 8, and Q19 is faster than DuckDB (187.8 against 217.2 ms). From 1 to 18 threads both engines get about the same speedup (8.72× and 8.74×, geometric means), so the gap left is speed per core (1.68× `duckdb_1thread`). It used under 21 GiB of memory, the 16 GiB buffer pool included, and nothing spilled under the 4 GiB limit.
+- **SF=10, run again:** 1.99-2.63× DuckDB's time, against 14b's 2.74-4.85×. 14c's speed work took the parallel executor to 0.487-0.847 of 14b's times (*inferred*: different days), mostly by scaling better across threads.
+- **Spilling:** with the limit cut to 256 MiB at SF=100, five queries spilled 1.2-36.3 GB each to disk and took 1.94-41.8× as long in one timed run each (Q5 69.0 s against 1.65 s); every answer was byte-identical to the unspilled run's.
+- **Answers:** every answer matches DuckDB and Postgres at both sizes, with no DRIFT, and is the same at every thread count.
+
+Every 14c table, the cold-read and spill runs, the load times and the commands: [docs/benchmarks.md](docs/benchmarks.md#14c-out-of-core).
+
 **Why the gap to DuckDB** (*inferred* from how the engines are built, not profiled): DuckDB stores columns, compressed, and reads only the columns a query uses; its loops use the CPU's vector instructions; and it uses every core. Step 7's ShilmanDB read whole rows, on one thread, through a buffer pool. The steps meant to close it:
 
 - **14a (done, 2026-11-17):** a columnar file format, with exact decimal storage. It loads TPC-H SF=10 in 4.2 s and every answer still matched (*measured*), but queries weren't faster under the original executors, which rebuild rows from the columns (*inferred*); the speed came from 14b.
 - **14b (built and measured, 2026-11-21):** a parallel vectorized executor for columnar tables, target SF=10. At SF=10 it beats Postgres on all 8 queries and takes 2.74-4.85× DuckDB's time (*measured*, above). The main limit on scaling past 6-8 threads is the buffer pool's one lock (*measured* waits; the cause *inferred*).
-- **14c:** out-of-core execution (joins, aggregates and sorts that spill to disk), target SF=100.
+- **14c (built and measured, 2026-11-22 to 2026-11-29):** out-of-core execution, target SF=100: a memory limit per query, with joins, aggregates and sorts that spill to disk past it. At SF=100 it beats Postgres on all 8 queries and takes 0.86-2.34× DuckDB's time, in under 21 GiB of memory (*measured*, above).
 
 **Main limits today:**
 
 - No NULLs. Aggregates over no rows return 0.
 - `LEFT JOIN` runs as an inner join, without an error.
 - No functions (`extract`, `substring`, casts) and no subqueries, `DISTINCT` or `WITH`.
+- The memory limit covers only the parallel executor; the row-at-a-time and vectorized executors have none. A query's result is collected in memory, outside the limit.
+- A limit with almost no room beyond the 8 MiB each thread holds back is correct but much slower: at SF=1 with exactly 18 × 8 MiB, Q5 took 16.6 s against 11.3 ms (*measured*).
+- Indexes are built one insert at a time: 33.6 min at SF=100, against 47.9 s for the load (*measured*).
 
-Every table at SF=1 and SF=10, every config of all four engines, the indexes and settings each engine got, the answer check and how to rerun it all: [docs/benchmarks.md](docs/benchmarks.md).
+Every table at SF=1, SF=10 and SF=100, every config of all four engines, the indexes and settings each engine got, the answer check and how to rerun it all: [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Roadmap
 
@@ -132,7 +149,7 @@ SQL string → lexer → parser (AST) → planner (physical plan) → executor (
 | Catalog | `src/catalog/` | schemas, indexes and per-column statistics |
 | Parser | `src/parser/` | hand-written lexer and recursive-descent parser |
 | Planner | `src/planner/` | join order search, filtered row estimates, scan costs |
-| Executor | `src/executor/` | row-at-a-time operators, plus a vectorized path; the parallel vectorized executor for columnar tables (`parallel/`) |
+| Executor | `src/executor/` | row-at-a-time operators, plus a vectorized path; the parallel vectorized executor for columnar tables (`parallel/`), which spills to disk past its memory limit |
 | Engine | `src/engine/` | the `Database` class: `ExecuteSQL()`, `LoadTable()` |
 
 More in [docs/architecture.md](docs/architecture.md).
@@ -155,7 +172,7 @@ bash bench/tpch/generate_tpch_data.sh 0.01
 cd build-debug && ctest -j 12 --output-on-failure && cd ..
 ```
 
-On a fresh copy of the repo, 1438 of the 1439 Debug tests pass and 1 skips (*measured* 2026-11-20): `EvictionSimTest.V2ExportedWeightsMatchTorch`, which needs the exported V2 weights file, not checked in. The `SqliteComparisonTest` tests check each of the 8 queries' answers at SF=0.01 against fixed expected results.
+On a fresh copy of the repo at 14b, 1438 of the 1439 Debug tests passed and 1 skipped (*measured* 2026-11-20): `EvictionSimTest.V2ExportedWeightsMatchTorch`, which needs the exported V2 weights file, not checked in. 14c adds tests (1612 in my working copy with the SF=0.01 and SF=0.1 data generated, *measured* 2026-11-27; 8 tests are listed only when the SF=0.1 data is there); not recounted on a fresh copy since. The `SqliteComparisonTest` tests check each of the 8 queries' answers at SF=0.01 against fixed expected results.
 
 **Release build with the bench tools.** Use this one for any timing.
 
@@ -167,7 +184,7 @@ cmake --build build
 cd build && ctest -j 12 --output-on-failure -E NextBeforeInitAsserts && cd ..
 ```
 
-On a fresh copy at release `v0.1.0`, 925 of the 926 passed and the same `V2ExportedWeightsMatchTorch` test skipped (*measured* then; not recounted on a fresh copy since 14a and 14b added tests).
+On a fresh copy at release `v0.1.0`, 925 of the 926 passed and the same `V2ExportedWeightsMatchTorch` test skipped (*measured* then; not recounted on a fresh copy since 14a, 14b and 14c added tests).
 
 **Run the TPC-H queries.** `load_tpch` loads the data into a database file and builds the 8 indexes. Then it runs the 8 queries: one untimed warmup pass, then 5 timed runs of each. It has no flag for a single query; the query texts are in [bench/tpch/tpch_workload.hpp](bench/tpch/tpch_workload.hpp). It adds to an existing database file, so start from a fresh one.
 

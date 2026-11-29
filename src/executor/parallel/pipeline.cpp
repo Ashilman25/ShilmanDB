@@ -28,12 +28,12 @@ struct Worker {
     std::unique_ptr<StepProfile> profile;  // only when analyze is on
 };
 
-// A fresh local for every step, and empty batches the steps shape on first use.
-Worker MakeWorker(const Pipeline& p, bool profile) {
+// A fresh local per step for this worker, and empty batches shaped on first use.
+Worker MakeWorker(const Pipeline& p, const QueryContext& ctx, unsigned worker, bool profile) {
     Worker w;
-    w.source = p.source->MakeLocal();
-    for (const Operator* op : p.operators) w.operators.push_back(op->MakeLocal());
-    w.sink = p.sink->MakeLocal();
+    w.source = p.source->MakeWorkerLocal(ctx, worker);
+    for (const Operator* op : p.operators) w.operators.push_back(op->MakeWorkerLocal(ctx, worker));
+    w.sink = p.sink->MakeWorkerLocal(ctx, worker);
     w.batches.resize(p.operators.size() + 1);
     if (profile) {
         w.profile = std::make_unique<StepProfile>();
@@ -108,6 +108,50 @@ void RunMorsels(Pipeline& p, Worker& w, std::atomic<size_t>& next, const std::at
         ++started;
         StartMorsel(p, w, m);
         while (!stop.load(std::memory_order_relaxed) && !p.sink->Done() && NextBatch(p, w)) Push(p, w, 0);
+    }
+}
+
+// Lets operators first.. flush what they buffered, timed into their steps when profiling.
+// Skipped after a failure or once the sink is done, since nothing reads it then.
+void FinishOperators(const Pipeline& p, Worker& w, size_t first, const std::atomic<bool>& stop) {
+    if (stop.load(std::memory_order_relaxed) || p.sink->Done()) return;
+    for (size_t i = first; i < p.operators.size(); ++i) {
+        if (w.profile == nullptr) {
+            p.operators[i]->FinishMorsels(w.operators[i].get());
+            continue;
+        }
+        const auto start = Clock::now();
+        p.operators[i]->FinishMorsels(w.operators[i].get());
+        w.profile->time[i + 1] += Clock::now() - start;
+    }
+}
+
+// Operator k's next spilled batch, timed and counted into its step when profiling.
+bool NextSpilledBatch(const Pipeline& p, Worker& w, size_t k) {
+    Batch& out = w.batches[k + 1];
+    if (w.profile == nullptr) return p.operators[k]->NextSpilledBatch(w.operators[k].get(), out);
+    const auto start = Clock::now();
+    const bool more = p.operators[k]->NextSpilledBatch(w.operators[k].get(), out);
+    w.profile->time[k + 1] += Clock::now() - start;
+    if (more) w.profile->rows[k + 1] += out.Active();
+    return more;
+}
+
+// Takes operator k's spilled partitions until none are left, the sink is done, or another
+// worker failed. Each batch goes through the operators after k, as a morsel's would.
+void RunSpilled(Pipeline& p, Worker& w, size_t k, std::atomic<size_t>& next, const std::atomic<bool>& stop, size_t parts) {
+    const Operator& op = *p.operators[k];
+    while (!stop.load(std::memory_order_relaxed) && !p.sink->Done()) {
+        const size_t part = next.fetch_add(1, std::memory_order_relaxed);
+        if (part >= parts) return;
+        if (w.profile == nullptr) {
+            op.StartSpilledPartition(part, w.operators[k].get());
+        } else {
+            const auto start = Clock::now();
+            op.StartSpilledPartition(part, w.operators[k].get());
+            w.profile->time[k + 1] += Clock::now() - start;
+        }
+        while (!stop.load(std::memory_order_relaxed) && !p.sink->Done() && NextSpilledBatch(p, w, k)) Push(p, w, k + 1);
     }
 }
 
@@ -187,12 +231,67 @@ unsigned WorkersFor(const QueryContext& ctx, size_t count) {
     return static_cast<unsigned>(std::min<size_t>({ctx.threads, count, ctx.pool->Size()}));
 }
 
+// Runs fn(w) on every worker: on the calling thread for one, else on the pool.
+// The first worker to throw stops the others; the pool rethrows it.
+void OnWorkers(QueryContext& ctx, unsigned workers, std::atomic<bool>& stop, const std::function<void(unsigned)>& fn) {
+    if (workers == 1) {
+        fn(0);
+        return;
+    }
+    
+    ctx.pool->Run(workers, [&](unsigned w) {
+        try {
+            fn(w);
+        } catch (...) {
+            stop.store(true, std::memory_order_relaxed);
+            throw;
+        }
+    });
+}
+
 }  // namespace
 
 // Operators without per-worker state need nothing here.
 std::unique_ptr<LocalState> Operator::MakeLocal() const {
     return nullptr;
 }
+
+// Most locals need neither the query nor the worker.
+std::unique_ptr<LocalState> Source::MakeWorkerLocal(const QueryContext&, unsigned) const {
+    return MakeLocal();
+}
+
+// Most locals need neither the query nor the worker.
+std::unique_ptr<LocalState> Operator::MakeWorkerLocal(const QueryContext&, unsigned) const {
+    return MakeLocal();
+}
+
+// Most locals need neither the query nor the worker.
+std::unique_ptr<LocalState> Sink::MakeWorkerLocal(const QueryContext&, unsigned) const {
+    return MakeLocal();
+}
+
+// Operators that never spill buffer nothing.
+void Operator::FinishMorsels(LocalState*) const {}
+
+// Operators that never spill have no partitions waiting.
+size_t Operator::SpilledPartitionCount() const {
+    return 0;
+}
+
+// Never called on an operator with no spilled partitions.
+void Operator::StartSpilledPartition(size_t, LocalState*) const {}
+
+// No spilled partitions, so no batches.
+bool Operator::NextSpilledBatch(LocalState*, Batch&) const {
+    return false;
+}
+
+// Most operators hold nothing past their pipeline.
+void Operator::PipelineDone() {}
+
+// Most sources hold nothing past their pipeline.
+void Source::PipelineDone() {}
 
 // Batches are reused across morsels, so this rebuilds at most a few times per worker.
 void ShapeBatch(Batch& batch, const std::vector<VType>& types) {
@@ -204,37 +303,47 @@ void ShapeBatch(Batch& batch, const std::vector<VType>& types) {
     for (const VType& t : types) batch.slots.emplace_back(t);
 }
 
-// One worker runs on the calling thread with no latch, as a serial loop.
-// Several share an atomic morsel counter; the first to throw stops the rest.
-// Combine then goes in worker order, so exact results never depend on timing.
-// With analyze on, each step's own thread time and rows go to its plan node.
+// Morsels, then each spilled operator's partitions, shared by atomic counters; a phase
+// starts once every worker finishes the last. Combine goes in worker order, as before.
 void RunPipeline(Pipeline& p, QueryContext& ctx) {
+    // Pool tasks inside Prepare (an index walk) add thread time beyond the caller's wall time.
     OperatorStatsMap* stats = ctx.op_stats;
+    ctx.task_extra = nanoseconds{0};
     auto start = NowIf(stats != nullptr);
     p.source->Prepare(ctx);
-    if (stats != nullptr) ChargeTime(*stats, p.source_node, Clock::now() - start);
+    if (stats != nullptr) ChargeTime(*stats, p.source_node, Clock::now() - start + ctx.task_extra);
 
+    // Spilled partitions are known up front, so the workers are sized once for both.
     const size_t morsels = p.source->MorselCount();
-    const unsigned workers = WorkersFor(ctx, morsels);
+    std::vector<size_t> spilled(p.operators.size(), 0);
+    size_t most = morsels;
+    for (size_t k = 0; k < p.operators.size(); ++k) {
+        spilled[k] = p.operators[k]->SpilledPartitionCount();
+        most = std::max(most, spilled[k]);
+    }
+    const unsigned workers = WorkersFor(ctx, most);
     std::vector<Worker> locals;
     locals.reserve(workers);
-    for (unsigned w = 0; w < workers; ++w) locals.push_back(MakeWorker(p, stats != nullptr));
+    for (unsigned w = 0; w < workers; ++w) locals.push_back(MakeWorker(p, ctx, w, stats != nullptr));
 
-    std::atomic<size_t> next{0};
     std::atomic<bool> stop{false};
     std::vector<uint64_t> started(workers, 0);  // each worker writes only its own entry
-    if (workers == 1) {
-        RunMorsels(p, locals[0], next, stop, morsels, started[0]);
-    } else {
-        ConcurrentScope concurrent(ctx.bpm, workers);
-        ctx.pool->Run(workers, [&](unsigned w) {
-            try {
-                RunMorsels(p, locals[w], next, stop, morsels, started[w]);
-            } catch (...) {
-                stop.store(true, std::memory_order_relaxed);
-                throw;
-            }
+    {
+        std::optional<ConcurrentScope> concurrent;
+        if (workers > 1) concurrent.emplace(ctx.bpm, workers);
+        std::atomic<size_t> next{0};
+        OnWorkers(ctx, workers, stop, [&](unsigned w) {
+            RunMorsels(p, locals[w], next, stop, morsels, started[w]);
+            FinishOperators(p, locals[w], 0, stop);
         });
+        for (size_t k = 0; k < p.operators.size(); ++k) {
+            if (spilled[k] == 0) continue;
+            std::atomic<size_t> next_part{0};
+            OnWorkers(ctx, workers, stop, [&](unsigned w) {
+                RunSpilled(p, locals[w], k, next_part, stop, spilled[k]);
+                FinishOperators(p, locals[w], k + 1, stop);
+            });
+        }
     }
 
     for (uint64_t n : started) ctx.morsels += n;
@@ -244,6 +353,12 @@ void RunPipeline(Pipeline& p, QueryContext& ctx) {
     for (Worker& w : locals) p.sink->Combine(std::move(w.sink));
     if (stats != nullptr) ChargeTime(*stats, p.sink_node, Clock::now() - start);
 
+    // The sink copied what it keeps, so the rest is freed before its Finalize.
+    // The workers' locals may point into what the hooks free, so they go first.
+    locals.clear();
+    p.source->PipelineDone();
+    for (Operator* op : p.operators) op->PipelineDone();
+
     // Pool tasks inside Finalize add their thread time beyond the caller's wall time.
     ctx.task_extra = nanoseconds{0};
     start = NowIf(stats != nullptr);
@@ -251,12 +366,17 @@ void RunPipeline(Pipeline& p, QueryContext& ctx) {
     if (stats != nullptr) ChargeTime(*stats, p.sink_node, Clock::now() - start + ctx.task_extra);
 }
 
+// Tasks that don't need the worker index.
+void ForEachTask(QueryContext& ctx, size_t count, const std::function<void(size_t)>& task) {
+    ForEachTask(ctx, count, [&task](size_t i, unsigned) { task(i); });
+}
+
 // Tasks are taken from a shared counter; a failed task stops the others taking more.
 // With analyze on, every worker's busy time is summed into ctx.task_extra.
-void ForEachTask(QueryContext& ctx, size_t count, const std::function<void(size_t)>& task) {
+void ForEachTask(QueryContext& ctx, size_t count, const std::function<void(size_t, unsigned)>& task) {
     const unsigned workers = WorkersFor(ctx, count);
     if (workers == 1) {
-        for (size_t i = 0; i < count; ++i) task(i);
+        for (size_t i = 0; i < count; ++i) task(i, 0);
         return;
     }
     const bool timed = ctx.op_stats != nullptr;
@@ -270,7 +390,7 @@ void ForEachTask(QueryContext& ctx, size_t count, const std::function<void(size_
             while (!stop.load(std::memory_order_relaxed)) {
                 const size_t i = next.fetch_add(1, std::memory_order_relaxed);
                 if (i >= count) return;
-                task(i);
+                task(i, w);
             }
         } catch (...) {
             stop.store(true, std::memory_order_relaxed);
@@ -281,6 +401,16 @@ void ForEachTask(QueryContext& ctx, size_t count, const std::function<void(size_
     nanoseconds total{0};
     for (nanoseconds b : busy) total += b;
     ctx.task_extra += total - (Clock::now() - start);
+}
+
+// The mode switches on the calling thread, before the first task and after the last;
+// the pool's Run returns only once every worker has.
+void ForEachPoolTask(QueryContext& ctx, size_t count, const std::function<void(size_t, unsigned)>& task) {
+    assert((ctx.bpm == nullptr || !ctx.bpm->IsConcurrent()) && "ForEachPoolTask inside a running pipeline");
+    const unsigned workers = WorkersFor(ctx, count);
+    std::optional<ConcurrentScope> concurrent;
+    if (workers > 1) concurrent.emplace(ctx.bpm, workers);
+    ForEachTask(ctx, count, task);
 }
 
 }  // namespace shilmandb::parallel
