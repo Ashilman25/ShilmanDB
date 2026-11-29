@@ -1409,20 +1409,35 @@ TEST_F(ParallelSortSpillTest, MultiPassMerge) {
     const SortCase c{{{0, false}}, {0, 1, 2, 3, 4}, std::nullopt, "k DESC"};
     const SpillResult want = RunSpill(c, kRows, kSpillMorsels, SmallRow, false, Unspilled(1));
     ASSERT_EQ(want.rows.size(), kRows);
+
+    // Counts the files opened after the sort's input is in: one per merge pass.
+    // Run files can't tell, since a worker that gets no morsel opens none.
+    const auto run_counting_passes = [&](const SpillConfig& base, size_t& passes) {
+        std::atomic<size_t> opened{0};
+        size_t before_merge = 0;
+        SpillConfig cfg = base;
+        cfg.on_open = [&opened](MemoryBudget*, const std::string&) { opened.fetch_add(1); };
+        SpillResult got = RunSpill(c, kRows, kSpillMorsels, SmallRow, false, cfg, [&](MemoryBudget&) { before_merge = opened.load(); });
+        passes = opened.load() - before_merge;
+        return got;
+    };
+
     for (const unsigned threads : {1u, kSpillThreads}) {
         // At most two runs per merge: many passes, each in a new file.
         {
             const FanInScope two(2);
-            const SpillResult got = RunSpill(c, kRows, kSpillMorsels, SmallRow, false, Everything(threads));
+            size_t passes = 0;
+            const SpillResult got = run_counting_passes(Everything(threads), passes);
             EXPECT_EQ(FirstDifference(got.rows, want.rows), "") << threads << " threads, fan-in 2";
-            EXPECT_GT(got.files, threads) << threads << " threads, fan-in 2";
+            EXPECT_GT(passes, 1u) << threads << " threads, fan-in 2";
             EXPECT_GT(got.written, 0u) << threads << " threads, fan-in 2";
             EXPECT_EQ(got.read, got.written) << threads << " threads, fan-in 2";
         }
         // No cap: one free grant holds fewer blocks than there are runs.
-        const SpillResult got = RunSpill(c, kRows, kSpillMorsels, SmallRow, false, Everything(threads, kWorkerMinimumBytes - kGrantBytes));
+        size_t passes = 0;
+        const SpillResult got = run_counting_passes(Everything(threads, kWorkerMinimumBytes - kGrantBytes), passes);
         EXPECT_EQ(FirstDifference(got.rows, want.rows), "") << threads << " threads, one grant";
-        EXPECT_GT(got.files, threads) << threads << " threads, one grant";
+        EXPECT_GT(passes, 0u) << threads << " threads, one grant";
         EXPECT_GT(got.written, 0u) << threads << " threads, one grant";
     }
 }
