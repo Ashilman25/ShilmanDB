@@ -553,16 +553,21 @@ public:
     // Keeps the worker's buffers, arena and all, until Finalize.
     void Combine(std::unique_ptr<LocalState> local) override { parts_.push_back(std::move(local)); }
 
-    // With no run, parts pool into one reservation; refused, they leave their floors, writing runs.
-    // A run anywhere means leaving the floors too. With no runs, the in-memory sort runs.
+    // With no run, parts pool into one reservation, or stay on their floors if all
+    // fit the kept cap; else they leave their floors, writing runs. A run anywhere means
+    // leaving the floors too. With no runs, the in-memory sort runs.
     void Finalize(QueryContext& ctx) override {
         assert(std::all_of(parts_.begin(), parts_.end(), [this](const std::unique_ptr<LocalState>& part) {
                    const auto& p = static_cast<const SortLocal&>(*part);
                    return p.reservation.Bytes() == HeldBytes(p);
                }) && "a part's count drifted from its rows");
         std::optional<MemoryReservation> pooled;
-        if (!AnyRuns()) pooled = PoolRows(ctx);
-        if (!pooled) {
+        bool kept = false;
+        if (!AnyRuns()) {
+            pooled = PoolRows(ctx);
+            kept = !pooled && KeepRows(ctx);
+        }
+        if (!pooled && !kept) {
             ForEachTask(ctx, parts_.size(), [this](size_t i) {
                 SortLocal& p = Part(i);
                 for (size_t left = p.reservation.LeaveFloor(); left > 0; left = p.reservation.LeaveFloor()) WriteRun(p);
@@ -600,6 +605,14 @@ private:
     // Pools every part's row count; nullopt, with nothing changed, when refused.
     [[nodiscard]] std::optional<MemoryReservation> PoolRows(QueryContext& ctx) {
         return PoolParts(ctx.budget, parts_.size(), [this](size_t i) -> SortLocal& { return Part(i); }, [](const SortLocal& p) { return p.reservation.Bytes(); });
+    }
+
+    // Keeps every part's rows on its floor when all fit their workers' kept cap
+    [[nodiscard]] bool KeepRows(const QueryContext& ctx) {
+        if (!ctx.MayKeepOnFloors()) return false;
+        std::vector<MemoryReservation*> parts;
+        for (size_t i = 0; i < parts_.size(); ++i) parts.push_back(&Part(i).reservation);
+        return MemoryReservation::KeepOnFloors(parts);
     }
 
     // The worker's rows by the row estimate: fixed bytes per row plus every string's bytes.

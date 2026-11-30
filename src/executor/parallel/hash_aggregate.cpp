@@ -639,10 +639,10 @@ size_t TableBytes(const GroupTable& t, const GroupShape& shape) {
 }
 
 // Lowers a reservation from `held` counted bytes to `keep`, leaving no spare grant.
-// Only for a reservation already off its worker's floor.
+// Only for a reservation already off its worker's floor, or kept there.
 void ShrinkTo(MemoryReservation& r, size_t held, size_t keep) {
     if (held > keep) r.Shrink(held - keep);
-    (void)r.LeaveFloor();  // frees the spare grant Shrink keeps; nothing is on the floor
+    (void)r.LeaveFloor();  // frees the spare grant Shrink keeps; a kept one keeps none
 }
 
 // Appends group g as a spilled row: keys, hash, then each state's fields as kept.
@@ -849,8 +849,9 @@ public:
     // Keeps the worker's table, arena and all, until Finalize.
     void Combine(std::unique_ptr<LocalState> local) override { parts_.push_back(std::move(local)); }
 
-    // Tables leave the floors, spilling what must; unspilled with room, they merge in memory.
-    // Otherwise the source merges them with any runs, one spill partition per morsel.
+    // Tables leave the floors or stay on them, spilling what must. Unspilled with room,
+    // they merge in memory; else the source merges them with any runs,
+    // one spill partition per morsel.
     void Finalize(QueryContext& ctx) override {
         KeepOnlyTables(ctx);
         std::optional<MemoryReservation> pooled = LeaveFloors(ctx);
@@ -906,11 +907,15 @@ private:
         });
     }
 
-    // Pools every table's count; refused, parts leave their floors, stuck ones spilling largest first.
+    // Pools every table's count; refused, a table that fits its worker's kept cap stays,
+    // and the rest leave their floors, stuck ones spilling largest first.
     // After each spill the rest retry, then the pool. Returns the pool, if any.
     [[nodiscard]] std::optional<MemoryReservation> LeaveFloors(QueryContext& ctx) {
         std::optional<MemoryReservation> pooled = PoolTables(ctx);
         if (pooled) return pooled;
+        if (ctx.MayKeepOnFloors()) {
+            for (size_t i = 0; i < parts_.size(); ++i) (void)MemoryReservation::KeepOnFloors({&Part(i).reservation});
+        }
         std::vector<size_t> left(parts_.size());
         ForEachTask(ctx, parts_.size(), [&](size_t i) { left[i] = Part(i).reservation.LeaveFloor(); });
         std::vector<size_t> stuck;
@@ -981,6 +986,7 @@ private:
         std::vector<size_t> counted;  // each part's table bytes, all its reservation holds
         std::vector<size_t> keep;     // what each part counts after the merge
         std::vector<uint8_t> pooled;  // per part: 1 when merge holds its count instead
+
         for (size_t i = 0; i < parts_.size(); ++i) {
             AggLocal& p = Part(i);
             assert(p.kept == 0 && !p.writer && "an unspilled part holds only its table");
@@ -1077,10 +1083,11 @@ private:
         const GroupShape& shape = *shape_;
         if (l.table.size > 0) {
             table_spills.fetch_add(1, std::memory_order_relaxed);
-            // While written the table stays counted, less room for buffers the writer doesn't hold yet.
             const size_t room = std::min(l.counted + l.kept, kWriterBytes - WriterBytes(l));
+
             if (room > 0) l.reservation.Shrink(room);
             const size_t from_kept = std::min(l.kept, room);
+            
             l.kept -= from_kept;
             l.counted -= room - from_kept;
             if (!l.writer) l.writer = std::make_unique<PartitionedWriter>(shape.spill_arrays, SpillDirectory(l.temp_dir), l.counters, &l.reservation);

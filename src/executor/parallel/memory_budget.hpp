@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace shilmandb::parallel {
@@ -22,6 +23,11 @@ static_assert(kWorkerMinimumBytes % kGrantBytes == 0, "a floor is whole grants")
 inline constexpr size_t kFloorStepBytes = size_t{64} << 10;
 
 static_assert(kGrantBytes % kFloorStepBytes == 0, "a grant is whole steps");
+
+// Finished state one worker may keep on its floor at once, when nothing can pool
+inline constexpr size_t kKeptFloorBytes = kWorkerMinimumBytes / 2;
+
+static_assert(kKeptFloorBytes % kFloorStepBytes == 0, "kept state is whole steps");
 
 // Spill totals for a query, added to by every worker.
 struct SpillCounters {
@@ -51,6 +57,9 @@ public:
     // Bytes taken from this worker's floor right now, by all its reservations.
     [[nodiscard]] size_t FloorBytes(unsigned worker) const;
 
+    // The part of FloorBytes that kept finished state holds; at most kKeptFloorBytes.
+    [[nodiscard]] size_t KeptBytes(unsigned worker) const;
+
 private:
     friend class MemoryReservation;
 
@@ -58,7 +67,8 @@ private:
     // Each on its own cache line, so workers never write to a shared one.
     struct alignas(128) WorkerFloor {
         std::atomic<size_t> used{0};
-        std::atomic<unsigned> reservations{0};  // live ones that may draw on the floor
+        std::atomic<unsigned> reservations{0}; 
+        std::atomic<size_t> kept{0};           
     };
 
     // A worker's floor unit: a grant for its only reservation, else a step.
@@ -107,26 +117,42 @@ public:
     MemoryReservation(const MemoryReservation&) = delete;
     MemoryReservation& operator=(const MemoryReservation&) = delete;
 
-    [[nodiscard]] bool Grow(size_t bytes);  // false: over the budget, so spill
+    // False: over the budget, so spill. A kept reservation never takes more.
+    [[nodiscard]] bool Grow(size_t bytes);
 
     // Stops using bytes; keeps a spare so the next Grow needn't touch the budget:
     // a shared grant, or one floor unit: a grant alone, else a step.
+    // A kept reservation keeps no spare.
     void Shrink(size_t bytes);
 
     [[nodiscard]] size_t Bytes() const { return bytes_; }
 
     // At Finalize, for state outliving its pipeline: frees slack, moves floor bytes to shared.
     // Returns floor bytes in use; loop spill, Shrink(spilled), LeaveFloor() until it returns 0.
+    // A kept reservation may stay on its floor: 0, nothing moved.
     [[nodiscard]] size_t LeaveFloor();
 
     // Moves the parts' bytes here, rounded once, held and grown in shared grants only.
     // All or nothing: false and unchanged if the shared pool can't; parts drop unneeded grants.
     [[nodiscard]] bool Pool(const std::vector<PoolPart>& parts);
 
+    // At Finalize, when nothing can pool: keeps finished parts on their floors, in steps,
+    // if each worker's kept state stays within kKeptFloorBytes. All or nothing.
+    [[nodiscard]] static bool KeepOnFloors(const std::vector<MemoryReservation*>& parts);
+
+    [[nodiscard]] bool Kept() const { return kept_; }
+
 private:
+    // What still covers bytes_: floor bytes in whole units, then shared grants,
+    // past a spare if asked. Shared grants go first, unless the floor must empty.
+    [[nodiscard]] std::pair<size_t, size_t> Needed(bool keep_spare, size_t unit) const;
+
     // Hands back shared grants and floor units no longer needed, past a spare if asked.
     // After LeaveFloor, floor bytes go first and the spare is only ever a shared grant.
     void ReleaseSlack(bool keep_spare);
+
+    // Gives floor and shared bytes back to the budget, and to the worker's kept count.
+    void GiveBack(size_t floor, size_t shared);
 
     // Gives back everything and stops counting on the worker's floor.
     void Drop();
@@ -139,6 +165,7 @@ private:
     size_t floor_unit_{kGrantBytes};  // set at each take: a grant if alone on the worker, else a step
     bool left_floor_{false}; // LeaveFloor was called: give floor bytes back first
     bool shared_only_{false}; // holds pooled bytes: grows from the shared pool alone
+    bool kept_{false};        // finished state kept on its floor: counted there, takes no more
 };
 
 // Pools each part's bytes_of(part) into one shared reservation and sets each part's `pooled`.
@@ -156,5 +183,9 @@ template <typename PartAt, typename BytesOf>
 }
 
 [[nodiscard]] size_t DefaultMemoryLimit();  // physical memory / 4
+
+// Tests only: lowers the kept cap to `bytes` (0 keeps nothing); kKeptFloorBytes restores it.
+// Set on the calling thread between queries; KeepOnFloors reads it at Finalize.
+void SetKeptFloorBytesForTest(size_t bytes);
 
 }  // namespace shilmandb::parallel

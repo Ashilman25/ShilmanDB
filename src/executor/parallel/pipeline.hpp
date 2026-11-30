@@ -34,6 +34,9 @@ struct QueryContext {
     SpillCounters* spill{nullptr};           // spill totals, when someone wants them
     const std::string* temp_dir{nullptr};    // where spill files go
     bool spill_everything{false};            // tests: every breaker spills everything it holds
+    bool nested_loop_join{false};            // set by CompilePlan when the plan has one
+
+    [[nodiscard]] bool MayKeepOnFloors() const { return !spill_everything && !nested_loop_join; }
 };
 
 // A sink's output that only non-const code can change, so a const worker call can't.

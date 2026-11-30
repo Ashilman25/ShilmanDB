@@ -622,5 +622,75 @@ TEST_F(ParallelNestedLoopJoinTest, SmallRightPartsLeaveTheFloorsTogether) {
     }
 }
 
+TEST_F(ParallelNestedLoopJoinTest, HashBuildBelowLeavesTheRightSideItsFloor) {
+    // One thread, with its floor as the limit.
+    // l joins r by key in a hash join, then n in a nested-loop join.
+    // The hash build (about 3 MiB) finishes before the right side (about 6 MiB)
+    // is collected. Kept on the floor, the build would leave the right side 5 MiB,
+    // and the query would throw. It spills instead, and the query answers.
+    std::string l;
+    std::string r;
+    std::string n;
+    for (uint32_t i = 0; i < 2000; ++i) l += std::to_string(i) + "|" + std::to_string(i % 100) + "\n";
+    for (uint32_t i = 0; i < 1000; ++i) r += std::to_string(2 * i) + "|r" + std::to_string(i) + std::string(3000, static_cast<char>('a' + i % 26)) + "\n";
+    for (uint32_t i = 0; i < 2000; ++i) n += std::to_string(i % 500 == 0 ? 1000 : -1) + "|n" + std::to_string(i) + std::string(3000, static_cast<char>('a' + i % 26)) + "\n";
+    Load("l", Schema({Column("l_k", ColumnType::Integer()), Column("l_x", ColumnType::Integer())}), l);
+    Load("r", Schema({Column("r_k", ColumnType::Integer()), Column("r_s", ColumnType::Text())}), r);
+    Load("n", Schema({Column("n_y", ColumnType::Integer()), Column("n_t", ColumnType::Text())}), n);
+
+    // Forced order l, r, n; r is smaller, so it builds.
+    // Each even l_k under 2,000 meets r once, then four n rows (n_y = 1000).
+    const std::string sql = "SELECT l_k, n_y FROM l, r, n WHERE l_k = r_k AND l_x < n_y AND r_s <> n_t";
+    QueryOptions options;
+    options.mode = ExecutionMode::PARALLEL;
+    options.threads = 1;
+    options.forced_join_order = std::vector<int>{0, 1, 2};
+    const QueryResult want = db_->ExecuteSQL(sql, options);
+    std::vector<std::pair<int64_t, int64_t>> pairs;
+    for (uint32_t i = 0; i < want.tuples.size(); ++i) pairs.emplace_back(want.tuples[i].GetValue(want.schema, 0).integer_, want.tuples[i].GetValue(want.schema, 1).integer_);
+    std::sort(pairs.begin(), pairs.end());
+    ASSERT_EQ(pairs.size(), 1000u * 4);
+    for (size_t i = 0; i < pairs.size(); ++i) ASSERT_EQ(pairs[i], std::make_pair(static_cast<int64_t>(i / 4 * 2), int64_t{1000})) << "row " << i;
+
+    options.memory_limit = kWorkerMinimumBytes;
+    QueryResult got;
+    std::string error;
+    try {
+        got = db_->ExecuteSQL(sql, options);
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    ASSERT_EQ(error, "") << "a build kept on the floor left the right side too little room";
+    EXPECT_EQ(got.profile.join.order, *options.forced_join_order);
+    EXPECT_EQ(Difference(got, want), "");
+    const ParallelQueryStats stats = db_->LastParallelStats();
+    EXPECT_GT(stats.spill_files, 0u) << "the build went to disk instead";
+    EXPECT_LE(stats.peak_tracked_bytes, kWorkerMinimumBytes);
+    std::error_code ec;
+    EXPECT_TRUE(!std::filesystem::exists(db_->GetTempDirectory(), ec) || std::filesystem::is_empty(db_->GetTempDirectory(), ec));
+}
+
+TEST_F(ParallelNestedLoopJoinTest, OnlyANestedLoopJoinOrSpillingEverythingStopsKeeping) {
+    // The context after compiling sql; spill_everything is set first.
+    const auto compiled = [&](const std::string& sql, bool spill_everything) {
+        QueryContext ctx{db_->GetBufferPoolManager(), db_->GetCatalog(), 1};
+        ctx.spill_everything = spill_everything;
+        Planner planner(db_->GetCatalog());
+        const std::unique_ptr<PlanNode> root = planner.Plan(std::move(*Parser(sql).Parse()));
+        (void)CompilePlan(*root, ctx);
+        return ctx;
+    };
+    const std::string hash = "SELECT a_x, b_y FROM a JOIN b ON a_x = b_y";
+    const std::string loop = "SELECT a_x, b_y FROM a JOIN b ON a_x < b_y";
+    const std::string both = "SELECT a_x, b_y, c_z FROM a, b, c WHERE a_x = b_y AND b_y < c_z";
+    EXPECT_FALSE(compiled(hash, false).nested_loop_join);
+    EXPECT_TRUE(compiled(hash, false).MayKeepOnFloors());
+    EXPECT_FALSE(compiled(hash, true).MayKeepOnFloors());
+    EXPECT_TRUE(compiled(loop, false).nested_loop_join);
+    EXPECT_FALSE(compiled(loop, false).MayKeepOnFloors());
+    EXPECT_TRUE(compiled(both, false).nested_loop_join);
+    EXPECT_FALSE(compiled(both, false).MayKeepOnFloors());
+}
+
 }  // namespace
 }  // namespace shilmandb::parallel

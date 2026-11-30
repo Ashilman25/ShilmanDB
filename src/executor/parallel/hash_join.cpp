@@ -453,8 +453,9 @@ public:
     // Keeps the worker's rows, arena and all, until Finalize.
     void Combine(std::unique_ptr<LocalState> local) override { parts_.push_back(std::move(local)); }
 
-    // Pools the rows, or leaves the floors and spills what can't, then builds by partition.
-    // Rows join the table in worker order, then each part's arrival or partition order.
+    // Pools the rows, keeps small ones on their floors, or leaves the floors and spills
+    // what can't, then builds by partition. Rows join the table in worker order,
+    // then each part's arrival or partition order.
     void Finalize(QueryContext& ctx) override {
         std::optional<MemoryReservation> pooled = LeaveFloors(ctx);
 
@@ -504,7 +505,7 @@ public:
         t.partitions.assign(count, Partition{});
         Scatter(t.store.columns[kHashColumn].i64, t);
         // The partitions hold the hashes now, so the column and its count go.
-        // LeaveFloor then gives back the spare grant Shrink keeps, for the table's whole life.
+        // LeaveFloor then gives back the spare grant Shrink keeps; kept rows keep none and stay.
         t.store.columns[kHashColumn] = ColumnBuffer();
         for (size_t i = 0; i < kept.size(); ++i) {
             MemoryReservation& r = t.reservations[i];
@@ -690,13 +691,15 @@ private:
     }
 
     // Pools every part's rows off the floors once marked rows hit disk; returns the pool.
-    // Refused, parts leave their floors and spill in rounds, retrying the pool after each.
+    // Refused, the rows stay on their floors if every part fits the kept cap;
+    // else parts leave their floors and spill in rounds, retrying the pool after each.
     [[nodiscard]] std::optional<MemoryReservation> LeaveFloors(QueryContext& ctx) {
-        // With nothing marked there's nothing to write first, so the rows pool straight away.
         const bool any_marked = marked_.load(std::memory_order_relaxed) != 0;
         std::optional<MemoryReservation> pooled;
-        if (!any_marked) pooled = PoolRows(ctx);
-        if (pooled) return pooled;
+        if (!any_marked) {
+            pooled = PoolRows(ctx);
+            if (pooled || KeepRows(ctx)) return pooled;
+        }
 
         std::vector<size_t> stuck(parts_.size(), 0);  // per part: bytes that can't leave its floor
         const auto round = [&](const std::vector<size_t>& busy) {
@@ -717,10 +720,13 @@ private:
             }
         }
         if (!busy.empty()) round(busy);
-        // The marked rows are on disk now, so the rest pools, stuck or not.
-        if (any_marked) pooled = PoolRows(ctx);
+        bool kept = false;
+        if (any_marked) {
+            pooled = PoolRows(ctx);
+            kept = !pooled && KeepRows(ctx);
+        }
 
-        while (!pooled && std::any_of(stuck.begin(), stuck.end(), [](size_t s) { return s > 0; })) {
+        while (!pooled && !kept && std::any_of(stuck.begin(), stuck.end(), [](size_t s) { return s > 0; })) {
             // Rows still in arrival order sort by partition, so each partition's bytes are known.
             std::vector<size_t> arrival;
             for (size_t i = 0; i < parts_.size(); ++i) {
@@ -750,6 +756,19 @@ private:
             if (Part(i).held > Part(i).counted) return std::nullopt;
         }
         return PoolParts(ctx.budget, parts_.size(), [this](size_t i) -> BuildLocal& { return Part(i); }, [](const BuildLocal& p) { return p.counted; });
+    }
+
+    // Keeps every part's counted rows on its floor when all fit their workers' kept cap.
+    // False, with nothing changed, otherwise, or when the query may keep nothing.
+    [[nodiscard]] bool KeepRows(const QueryContext& ctx) {
+        if (!ctx.MayKeepOnFloors()) return false;
+        std::vector<MemoryReservation*> parts;
+        for (size_t i = 0; i < parts_.size(); ++i) {
+            BuildLocal& p = Part(i);
+            if (p.held > p.counted) return false;
+            parts.push_back(&p.reservation);
+        }
+        return MemoryReservation::KeepOnFloors(parts);
     }
 
     // Writes the part's rows of marked partitions, sorting arrival-order rows by partition

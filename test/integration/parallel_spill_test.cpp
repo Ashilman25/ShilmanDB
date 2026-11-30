@@ -263,11 +263,14 @@ TEST_P(ParallelSpillTest, TinyBudgetMatches) {
         EXPECT_EQ(ExactDifference(got, want), "");
         EXPECT_EQ(stats.memory_limit, floors);
         EXPECT_LE(stats.peak_tracked_bytes, floors);
-        // With only the floors there's no shared pool, so state a breaker keeps for
-        // the next pipeline can't leave its floor and is spilled: every query spills.
-        const char* const floors_rule = "relies on the floors-only rule: with no shared room, kept state spills at Finalize";
-        EXPECT_GT(stats.spill_files, 0u) << floors_rule;
-        EXPECT_GT(stats.spill_bytes_written, 0u) << floors_rule;
+        // With only the floors there's no shared pool, so state a breaker keeps for the
+        // next pipeline stays on its floor when it fits the kept cap.
+        // At SF=0.01 all of it does.
+        if (GetParam().sf == "0.01") {
+            const char* const kept_rule = "relies on the kept cap: small finished state stays on its floor";
+            EXPECT_EQ(stats.spill_files, 0u) << kept_rule;
+            EXPECT_EQ(stats.spill_bytes_written, 0u) << kept_rule;
+        }
         RecordProperty(q.tag + "_spill_bytes_written", std::to_string(stats.spill_bytes_written));
     }
     EXPECT_TRUE(TempDirEmpty(*db_));

@@ -41,12 +41,20 @@ constexpr size_t Cover(size_t held, size_t need, size_t unit) {
 // The most bytes a reservation counts: room to round up and add a spare grant.
 constexpr size_t kMostGranted = std::numeric_limits<size_t>::max() / kGrantBytes * kGrantBytes - kGrantBytes;
 
+// Set only by tests, on the calling thread: the kept cap, never above kKeptFloorBytes.
+size_t test_kept_floor_bytes = kKeptFloorBytes;
+
 // True when no reservation is listed twice.
+[[maybe_unused]] bool ListedOnce(std::vector<const MemoryReservation*> seen) {
+    std::sort(seen.begin(), seen.end());
+    return std::adjacent_find(seen.begin(), seen.end()) == seen.end();
+}
+
+// True when no part's reservation is listed twice.
 [[maybe_unused]] bool ListedOnce(const std::vector<PoolPart>& parts) {
     std::vector<const MemoryReservation*> seen;
     for (const PoolPart& p : parts) seen.push_back(p.from);
-    std::sort(seen.begin(), seen.end());
-    return std::adjacent_find(seen.begin(), seen.end()) == seen.end();
+    return ListedOnce(std::move(seen));
 }
 
 // Raises peak to at least value.
@@ -70,8 +78,12 @@ MemoryBudget::MemoryBudget(size_t limit_bytes, unsigned workers) : limit_(limit_
 MemoryBudget::~MemoryBudget() {
 #ifndef NDEBUG
     unsigned live = 0;
-    for (unsigned w = 0; w < workers_; ++w) live += floors_[w].reservations.load(kRelaxed);
-    assert(HeldBytes() == 0 && live == 0 && "a reservation outlived its memory budget");
+    size_t kept = 0;
+    for (unsigned w = 0; w < workers_; ++w) {
+        live += floors_[w].reservations.load(kRelaxed);
+        kept += floors_[w].kept.load(kRelaxed);
+    }
+    assert(HeldBytes() == 0 && live == 0 && kept == 0 && "a reservation outlived its memory budget");
 #endif
 }
 
@@ -90,6 +102,11 @@ size_t MemoryBudget::PeakBytes() const {
 // What the worker's reservations hold on its floor.
 size_t MemoryBudget::FloorBytes(unsigned worker) const {
     return floors_[worker].used.load(kRelaxed);
+}
+
+// What the worker's kept reservations hold on its floor.
+size_t MemoryBudget::KeptBytes(unsigned worker) const {
+    return floors_[worker].kept.load(kRelaxed);
 }
 
 // One reservation has the floor to itself, so whole grants waste nothing others could use.
@@ -167,7 +184,8 @@ MemoryReservation::~MemoryReservation() {
 // Takes over other's grants and its place on the floor; other is left holding nothing.
 MemoryReservation::MemoryReservation(MemoryReservation&& other) noexcept : budget_(std::exchange(other.budget_, nullptr)),
       worker_(std::exchange(other.worker_, 0)), bytes_(std::exchange(other.bytes_, 0)), from_floor_(std::exchange(other.from_floor_, 0)), from_shared_(std::exchange(other.from_shared_, 0)),
-      floor_unit_(std::exchange(other.floor_unit_, kGrantBytes)), left_floor_(std::exchange(other.left_floor_, false)), shared_only_(std::exchange(other.shared_only_, false)) {}
+      floor_unit_(std::exchange(other.floor_unit_, kGrantBytes)), left_floor_(std::exchange(other.left_floor_, false)), shared_only_(std::exchange(other.shared_only_, false)),
+      kept_(std::exchange(other.kept_, false)) {}
 
 // Returns what this held, then takes over other's bytes.
 MemoryReservation& MemoryReservation::operator=(MemoryReservation&& other) noexcept {
@@ -183,6 +201,7 @@ MemoryReservation& MemoryReservation::operator=(MemoryReservation&& other) noexc
     floor_unit_ = std::exchange(other.floor_unit_, kGrantBytes);
     left_floor_ = std::exchange(other.left_floor_, false);
     shared_only_ = std::exchange(other.shared_only_, false);
+    kept_ = std::exchange(other.kept_, false);
     return *this;
 }
 
@@ -190,6 +209,7 @@ MemoryReservation& MemoryReservation::operator=(MemoryReservation&& other) noexc
 void MemoryReservation::Drop() {
     bytes_ = 0;
     ReleaseSlack(false);
+    kept_ = false;
     if (budget_ != nullptr && !shared_only_) budget_->floors_[worker_].reservations.fetch_sub(1, kRelaxed);
 }
 
@@ -208,7 +228,7 @@ bool MemoryReservation::Grow(size_t bytes) {
         return true;
     }
 
-    if (total > kMostGranted) return false;
+    if (kept_ || total > kMostGranted) return false;
     size_t floor = 0;
     size_t shared = 0;
     if (shared_only_) {
@@ -235,9 +255,10 @@ void MemoryReservation::Shrink(size_t bytes) {
 // Frees unused bytes, floor first, then moves floor bytes in use to shared grants.
 // Its own split follows the counters, so later releases go to the right one.
 size_t MemoryReservation::LeaveFloor() {
-    if (budget_ == nullptr) return 0;
+    if (budget_ == nullptr || kept_) return 0;
     left_floor_ = true;
     ReleaseSlack(false);
+
     if (from_floor_ == 0) return 0;
     size_t granted = 0;
     const size_t moved = budget_->MoveToShared(worker_, from_floor_, granted);
@@ -281,7 +302,7 @@ bool MemoryReservation::Pool(const std::vector<PoolPart>& parts) {
         const size_t keep_shared = std::min(r.from_shared_, RoundUpToGrants(r.bytes_));
         const size_t keep_floor = Cover(r.from_floor_, Above(r.bytes_, keep_shared), r.floor_unit_);
         assert(keep_floor + keep_shared >= r.bytes_ && "a part held fewer grants than its bytes need");
-        budget_->Give(r.worker_, r.from_floor_ - keep_floor, 0);
+        r.GiveBack(r.from_floor_ - keep_floor, 0);
         r.from_floor_ = keep_floor;
         r.from_shared_ = keep_shared;
         r.left_floor_ = true;
@@ -292,28 +313,61 @@ bool MemoryReservation::Pool(const std::vector<PoolPart>& parts) {
     return true;
 }
 
-// Keeps what bytes_ still needs, in grants and floor units. Shared grants go back first,
-// for others, except after LeaveFloor, when the floor must empty for the next pipeline.
-// A spare grant on the shared side keeps churn there off the shared count.
+// Shared grants go back first, for others, except after LeaveFloor, when the floor
+// must empty for the next pipeline. A spare grant keeps churn off the shared count.
+std::pair<size_t, size_t> MemoryReservation::Needed(bool keep_spare, size_t unit) const {
+    const size_t shared_spare = keep_spare ? kGrantBytes : 0;
+    if (left_floor_) {
+        const size_t keep_floor = Cover(from_floor_, Above(bytes_, from_shared_), unit);
+        return {keep_floor, Cover(from_shared_, Above(bytes_ + shared_spare, keep_floor), kGrantBytes)};
+    }
+    const size_t floor_spare = keep_spare ? unit : 0;
+    const size_t keep_shared = Cover(from_shared_, Above(bytes_ + shared_spare, from_floor_), kGrantBytes);
+    return {Cover(from_floor_, Above(bytes_ + floor_spare, keep_shared), unit), keep_shared};
+}
+
+// Keeps what bytes_ still needs, in grants and floor units; kept state keeps no spare.
 void MemoryReservation::ReleaseSlack(bool keep_spare) {
     if (budget_ == nullptr) return;
-    const size_t shared_spare = keep_spare ? kGrantBytes : 0;
-    size_t keep_floor = 0;
-    size_t keep_shared = 0;
-    if (left_floor_) {
-        keep_floor = Cover(from_floor_, Above(bytes_, from_shared_), floor_unit_);
-        keep_shared = Cover(from_shared_, Above(bytes_ + shared_spare, keep_floor), kGrantBytes);
-    } else {
-        const size_t floor_spare = keep_spare ? floor_unit_ : 0;
-        keep_shared = Cover(from_shared_, Above(bytes_ + shared_spare, from_floor_), kGrantBytes);
-        keep_floor = Cover(from_floor_, Above(bytes_ + floor_spare, keep_shared), floor_unit_);
-    }
-    const size_t floor = from_floor_ - keep_floor;
-    const size_t shared = from_shared_ - keep_shared;
-    if (floor == 0 && shared == 0) return;
-    budget_->Give(worker_, floor, shared);
+    const auto [keep_floor, keep_shared] = Needed(keep_spare && !kept_, floor_unit_);
+    GiveBack(from_floor_ - keep_floor, from_shared_ - keep_shared);
     from_floor_ = keep_floor;
     from_shared_ = keep_shared;
+}
+
+// Floor bytes a kept reservation gives back leave its worker's kept count too.
+void MemoryReservation::GiveBack(size_t floor, size_t shared) {
+    if (floor == 0 && shared == 0) return;
+    budget_->Give(worker_, floor, shared);
+    if (kept_ && floor > 0) budget_->floors_[worker_].kept.fetch_sub(floor, kRelaxed);
+}
+
+// Checks every worker's sum first, so a refusal changes nothing. Kept parts round to steps,
+// since the worker's next breakers share the floor with them.
+bool MemoryReservation::KeepOnFloors(const std::vector<MemoryReservation*>& parts) {
+    assert(ListedOnce(std::vector<const MemoryReservation*>(parts.begin(), parts.end())) && "a part listed twice would be kept twice");
+    MemoryBudget* budget = parts.empty() ? nullptr : parts.front()->budget_;
+    if (budget == nullptr) return false;
+    std::vector<size_t> kept(budget->workers_);
+    
+    for (unsigned w = 0; w < budget->workers_; ++w) kept[w] = budget->floors_[w].kept.load(kRelaxed);
+    for (const MemoryReservation* r : parts) {
+        assert(r->budget_ == budget && !r->kept_ && !r->shared_only_ && "kept parts are unkept floor reservations of one budget");
+        kept[r->worker_] += r->Needed(false, kFloorStepBytes).first;
+        if (kept[r->worker_] > test_kept_floor_bytes) return false;
+    }
+    for (MemoryReservation* r : parts) {
+        r->floor_unit_ = kFloorStepBytes;
+        r->ReleaseSlack(false);
+        r->kept_ = true;
+        budget->floors_[r->worker_].kept.fetch_add(r->from_floor_, kRelaxed);
+    }
+    return true;
+}
+
+// Only ever lowers the cap, so kept bytes stay within kKeptFloorBytes.
+void SetKeptFloorBytesForTest(size_t bytes) {
+    test_kept_floor_bytes = std::min(bytes, kKeptFloorBytes);
 }
 
 // A quarter of the machine's memory; 1 GiB if the system won't say.
