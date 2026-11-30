@@ -467,6 +467,7 @@ private:
         if (join.predicate) spec.predicate = CompiledExpr::Compile(*join.predicate, out.layout);
 
         auto parts = MakeNestedLoopJoin(std::move(spec));
+        ctx_.nested_loop_join = true;  // its right side can't spill, so no breaker keeps the floors
         current_.pipeline.depends_on.push_back(Close(std::move(right_side), Own(std::move(parts.first)), &join));
         current_.expanding.push_back(parts.second.get());
         AddOperator(std::move(parts.second), &join);

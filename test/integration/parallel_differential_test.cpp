@@ -42,6 +42,15 @@ constexpr double kRelTol = 1e-6;         // SameResult's tolerance for DECIMAL c
 constexpr int kMaxFailures = 20;         // per shard, then stop printing
 constexpr size_t kTinyLimit = parallel::kWorkerMinimumBytes;  // the floor of one thread
 
+// Lowers the kept cap while alive; the default cap again afterwards.
+class KeptCapScope {
+public:
+    explicit KeptCapScope(size_t bytes) { parallel::SetKeptFloorBytesForTest(bytes); }
+    ~KeptCapScope() { parallel::SetKeptFloorBytesForTest(parallel::kKeptFloorBytes); }
+    KeptCapScope(const KeptCapScope&) = delete;
+    KeptCapScope& operator=(const KeptCapScope&) = delete;
+};
+
 // ---- Comparing answers ----
 
 // One result cell: DECIMAL as a number, everything else exactly as text.
@@ -386,6 +395,8 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchVectorized) {
     int empty_unsafe = 0;
     int tiny_runs[2] = {0, 0};     // by spill_everything
     int tiny_spilled[2] = {0, 0};
+    int tiny_no_keep[2] = {0, 0};  // tiny runs that keep nothing on the floors, and those that spilled
+    int tiny_default_spilled = 0;  // tiny runs at the default kept cap, not spilling everything, that spilled
     int tiny_exact = 0;            // tiny-budget answers compared bit for bit
     for (int seed = 1 + GetParam(); seed <= kSeeds; seed += kShards) {
         Rng rng = SeedRng(seed);
@@ -412,11 +423,23 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchVectorized) {
             const Outcome want = RunQuery(db, sql, ExecutionMode::VECTORIZED);
             const Outcome got = RunQuery(db, sql, ExecutionMode::PARALLEL);
             // The smallest budget one thread allows; every other seed spills everything too.
+            // On the other seeds every other query keeps nothing on the floors, so its finished
+            // state spills as before kept state existed; the rest keep what fits.
             const bool spill_all = seed % 2 == 0;
-            const Outcome tiny = RunQuery(db, sql, ExecutionMode::PARALLEL, 1, kTinyLimit, spill_all);
+            const bool no_keep = !spill_all && n % 2 == 0;
+            const Outcome tiny = [&] {
+                const KeptCapScope cap(no_keep ? 0 : parallel::kKeptFloorBytes);
+                return RunQuery(db, sql, ExecutionMode::PARALLEL, 1, kTinyLimit, spill_all);
+            }();
             const ParallelQueryStats tiny_stats = db.LastParallelStats();
+            const bool tiny_spill = !tiny.threw && tiny_stats.spill_files > 0;
             ++tiny_runs[spill_all];
-            if (!tiny.threw && tiny_stats.spill_files > 0) ++tiny_spilled[spill_all];
+            if (tiny_spill) ++tiny_spilled[spill_all];
+            if (no_keep) {
+                ++tiny_no_keep[0];
+                if (tiny_spill) ++tiny_no_keep[1];
+            }
+            if (!spill_all && !no_keep && tiny_spill) ++tiny_default_spilled;
 
             if (want.threw || got.threw) ++errors;
             if (!want.threw && !got.threw) {
@@ -467,6 +490,10 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchVectorized) {
     EXPECT_GT(unordered_limits, 0);
     EXPECT_GT(errors, 0);
     EXPECT_GT(tiny_spilled[1], 0) << "some runs spill everything";
+    EXPECT_GT(tiny_spilled[0], 0) << "some tiny-budget runs spill on their own";
+    EXPECT_GT(tiny_no_keep[1], 0) << "runs that keep nothing on the floors spill as before";
+    // One thread and fixed seeds, so this count doesn't move with the machine.
+    EXPECT_GT(tiny_default_spilled, 0) << "some runs at the default kept cap still spill";
     EXPECT_GT(tiny_exact, 0) << "some tiny-budget answers are compared bit for bit";
     // Counts for the record, read from --gtest_output=xml.
     RecordProperty("errors", errors);
@@ -478,6 +505,9 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchVectorized) {
     RecordProperty("tiny_spilled", tiny_spilled[0]);
     RecordProperty("tiny_everything_runs", tiny_runs[1]);
     RecordProperty("tiny_everything_spilled", tiny_spilled[1]);
+    RecordProperty("tiny_no_keep_runs", tiny_no_keep[0]);
+    RecordProperty("tiny_no_keep_spilled", tiny_no_keep[1]);
+    RecordProperty("tiny_default_spilled", tiny_default_spilled);
     RecordProperty("tiny_exact", tiny_exact);
     for (const auto& [shape, count] : shapes) RecordProperty(shape, count);
 }

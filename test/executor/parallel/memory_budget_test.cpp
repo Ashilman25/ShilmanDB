@@ -565,6 +565,65 @@ TEST_F(ParallelMemoryBudgetTest, MovesHandOverTheBytes) {
     EXPECT_EQ(b.HeldBytes(), 0u);
 }
 
+TEST_F(ParallelMemoryBudgetTest, MovesCarryTheWorkersReservationCount) {
+    // A worker's floor unit shows how many reservations it counts:
+    // a grant for one, a step for two or more.
+    MemoryBudget b(kWorkerMinimumBytes, 1);
+    {
+        // Move construction: the new one takes the old one's place in the count.
+        MemoryReservation a(&b, 0);
+        auto moved = std::make_unique<MemoryReservation>(std::move(a));
+        ASSERT_TRUE(moved->Grow(1));
+        EXPECT_EQ(b.FloorBytes(0), kGrantBytes) << "one reservation counted, not two";
+        {
+            MemoryReservation gone(std::move(*moved));
+            moved.reset();  // destroying a moved-from reservation leaves the count alone
+            MemoryReservation next(&b, 0);
+            ASSERT_TRUE(next.Grow(1));
+            EXPECT_EQ(b.FloorBytes(0), kGrantBytes + kFloorStepBytes) << "two counted: next takes a step";
+        }
+        EXPECT_EQ(b.FloorBytes(0), 0u);
+    }
+    {
+        // Move assignment: the target leaves the count, then takes the source's place.
+        MemoryReservation x(&b, 0);
+        auto y = std::make_unique<MemoryReservation>(&b, 0);
+        x = std::move(*y);
+        y.reset();
+        ASSERT_TRUE(x.Grow(1));
+        EXPECT_EQ(b.FloorBytes(0), kGrantBytes) << "one reservation counted after the assignment";
+        MemoryReservation z(&b, 0);
+        ASSERT_TRUE(z.Grow(1));
+        EXPECT_EQ(b.FloorBytes(0), kGrantBytes + kFloorStepBytes) << "two counted: z takes a step";
+    }
+    EXPECT_EQ(b.HeldBytes(), 0u);
+}
+
+TEST_F(ParallelMemoryBudgetTest, PooledReservationLeavesTheCountOnce) {
+    // One worker, one shared grant. The pooled reservation stops counting on the floor
+    // when it pools, and neither its move nor its end counts it out again.
+    MemoryBudget b(kWorkerMinimumBytes + kGrantBytes, 1);
+    MemoryReservation part(&b, 0);
+    {
+        auto pooled = std::make_unique<MemoryReservation>(&b, 0);
+        ASSERT_TRUE(part.Grow(kMiB));
+        ASSERT_TRUE(pooled->Pool({PoolPart{&part, kMiB}}));
+        EXPECT_EQ(b.FloorBytes(0), 0u);
+
+        // Only part counts now, so it takes a whole grant.
+        ASSERT_TRUE(part.Grow(1));
+        EXPECT_EQ(b.FloorBytes(0), kGrantBytes) << "the pooled one left the count";
+
+        MemoryReservation moved(std::move(*pooled));
+        pooled.reset();
+        EXPECT_EQ(moved.Bytes(), kMiB);
+    }
+    // Still one counted: a second one takes a step, so nothing was counted out twice.
+    MemoryReservation next(&b, 0);
+    ASSERT_TRUE(next.Grow(1));
+    EXPECT_EQ(b.FloorBytes(0), kGrantBytes + kFloorStepBytes);
+}
+
 TEST_F(ParallelMemoryBudgetTest, NoBudgetAlwaysGrows) {
     MemoryReservation r;
     EXPECT_TRUE(r.Grow(std::numeric_limits<size_t>::max() / 2));
@@ -613,6 +672,459 @@ TEST_F(ParallelMemoryBudgetTest, ManyThreadsNeverPassTheCeiling) {
     EXPECT_GT(refused.load(), 0u) << "the budget was never full, so the test proved little";
     EXPECT_LE(b.PeakBytes(), b.Limit());
     EXPECT_EQ(b.HeldBytes(), 0u);
+}
+
+TEST_F(ParallelMemoryBudgetTest, SixReservationsOnAWorkerAllGetRoom) {
+    // One worker's floor, shared by six breakers that ask for 100 KB at a time.
+    MemoryBudget b(kWorkerMinimumBytes, 1);
+    {
+        std::vector<MemoryReservation> six;
+        six.reserve(6);
+        for (int i = 0; i < 6; ++i) six.emplace_back(&b, 0);
+        for (size_t i = 0; i < six.size(); ++i) EXPECT_TRUE(six[i].Grow(100 * 1000)) << "reservation " << i << " got no room";
+
+        // In turn, until the floor is gone.
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (MemoryReservation& r : six) grew = r.Grow(100 * 1000) || grew;
+        }
+        size_t used = 0;
+        for (size_t i = 0; i < six.size(); ++i) {
+            EXPECT_GE(six[i].Bytes(), kMiB) << "reservation " << i << " got a fair share";
+            used += six[i].Bytes();
+        }
+        EXPECT_GE(used, kWorkerMinimumBytes - kWorkerMinimumBytes / 16) << "rounding wastes little of the floor";
+        EXPECT_LE(b.FloorBytes(0), kWorkerMinimumBytes);
+        EXPECT_EQ(b.HeldBytes(), b.FloorBytes(0));
+    }
+    EXPECT_EQ(b.HeldBytes(), 0u);
+    EXPECT_EQ(b.FloorBytes(0), 0u);
+}
+
+TEST_F(ParallelMemoryBudgetTest, LoneReservationSwitchesToStepsAtItsNextTake) {
+    MemoryBudget b(kWorkerMinimumBytes, 1);
+    MemoryReservation first(&b, 0);
+    ASSERT_TRUE(first.Grow(1));
+    EXPECT_EQ(b.FloorBytes(0), kGrantBytes) << "alone on its worker, it takes whole grants";
+
+    // A second breaker on the worker. The first keeps its grant until it next takes
+    // more; from then on its floor bytes round to steps, so a Shrink trims them.
+    MemoryReservation second(&b, 0);
+    first.Shrink(0);
+    EXPECT_EQ(b.FloorBytes(0), kGrantBytes);
+    ASSERT_TRUE(first.Grow(kGrantBytes));
+    EXPECT_EQ(b.FloorBytes(0), kGrantBytes + kFloorStepBytes) << "one step past its grant";
+    first.Shrink(kGrantBytes);
+    EXPECT_EQ(b.FloorBytes(0), 2 * kFloorStepBytes) << "its byte plus a spare step";
+    EXPECT_TRUE(second.Grow(kWorkerMinimumBytes - 2 * kFloorStepBytes));
+    EXPECT_EQ(b.FloorBytes(0), kWorkerMinimumBytes);
+    EXPECT_FALSE(second.Grow(1));
+}
+
+TEST_F(ParallelMemoryBudgetTest, SharedFloorSpareIsAStepAndSharedSpareAGrant) {
+    // Two breakers on one worker, four grants of room beyond its floor.
+    MemoryBudget b(kWorkerMinimumBytes + 4 * kGrantBytes, 1);
+    MemoryReservation big(&b, 0);
+    MemoryReservation small(&b, 0);
+    ASSERT_TRUE(big.Grow(6 * kMiB));
+    EXPECT_EQ(b.FloorBytes(0), 6 * kMiB) << "steps, not whole grants";
+    big.Shrink(6 * kMiB);
+    EXPECT_EQ(b.FloorBytes(0), kFloorStepBytes) << "a spare step, not a spare grant";
+
+    // Alternating on a step boundary stays off the floor's count.
+    ASSERT_TRUE(big.Grow(kFloorStepBytes));
+    ASSERT_TRUE(big.Grow(1));
+    EXPECT_EQ(b.FloorBytes(0), 2 * kFloorStepBytes);
+    for (int i = 0; i < 100; ++i) {
+        big.Shrink(1);
+        EXPECT_EQ(b.FloorBytes(0), 2 * kFloorStepBytes) << "round " << i;
+        ASSERT_TRUE(big.Grow(1));
+        EXPECT_EQ(b.FloorBytes(0), 2 * kFloorStepBytes) << "round " << i;
+    }
+
+    // The rest of the floor is the small one's.
+    EXPECT_TRUE(small.Grow(kWorkerMinimumBytes - 2 * kFloorStepBytes));
+    EXPECT_EQ(b.FloorBytes(0), kWorkerMinimumBytes);
+
+    // Past the floor, big takes a shared grant.
+    // It keeps it while it swings by less than one.
+    ASSERT_TRUE(big.Grow(kGrantBytes - kFloorStepBytes));
+    const size_t shared = b.HeldBytes() - b.FloorBytes(0);
+    EXPECT_EQ(shared, kGrantBytes);
+    for (int i = 0; i < 100; ++i) {
+        big.Shrink(kGrantBytes - kFloorStepBytes);
+        EXPECT_EQ(b.HeldBytes() - b.FloorBytes(0), shared) << "round " << i;
+        ASSERT_TRUE(big.Grow(kGrantBytes - kFloorStepBytes));
+        EXPECT_EQ(b.HeldBytes() - b.FloorBytes(0), shared) << "round " << i;
+    }
+    EXPECT_LE(b.FloorBytes(0), kWorkerMinimumBytes);
+}
+
+TEST_F(ParallelMemoryBudgetTest, ShrinkGivesBackTheSharedGrantWhenTheFloorCovers) {
+    // Two breakers on one worker, one grant of room beyond its floor.
+    // a takes the floor's last 2 MiB and a shared grant.
+    // Then c frees its 6 MiB.
+    MemoryBudget b(kWorkerMinimumBytes + kGrantBytes, 1);
+    MemoryReservation c(&b, 0);
+    MemoryReservation a(&b, 0);
+    ASSERT_TRUE(c.Grow(6 * kMiB));
+    ASSERT_TRUE(a.Grow(3 * kMiB));
+    ASSERT_EQ(b.HeldBytes() - b.FloorBytes(0), kGrantBytes);
+    c.Shrink(6 * kMiB);
+
+    // a's 1 MiB and its spare step fit the floor it holds,
+    // so the shared grant goes back.
+    a.Shrink(2 * kMiB);
+    EXPECT_EQ(b.HeldBytes() - b.FloorBytes(0), 0u) << "no shared grant kept as a spare";
+    EXPECT_EQ(b.FloorBytes(0), kMiB + 2 * kFloorStepBytes) << "a's byte count and spare step, and c's spare step";
+
+    // So another breaker can take the shared grant.
+    MemoryReservation other(&b, 0);
+    ASSERT_TRUE(other.Pool({}));
+    EXPECT_TRUE(other.Grow(1));
+}
+
+TEST_F(ParallelMemoryBudgetTest, LeaveFloorMovesStepsIntoWholeSharedGrants) {
+    // Two breakers on worker 0; one grant of room beyond the floors.
+    MemoryBudget b(2 * kWorkerMinimumBytes + kGrantBytes, 2);
+    {
+        MemoryReservation kept(&b, 0);
+        MemoryReservation other(&b, 0);
+        ASSERT_TRUE(kept.Grow(6 * kMiB + 1));
+        ASSERT_TRUE(other.Grow(kMiB));
+        EXPECT_EQ(b.FloorBytes(0), 7 * kMiB + kFloorStepBytes);
+
+        // One shared grant takes 4 MiB of kept's floor bytes; the rest stays in use.
+        size_t left = kept.LeaveFloor();
+        EXPECT_EQ(left, 2 * kMiB + 1);
+        EXPECT_EQ(b.FloorBytes(0), 3 * kMiB + kFloorStepBytes);
+        EXPECT_LE(b.HeldBytes(), b.Limit());
+
+        int rounds = 0;
+        while (left > 0 && rounds++ < 10) {
+            kept.Shrink(left);  // the caller spilled this much
+            left = kept.LeaveFloor();
+        }
+        EXPECT_EQ(left, 0u);
+        EXPECT_EQ(kept.Bytes(), kGrantBytes) << "what moved to the shared pool stays in memory";
+        EXPECT_EQ(b.FloorBytes(0), kMiB) << "only the other breaker's bytes";
+
+        MemoryReservation next(&b, 0);
+        EXPECT_TRUE(next.Grow(kWorkerMinimumBytes - kMiB)) << "the next breaker gets the rest of the floor";
+    }
+    EXPECT_EQ(b.HeldBytes(), 0u);
+    EXPECT_EQ(b.FloorBytes(0), 0u);
+}
+
+TEST_F(ParallelMemoryBudgetTest, PoolTakesPartsHeldInSteps) {
+    // Two breakers on each of three workers; the parts hold 70 KB each in steps.
+    constexpr unsigned kWorkers = 3;
+    constexpr size_t kPart = 70 * 1000;
+    for (const size_t room : {kGrantBytes, size_t{0}}) {
+        SCOPED_TRACE(room);
+        MemoryBudget b(kWorkers * kWorkerMinimumBytes + room, kWorkers);
+        {
+            std::vector<MemoryReservation> parts;
+            std::vector<MemoryReservation> others;
+            for (unsigned w = 0; w < kWorkers; ++w) {
+                parts.emplace_back(&b, w);
+                others.emplace_back(&b, w);
+            }
+            for (MemoryReservation& p : parts) ASSERT_TRUE(p.Grow(kPart));
+            EXPECT_EQ(b.HeldBytes(), kWorkers * 2 * kFloorStepBytes);
+
+            MemoryReservation pooled(&b, 0);
+            const bool fits = room > 0;
+            EXPECT_EQ(pooled.Pool(AllOf(parts)), fits);
+            if (fits) {
+                EXPECT_EQ(pooled.Bytes(), kWorkers * kPart);
+                EXPECT_EQ(b.HeldBytes(), kGrantBytes) << "rounded up once, in a shared grant";
+                for (unsigned w = 0; w < kWorkers; ++w) EXPECT_EQ(b.FloorBytes(w), 0u) << "worker " << w;
+                for (MemoryReservation& o : others) EXPECT_TRUE(o.Grow(kWorkerMinimumBytes)) << "every floor is whole again";
+                EXPECT_EQ(b.HeldBytes(), b.Limit());
+            } else {
+                // Refused: nothing moved, every part still on its floor.
+                EXPECT_EQ(pooled.Bytes(), 0u);
+                EXPECT_EQ(b.HeldBytes(), kWorkers * 2 * kFloorStepBytes);
+                for (const MemoryReservation& p : parts) EXPECT_EQ(p.Bytes(), kPart);
+                for (MemoryReservation& o : others) EXPECT_FALSE(o.Grow(kWorkerMinimumBytes - kFloorStepBytes)) << "the part's steps are still taken";
+            }
+        }
+        EXPECT_EQ(b.HeldBytes(), 0u);
+    }
+}
+
+TEST_F(ParallelMemoryBudgetTest, FloorsAndCeilingHoldUnderRandomSharing) {
+    // 16 threads over 12 workers: workers 0-3 have two threads, the rest one.
+    // Each thread makes and drops up to three reservations,
+    // so a worker goes from one breaker to several.
+    constexpr unsigned kThreads = 16;
+    constexpr unsigned kWorkers = 12;
+    MemoryBudget b(kWorkers * kWorkerMinimumBytes + 24 * kMiB, kWorkers);
+    std::atomic<bool> done{false};
+    std::atomic<bool> over{false};
+    std::atomic<bool> floor_over{false};
+    std::atomic<uint64_t> refused{0};
+    std::atomic<uint64_t> pools{0};
+    const auto check = [&] {
+        if (b.HeldBytes() > b.Limit()) over.store(true);
+        for (unsigned w = 0; w < kWorkers; ++w) {
+            if (b.FloorBytes(w) > kWorkerMinimumBytes) floor_over.store(true);
+        }
+    };
+
+    std::thread watcher([&] {
+        while (!done.load()) check();
+    });
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            const unsigned worker = t % kWorkers;
+            std::mt19937_64 rng(t + 101);
+            std::optional<MemoryReservation> r[3];
+            MemoryReservation pooled;  // bytes pooled off the floors, grown from the shared pool
+            for (int i = 0; i < 20000; ++i) {
+                std::optional<MemoryReservation>& one = r[rng() % 3];
+                const uint64_t op = rng() % 100;
+                if (!one) {
+                    one.emplace(&b, worker);
+                } else if (op < 3) {
+                    one.reset();
+                } else if (op < 8) {
+                    (void)one->LeaveFloor();
+                } else if (op < 10) {
+                    std::vector<PoolPart> parts;
+                    for (std::optional<MemoryReservation>& x : r) {
+                        if (x && x->Bytes() > 0) parts.push_back(PoolPart{&*x, rng() % (x->Bytes() + 1)});
+                    }
+                    MemoryReservation fresh(&b, worker);
+                    if (fresh.Pool(parts)) {
+                        pooled = std::move(fresh);
+                        pools.fetch_add(1);
+                    }
+                } else if (op < 14) {
+                    if (!pooled.Grow(rng() % kMiB)) refused.fetch_add(1);
+                } else if (op < 18) {
+                    if (pooled.Bytes() > 0) pooled.Shrink(rng() % (pooled.Bytes() + 1));
+                } else if (op < 60) {
+                    if (!one->Grow(rng() % (2 * kMiB))) refused.fetch_add(1);
+                } else if (one->Bytes() > 0) {
+                    one->Shrink(rng() % (one->Bytes() + 1));
+                }
+                check();
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    done.store(true);
+    watcher.join();
+
+    EXPECT_FALSE(over.load()) << "held bytes passed the limit";
+    EXPECT_FALSE(floor_over.load()) << "a worker's floor bytes passed its floor";
+    EXPECT_GT(refused.load(), 0u) << "the budget was never full, so the test proved little";
+    EXPECT_GT(pools.load(), 0u);
+    EXPECT_LE(b.PeakBytes(), b.Limit());
+    EXPECT_EQ(b.HeldBytes(), 0u) << "every byte back once the reservations are gone";
+    for (unsigned w = 0; w < kWorkers; ++w) EXPECT_EQ(b.FloorBytes(w), 0u) << "worker " << w;
+}
+
+TEST_F(ParallelMemoryBudgetTest, KeptStateLeavesTheNextBreakerTheFloorLessTheCap) {
+    // Just the floors, so nothing can pool.
+    // A finished state of exactly the cap stays on worker 0.
+    MemoryBudget b(2 * kWorkerMinimumBytes, 2);
+    {
+        MemoryReservation finished(&b, 0);
+        ASSERT_TRUE(finished.Grow(kKeptFloorBytes));
+        ASSERT_TRUE(MemoryReservation::KeepOnFloors({&finished}));
+        EXPECT_TRUE(finished.Kept());
+        EXPECT_EQ(b.KeptBytes(0), kKeptFloorBytes);
+        EXPECT_EQ(b.FloorBytes(0), kKeptFloorBytes);
+        EXPECT_EQ(finished.LeaveFloor(), 0u) << "kept state may stay on its floor";
+        EXPECT_EQ(b.FloorBytes(0), kKeptFloorBytes) << "and nothing moved";
+
+        // The next pipeline's breaker finds the rest of the floor, and no more.
+        MemoryReservation next(&b, 0);
+        EXPECT_TRUE(next.Grow(kWorkerMinimumBytes - kKeptFloorBytes));
+        EXPECT_FALSE(next.Grow(1));
+        MemoryReservation other(&b, 1);
+        EXPECT_TRUE(other.Grow(kWorkerMinimumBytes)) << "worker 1's floor is untouched";
+        EXPECT_EQ(b.HeldBytes(), b.Limit());
+
+        // A move carries the kept count; the moved-from one holds nothing.
+        MemoryReservation moved = std::move(finished);
+        EXPECT_TRUE(moved.Kept());
+        EXPECT_FALSE(finished.Kept());
+        EXPECT_EQ(b.KeptBytes(0), kKeptFloorBytes);
+    }
+    EXPECT_EQ(b.HeldBytes(), 0u);
+    EXPECT_EQ(b.KeptBytes(0), 0u);
+    EXPECT_EQ(b.FloorBytes(0), 0u);
+}
+
+TEST_F(ParallelMemoryBudgetTest, KeptStateHoldsStepsTakesNoMoreKeepsNoSpare) {
+    MemoryBudget b(kWorkerMinimumBytes, 1);
+    {
+        constexpr size_t kState = 300 * 1000;  // 4.6 steps
+        MemoryReservation finished(&b, 0);
+        ASSERT_TRUE(finished.Grow(kState));
+        EXPECT_EQ(b.FloorBytes(0), kGrantBytes) << "alone on its worker, it took a whole grant";
+
+        ASSERT_TRUE(MemoryReservation::KeepOnFloors({&finished}));
+        EXPECT_EQ(b.FloorBytes(0), 5 * kFloorStepBytes) << "kept, it holds whole steps";
+        EXPECT_EQ(b.KeptBytes(0), 5 * kFloorStepBytes);
+
+        EXPECT_TRUE(finished.Grow(5 * kFloorStepBytes - kState)) << "what it holds still covers this";
+        EXPECT_FALSE(finished.Grow(1)) << "but it takes nothing more from the budget";
+        EXPECT_EQ(b.FloorBytes(0), 5 * kFloorStepBytes);
+
+        finished.Shrink(3 * kFloorStepBytes);
+        EXPECT_EQ(b.FloorBytes(0), 2 * kFloorStepBytes) << "no spare step kept";
+        EXPECT_EQ(b.KeptBytes(0), 2 * kFloorStepBytes);
+    }
+    EXPECT_EQ(b.HeldBytes(), 0u);
+    EXPECT_EQ(b.KeptBytes(0), 0u);
+}
+
+TEST_F(ParallelMemoryBudgetTest, KeepOnFloorsIsAllOrNothing) {
+    MemoryBudget b(2 * kWorkerMinimumBytes, 2);
+    {
+        MemoryReservation small(&b, 0);
+        MemoryReservation big(&b, 1);
+        ASSERT_TRUE(small.Grow(kMiB));
+        ASSERT_TRUE(big.Grow(kKeptFloorBytes + 1));
+        const size_t held = b.HeldBytes();
+
+        EXPECT_FALSE(MemoryReservation::KeepOnFloors({&small, &big})) << "worker 1's part is past the cap";
+        EXPECT_FALSE(small.Kept());
+        EXPECT_FALSE(big.Kept());
+        EXPECT_EQ(b.HeldBytes(), held) << "refused, nothing was trimmed";
+        EXPECT_EQ(b.KeptBytes(0), 0u);
+        EXPECT_EQ(b.KeptBytes(1), 0u);
+        EXPECT_EQ(big.LeaveFloor(), kKeptFloorBytes + 1) << "the big part leaves its floor as before";
+
+        // Two parts on one worker count together: 1 MiB and 3 MiB and a step.
+        MemoryReservation more(&b, 0);
+        ASSERT_TRUE(more.Grow(kKeptFloorBytes - kMiB + kFloorStepBytes));
+        EXPECT_FALSE(MemoryReservation::KeepOnFloors({&small, &more}));
+        EXPECT_TRUE(MemoryReservation::KeepOnFloors({&small}));
+        EXPECT_EQ(b.KeptBytes(0), kMiB);
+
+        MemoryReservation none;
+        EXPECT_FALSE(MemoryReservation::KeepOnFloors({&none})) << "without a budget there's nothing to keep";
+    }
+    EXPECT_EQ(b.HeldBytes(), 0u);
+}
+
+TEST_F(ParallelMemoryBudgetTest, KeptStatesAcrossPipelinesShareTheCap) {
+    MemoryBudget b(kWorkerMinimumBytes, 1);
+    {
+        MemoryReservation first(&b, 0);
+        ASSERT_TRUE(first.Grow(3 * kMiB));
+        ASSERT_TRUE(MemoryReservation::KeepOnFloors({&first}));
+        EXPECT_EQ(b.KeptBytes(0), 3 * kMiB);
+
+        // A later pipeline's state: beside the first, 2 MiB passes the cap; 1 MiB fits.
+        MemoryReservation second(&b, 0);
+        ASSERT_TRUE(second.Grow(2 * kMiB));
+        EXPECT_FALSE(MemoryReservation::KeepOnFloors({&second}));
+        EXPECT_EQ(b.KeptBytes(0), 3 * kMiB);
+        second.Shrink(kMiB);  // the caller spilled half
+        EXPECT_TRUE(MemoryReservation::KeepOnFloors({&second}));
+        EXPECT_EQ(b.KeptBytes(0), kKeptFloorBytes);
+
+        // Not one more step fits; the next breaker still finds the floor less the cap.
+        MemoryReservation third(&b, 0);
+        ASSERT_TRUE(third.Grow(1));
+        EXPECT_FALSE(MemoryReservation::KeepOnFloors({&third}));
+        EXPECT_TRUE(third.Grow(kWorkerMinimumBytes - kKeptFloorBytes - 1));
+        EXPECT_EQ(b.HeldBytes(), b.Limit());
+
+        // Once the first state goes, its room is free to keep again.
+        first = MemoryReservation();
+        EXPECT_EQ(b.KeptBytes(0), kMiB);
+        third.Shrink(third.Bytes() - 2 * kMiB);
+        EXPECT_TRUE(MemoryReservation::KeepOnFloors({&third}));
+        EXPECT_EQ(b.KeptBytes(0), 3 * kMiB);
+    }
+    EXPECT_EQ(b.HeldBytes(), 0u);
+    EXPECT_EQ(b.KeptBytes(0), 0u);
+}
+
+TEST_F(ParallelMemoryBudgetTest, KeptPartsPoolLater) {
+    // One grant of shared room: a kept part can still pool, freeing its floor.
+    MemoryBudget b(kWorkerMinimumBytes + kGrantBytes, 1);
+    {
+        MemoryReservation part(&b, 0);
+        ASSERT_TRUE(part.Grow(kMiB));
+        ASSERT_TRUE(MemoryReservation::KeepOnFloors({&part}));
+        MemoryReservation pooled(&b, 0);
+        ASSERT_TRUE(pooled.Pool({PoolPart{&part, part.Bytes()}}));
+        EXPECT_EQ(b.KeptBytes(0), 0u);
+        EXPECT_EQ(b.FloorBytes(0), 0u);
+        EXPECT_EQ(b.HeldBytes(), kGrantBytes);
+    }
+    EXPECT_EQ(b.HeldBytes(), 0u);
+}
+
+TEST_F(ParallelMemoryBudgetTest, KeptBytesStayWithinTheCapAtRandom) {
+    // One thread, as at Finalize: reservations on four workers grow, shrink, leave,
+    // pool, keep and go at random, and every count stays within its bounds.
+    constexpr unsigned kWorkers = 4;
+    MemoryBudget b(kWorkers * kWorkerMinimumBytes + 2 * kGrantBytes, kWorkers);
+    std::mt19937_64 rng(2026);
+    uint64_t kept = 0;
+    uint64_t refused = 0;
+    {
+        std::vector<std::optional<MemoryReservation>> r(12);
+        std::vector<MemoryReservation> pools;
+        for (int i = 0; i < 20000; ++i) {
+            const size_t k = rng() % r.size();
+            std::optional<MemoryReservation>& one = r[k];
+            const uint64_t op = rng() % 100;
+            if (!one) {
+                one.emplace(&b, static_cast<unsigned>(k % kWorkers));
+            } else if (op < 5) {
+                one.reset();
+            } else if (op < 15) {
+                std::vector<MemoryReservation*> parts;
+                for (std::optional<MemoryReservation>& x : r) {
+                    if (x && !x->Kept() && rng() % 3 == 0) parts.push_back(&*x);
+                }
+                if (MemoryReservation::KeepOnFloors(parts)) {
+                    ++kept;
+                } else {
+                    ++refused;
+                }
+            } else if (op < 20) {
+                (void)one->LeaveFloor();
+            } else if (op < 23) {
+                std::vector<PoolPart> parts;
+                for (std::optional<MemoryReservation>& x : r) {
+                    if (x && x->Bytes() > 0 && rng() % 2 == 0) parts.push_back(PoolPart{&*x, rng() % (x->Bytes() + 1)});
+                }
+                MemoryReservation fresh(&b, 0);
+                if (fresh.Pool(parts)) pools.push_back(std::move(fresh));
+                if (pools.size() > 3) pools.erase(pools.begin());
+            } else if (op < 65) {
+                (void)one->Grow(rng() % (3 * kMiB));
+            } else if (one->Bytes() > 0) {
+                one->Shrink(rng() % (one->Bytes() + 1));
+            }
+            ASSERT_LE(b.HeldBytes(), b.Limit()) << "op " << i;
+            for (unsigned w = 0; w < kWorkers; ++w) {
+                ASSERT_LE(b.KeptBytes(w), kKeptFloorBytes) << "op " << i << ", worker " << w;
+                ASSERT_LE(b.KeptBytes(w), b.FloorBytes(w)) << "op " << i << ", worker " << w;
+                ASSERT_LE(b.FloorBytes(w), kWorkerMinimumBytes) << "op " << i << ", worker " << w;
+            }
+        }
+    }
+    EXPECT_GT(kept, 0u);
+    EXPECT_GT(refused, 0u);
+    EXPECT_EQ(b.HeldBytes(), 0u);
+    for (unsigned w = 0; w < kWorkers; ++w) {
+        EXPECT_EQ(b.KeptBytes(w), 0u) << "worker " << w;
+        EXPECT_EQ(b.FloorBytes(w), 0u) << "worker " << w;
+    }
 }
 
 TEST_F(ParallelMemoryBudgetTest, DefaultsComeFromTheMachineAndTheFile) {

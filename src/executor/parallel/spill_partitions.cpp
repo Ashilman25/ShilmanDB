@@ -63,11 +63,36 @@ PartitionedWriter::~PartitionedWriter() {
     if (reservation_ != nullptr && charged_ > 0) reservation_->Shrink(charged_);
 }
 
-// Checks the call once, then adds each row.
+// Buffers each row where its partition has room. From the first row refused room,
+// the rest of the call goes out in blocks of at most a buffer.
+// An oversized row is a block alone.
 void PartitionedWriter::Add(size_t partition, const std::vector<const ColumnBuffer*>& columns, const uint32_t* rows, size_t n) {
     if (partition >= kSpillPartitions) throw DatabaseException("spill partition " + std::to_string(partition) + " is out of range");
     if (columns.size() != arrays_.size()) throw DatabaseException("a spilled row needs one column per array kind");
-    for (size_t i = 0; i < n; ++i) AddRow(partition, columns, rows[i]);
+    Buffer& b = buffers_[partition];
+    bool appended = false;  // a row of this call went into the buffer
+    for (size_t i = 0; i < n; ++i) {
+        const size_t row_bytes = SizeRow(columns, rows[i]);
+        if (row_bytes > kPartitionBufferBytes) {
+            FlushPartition(partition, false);
+            WriteRowAlone(partition, columns, rows[i]);
+            continue;
+        }
+        if (b.used + row_bytes > kPartitionBufferBytes) FlushPartition(partition, false);
+        Room room = MakeRoom(b);
+        // Full by fragmentation, or refused while holding only earlier calls' rows:
+        // write it out, free its room, try once more.
+        if (room == Room::FULL || (room == Room::REFUSED && b.rows > 0 && !appended)) {
+            FlushPartition(partition, true);
+            room = MakeRoom(b);
+        }
+        if (room != Room::OK) {
+            WriteRest(partition, columns, rows + i, n - i);
+            return;
+        }
+        AppendRow(b, columns, rows[i], row_bytes);
+        appended = true;
+    }
 }
 
 // A counting sort by partition, then one Add per partition.
@@ -86,8 +111,8 @@ void PartitionedWriter::AddByPartition(const std::vector<const ColumnBuffer*>& c
     }
 }
 
-// Sizes the row per stream, finds it room, then appends its values.
-void PartitionedWriter::AddRow(size_t partition, const std::vector<const ColumnBuffer*>& columns, uint32_t row) {
+// A row's payload bytes; also notes what it adds to each stream, for MakeRoom.
+size_t PartitionedWriter::SizeRow(const std::vector<const ColumnBuffer*>& columns, uint32_t row) {
     size_t row_bytes = 0;
     for (size_t c = 0; c < arrays_.size(); ++c) {
         const size_t s = first_stream_[c];
@@ -104,23 +129,11 @@ void PartitionedWriter::AddRow(size_t partition, const std::vector<const ColumnB
         }
         row_bytes += adds_[s];
     }
+    return row_bytes;
+}
 
-    Buffer& b = buffers_[partition];
-    if (row_bytes > kPartitionBufferBytes) {
-        FlushPartition(partition, false);
-        WriteRowAlone(partition, columns, row);
-        return;
-    }
-    if (b.used + row_bytes > kPartitionBufferBytes) FlushPartition(partition, false);
-    if (MakeRoom(b) != Room::OK) {
-        // Full by fragmentation or refused: write it out, free its room, try once more.
-        FlushPartition(partition, true);
-        if (MakeRoom(b) != Room::OK) {
-            WriteRowAlone(partition, columns, row);
-            return;
-        }
-    }
-
+// Appends the row's values to a buffer that has room for them.
+void PartitionedWriter::AppendRow(Buffer& b, const std::vector<const ColumnBuffer*>& columns, uint32_t row, size_t row_bytes) {
     for (size_t c = 0; c < arrays_.size(); ++c) {
         const ColumnBuffer& col = *columns[c];
         std::vector<char>& stream = b.streams[first_stream_[c]];
@@ -173,11 +186,42 @@ PartitionedWriter::Room PartitionedWriter::MakeRoom(Buffer& b) {
     return Room::OK;
 }
 
-// A row too big for a buffer, or with no room granted; its partition's flushed.
+// A row too big for any buffer is a block of its own.
 void PartitionedWriter::WriteRowAlone(size_t partition, const std::vector<const ColumnBuffer*>& columns, uint32_t row) {
     TempFile& file = File();
     const uint64_t at = file.WriteBlock(columns, arrays_, row, 1);
     Record(partition, at, 1);
+}
+
+// The rest of a call, refused room: oversized rows alone, the others gathered straight from
+// the columns into blocks of at most a buffer's payload. Rows already buffered stay buffered.
+void PartitionedWriter::WriteRest(size_t partition, const std::vector<const ColumnBuffer*>& columns, const uint32_t* rows, size_t n) {
+    size_t first = 0;  // where the block being gathered starts
+    size_t kept = 0;   // its rows, oversized ones left out
+    size_t bytes = 0;  // their payload
+    // The block counts its own rows; Debug checks they are the ones kept here.
+    const auto write_block = [&](size_t end) {
+        const TempFile::RowsBlock block = File().WriteRowsUpTo(columns, arrays_, rows + first, end - first, kPartitionBufferBytes);
+        assert(block.rows == kept && "the block left out other rows than the writer did");
+        Record(partition, block.offset, block.rows);
+    };
+
+    for (size_t i = 0; i < n; ++i) {
+        const size_t row_bytes = SizeRow(columns, rows[i]);
+        if (row_bytes > kPartitionBufferBytes) {
+            WriteRowAlone(partition, columns, rows[i]);
+            continue;
+        }
+        if (bytes + row_bytes > kPartitionBufferBytes) {
+            write_block(i);
+            first = i;
+            kept = 0;
+            bytes = 0;
+        }
+        ++kept;
+        bytes += row_bytes;
+    }
+    if (kept > 0) write_block(n);
 }
 
 // Writes the partition's rows as one block; release also frees and uncounts its room.
@@ -205,13 +249,11 @@ void PartitionedWriter::Record(size_t partition, uint64_t at, uint64_t rows) {
     spilled_->bytes[partition] += spilled_->file.Bytes() - at;
 }
 
-// Opens the file on first use; its write buffer is counted, or it writes unbuffered.
+// Opens the file on first use. Its write buffer is counted when the budget allows,
+// else kept anyway, uncounted, so blocks still go out a whole buffer at a time.
 TempFile& PartitionedWriter::File() {
     if (!spilled_) spilled_.emplace(TempFile(dir_, counters_), arrays_);
-    if (!file_buffer_charged_) {
-        file_buffer_charged_ = Charge(TempFile::kWriteBufferBytes);
-        spilled_->file.SetWriteBuffer(file_buffer_charged_ ? TempFile::kWriteBufferBytes : 0);
-    }
+    if (!file_buffer_charged_) file_buffer_charged_ = Charge(TempFile::kWriteBufferBytes);
     return spilled_->file;
 }
 
@@ -232,6 +274,11 @@ std::optional<SpillFile> PartitionedWriter::TakeFile() {
     std::optional<SpillFile> out = std::move(spilled_);
     spilled_.reset();
     return out;
+}
+
+// What Flush leaves: empty buffers, nothing charged.
+bool PartitionedWriter::Flushed() const {
+    return charged_ == 0 && std::all_of(buffers_.begin(), buffers_.end(), [](const Buffer& b) { return b.rows == 0; });
 }
 
 // True if the reservation took the bytes, or there's no reservation.

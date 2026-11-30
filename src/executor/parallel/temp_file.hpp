@@ -42,6 +42,10 @@ public:
     // Strings are copied, so the columns may die once this returns.
     uint64_t WriteBlock(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, size_t first, size_t n);
 
+    // Writes rows[0..n) of these columns as one block, gathered by index; returns its offset.
+    // Strings are copied, so the columns may die once this returns.
+    uint64_t WriteRows(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n);
+
     // Writes out the write buffer and frees it. Call before reading.
     void FinishWriting();
 
@@ -52,14 +56,14 @@ public:
     // Bytes written so far, buffered ones included.
     [[nodiscard]] uint64_t Bytes() const { return flushed_ + buffer_.size(); }
 
-    // Sets the write buffer's size (default kWriteBufferBytes); 0 writes every piece straight out.
-    void SetWriteBuffer(size_t bytes);
-
     // Makes every write fail with this errno until set back to 0; for tests.
     static void FailWritesForTest(int error_number);
 
     // Called with each new file's path before it's unlinked; empty turns it off. For tests.
     static void SetOpenHookForTest(std::function<void(const std::string& path)> hook);
+
+    // How many write system calls every temp file in this process has made; for tests.
+    [[nodiscard]] static uint64_t WriteCallsForTest();
 
 private:
     friend class PartitionedWriter;
@@ -83,11 +87,21 @@ private:
     // Writes one block from pieces already in payload form; returns where it starts.
     uint64_t WriteEncodedBlock(uint32_t columns, uint64_t rows, const std::vector<std::vector<char>>& pieces);
 
-    // A block is written as BeginBlock, Put for each payload piece, then EndBlock.
+    // Where a gathered block starts and how many rows it holds.
+    struct RowsBlock {
+        uint64_t offset;
+        uint64_t rows;
+    };
+
+    // WriteRows, leaving out every row whose payload passes max_row_bytes.
+    RowsBlock WriteRowsUpTo(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n, uint64_t max_row_bytes);
+
+    // Blocks whose CRC is known only at the end: BeginBlock, Put each piece, EndBlock.
     void BeginBlock(uint32_t columns, uint64_t rows, uint64_t payload_bytes);
     void Put(const void* data, size_t n);
     void EndBlock();
 
+    void AppendFull(const void* data, size_t n);
     void FlushBuffer();
     void WriteAt(const void* data, size_t n, uint64_t offset);
     void ReadAt(void* data, size_t n, uint64_t offset) const;
@@ -96,8 +110,7 @@ private:
     SpillCounters* counters_{nullptr};
     Descriptor fd_;
     uint64_t flushed_{0};     // bytes on disk; the buffer follows them
-    std::vector<char> buffer_;
-    size_t buffer_bytes_{kWriteBufferBytes};
+    std::vector<char> buffer_;  // up to kWriteBufferBytes
     uint64_t block_start_{0};  // the block being written
     uint64_t block_left_{0};   // its payload bytes still to come
     uint32_t block_crc_{0};

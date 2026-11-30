@@ -1673,10 +1673,50 @@ TEST_F(ParallelSortSpillTest, FinalizePoolsSmallPartsInsteadOfWritingRuns) {
             EXPECT_EQ(held, kGrantBytes) << where << ": the sorted rows hold one grant, off every floor";
         }
 
-        // Just the floors: no shared room to pool into, so the parts become runs.
+        // Just the floors: no shared room to pool into, but each part fits the kept
+        // cap, so the parts stay on their floors and sort in memory, not as runs.
         const SpillResult tight = DriveSort(c, rows, workers, floors, pool_.get());
         EXPECT_EQ(FirstDifference(tight.rows, want.rows), "") << workers << " workers, floors only";
-        EXPECT_GT(tight.files, 0u) << workers << " workers, floors only";
+        EXPECT_EQ(tight.files, 0u) << workers << " workers, floors only";
+    }
+}
+
+TEST_F(ParallelSortSpillTest, SmallPartsSortInMemoryWhenNothingCanPool) {
+    // Just the floors, so nothing can pool. Each worker's 250 rows of about 300 bytes
+    // fit the kept cap: they stay on its floor and sort in memory.
+    // No run is written.
+    const SortCase c{{{0, true}, {1, false}}, {0, 1, 2, 3, 4}, std::nullopt, "k, s DESC"};
+    for (const unsigned workers : {4u, 18u}) {
+        const uint32_t rows = workers * 250;
+        const SpillResult want = RunSpill(c, rows, kSpillMorsels, WideRow, false, Unspilled(1));
+        for (WorkerPool* pool : {static_cast<WorkerPool*>(nullptr), pool_.get()}) {
+            const std::string where = std::to_string(workers) + " workers" + (pool != nullptr ? ", on the pool" : ", serial");
+            size_t held = 0;
+            const SpillResult got = DriveSort(c, rows, workers, workers * kWorkerMinimumBytes, pool, &held);
+            EXPECT_EQ(FirstDifference(got.rows, want.rows), "") << where;
+            EXPECT_EQ(got.files, 0u) << where;
+            EXPECT_EQ(got.written, 0u) << where;
+            EXPECT_GT(held, 0u) << where << ": the rows stay counted on the floors";
+            EXPECT_LE(held, workers * kKeptFloorBytes) << where;
+        }
+    }
+}
+
+TEST_F(ParallelSortSpillTest, PartsPastTheKeptCapBecomeRunsAsBefore) {
+    // Just the floors. Each of four workers holds 9,000 rows, about 600 counted bytes each
+    // (keys and kept columns both copy the string): on its floor, but past the kept
+    // cap. So, as before, every part becomes a run and the source merges them.
+    constexpr unsigned kWorkers = 4;
+    constexpr uint32_t kRows = kWorkers * 9000;
+    const SortCase c{{{0, true}, {1, false}}, {0, 1, 2, 3, 4}, std::nullopt, "k, s DESC"};
+    const SpillResult want = RunSpill(c, kRows, kSpillMorsels, WideRow, false, Unspilled(1));
+    for (WorkerPool* pool : {static_cast<WorkerPool*>(nullptr), pool_.get()}) {
+        const char* where = pool != nullptr ? "on the pool" : "serial";
+        size_t held = 0;
+        const SpillResult got = DriveSort(c, kRows, kWorkers, kWorkers * kWorkerMinimumBytes, pool, &held);
+        EXPECT_EQ(FirstDifference(got.rows, want.rows), "") << where;
+        EXPECT_GT(got.files, 0u) << where;
+        EXPECT_EQ(held, 0u) << where << ": every floor left";
     }
 }
 

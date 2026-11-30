@@ -46,6 +46,15 @@ constexpr int kDeepTerms = 2000;
 
 const char* const kTags[] = {"amber", "blue", "coral", "dune", "ember", "fern", "gold"};
 
+// Lowers the kept cap while alive; the default cap again afterwards.
+class KeptCapScope {
+public:
+    explicit KeptCapScope(size_t bytes) { parallel::SetKeptFloorBytesForTest(bytes); }
+    ~KeptCapScope() { parallel::SetKeptFloorBytesForTest(parallel::kKeptFloorBytes); }
+    KeptCapScope(const KeptCapScope&) = delete;
+    KeptCapScope& operator=(const KeptCapScope&) = delete;
+};
+
 // The SF=0.01 data directory, or "" when it hasn't been generated.
 std::string FindDataDir() {
     for (const std::string dir : {"bench/tpch_data/sf0.01/", "../bench/tpch_data/sf0.01/", "../../bench/tpch_data/sf0.01/"}) {
@@ -463,6 +472,8 @@ void ParallelThreadsTest::RandomShard(int shard) {
     int exact = 0;
     int tiny_runs[2] = {0, 0};     // by spill_everything
     int tiny_spilled[2] = {0, 0};
+    int tiny_no_keep[2] = {0, 0};  // tiny runs that keep nothing on the floors, and those that spilled
+    int tiny_default_spilled = 0;  // tiny runs at the default kept cap, not spilling everything, that spilled
     for (int seed = 1 + shard; seed <= kRandomSeeds; seed += kRandomShards) {
         test::Rng rng = test::SeedRng(seed);
         // Each seed gets a table of 2 or 3 row groups, so 4 threads use several workers.
@@ -486,11 +497,23 @@ void ParallelThreadsTest::RandomShard(int shard) {
                 const Outcome one = RunCaught(db, sql, 1);
                 const Outcome four = RunCaught(db, sql, 4);
                 // The smallest budget 4 threads allow; every other seed spills everything too.
+                // On the other seeds every other query keeps nothing on the floors, so its
+                // finished state spills as before kept state existed; the rest keep what fits.
                 const bool spill_all = seed % 2 == 0;
-                const Outcome tiny = RunCaught(db, sql, 4, kTinyLimit, spill_all);
+                const bool no_keep = !spill_all && n % 2 == 0;
+                const Outcome tiny = [&] {
+                    const KeptCapScope cap(no_keep ? 0 : parallel::kKeptFloorBytes);
+                    return RunCaught(db, sql, 4, kTinyLimit, spill_all);
+                }();
                 const ParallelQueryStats tiny_stats = db.LastParallelStats();
+                const bool tiny_spill = !tiny.threw && tiny_stats.spill_files > 0;
                 ++tiny_runs[spill_all];
-                if (!tiny.threw && tiny_stats.spill_files > 0) ++tiny_spilled[spill_all];
+                if (tiny_spill) ++tiny_spilled[spill_all];
+                if (no_keep) {
+                    ++tiny_no_keep[0];
+                    if (tiny_spill) ++tiny_no_keep[1];
+                }
+                if (!spill_all && !no_keep && tiny_spill) ++tiny_default_spilled;
                 Outcome unlimited;
                 if (q.limit >= 0 && !one.threw) unlimited = RunCaught(db, q.Sql(false), 1);
                 // How a 4-thread outcome differs from the 1-thread one, or "".
@@ -525,12 +548,18 @@ void ParallelThreadsTest::RandomShard(int shard) {
     EXPECT_GT(compared, 0);
     EXPECT_GT(exact, 0) << "some queries are compared bit for bit";
     EXPECT_GT(tiny_spilled[1], 0) << "some runs spill everything";
+    EXPECT_GT(tiny_spilled[0], 0) << "some tiny-budget runs spill on their own";
+    EXPECT_GT(tiny_no_keep[1], 0) << "runs that keep nothing on the floors spill as before";
     RecordProperty("compared", compared);
     RecordProperty("exact", exact);
     RecordProperty("tiny_runs", tiny_runs[0]);
     RecordProperty("tiny_spilled", tiny_spilled[0]);
     RecordProperty("tiny_everything_runs", tiny_runs[1]);
     RecordProperty("tiny_everything_spilled", tiny_spilled[1]);
+    RecordProperty("tiny_no_keep_runs", tiny_no_keep[0]);
+    RecordProperty("tiny_no_keep_spilled", tiny_no_keep[1]);
+    // Recorded, not checked: on a starved CI runner 4 workers can spill differently.
+    RecordProperty("tiny_default_spilled", tiny_default_spilled);
 }
 
 }  // namespace

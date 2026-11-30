@@ -62,7 +62,8 @@ public:
     PartitionedWriter& operator=(const PartitionedWriter&) = delete;
 
     // Copies rows[0..n) of these columns into a partition's buffer; strings are copied too.
-    // Full or refused buffers are written out; an oversized row is its own block.
+    // Full buffers are written out. Rows refused room go out gathered, in blocks
+    // of at most a buffer; an oversized row is its own block.
     void Add(size_t partition, const std::vector<const ColumnBuffer*>& columns, const uint32_t* rows, size_t n);
 
     // Adds rows 0..n-1 of these columns, row i to partition_of[i], each partition's in order.
@@ -73,6 +74,9 @@ public:
 
     // Flushes, then hands over the file; nullopt if no row was ever added.
     [[nodiscard]] std::optional<SpillFile> TakeFile();
+
+    // True when no row waits in a buffer and the writer counts no bytes.
+    [[nodiscard]] bool Flushed() const;
 
 private:
     // One partition's rows in payload form, waiting to be written as one block.
@@ -85,9 +89,11 @@ private:
 
     enum class Room { OK, FULL, REFUSED };
 
-    void AddRow(size_t partition, const std::vector<const ColumnBuffer*>& columns, uint32_t row);
+    [[nodiscard]] size_t SizeRow(const std::vector<const ColumnBuffer*>& columns, uint32_t row);
+    void AppendRow(Buffer& b, const std::vector<const ColumnBuffer*>& columns, uint32_t row, size_t row_bytes);
     [[nodiscard]] Room MakeRoom(Buffer& b);
     void WriteRowAlone(size_t partition, const std::vector<const ColumnBuffer*>& columns, uint32_t row);
+    void WriteRest(size_t partition, const std::vector<const ColumnBuffer*>& columns, const uint32_t* rows, size_t n);
     void FlushPartition(size_t partition, bool release);
     void Record(size_t partition, uint64_t at, uint64_t rows);
     TempFile& File();
@@ -105,7 +111,7 @@ private:
     std::vector<size_t> plan_;  // per stream, the room MakeRoom plans
     std::vector<uint32_t> order_;  // AddByPartition's rows, grouped by partition
     std::optional<SpillFile> spilled_;
-    bool file_buffer_charged_{false};
+    bool file_buffer_charged_{false};  // else the file's buffer is kept uncounted
     size_t charged_{0};
 };
 

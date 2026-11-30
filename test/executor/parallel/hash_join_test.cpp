@@ -1278,6 +1278,7 @@ TEST_F(ParallelHashJoinTest, Q10BuildsOrdersSide) {
 
 constexpr unsigned kSpillThreads = 4;
 constexpr size_t kSpillMorsels = 8;  // enough for every worker
+constexpr size_t kMiB = size_t{1} << 20;
 
 const VType kDouble{Kind::DOUBLE, 0, false, TypeId::DECIMAL};
 const VType kWide3{Kind::DECIMAL, 3, true, TypeId::DECIMAL};
@@ -1585,7 +1586,9 @@ struct JoinSpillResult {
     uint64_t read{0};
     uint64_t partitions{0};
     size_t held_after_finalize{0};  // hand-fed runs: the budget's held bytes right after Finalize
+    size_t kept_after_finalize{0};  // hand-fed runs: the part of those kept on the floors
     bool floors_free{false};        // hand-fed runs: every worker could take its whole floor then
+    bool next_finds_room{false};    // hand-fed runs: every worker could take its floor less the kept cap
     std::string error;              // what the run threw, if it did
 
     [[nodiscard]] const HashJoinInfo& Join() const { return joins.at(0); }
@@ -1615,6 +1618,15 @@ public:
     ~LoadCapScope() { SetHashJoinLoadRowsForTest(0); }
     LoadCapScope(const LoadCapScope&) = delete;
     LoadCapScope& operator=(const LoadCapScope&) = delete;
+};
+
+// Lowers the kept cap while alive; the default cap again afterwards.
+class KeptCapScope {
+public:
+    explicit KeptCapScope(size_t bytes) { SetKeptFloorBytesForTest(bytes); }
+    ~KeptCapScope() { SetKeptFloorBytesForTest(kKeptFloorBytes); }
+    KeptCapScope(const KeptCapScope&) = delete;
+    KeptCapScope& operator=(const KeptCapScope&) = delete;
 };
 
 // Runs a hook with each new temp file's path while alive.
@@ -1836,16 +1848,16 @@ protected:
         return spec;
     }
 
-    // True when a fresh reservation on every worker can take its whole floor.
+    // True when a fresh reservation on every worker can take `bytes` of its floor.
     // The shared pool is filled first, so a probe can't borrow shared room
     // to cover a grant left on a floor.
-    static bool FloorsFree(MemoryBudget& budget, unsigned workers) {
+    static bool FloorsFree(MemoryBudget& budget, unsigned workers, size_t bytes = kWorkerMinimumBytes) {
         MemoryReservation filler(&budget, 0);
         if (!filler.Pool({})) return false;  // shared grants only from now on
         while (filler.Grow(kGrantBytes)) {}
         for (unsigned w = 0; w < workers; ++w) {
             MemoryReservation probe(&budget, w);
-            if (!probe.Grow(kWorkerMinimumBytes)) return false;
+            if (!probe.Grow(bytes)) return false;
         }
         return true;
     }
@@ -1889,7 +1901,9 @@ protected:
             made.first->Finalize(ctx);
             if (budget) {
                 result.held_after_finalize = budget->HeldBytes();
+                for (unsigned w = 0; w < workers; ++w) result.kept_after_finalize += budget->KeptBytes(w);
                 result.floors_free = FloorsFree(*budget, workers);
+                result.next_finds_room = FloorsFree(*budget, workers, kWorkerMinimumBytes - kKeptFloorBytes);
             }
             result.rows = Probe(*made.second, probe, ctx);
             result.joins.push_back(*InspectHashJoin(*made.second));
@@ -2477,7 +2491,8 @@ TEST_F(ParallelHashJoinSpillTest, TablesKeepWorkerAndArrivalOrder) {
 
 TEST_F(ParallelHashJoinSpillTest, FinalizeSpillsWhatCantLeaveTheFloor) {
     // Each worker's rows fit its floor, so Consume never spills; with no shared room
-    // they can't leave the floor at Finalize, so they go to disk there.
+    // they can't leave the floor at Finalize. They fit the kept cap, so they stay;
+    // with the cap at 0 they go to disk there.
     JoinCase c;
     c.label = "finalize spill";
     c.build = SideData{20000, [](uint32_t i) { return PlainRow(i % 2000, i); }};
@@ -2489,9 +2504,16 @@ TEST_F(ParallelHashJoinSpillTest, FinalizeSpillsWhatCantLeaveTheFloor) {
         cfg.limit = threads * kWorkerMinimumBytes;
         const JoinSpillResult got = RunJoin(c, cfg);
         EXPECT_EQ(BytesDifference(got.rows, want.rows), "") << threads << " threads";
-        EXPECT_GT(got.files, 0u);
-        EXPECT_GT(got.written, 0u);
-        EXPECT_GT(got.Join().spilled_partitions, 0u);
+        EXPECT_EQ(got.files, 0u);
+        EXPECT_EQ(got.written, 0u);
+        EXPECT_EQ(got.Join().spilled_partitions, 0u);
+
+        const KeptCapScope no_keep(0);
+        const JoinSpillResult spilled = RunJoin(c, cfg);
+        EXPECT_EQ(BytesDifference(spilled.rows, want.rows), "") << threads << " threads, kept cap 0";
+        EXPECT_GT(spilled.files, 0u) << threads << " threads, kept cap 0";
+        EXPECT_GT(spilled.written, 0u) << threads << " threads, kept cap 0";
+        EXPECT_GT(spilled.Join().spilled_partitions, 0u) << threads << " threads, kept cap 0";
     }
 }
 
@@ -2564,12 +2586,13 @@ TEST_F(ParallelHashJoinSpillTest, FinalizePoolsSmallPartsInsteadOfSpilling) {
             EXPECT_TRUE(got.floors_free) << where;
         }
 
-        // Just the floors: no shared room to pool into, so the rows spill at Finalize.
+        // Just the floors: no shared room to pool into, but each part fits the kept
+        // cap, so the rows stay counted on their floors instead of spilling at Finalize.
         const JoinSpillResult tight = HandFedJoin(build, probe, floors, workers, pool_.get());
         EXPECT_EQ(BytesDifference(tight.rows, want.rows), "") << workers << " workers, floors only";
-        EXPECT_GT(tight.files, 0u) << workers << " workers, floors only";
-        EXPECT_GT(tight.Join().spilled_partitions, 0u) << workers << " workers, floors only";
-        EXPECT_EQ(tight.held_after_finalize, 0u) << workers << " workers, floors only";
+        EXPECT_EQ(tight.files, 0u) << workers << " workers, floors only";
+        EXPECT_EQ(tight.Join().spilled_partitions, 0u) << workers << " workers, floors only";
+        EXPECT_EQ(tight.held_after_finalize, tight.kept_after_finalize) << workers << " workers, floors only";
     }
 }
 
@@ -2609,6 +2632,147 @@ TEST_F(ParallelHashJoinSpillTest, FinishedTablePoolsSoTheNextBreakerFindsRoom) {
 
         // The first table still answers.
         EXPECT_EQ(BytesDifference(Probe(*first.second, probe, ctx), want.rows), "");
+    }
+    EXPECT_EQ(budget.HeldBytes(), 0u);
+    EXPECT_TRUE(TempDirEmpty());
+}
+
+TEST_F(ParallelHashJoinSpillTest, SmallBuildStaysOnItsFloorsWhenNothingCanPool) {
+    // Just the floors, so nothing can pool. Each worker's 1,500 rows of 48 bytes fit
+    // the kept cap, so they stay counted on its floor.
+    // No partition spills, and no probe row is written.
+    for (const unsigned workers : {4u, 18u}) {
+        const SideData build{workers * 1500, [](uint32_t i) { return PlainRow(i % 5000, i); }, false, workers};
+        const SideData probe{6000, [](uint32_t i) { return PlainRow(i * 7 % 5500, i); }};
+        const JoinSpillResult want = HandFedJoin(build, probe, std::nullopt, workers, nullptr);
+        for (WorkerPool* pool : {static_cast<WorkerPool*>(nullptr), pool_.get()}) {
+            const std::string where = std::to_string(workers) + " workers" + (pool != nullptr ? ", on the pool" : ", serial");
+            const JoinSpillResult got = HandFedJoin(build, probe, workers * kWorkerMinimumBytes, workers, pool);
+            EXPECT_EQ(BytesDifference(got.rows, want.rows), "") << where;
+            EXPECT_EQ(got.files, 0u) << where << ": nothing written, build or probe";
+            EXPECT_EQ(got.written, 0u) << where;
+            EXPECT_EQ(got.Join().spilled_partitions, 0u) << where;
+            EXPECT_EQ(got.Join().spilled_mask, 0u) << where << ": no probe row diverted";
+            EXPECT_GT(got.held_after_finalize, 0u) << where << ": the table stays counted";
+            EXPECT_EQ(got.kept_after_finalize, got.held_after_finalize) << where << ": all of it kept on the floors";
+            EXPECT_LE(got.kept_after_finalize, workers * kKeptFloorBytes) << where;
+            EXPECT_FALSE(got.floors_free) << where << ": the floors aren't whole while the table lives";
+            EXPECT_TRUE(got.next_finds_room) << where << ": the next pipeline finds each floor less the cap";
+        }
+    }
+}
+
+TEST_F(ParallelHashJoinSpillTest, BuildPastTheKeptCapLeavesTheFloorsAsBefore) {
+    // Just the floors. Each of four workers holds 100,000 rows of 48 bytes, 4.8 MB:
+    // on its floor while building, but past the kept cap,
+    // so the rows leave the floors as before.
+    constexpr unsigned kWorkers = 4;
+    const SideData build{kWorkers * 100000, [](uint32_t i) { return PlainRow(i % 150000, i); }, false, kWorkers};
+    const SideData probe{30000, [](uint32_t i) { return PlainRow(i * 7 % 200000, i); }};
+    const JoinSpillResult want = HandFedJoin(build, probe, std::nullopt, kWorkers, nullptr);
+    ASSERT_GT(want.rows.size(), 10000u);
+    for (WorkerPool* pool : {static_cast<WorkerPool*>(nullptr), pool_.get()}) {
+        const char* where = pool != nullptr ? "on the pool" : "serial";
+        const JoinSpillResult got = HandFedJoin(build, probe, kWorkers * kWorkerMinimumBytes, kWorkers, pool);
+        EXPECT_EQ(BytesDifference(got.rows, want.rows), "") << where;
+        EXPECT_GT(got.files, 0u) << where;
+        EXPECT_GT(got.Join().spilled_partitions, 0u) << where;
+        EXPECT_EQ(got.held_after_finalize, 0u) << where << ": every floor left";
+        EXPECT_EQ(got.kept_after_finalize, 0u) << where;
+        EXPECT_TRUE(got.floors_free) << where;
+    }
+}
+
+TEST_F(ParallelHashJoinSpillTest, PartitionsMarkedWhileBuildingSpillAndTheRestStays) {
+    // Just the floors, two workers. While the build runs, the test holds all
+    // but 1 MiB of each floor, so the build marks partitions and writes them out.
+    // The test lets go before Finalize: marked partitions go to disk from every part,
+    // and the rest fits the cap and stays.
+    constexpr unsigned kWorkers = 2;
+    const SideData build{kWorkers * 40000, [](uint32_t i) { return PlainRow(i % 5000, i); }, false, kWorkers};
+    const SideData probe{6000, [](uint32_t i) { return PlainRow(i * 7 % 5500, i); }};
+    const JoinSpillResult want = HandFedJoin(build, probe, std::nullopt, kWorkers, nullptr);
+    MemoryBudget budget(kWorkers * kWorkerMinimumBytes, kWorkers);
+    SpillCounters counters;
+    std::vector<std::string> rows;
+    {
+        QueryContext ctx{nullptr, nullptr, kWorkers, pool_.get()};
+        ctx.budget = &budget;
+        ctx.spill = &counters;
+        ctx.temp_dir = &temp_dir_;
+        auto made = MakeHashJoin(NarrowSpec());
+        const SideInput in(build);
+        std::vector<std::unique_ptr<LocalState>> locals;
+        for (unsigned w = 0; w < kWorkers; ++w) locals.push_back(made.first->MakeWorkerLocal(ctx, w));
+        {
+            std::vector<MemoryReservation> squeeze;
+            for (unsigned w = 0; w < kWorkers; ++w) {
+                squeeze.emplace_back(&budget, w);
+                ASSERT_TRUE(squeeze.back().Grow(kWorkerMinimumBytes - kMiB));
+            }
+            for (unsigned w = 0; w < kWorkers; ++w) Feed(*made.first, *locals[w], in, w);
+        }
+        for (auto& local : locals) made.first->Combine(std::move(local));
+        made.first->Finalize(ctx);
+
+        const HashJoinInfo info = *InspectHashJoin(*made.second);
+        EXPECT_GT(info.spilled_partitions, 0u) << "partitions marked while building";
+        EXPECT_LT(info.spilled_partitions, kSpillPartitions) << "the rest stayed in memory";
+        for (unsigned w = 0; w < kWorkers; ++w) {
+            EXPECT_GT(budget.KeptBytes(w), 0u) << "worker " << w;
+            EXPECT_LE(budget.KeptBytes(w), kKeptFloorBytes) << "worker " << w;
+        }
+        rows = Probe(*made.second, probe, ctx);
+    }
+    EXPECT_EQ(BytesDifference(rows, want.rows), "");
+    EXPECT_GT(counters.files.load(), 0u);
+    EXPECT_EQ(budget.HeldBytes(), 0u);
+    EXPECT_TRUE(TempDirEmpty());
+}
+
+TEST_F(ParallelHashJoinSpillTest, KeptTablesShareOneCapPerWorker) {
+    // Just the floors, two workers, three builds alive at once. The first keeps 60,000
+    // rows per worker on its floors (2.3 MiB once its hashes go). The second, 20,000
+    // per worker, fits the cap beside it and stays. The third, 50,000, would pass it.
+    constexpr unsigned kWorkers = 2;
+    const auto side = [](uint32_t per_worker) { return SideData{kWorkers * per_worker, [](uint32_t i) { return PlainRow(i % 5000, i); }, false, kWorkers}; };
+    const SideData probe{6000, [](uint32_t i) { return PlainRow(i * 7 % 5500, i); }};
+    const uint32_t sizes[] = {60000, 20000, 50000};
+    std::vector<std::vector<std::string>> want;
+    for (const uint32_t per : sizes) want.push_back(HandFedJoin(side(per), probe, std::nullopt, kWorkers, nullptr).rows);
+
+    MemoryBudget budget(kWorkers * kWorkerMinimumBytes, kWorkers);
+    SpillCounters counters;
+    {
+        QueryContext ctx{nullptr, nullptr, kWorkers, pool_.get()};
+        ctx.budget = &budget;
+        ctx.spill = &counters;
+        ctx.temp_dir = &temp_dir_;
+        std::vector<std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>>> joins;
+        std::vector<size_t> kept_before(kWorkers, 0);
+        for (size_t j = 0; j < 3; ++j) {
+            SCOPED_TRACE("build " + std::to_string(j));
+            for (unsigned w = 0; w < kWorkers; ++w) kept_before[w] = budget.KeptBytes(w);
+            joins.push_back(MakeHashJoin(NarrowSpec()));
+            const SideInput in(side(sizes[j]));
+            for (unsigned w = 0; w < kWorkers; ++w) {
+                auto local = joins.back().first->MakeWorkerLocal(ctx, w);
+                Feed(*joins.back().first, *local, in, w);
+                joins.back().first->Combine(std::move(local));
+            }
+            joins.back().first->Finalize(ctx);
+            const bool stays = j < 2;
+            EXPECT_EQ(counters.files.load() == 0, stays);
+            EXPECT_EQ(InspectHashJoin(*joins.back().second)->spilled_partitions == 0, stays);
+            for (unsigned w = 0; w < kWorkers; ++w) {
+                EXPECT_LE(budget.KeptBytes(w), kKeptFloorBytes) << "worker " << w;
+                if (stays) EXPECT_GT(budget.KeptBytes(w), kept_before[w]) << "worker " << w;
+                if (!stays) EXPECT_EQ(budget.KeptBytes(w), kept_before[w]) << "worker " << w;
+            }
+        }
+        EXPECT_GT(budget.KeptBytes(0), 2 * kMiB);
+        EXPECT_TRUE(FloorsFree(budget, kWorkers, kWorkerMinimumBytes - kKeptFloorBytes)) << "the next pipeline finds each floor less the cap";
+        for (size_t j = 0; j < 3; ++j) EXPECT_EQ(BytesDifference(Probe(*joins[j].second, probe, ctx), want[j]), "") << "build " << j;
     }
     EXPECT_EQ(budget.HeldBytes(), 0u);
     EXPECT_TRUE(TempDirEmpty());
