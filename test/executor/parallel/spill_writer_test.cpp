@@ -261,6 +261,65 @@ TEST_F(ParallelSpillWriterTest, RefusedWriterStillBuffersItsFile) {
     EXPECT_EQ(ErrorOf([&] { (void)RowsOfBlock(*file, at); }), "damaged temp file: checksum mismatch");
 }
 
+TEST_F(ParallelSpillWriterTest, BufferedBlocksFillWholeWrites) {
+    // A writer with room. Rows of 20 bytes make blocks of about 40 KB,
+    // as the real writers' are: two never fit one write buffer.
+    SecondDescriptorScope second;
+    std::vector<RowSet> batches(256);
+    std::optional<SpillFile> file;
+    const uint64_t before = TempFile::WriteCallsForTest();
+    {
+        PartitionedWriter writer(kArrays, dir_, &counters_, nullptr);
+        for (size_t call = 0; call < batches.size(); ++call) {
+            for (size_t j = 0; j < 2048; ++j) {
+                const auto id = static_cast<int64_t>(call * 2048 + j);
+                batches[call].Add(id, TextOf(id, 8), static_cast<size_t>(id) % kSpillPartitions);
+            }
+            writer.AddByPartition(batches[call].Columns(), batches[call].parts.data(), batches[call].Size());
+        }
+        file = writer.TakeFile();
+    }
+    ASSERT_TRUE(file);
+    const uint64_t writes = TempFile::WriteCallsForTest() - before;
+    const uint64_t bytes = file->file.Bytes();
+    RecordProperty("writes", std::to_string(writes));
+    RecordProperty("file_bytes", std::to_string(bytes));
+    RecordProperty("blocks", std::to_string(TotalBlocks(*file)));
+    // Many blocks, on average over half a write buffer and under three quarters.
+    ASSERT_GT(TotalBlocks(*file), 3 * kSpillPartitions);
+    ASSERT_GT(bytes / TotalBlocks(*file), TempFile::kWriteBufferBytes / 2);
+    ASSERT_LT(bytes / TotalBlocks(*file), TempFile::kWriteBufferBytes * 3 / 4);
+    // Blocks share writes, so about one write per 64 KiB, not one per block.
+    EXPECT_LE(writes, bytes / TempFile::kWriteBufferBytes + 2) << bytes << " bytes in " << TotalBlocks(*file) << " blocks";
+    EXPECT_EQ(counters_.bytes_written.load(), bytes);
+
+    std::vector<const RowSet*> all;
+    for (const RowSet& b : batches) all.push_back(&b);
+    EXPECT_EQ(ReadBack(*file), Expected(all));
+
+    // Find a block whose header and payload sit across a 64 KiB boundary.
+    // With whole writes, each such boundary is where one write ends.
+    std::vector<uint64_t> starts;
+    for (const auto& blocks : file->blocks) starts.insert(starts.end(), blocks.begin(), blocks.end());
+    std::sort(starts.begin(), starts.end());
+    uint64_t at = 0;
+    uint64_t boundary = 0;
+    for (size_t i = 0; i < starts.size() && boundary == 0; ++i) {
+        const uint64_t end = i + 1 < starts.size() ? starts[i + 1] : bytes;
+        const uint64_t next = (starts[i] / TempFile::kWriteBufferBytes + 1) * TempFile::kWriteBufferBytes;
+        if (next >= starts[i] + sizeof(TempBlockHeader) && next < end) {
+            at = starts[i];
+            boundary = next;
+        }
+    }
+    ASSERT_GT(boundary, 0u) << "no block spans a write boundary";
+
+    // A flipped payload byte past the boundary is refused.
+    ASSERT_GE(second.fd, 0);
+    ASSERT_TRUE(second.FlipByte(boundary));
+    EXPECT_EQ(ErrorOf([&] { (void)RowsOfBlock(*file, at); }), "damaged temp file: checksum mismatch");
+}
+
 TEST_F(ParallelSpillWriterTest, OversizedRowAmongSmallOnesIsAlone) {
     NoRoom no_room;
     RowSet batch;

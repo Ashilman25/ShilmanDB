@@ -87,6 +87,11 @@ private:
     std::chrono::steady_clock::time_point start_{};
 };
 
+// The CRC of a header's fields after its CRC; the payload chains on from it.
+uint32_t HeaderCrc(const TempBlockHeader& header) {
+    return Crc32c(reinterpret_cast<const char*>(&header) + sizeof(header.crc), sizeof(header) - sizeof(header.crc));
+}
+
 // Bytes per value in a fixed-width array.
 size_t WidthOf(ValueArray a) {
     switch (a) {
@@ -232,15 +237,35 @@ uint64_t TempFile::WriteBlock(const std::vector<const ColumnBuffer*>& columns, c
     return start;
 }
 
+// The CRC is computed first, so a block may span writes without a patch.
 // The pieces are already in payload order, so they go out as they are.
 uint64_t TempFile::WriteEncodedBlock(uint32_t columns, uint64_t rows, const std::vector<std::vector<char>>& pieces) {
+    assert(!in_block_ && "a temp block is already open");
     uint64_t payload = 0;
     for (const auto& piece : pieces) payload += piece.size();
+    TempBlockHeader header{0, columns, rows, payload};
+    uint32_t crc = HeaderCrc(header);
+    for (const auto& piece : pieces) crc = Crc32c(piece.data(), piece.size(), crc);
+    header.crc = crc;
+
     const uint64_t start = Bytes();
-    BeginBlock(columns, rows, payload);
-    for (const auto& piece : pieces) Put(piece.data(), piece.size());
-    EndBlock();
+    AppendFull(&header, sizeof(header));
+    for (const auto& piece : pieces) AppendFull(piece.data(), piece.size());
+    if (counters_ != nullptr) counters_->bytes_written.fetch_add(Bytes() - start, std::memory_order_relaxed);
     return start;
+}
+
+// Copies bytes into the buffer, writing it out each time it's full.
+void TempFile::AppendFull(const void* data, size_t n) {
+    if (buffer_.capacity() < kWriteBufferBytes) buffer_.reserve(kWriteBufferBytes);
+    const char* p = static_cast<const char*>(data);
+    while (n > 0) {
+        const size_t take = std::min(n, kWriteBufferBytes - buffer_.size());
+        buffer_.insert(buffer_.end(), p, p + take);
+        p += take;
+        n -= take;
+        if (buffer_.size() == kWriteBufferBytes) FlushBuffer();
+    }
 }
 
 // Keeps every row: none passes the largest size.
@@ -296,7 +321,7 @@ void TempFile::BeginBlock(uint32_t columns, uint64_t rows, uint64_t payload_byte
     TempBlockHeader header{0, columns, rows, payload_bytes};
     block_start_ = Bytes();
     block_left_ = payload_bytes;
-    block_crc_ = Crc32c(reinterpret_cast<const char*>(&header) + sizeof(header.crc), sizeof(header) - sizeof(header.crc));
+    block_crc_ = HeaderCrc(header);
     in_block_ = true;
 
     const uint64_t block_bytes = sizeof(header) + payload_bytes;
@@ -407,7 +432,7 @@ bool TempFile::ReadBlock(uint64_t* offset, std::vector<ColumnBuffer>& out, const
     std::vector<char> payload(header.payload_bytes);
     ReadAt(payload.data(), payload.size(), *offset + sizeof(header));
 
-    uint32_t crc = Crc32c(reinterpret_cast<const char*>(&header) + sizeof(header.crc), sizeof(header) - sizeof(header.crc));
+    uint32_t crc = HeaderCrc(header);
     crc = Crc32c(payload.data(), payload.size(), crc);
     if (crc != header.crc) ThrowDamaged("checksum mismatch");
     if (header.columns != arrays.size()) {

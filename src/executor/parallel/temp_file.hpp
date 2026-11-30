@@ -96,11 +96,12 @@ private:
     // WriteRows, leaving out every row whose payload passes max_row_bytes.
     RowsBlock WriteRowsUpTo(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n, uint64_t max_row_bytes);
 
-    // A block is written as BeginBlock, Put for each payload piece, then EndBlock.
+    // Blocks whose CRC is known only at the end: BeginBlock, Put each piece, EndBlock.
     void BeginBlock(uint32_t columns, uint64_t rows, uint64_t payload_bytes);
     void Put(const void* data, size_t n);
     void EndBlock();
 
+    void AppendFull(const void* data, size_t n);
     void FlushBuffer();
     void WriteAt(const void* data, size_t n, uint64_t offset);
     void ReadAt(void* data, size_t n, uint64_t offset) const;
