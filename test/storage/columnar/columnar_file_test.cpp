@@ -9,7 +9,9 @@
 #include "storage/columnar/encoding.hpp"
 #include "storage/columnar/superblock.hpp"
 #include "storage/disk_manager.hpp"
+#include "storage/slotted_page.hpp"
 #include "storage/table_heap.hpp"  // also checks the row store and columnar headers build together
+#include "types/tuple.hpp"
 #include "types/value.hpp"
 #include <algorithm>
 #include <cstring>
@@ -340,13 +342,19 @@ TEST_F(ColumnarFileTest, CommitsAlternateSlots) {
 
 TEST_F(ColumnarFileTest, LegacyFileRefused) {
     {
-        DiskManager disk(path_);
-        BufferPoolManager bpm(8, &disk, std::make_unique<LRUEvictionPolicy>(8));
-        TableHeap heap(&bpm);
+        // One page as the row store laid it out:
+        // the page header, one slot, one row at the end.
         const Schema schema({Column("id", TypeId::INTEGER), Column("name", TypeId::VARCHAR)});
-        const RID rid = heap.InsertTuple(Tuple({Value(int32_t{1}), Value(std::string("one"))}, schema));
-        ASSERT_NE(rid.page_id, INVALID_PAGE_ID);
-        bpm.FlushAllPages();
+        const Tuple row({Value(int32_t{1}), Value(std::string("one"))}, schema);
+        const auto length = static_cast<uint16_t>(row.GetLength());
+        const auto offset = static_cast<uint16_t>(PAGE_SIZE - length);
+        const PageHeader header{0, 1, static_cast<uint16_t>(PAGE_HEADER_SIZE + 2 * sizeof(uint16_t)), INVALID_PAGE_ID, 0};
+        std::vector<char> page(PAGE_SIZE, 0);
+        std::memcpy(page.data(), &header, sizeof(header));
+        std::memcpy(page.data() + PAGE_HEADER_SIZE, &offset, sizeof(offset));
+        std::memcpy(page.data() + PAGE_HEADER_SIZE + sizeof(offset), &length, sizeof(length));
+        std::memcpy(page.data() + offset, row.GetData(), length);
+        std::ofstream(path_, std::ios::binary).write(page.data(), static_cast<std::streamsize>(page.size()));
     }
     const std::vector<char> before = FileBytes();
     ASSERT_EQ(before.size(), PAGE_SIZE);

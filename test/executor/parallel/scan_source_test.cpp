@@ -23,6 +23,7 @@
 #include "parser/parser.hpp"
 #include "planner/plan_node.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 #include "storage/columnar/columnar_table.hpp"
 #include "storage/columnar/string_arena.hpp"
 #include "tpch/tpch_workload.hpp"
@@ -286,6 +287,12 @@ protected:
         return db.ExecuteSQL(sql, options);
     }
 
+    // Runs sql through the reference on db.
+    static QueryResult ReferenceOn(Database& db, const std::string& sql) { return reference::RunQuery(db, sql); }
+
+    // The same on this test's database.
+    QueryResult Reference(const std::string& sql) { return ReferenceOn(*db_, sql); }
+
     // SF=0.01 lineitem alone, stored by column, in its own file.
     std::unique_ptr<Database> LoadLineitem(const std::string& dir) {
         const std::string file = TempPath("_tpch.db");
@@ -407,7 +414,7 @@ TEST_F(ParallelScanSourceTest, LateMaterializationDecodesOnlySurvivors) {
     EXPECT_GE(bpm->GetMissCount(), PagesOf({kA}, 0, 3));
     EXPECT_LE(bpm->GetMissCount(), PagesOf({kA}, 0, 3) + 4);
     ASSERT_GT(PagesOf({kNote}, 0, 1), 40u);
-    EXPECT_EQ(Difference(got, Run(sql, ExecutionMode::VECTORIZED)), "");
+    EXPECT_EQ(Difference(got, Reference(sql)), "");
 }
 
 TEST_F(ParallelScanSourceTest, DenseAndSparsePathsAgree) {
@@ -445,11 +452,11 @@ TEST_F(ParallelScanSourceTest, DenseAndSparsePathsAgree) {
             saw_by_row = saw_by_row || (s < d && u == s);
         }
 
-        // The whole engine gives what today's vectorized mode gives.
+        // The whole engine gives what the reference (today's tuple mode) gives.
         std::string sql = "SELECT ";
         for (size_t k = 0; k < columns.size(); ++k) sql += (k > 0 ? ", " : "") + std::string(kNames[columns[k]]);
         sql += " FROM t WHERE " + where;
-        const QueryResult want = Run(sql, ExecutionMode::VECTORIZED);
+        const QueryResult want = Reference(sql);
         EXPECT_EQ(dense.rows.size(), want.tuples.size());
         EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), want), "") << sql;
         total += want.tuples.size();
@@ -517,7 +524,7 @@ TEST_F(ParallelScanSourceTest, MixedWholeAndByRowReads) {
         std::string sql = "SELECT a, shipmode";
         if (wide) sql += ", note";
         sql += " FROM t WHERE " + k.where;
-        EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), Run(sql, ExecutionMode::VECTORIZED)), "") << sql;
+        EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), Reference(sql)), "") << sql;
     }
 }
 
@@ -525,13 +532,13 @@ TEST_F(ParallelScanSourceTest, IntendedDifferenceSingleColumnConjunctsRunFirst) 
     // Single-column conjuncts run before multi-column ones. Since c is a % 1000,
     // a < c never holds and today never divides. Here 10 / c runs first: c = 0.
     const std::string guarded = "SELECT a FROM t WHERE a < c AND 10 / c > 0";
-    EXPECT_TRUE(Run(guarded, ExecutionMode::VECTORIZED).tuples.empty());
+    EXPECT_TRUE(Reference(guarded).tuples.empty());
     EXPECT_EQ(ErrorOf([&] { (void)Run(guarded, ExecutionMode::PARALLEL); }), "Division by zero");
 
     // A morsel's conjuncts cover its whole row group before a row is handed up.
     // Today stops after five rows; here the filter reaches a = 3000 first.
     const std::string limited = "SELECT a FROM t WHERE 100 / (a - 3000) <> 7 LIMIT 5";
-    const QueryResult today = Run(limited, ExecutionMode::VECTORIZED);
+    const QueryResult today = Reference(limited);
     std::vector<int32_t> firsts;
     for (const Tuple& t : today.tuples) firsts.push_back(t.GetValue(today.schema, 0).integer_);
     std::sort(firsts.begin(), firsts.end());
@@ -541,7 +548,7 @@ TEST_F(ParallelScanSourceTest, IntendedDifferenceSingleColumnConjunctsRunFirst) 
     // Only errors differ: with no zero divisor, both give the same answer.
     for (const std::string sql : {"SELECT a FROM t WHERE a < c AND 10 / (c + 1) > 0",
                                   "SELECT a FROM t WHERE 100 / (a - 300000) <> 7 LIMIT 5"}) {
-        EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), Run(sql, ExecutionMode::VECTORIZED)), "") << sql;
+        EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), Reference(sql)), "") << sql;
     }
     EXPECT_NO_THROW(db_->GetBufferPoolManager()->DropAllPages());
 }
@@ -583,7 +590,7 @@ TEST_F(ParallelScanSourceTest, DictionaryColumnsStayCoded) {
                                   "SELECT shipmode, a FROM t WHERE c < 50 AND shipmode <> 'AIR'",
                                   "SELECT a, shipmode FROM t WHERE shipmode LIKE '%AI%' AND c + 0 < 300",
                                   "SELECT a FROM t WHERE c < 20 AND (shipmode = 'FOB' OR a < 1000)"}) {
-        EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), Run(sql, ExecutionMode::VECTORIZED)), "") << sql;
+        EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), Reference(sql)), "") << sql;
     }
 }
 
@@ -596,7 +603,7 @@ TEST_F(ParallelScanSourceTest, Q6FilterRows) {
     // Q6's filter alone; its sum comes later.
     const std::string q6 = tpch::FindQuery("Q6")->sql;
     const std::string sql = "SELECT l_extendedprice, l_discount FROM lineitem " + q6.substr(q6.find("WHERE"));
-    const QueryResult want = RunOn(*tpch, sql, ExecutionMode::VECTORIZED);
+    const QueryResult want = ReferenceOn(*tpch, sql);
     ASSERT_GT(want.tuples.size(), 0u);
     EXPECT_EQ(Difference(RunOn(*tpch, sql, ExecutionMode::PARALLEL), want), "");
 }
@@ -626,9 +633,9 @@ TEST_F(ParallelScanSourceTest, TpchShipmodeStaysCoded) {
     ASSERT_GT(run.batches, 0u);
     EXPECT_EQ(run.coded[2], run.batches);
 
-    // Its rows are VECTORIZED's, as a multiset, read alone and through the engine.
+    // Its rows are the reference's, as a multiset, read alone and through the engine.
     const std::string sql = "SELECT l_orderkey, l_linenumber, l_shipmode FROM lineitem WHERE " + where;
-    const QueryResult want = RunOn(*tpch, sql, ExecutionMode::VECTORIZED);
+    const QueryResult want = ReferenceOn(*tpch, sql);
     std::vector<std::string> want_rows;
     for (const Tuple& t : want.tuples) {
         std::string row;
@@ -700,7 +707,7 @@ TEST_F(ParallelScanSourceTest, NullInFilterColumnIsRefused) {
     // x is only filtered on, never handed up, and still refused with today's text.
     const std::string sql = "SELECT y FROM n WHERE x > 0";
     const std::string today = "column 'x' holds NULLs, which queries can't read yet";
-    EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::VECTORIZED); }), today);
+    EXPECT_EQ(ErrorOf([&] { (void)Reference(sql); }), today);
     EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::PARALLEL); }), today);
     EXPECT_EQ(Run("SELECT y FROM n WHERE y > 5", ExecutionMode::PARALLEL).tuples.size(), 2u);
     EXPECT_NO_THROW(db_->GetBufferPoolManager()->DropAllPages());
@@ -718,7 +725,7 @@ TEST_F(ParallelScanSourceTest, CountOfANullColumnIsRefused) {
     // COUNT never reads its argument, but the plan lists x, so its NULL is refused.
     const std::string today = "column 'x' holds NULLs, which queries can't read yet";
     for (const std::string sql : {"SELECT COUNT(x) FROM cn", "SELECT COUNT(x + 1) FROM cn", "SELECT y, COUNT(x) FROM cn GROUP BY y"}) {
-        EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::VECTORIZED); }), today) << sql;
+        EXPECT_EQ(ErrorOf([&] { (void)Reference(sql); }), today) << sql;
         EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::PARALLEL); }), today) << sql;
     }
     const QueryResult all = Run("SELECT COUNT(*) FROM cn", ExecutionMode::PARALLEL);
@@ -741,10 +748,13 @@ TEST_F(ParallelScanSourceTest, IndexScanRefusesNullsInListedColumns) {
     (void)db_->GetCatalog()->CreateIndex("ix_y", "ix", "y");
 
     const std::string sql = "SELECT COUNT(x) FROM ix WHERE y >= 990";
-    for (ExecutionMode mode : {ExecutionMode::VECTORIZED, ExecutionMode::PARALLEL}) {
-        QueryOptions plan_options;
-        plan_options.mode = mode;
-        const auto plan = db_->MakePlanner(plan_options).Plan(std::move(*Parser(sql).Parse()));
+    // The reference's plan and the parallel executor's.
+    QueryOptions parallel;
+    parallel.mode = ExecutionMode::PARALLEL;
+    std::vector<std::unique_ptr<PlanNode>> plans;
+    plans.push_back(reference::Plan(*db_, sql).plan);
+    plans.push_back(db_->MakePlanner(parallel).Plan(std::move(*Parser(sql).Parse())));
+    for (const auto& plan : plans) {
         bool index_scan = false;
         for (const PlanNode* n = plan.get(); n != nullptr; n = n->children.empty() ? nullptr : n->children[0].get()) {
             index_scan = index_scan || n->type == PlanNodeType::INDEX_SCAN;
@@ -752,7 +762,7 @@ TEST_F(ParallelScanSourceTest, IndexScanRefusesNullsInListedColumns) {
         ASSERT_TRUE(index_scan) << "no index scan planned";
     }
     const std::string today = "column 'x' holds NULLs, which queries can't read yet";
-    EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::VECTORIZED); }), today);
+    EXPECT_EQ(ErrorOf([&] { (void)Reference(sql); }), today);
     EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::PARALLEL); }), today);
     const QueryResult all = Run("SELECT COUNT(*) FROM ix WHERE y >= 990", ExecutionMode::PARALLEL);
     ASSERT_EQ(all.tuples.size(), 1u);

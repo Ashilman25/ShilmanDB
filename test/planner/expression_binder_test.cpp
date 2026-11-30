@@ -10,6 +10,7 @@
 #include "common/exception.hpp"
 #include "engine/database.hpp"
 #include "executor/expression_evaluator.hpp"
+#include "integration/columnar_rows.hpp"
 #include "parser/parser.hpp"
 #include "planner/expression_binder.hpp"
 #include "planner/planner.hpp"
@@ -35,11 +36,14 @@ protected:
 
     void MakeTable(const std::string& name, const Schema& schema,
                    const std::vector<std::vector<Value>>& rows) {
+        test::LoadColumnarRows(*db_, name, schema, rows);
+    }
+
+    // An empty row-store table, for tests of tuple mode's run-time failures.
+    TableInfo* MakeRowTable(const std::string& name, const Schema& schema) {
         auto* info = db_->GetCatalog()->CreateTable(name, schema);
-        for (const auto& row : rows) {
-            (void)info->table->InsertTuple(Tuple(row, schema));
-        }
         db_->GetCatalog()->UpdateTableStats(name);
+        return info;
     }
 
     std::unique_ptr<PlanNode> PlanSql(const std::string& sql,
@@ -192,15 +196,15 @@ TEST_F(ExpressionBinderTest, RebindWithoutNameClearsIndex) {
     EXPECT_FALSE(AsRef(ref.get())->bound_index.has_value());
 }
 
+// Tuple mode's behavior: the parallel executor refuses the unbound name when it compiles.
 TEST_F(ExpressionBinderTest, UnknownColumnStillFailsOnlyAtRunTime) {
     Schema schema({Column("a", TypeId::INTEGER)});
-    MakeTable("t", schema, {});
-    EXPECT_EQ(db_->ExecuteSQL("SELECT a FROM t ORDER BY zzz").tuples.size(), 0u);
+    auto* info = MakeRowTable("t", schema);
+    EXPECT_EQ(db_->ExecuteSQL("SELECT a FROM t ORDER BY zzz", ExecutionMode::TUPLE).tuples.size(), 0u);
 
-    auto* info = db_->GetCatalog()->GetTable("t");
     (void)info->table->InsertTuple(Tuple({Value(1)}, schema));
     (void)info->table->InsertTuple(Tuple({Value(2)}, schema));
-    EXPECT_THROW((void)db_->ExecuteSQL("SELECT a FROM t ORDER BY zzz"), DatabaseException);
+    EXPECT_THROW((void)db_->ExecuteSQL("SELECT a FROM t ORDER BY zzz", ExecutionMode::TUPLE), DatabaseException);
 }
 
 TEST_F(ExpressionBinderTest, CloneIsUnbound) {
@@ -362,14 +366,15 @@ TEST_F(ExpressionBinderTest, BetweenDatesConvertBothEnds) {
     EXPECT_EQ(literals, 2);
 }
 
+// Tuple mode's behavior: the parallel executor refuses the bad date when it compiles.
 TEST_F(ExpressionBinderTest, BadDateFailsOnlyAtRunTime) {
     Schema schema({Column("a", TypeId::INTEGER), Column("d", TypeId::DATE)});
-    MakeTable("t", schema, {});
+    auto* info = MakeRowTable("t", schema);
     QueryResult empty;
-    EXPECT_NO_THROW(empty = db_->ExecuteSQL("SELECT a FROM t WHERE d = 'not-a-date'"));
+    EXPECT_NO_THROW(empty = db_->ExecuteSQL("SELECT a FROM t WHERE d = 'not-a-date'", ExecutionMode::TUPLE));
     EXPECT_EQ(empty.tuples.size(), 0u);
-    (void)db_->GetCatalog()->GetTable("t")->table->InsertTuple(Tuple({Value(1), Value::MakeDate(0)}, schema));
-    EXPECT_ANY_THROW((void)db_->ExecuteSQL("SELECT a FROM t WHERE d = 'not-a-date'"));
+    (void)info->table->InsertTuple(Tuple({Value(1), Value::MakeDate(0)}, schema));
+    EXPECT_ANY_THROW((void)db_->ExecuteSQL("SELECT a FROM t WHERE d = 'not-a-date'", ExecutionMode::TUPLE));
 }
 
 TEST_F(ExpressionBinderTest, ConvertedDatesGiveSameAnswer) {
@@ -380,7 +385,7 @@ TEST_F(ExpressionBinderTest, ConvertedDatesGiveSameAnswer) {
         {Value(3), Value::FromString(TypeId::DATE, "1994-06-15")},
         {Value(4), Value::FromString(TypeId::DATE, "1995-01-01")},
     });
-    for (auto mode : {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED}) {
+    for (auto mode : {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED, ExecutionMode::PARALLEL}) {
         auto result = db_->ExecuteSQL("SELECT a FROM t WHERE d >= '1994-01-01' AND d < '1995-01-01'", mode);
         std::vector<int32_t> got;
         for (const auto& t : result.tuples) got.push_back(t.GetValue(result.schema, 0).integer_);

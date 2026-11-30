@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include "engine/database.hpp"
+#include "integration/columnar_rows.hpp"
 #include "planner/join_graph.hpp"
 
 #include <algorithm>
@@ -63,27 +64,22 @@ protected:
 
     void LoadSimpleTable(const std::string& name, const Schema& schema,
                          const std::vector<std::vector<int32_t>>& rows) {
-        auto* table_info = db_->GetCatalog()->CreateTable(name, schema);
-        for (const auto& row : rows) {
-            std::vector<Value> values;
-            for (int32_t v : row) values.emplace_back(v);
-            (void)table_info->table->InsertTuple(Tuple(values, schema));
-        }
-        db_->GetCatalog()->UpdateTableStats(name);
+        test::LoadColumnarInts(*db_, name, schema, rows);
     }
 
     // The default plan must return `expected`, and so must every connected order.
     void ExpectAllOrdersMatch(const std::string& sql, const std::vector<std::string>& expected,
                               size_t expected_orders) {
-        const auto ref = SortedRows(db_->ExecuteSQL(sql));
+        const QueryOptions parallel{ExecutionMode::PARALLEL};
+        const auto ref = SortedRows(db_->ExecuteSQL(sql, parallel));
         ASSERT_EQ(ref, expected) << "default plan";
 
-        const auto info = db_->ExplainJoinOrder(sql);
+        const auto info = db_->ExplainJoinOrder(sql, parallel);
         const auto orders = ConnectedOrders(static_cast<int>(info.tables.size()), info.edges);
         ASSERT_EQ(orders.size(), expected_orders);
 
         for (const auto& order : orders) {
-            QueryOptions options;
+            QueryOptions options{ExecutionMode::PARALLEL};
             options.forced_join_order = order;
             try {
                 EXPECT_EQ(SortedRows(db_->ExecuteSQL(sql, options)), ref) << "order " << OrderString(order);

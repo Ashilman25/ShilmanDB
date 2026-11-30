@@ -266,7 +266,9 @@ TEST_F(ColumnarSkipTest, SqlSkipsThroughThePlanner) {
 TEST_F(ColumnarSkipTest, FilterStaysAboveSkippingScan) {
     std::string text;
     for (int i = 0; i < 1000; ++i) text += std::to_string(i * 300) + "|" + std::to_string(i % 70) + "\n";
-    db_->LoadTable("h", Schema({Column("hk", ColumnType::BigInt()), Column("hv", ColumnType::Integer())}), WriteTbl("h", text));
+    LoadOptions row;
+    row.storage = StorageKind::ROW;
+    db_->LoadTable("h", Schema({Column("hk", ColumnType::BigInt()), Column("hv", ColumnType::Integer())}), WriteTbl("h", text), row);
 
     const auto plan = PlanSql(
         "SELECT COUNT(*) FROM t JOIN h ON t.k = h.hk "

@@ -41,9 +41,11 @@
 #include "executor/parallel/spill_partitions.hpp"
 #include "executor/parallel/temp_file.hpp"
 #include "executor/parallel/worker_pool.hpp"
+#include "integration/tpch_sqlite_answers.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 #include "tpch/tpch_workload.hpp"
 
 namespace shilmandb::parallel {
@@ -351,9 +353,15 @@ protected:
         return RunOn(*db_, sql, mode, threads, std::move(order));
     }
 
-    // PARALLEL against VECTORIZED as multisets, in both join orders; returns the row count.
+    // Runs sql through the reference on db.
+    static QueryResult ReferenceOn(Database& db, const std::string& sql) { return reference::RunQuery(db, sql); }
+
+    // The same on this test's database.
+    QueryResult Reference(const std::string& sql) { return ReferenceOn(*db_, sql); }
+
+    // PARALLEL against the reference as multisets, in both join orders; returns the row count.
     size_t Check(const std::string& sql) {
-        const QueryResult want = Run(sql, ExecutionMode::VECTORIZED);
+        const QueryResult want = Reference(sql);
         for (const std::vector<int>& order : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
             for (const unsigned threads : {1u, 18u}) {
                 EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL, threads, order), want), "") << sql << ", order " << order[0];
@@ -450,7 +458,7 @@ TEST_F(ParallelHashJoinTest, DuplicatesOnBothSides) {
     ASSERT_EQ(want.size(), 22100u);  // the sum of k * (51 - k) for k = 1..50
 
     const std::string sql = "SELECT l_k, l_v, l_s, r_k, r_w, r_t FROM l JOIN r ON l_k = r_k";
-    EXPECT_EQ(RowsDifference(SortedRows(Run(sql, ExecutionMode::VECTORIZED)), want), "");
+    EXPECT_EQ(RowsDifference(SortedRows(Reference(sql)), want), "");
     for (const std::vector<int>& order : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
         for (const unsigned threads : {1u, 3u, 18u}) {
             const QueryResult got = Run(sql, ExecutionMode::PARALLEL, threads, order);
@@ -490,7 +498,7 @@ TEST_F(ParallelHashJoinTest, EmptyBuildSide) {
         EXPECT_EQ(c.top.build_left, build_left);
         EXPECT_EQ(c.top.build_rows, 0u);
         EXPECT_TRUE(c.result.tuples.empty());
-        EXPECT_EQ(Difference(c.result, Run(sql, ExecutionMode::VECTORIZED)), "");
+        EXPECT_EQ(Difference(c.result, Reference(sql)), "");
     }
 
     // A hand-fed join: nothing built, then a full probe batch.
@@ -534,7 +542,7 @@ TEST_F(ParallelHashJoinTest, EmptyProbeSide) {
 
 TEST_F(ParallelHashJoinTest, BuildEitherSide) {
     const std::string sql = "SELECT l_k, l_v, l_s, r_w, r_t FROM l JOIN r ON l_k = r_k WHERE l_v < 3000";
-    const QueryResult want = Run(sql, ExecutionMode::VECTORIZED);
+    const QueryResult want = Reference(sql);
     ASSERT_GT(want.tuples.size(), 1000u);
     for (const bool build_left : {false, true}) {
         const Compiled c = RunPlan(*PlanBuilding(sql, build_left));
@@ -663,7 +671,7 @@ TEST_F(ParallelHashJoinTest, ManyOutputPairsPerBatch) {
 TEST_F(ParallelHashJoinTest, ResidualPredicate) {
     // The planner puts a.x < b.y in a filter above the join.
     const std::string sql = "SELECT l_k, l_v, r_y, r_t FROM l JOIN r ON l_k = r_k WHERE l_v < r_y";
-    const QueryResult want = Run(sql, ExecutionMode::VECTORIZED);
+    const QueryResult want = Reference(sql);
     ASSERT_GT(want.tuples.size(), 100u);
     ASSERT_LT(want.tuples.size(), 22100u);
     EXPECT_EQ(Check(sql), want.tuples.size());
@@ -705,8 +713,8 @@ TEST_F(ParallelHashJoinTest, SameSideEqualityIsSkippedAnIntendedDifference) {
     // a key from it and throws; this one skips it, joins on l_k = r_k
     // and keeps it in the residual.
     const std::string sql = "SELECT l_k, l_j, l_m, r_t FROM l JOIN r ON l_j = l_m AND l_k = r_k";
-    EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::VECTORIZED); }), "HashJoinExecutor: could not resolve join key columns");
-    const QueryResult want = Run("SELECT l_k, l_j, l_m, r_t FROM l JOIN r ON l_k = r_k WHERE l_j = l_m", ExecutionMode::VECTORIZED);
+    EXPECT_EQ(ErrorOf([&] { (void)Reference(sql); }), "HashJoinExecutor: could not resolve join key columns");
+    const QueryResult want = Reference("SELECT l_k, l_j, l_m, r_t FROM l JOIN r ON l_k = r_k WHERE l_j = l_m");
     ASSERT_GT(want.tuples.size(), 100u);
     for (const std::vector<int>& order : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
         EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL, 1, order), want), "") << "order " << order[0];
@@ -734,7 +742,7 @@ TEST_F(ParallelHashJoinTest, SharedColumnNameKeysResolveByName) {
     };
     for (const Case& c : cases) {
         SCOPED_TRACE(c.sql);
-        const QueryResult want = Run(c.sql, ExecutionMode::VECTORIZED, 1);
+        const QueryResult want = Reference(c.sql);
         EXPECT_EQ(want.tuples.size(), c.rows);
         // How a run differs from want, or what it threw.
         const auto differs = [&](auto run) {
@@ -784,8 +792,8 @@ TEST_F(ParallelHashJoinTest, MixedIntegerKeysMatchByValueAnIntendedDifference) {
     // Today's hash mixes in the type, so INTEGER and BIGINT keys never meet,
     // a silent wrong answer. This executor compares keys by value.
     const std::string mixed = "SELECT ka_i, kb_i FROM ka JOIN kb ON ka_i = kb_b";
-    EXPECT_TRUE(Run(mixed, ExecutionMode::VECTORIZED).tuples.empty());
-    const QueryResult same_type = Run("SELECT ka_i, kb_i FROM ka JOIN kb ON ka_i = kb_i", ExecutionMode::VECTORIZED);
+    EXPECT_TRUE(Reference(mixed).tuples.empty());
+    const QueryResult same_type = Reference("SELECT ka_i, kb_i FROM ka JOIN kb ON ka_i = kb_i");
     ASSERT_EQ(same_type.tuples.size(), 20u);
     for (const std::vector<int>& order : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
         EXPECT_EQ(Difference(Run(mixed, ExecutionMode::PARALLEL, 1, order), same_type), "") << "order " << order[0];
@@ -793,7 +801,7 @@ TEST_F(ParallelHashJoinTest, MixedIntegerKeysMatchByValueAnIntendedDifference) {
 
     // An integer against a decimal meets r.00, by value (today: never).
     const std::string to_decimal = "SELECT ka_i, kb_m FROM ka JOIN kb ON ka_i = kb_m";
-    EXPECT_TRUE(Run(to_decimal, ExecutionMode::VECTORIZED).tuples.empty());
+    EXPECT_TRUE(Reference(to_decimal).tuples.empty());
     for (const std::vector<int>& order : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
         const QueryResult got = Run(to_decimal, ExecutionMode::PARALLEL, 1, order);
         ASSERT_EQ(got.tuples.size(), 20u) << "order " << order[0];
@@ -803,7 +811,7 @@ TEST_F(ParallelHashJoinTest, MixedIntegerKeysMatchByValueAnIntendedDifference) {
     // A double against an integer compares as doubles (today: never).
     // ka_f = r / 2 meets 0, 2, ..., 18.
     const std::string to_double = "SELECT ka_f, kb_i FROM ka JOIN kb ON ka_f = kb_i";
-    EXPECT_TRUE(Run(to_double, ExecutionMode::VECTORIZED).tuples.empty());
+    EXPECT_TRUE(Reference(to_double).tuples.empty());
     for (const std::vector<int>& order : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
         const QueryResult got = Run(to_double, ExecutionMode::PARALLEL, 1, order);
         ASSERT_EQ(got.tuples.size(), 10u) << "order " << order[0];
@@ -1215,7 +1223,7 @@ TEST_F(ParallelHashJoinTest, NanKeysNeverMatch) {
     Load("na", Schema({Column("na_f", ColumnType::Double()), Column("na_i", ColumnType::Integer())}), "nan|0\n1.5|1\nNaN|2\n-nan|3\n");
     Load("nb", Schema({Column("nb_f", ColumnType::Double()), Column("nb_i", ColumnType::Integer())}), "nan|0\n1.5|1\nNAN|2\n");
     const std::string sql = "SELECT na_i, nb_i FROM na JOIN nb ON na_f = nb_f";
-    EXPECT_EQ(Run(sql, ExecutionMode::VECTORIZED).tuples.size(), 1u);
+    EXPECT_EQ(Reference(sql).tuples.size(), 1u);
     EXPECT_EQ(Check(sql), 1u);
 }
 
@@ -1227,11 +1235,12 @@ TEST_F(ParallelHashJoinTest, Q3AndQ5ShapeAnswers) {
     const auto tpch = LoadTpch(dir);
     for (const char* tag : {"Q3", "Q5"}) {
         const std::string sql = tpch::FindQuery(tag)->sql;
-        const QueryResult want = RunOn(*tpch, sql, ExecutionMode::VECTORIZED);
-        ASSERT_GT(want.tuples.size(), 0u) << tag;
+        test::CsvTable want;
+        ASSERT_EQ(test::ReadSqliteAnswer(tag, &want), "");
+        ASSERT_GT(want.rows.size(), 0u) << tag;
         for (const unsigned threads : {1u, 18u}) {
             const QueryResult got = RunOn(*tpch, sql, ExecutionMode::PARALLEL, threads);
-            EXPECT_TRUE(tpch::SameResult(got, want)) << tag << ", threads " << threads << ": " << Difference(got, want);
+            EXPECT_EQ(test::SqliteAnswerDifference(tag, got), "") << tag << ", threads " << threads;
         }
     }
 }
@@ -1253,7 +1262,7 @@ TEST_F(ParallelHashJoinTest, Q10BuildsOrdersSide) {
 
     // It builds the orders side: the window's 611 orders, never the 14,902 returned lineitems.
     const auto count = [&](const std::string& sql) {
-        const QueryResult r = RunOn(*tpch, sql, ExecutionMode::VECTORIZED);
+        const QueryResult r = ReferenceOn(*tpch, sql);
         return static_cast<int64_t>(r.tuples.at(0).GetValue(r.schema, 0).integer_);
     };
     const int64_t window = count("SELECT COUNT(*) FROM orders WHERE o_orderdate >= '1993-10-01' AND o_orderdate < '1994-01-01'");
@@ -1264,13 +1273,14 @@ TEST_F(ParallelHashJoinTest, Q10BuildsOrdersSide) {
     EXPECT_EQ(c.top.build_left, orders_left);
     EXPECT_EQ(c.top.build_rows, static_cast<size_t>(window));
 
-    // And its answer is today's.
-    const QueryResult want = RunOn(*tpch, q10, ExecutionMode::VECTORIZED);
-    ASSERT_EQ(want.tuples.size(), 20u);
-    EXPECT_TRUE(tpch::SameResult(c.result, want)) << Difference(c.result, want);
+    // And its answer is SQLite's.
+    test::CsvTable want;
+    ASSERT_EQ(test::ReadSqliteAnswer("Q10", &want), "");
+    ASSERT_EQ(want.rows.size(), 20u);
+    EXPECT_EQ(test::SqliteAnswerDifference("Q10", c.result), "");
     for (const unsigned threads : {1u, 18u}) {
         const QueryResult got = RunOn(*tpch, q10, ExecutionMode::PARALLEL, threads);
-        EXPECT_TRUE(tpch::SameResult(got, want)) << "threads " << threads << ": " << Difference(got, want);
+        EXPECT_EQ(test::SqliteAnswerDifference("Q10", got), "") << "threads " << threads;
     }
 }
 

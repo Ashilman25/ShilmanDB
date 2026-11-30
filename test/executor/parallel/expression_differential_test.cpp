@@ -1,12 +1,12 @@
 #include <gtest/gtest.h>
 #include "catalog/schema.hpp"
 #include "common/exception.hpp"
-#include "executor/expression_evaluator.hpp"
 #include "executor/parallel/batch.hpp"
 #include "executor/parallel/decimal.hpp"
 #include "executor/parallel/expression.hpp"
 #include "executor/parallel/vector.hpp"
 #include "parser/ast.hpp"
+#include "reference/expression_evaluator.hpp"
 #include "types/column_type.hpp"
 #include "types/tuple.hpp"
 #include "types/value.hpp"
@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-// Random expression trees: compiled kernels against today's EvaluateExpression.
+// Random expression trees: compiled kernels against today's EvaluateExpression (the reference's copy).
 // Every draw comes from mt19937_64's raw output (fixed by the standard) through
 // the helpers below, and no expression leaves the order of its draws open,
 // so every platform and compiler checks the same trees on the same data.
@@ -1200,7 +1200,7 @@ public:
         today_.assign(kRows, Outcome{});
         for (uint32_t r = 0; r < kRows; ++r) {
             try {
-                today_[r].value = EvaluateExpression(expr_, tuples_[r], schema_);
+                today_[r].value = reference::EvaluateExpression(expr_, tuples_[r], schema_);
             } catch (const std::exception& e) {
                 today_[r].threw = true;
                 today_[r].error = e.what();
@@ -1315,7 +1315,7 @@ private:
         for (uint32_t k = 0; k < sel.Size(); ++k) kept[sel[k]] = true;
         for (uint16_t r : live) {
             ++stats_.selects;
-            if (kept[r] != IsTruthy(today_[r].value)) {
+            if (kept[r] != reference::IsTruthy(today_[r].value)) {
                 mismatch(r, std::string("Select ") + (kept[r] ? "kept" : "dropped") + " a row today calls " +
                                 Describe(today_[r].value));
             }
@@ -1369,9 +1369,9 @@ private:
     bool Flipped(const BinaryOp& cmp, uint16_t row) {
         Value l, r, whole;
         try {
-            l = EvaluateExpression(cmp.left.get(), tuples_[row], schema_);
-            r = EvaluateExpression(cmp.right.get(), tuples_[row], schema_);
-            whole = EvaluateExpression(&cmp, tuples_[row], schema_);
+            l = reference::EvaluateExpression(cmp.left.get(), tuples_[row], schema_);
+            r = reference::EvaluateExpression(cmp.right.get(), tuples_[row], schema_);
+            whole = reference::EvaluateExpression(&cmp, tuples_[row], schema_);
         } catch (const std::exception&) {
             return false;  // a side today never reaches on this row
         }
@@ -1384,7 +1384,7 @@ private:
         } catch (const DatabaseException&) {
             return false;
         }
-        return (out.I64()[row] != 0) != IsTruthy(whole);
+        return (out.I64()[row] != 0) != reference::IsTruthy(whole);
     }
 
     void Fail(uint16_t row, const std::string& what) {

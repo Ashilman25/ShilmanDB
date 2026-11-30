@@ -121,7 +121,9 @@ protected:
         const std::string tbl = WriteTbl("six", text);
 
         db_ = std::make_unique<Database>(db_file_);
-        db_->LoadTable("r", SixColumns(), tbl);
+        LoadOptions row;
+        row.storage = StorageKind::ROW;
+        db_->LoadTable("r", SixColumns(), tbl, row);
         db_->LoadTable("c", SixColumns(), tbl, Columnar());
         ctx_ = std::make_unique<ExecutorContext>(ExecutorContext{db_->GetBufferPoolManager(), db_->GetCatalog()});
     }
@@ -178,8 +180,8 @@ protected:
 constexpr ExecutionMode kModes[] = {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED};
 
 TEST_F(ColumnarScanExecutorTest, SameValuesAsRowStoreTuple) {
-    const auto row = db_->ExecuteSQL("SELECT * FROM r");
-    const auto col = db_->ExecuteSQL("SELECT * FROM c");
+    const auto row = db_->ExecuteSQL("SELECT * FROM r", ExecutionMode::TUPLE);
+    const auto col = db_->ExecuteSQL("SELECT * FROM c", ExecutionMode::TUPLE);
     ASSERT_EQ(row.tuples.size(), kRows);
     ExpectSameResult(row, col);
 }
@@ -307,7 +309,7 @@ TEST_F(ColumnarScanExecutorTest, IndexScanOnColumnarRefusesNulls) {
 }
 
 TEST_F(ColumnarScanExecutorTest, AnalyzeNamesColumnarScan) {
-    QueryOptions options;
+    QueryOptions options{ExecutionMode::TUPLE};
     options.analyze = true;
     const auto result = db_->ExecuteSQL("SELECT * FROM c", options);
     EXPECT_EQ(result.tuples.size(), kRows);

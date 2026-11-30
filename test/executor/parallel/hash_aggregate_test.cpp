@@ -44,10 +44,12 @@
 #include "executor/parallel/spill_partitions.hpp"
 #include "executor/parallel/temp_file.hpp"
 #include "executor/parallel/worker_pool.hpp"
+#include "integration/tpch_sqlite_answers.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
 #include "planner/plan_dump.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 #include "storage/columnar/columnar_table.hpp"
 #include "tpch/tpch_workload.hpp"
 
@@ -566,9 +568,12 @@ protected:
         return db.ExecuteSQL(sql, options);
     }
 
-    // sql's COUNT columns in today's plan on db, which parallel plans type BIGINT.
+    // Runs sql through the reference on this test's database.
+    QueryResult Reference(const std::string& sql) { return reference::RunQuery(*db_, sql); }
+
+    // sql's COUNT columns in the reference's plan on db, which parallel plans type BIGINT.
     static std::vector<bool> CountsOn(const Database& db, const std::string& sql) {
-        return test::CountColumns(*db.MakePlanner(QueryOptions{}).Plan(std::move(*Parser(sql).Parse())));
+        return test::CountColumns(*reference::Plan(db, sql).plan);
     }
 
     // The same on this test's database.
@@ -676,15 +681,13 @@ TEST_F(ParallelHashAggregateTest, Q6ExactSum) {
     const double want = DecimalToDouble(sum, 4);
 
     const std::string q6 = tpch::FindQuery("Q6")->sql;
-    const QueryResult today = RunOn(*tpch, q6, ExecutionMode::VECTORIZED);
-    ASSERT_EQ(today.tuples.size(), 1u);
     for (const unsigned threads : {1u, 3u, 18u}) {
         const QueryResult got = RunOn(*tpch, q6, ExecutionMode::PARALLEL, threads);
         ASSERT_EQ(got.tuples.size(), 1u);
         ASSERT_EQ(got.schema.GetColumn(0).type, TypeId::DECIMAL);
         const double value = got.tuples[0].GetValue(got.schema, 0).decimal_;
         EXPECT_EQ(value, want) << "exact sum " << Text(sum) << " at scale 4";
-        EXPECT_TRUE(Near(value, today.tuples[0].GetValue(today.schema, 0).decimal_));
+        EXPECT_EQ(test::SqliteAnswerDifference("Q6", got), "") << threads << " threads";
     }
 }
 
@@ -725,12 +728,9 @@ TEST_F(ParallelHashAggregateTest, Q1ShapeExactSums) {
         EXPECT_EQ(t.GetValue(got.schema, 5).type_, TypeId::BIGINT);
         EXPECT_EQ(t.GetValue(got.schema, 5).bigint_, entry.second.count);
     }
-    // count_star is BIGINT here and INTEGER today, with the same digits.
-    const QueryResult today = RunOn(*tpch, q1, ExecutionMode::VECTORIZED);
+    // count_star is BIGINT here, with SQLite's digits.
     ASSERT_EQ(got.schema.GetColumn(5).type, TypeId::BIGINT);
-    ASSERT_EQ(today.schema.GetColumn(5).type, TypeId::INTEGER);
-    EXPECT_TRUE(tpch::SameResult(got, today));
-    EXPECT_EQ(OrderedDifference(got, today, CountsOn(*tpch, q1)), "");
+    EXPECT_EQ(test::SqliteAnswerDifference("Q1", got), "");
     EXPECT_EQ(OrderedDifference(RunOn(*tpch, q1, ExecutionMode::PARALLEL, 18), got), "");
 }
 
@@ -785,7 +785,7 @@ TEST_F(ParallelHashAggregateTest, EmptyInputGlobalRow) {
 
     // The row of zero-defaults today's executors emit, through any thread count.
     const std::string first = "SELECT COUNT(*), SUM(x), MIN(x)" + none;
-    const QueryResult want = Run(first, ExecutionMode::VECTORIZED);
+    const QueryResult want = Reference(first);
     ASSERT_EQ(want.tuples.size(), 1u);
     for (const unsigned threads : {1u, 3u, 18u}) {
         const QueryResult got = Run(first, ExecutionMode::PARALLEL, threads);
@@ -809,7 +809,7 @@ TEST_F(ParallelHashAggregateTest, EmptyInputGlobalRow) {
         const std::string sql = select + none;
         const QueryResult got = Run(sql, ExecutionMode::PARALLEL);
         ASSERT_EQ(got.tuples.size(), 1u) << sql;
-        EXPECT_EQ(Difference(got, Run(sql, ExecutionMode::VECTORIZED), Counts(sql)), "") << sql;
+        EXPECT_EQ(Difference(got, Reference(sql), Counts(sql)), "") << sql;
     }
 
     // BIGINT and DECIMAL get their type's zero (today's are indeterminate).
@@ -825,7 +825,7 @@ TEST_F(ParallelHashAggregateTest, EmptyInputGlobalRow) {
 
     // With rows, a non-numeric SUM or AVG throws today's error.
     for (const std::string& sql : {"SELECT SUM(d) FROM e", "SELECT AVG(s) FROM e", "SELECT x, SUM(s) FROM e GROUP BY x"}) {
-        const std::string today = ErrorOf([&] { (void)Run(sql, ExecutionMode::VECTORIZED); });
+        const std::string today = ErrorOf([&] { (void)Reference(sql); });
         EXPECT_EQ(today, "Cannot aggregate non-numeric type") << sql;
         EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::PARALLEL); }), today) << sql;
     }
@@ -857,7 +857,7 @@ TEST_F(ParallelHashAggregateTest, EmptyInputWithGroupByGivesNoRows) {
         "SELECT x, d, MAX(m) FROM e WHERE x < -1000000 GROUP BY x, d LIMIT 5",
     };
     for (const std::string& sql : queries) {
-        const QueryResult want = Run(sql, ExecutionMode::VECTORIZED);
+        const QueryResult want = Reference(sql);
         EXPECT_TRUE(want.tuples.empty()) << sql;
         const QueryResult got = Run(sql, ExecutionMode::PARALLEL);
         EXPECT_TRUE(got.tuples.empty()) << sql;
@@ -896,7 +896,7 @@ TEST_F(ParallelHashAggregateTest, SumPastInt64) {
     const QueryResult got = Run("SELECT SUM(v) FROM w", ExecutionMode::PARALLEL);
     ASSERT_EQ(got.tuples.size(), 1u);
     EXPECT_EQ(got.tuples[0].GetValue(got.schema, 0).decimal_, DecimalToDouble(total, 0)) << Text(total);
-    const QueryResult today = Run("SELECT SUM(v) FROM w", ExecutionMode::VECTORIZED);
+    const QueryResult today = Reference("SELECT SUM(v) FROM w");
     EXPECT_TRUE(Near(got.tuples[0].GetValue(got.schema, 0).decimal_, today.tuples[0].GetValue(today.schema, 0).decimal_));
 
     // The sort above sees exact sums: group 2's smaller sum comes first.
@@ -1017,7 +1017,7 @@ TEST_F(ParallelHashAggregateTest, BatchSumsNearInt64MaxStayExact) {
 
 //  AVG, MIN and MAX
 
-TEST_F(ParallelHashAggregateTest, AvgAndMinMaxMatchTupleMode) {
+TEST_F(ParallelHashAggregateTest, AvgAndMinMaxMatchReference) {
     std::mt19937 rng(5);
     std::string text;
     for (uint32_t r = 0; r < 10000; ++r) {
@@ -1059,7 +1059,7 @@ TEST_F(ParallelHashAggregateTest, AvgAndMinMaxMatchTupleMode) {
         "SELECT d, MIN(s), COUNT(*) FROM a GROUP BY d HAVING d >= '2000-01-01'",
     };
     for (const std::string& sql : queries) {
-        const QueryResult want = Run(sql, ExecutionMode::TUPLE);
+        const QueryResult want = Reference(sql);
         ASSERT_FALSE(want.tuples.empty()) << sql;
         EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), want, Counts(sql)), "") << sql;
         EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL, 18), want, Counts(sql)), "") << sql;
@@ -1068,14 +1068,14 @@ TEST_F(ParallelHashAggregateTest, AvgAndMinMaxMatchTupleMode) {
     // A sort above the groups, with and without a top n.
     for (const std::string& sql : {"SELECT g, SUM(m), COUNT(*) FROM a GROUP BY g ORDER BY SUM(m) DESC LIMIT 5",
                                    "SELECT s, MIN(d) FROM a GROUP BY s ORDER BY s"}) {
-        EXPECT_EQ(OrderedDifference(Run(sql, ExecutionMode::PARALLEL), Run(sql, ExecutionMode::TUPLE), Counts(sql)), "") << sql;
+        EXPECT_EQ(OrderedDifference(Run(sql, ExecutionMode::PARALLEL), Reference(sql), Counts(sql)), "") << sql;
     }
 
     // A LIMIT with no order: the right count, and every row one today's result holds.
     const std::string limited = "SELECT g, COUNT(*), MAX(s) FROM a GROUP BY g LIMIT 10";
     const QueryResult got = Run(limited, ExecutionMode::PARALLEL, 1);
     ASSERT_EQ(got.tuples.size(), 10u);
-    const QueryResult all = Run("SELECT g, COUNT(*), MAX(s) FROM a GROUP BY g", ExecutionMode::TUPLE);
+    const QueryResult all = Reference("SELECT g, COUNT(*), MAX(s) FROM a GROUP BY g");
     std::set<std::vector<std::string>> today;
     for (size_t i = 0; i < all.tuples.size(); ++i) today.insert(RowOf(all, i).text);
     for (size_t i = 0; i < got.tuples.size(); ++i) EXPECT_EQ(today.count(RowOf(got, i).text), 1u) << Describe(RowOf(got, i));
@@ -1106,7 +1106,7 @@ TEST_F(ParallelHashAggregateTest, StringKeysOutliveMorsel) {
         "SELECT MIN(note), MAX(note), MIN(mode), MAX(mode) FROM str",
     };
     for (const std::string& sql : queries) {
-        EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), Run(sql, ExecutionMode::VECTORIZED), Counts(sql)), "") << sql;
+        EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), Reference(sql), Counts(sql)), "") << sql;
     }
 
     // Every key's bytes come back exactly, long ones included.
@@ -1372,10 +1372,10 @@ TEST_F(ParallelHashAggregateTest, IntendedDifferencesFromToday) {
     // Today's planner leaves an aggregate in HAVING unrewritten: today throws once a group
     // reaches the filter, and gives no rows without one. Here it's refused when compiled.
     const std::string empty = "SELECT x, COUNT(*) FROM e WHERE x < -1000000 GROUP BY x HAVING COUNT(*) > 0";
-    EXPECT_TRUE(Run(empty, ExecutionMode::VECTORIZED).tuples.empty());
+    EXPECT_TRUE(Reference(empty).tuples.empty());
     EXPECT_EQ(ErrorOf([&] { (void)Run(empty, ExecutionMode::PARALLEL); }), aggregate_error);
     const std::string with_rows = "SELECT x, COUNT(*) FROM e GROUP BY x HAVING COUNT(*) > 0";
-    EXPECT_EQ(ErrorOf([&] { (void)Run(with_rows, ExecutionMode::VECTORIZED); }), aggregate_error);
+    EXPECT_EQ(ErrorOf([&] { (void)Reference(with_rows); }), aggregate_error);
     EXPECT_EQ(ErrorOf([&] { (void)Run(with_rows, ExecutionMode::PARALLEL); }), aggregate_error);
 
     // The planner gives a GROUP BY expression no output column, so it's refused here.
@@ -1741,7 +1741,7 @@ TEST_F(ParallelHashAggregateTest, IntendedDifferenceDoubleKeyShowsNegativeZero) 
         EXPECT_EQ(row.GetValue(got.schema, 1).bigint_, 3);
     }
     EXPECT_TRUE(saw_zero);
-    const QueryResult today = Run("SELECT zf, COUNT(*) FROM z GROUP BY zf", ExecutionMode::VECTORIZED);
+    const QueryResult today = Reference("SELECT zf, COUNT(*) FROM z GROUP BY zf");
     for (const Tuple& row : today.tuples) {
         const double k = row.GetValue(today.schema, 0).decimal_;
         if (k == 0.0) EXPECT_FALSE(std::signbit(k)) << "today shows the first zero seen";

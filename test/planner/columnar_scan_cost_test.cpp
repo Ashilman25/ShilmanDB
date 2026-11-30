@@ -20,6 +20,7 @@
 #include "planner/plan_dump.hpp"
 #include "planner/plan_node.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 #include "storage/columnar/columnar_table.hpp"
 
 // The parallel executor's columnar scan costs: a table scan against an index,
@@ -156,7 +157,9 @@ protected:
             std::ofstream f(rs, std::ios::binary);
             for (uint32_t r = 0; r < kRowStoreRows; ++r) f << r << "|" << (r * 7919u) % kRowStoreRows << "\n";
         }
-        db_->LoadTable("rs", Schema({Column("rs_id", TypeId::INTEGER), Column("rs_k", TypeId::INTEGER)}), rs);
+        LoadOptions row;
+        row.storage = StorageKind::ROW;
+        db_->LoadTable("rs", Schema({Column("rs_id", TypeId::INTEGER), Column("rs_k", TypeId::INTEGER)}), rs, row);
         std::filesystem::remove(rs);
 
         auto* catalog = db_->GetCatalog();
@@ -405,8 +408,8 @@ TEST_F(ColumnarScanCostTest, WideLiteralsStayAsAFilter) {
         ASSERT_EQ(FindNode(*PlanFor(c.sql, ExecutionMode::PARALLEL), PlanNodeType::INDEX_SCAN), nullptr);
         EXPECT_EQ(FirstColumn(c.sql), c.want);
 
-        // Today's modes plan as before, and their index still consumes the bound.
-        const auto today = PlanFor(c.sql, ExecutionMode::VECTORIZED);
+        // Planning as tuple mode did is unchanged, and its index still consumes the bound.
+        const auto today = reference::Plan(db, c.sql).plan;
         ASSERT_EQ(FindNode(*today, PlanNodeType::INDEX_SCAN) != nullptr, c.today_uses_index);
         EXPECT_EQ(FilterAboveIndexScan(*today), nullptr);
     }

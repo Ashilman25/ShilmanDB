@@ -212,7 +212,10 @@ protected:
 
     // Opens the file in a child and runs a point lookup, range scans and SQL.
     // Each must throw "damaged index: ..." with every page unpinned.
+    // SQL runs on one thread: more can split the walk and read other pages.
     void ExpectDamaged(int64_t point, int64_t low, const std::string& what) {
+        QueryOptions serial{ExecutionMode::PARALLEL};
+        serial.threads = 1;
         const auto run = [&](const std::function<void(Database&, BTreeIndex&)>& op) {
             return ErrorInChild([&] {
                 Database db(db_file_);
@@ -232,11 +235,11 @@ protected:
                  for (auto it = index.Begin(); !it.IsEnd(); ++it) (void)*it;
              }},
             {"SQL point", [&](Database& db, BTreeIndex&) {
-                 (void)db.ExecuteSQL("SELECT v FROM t WHERE k = " + std::to_string(point));
+                 (void)db.ExecuteSQL("SELECT v FROM t WHERE k = " + std::to_string(point), serial);
              }},
             {"SQL range", [&](Database& db, BTreeIndex&) {
                  (void)db.ExecuteSQL("SELECT v FROM t WHERE k >= " + std::to_string(low) + " AND k <= " +
-                                     std::to_string(low + 10));
+                                     std::to_string(low + 10), serial);
              }},
         };
         for (const auto& [name, op] : ops) {

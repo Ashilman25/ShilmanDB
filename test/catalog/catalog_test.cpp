@@ -6,6 +6,8 @@
 #include "buffer/lru_eviction_policy.hpp"
 #include "storage/disk_manager.hpp"
 #include "common/exception.hpp"
+#include "engine/database.hpp"
+#include "integration/columnar_rows.hpp"
 #include <filesystem>
 #include <memory>
 #include <set>
@@ -125,12 +127,13 @@ TEST_F(CatalogTest, CreateTableHasValidFirstPageId) {
 // ---------------------------------------------------------------------------
 // Index tests
 // ---------------------------------------------------------------------------
+// Index tests on empty tables use columnar ones: an index needs a table with storage.
 TEST_F(CatalogTest, CreateIndexOnEmptyTable) {
-    auto bundle = MakeBPM();
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
     auto schema = MakeSimpleSchema();
 
-    (void)catalog.CreateTable("t", schema);
+    ASSERT_NE(test::EmptyColumnarTable(db, "t", schema), nullptr);
     auto* idx = catalog.CreateIndex("idx_id", "t", "id");
 
     ASSERT_NE(idx, nullptr);
@@ -240,12 +243,12 @@ TEST_F(CatalogTest, CreateIndexOnNonFirstColumnAutoPopulates) {
 }
 
 TEST_F(CatalogTest, GetTableIndexesReturnsCorrectSubset) {
-    auto bundle = MakeBPM();
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
     auto schema = MakeSimpleSchema();
 
-    (void)catalog.CreateTable("t1", schema);
-    (void)catalog.CreateTable("t2", schema);
+    ASSERT_NE(test::EmptyColumnarTable(db, "t1", schema), nullptr);
+    ASSERT_NE(test::EmptyColumnarTable(db, "t2", schema), nullptr);
 
     (void)catalog.CreateIndex("idx_t1_id", "t1", "id");
     (void)catalog.CreateIndex("idx_t1_value", "t1", "value");
@@ -263,10 +266,10 @@ TEST_F(CatalogTest, GetTableIndexesReturnsCorrectSubset) {
 }
 
 TEST_F(CatalogTest, GetIndexAndDuplicateIndexName) {
-    auto bundle = MakeBPM();
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
     auto schema = MakeSimpleSchema();
-    (void)catalog.CreateTable("t", schema);
+    ASSERT_NE(test::EmptyColumnarTable(db, "t", schema), nullptr);
 
     auto* idx = catalog.CreateIndex("idx", "t", "id");
     ASSERT_NE(idx, nullptr);

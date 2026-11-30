@@ -4,11 +4,13 @@
 #include <unistd.h>
 
 #include "engine/database.hpp"
+#include "integration/tpch_sqlite_answers.hpp"
 #include "parser/parser.hpp"
 #include "planner/or_factoring.hpp"
 #include "planner/plan_dump.hpp"
 #include "planner/plan_node.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 #include "tpch/tpch_workload.hpp"
 
 #include <filesystem>
@@ -223,14 +225,14 @@ protected:
         return db;
     }
 
-    // PARALLEL on one thread must answer as VECTORIZED does, both joining t1 then t2.
-    static void ExpectSameAsVectorized(Database& db, const std::string& sql, size_t want_rows) {
-        QueryOptions vectorized{ExecutionMode::VECTORIZED};
-        vectorized.forced_join_order = std::vector<int>{0, 1};
-        QueryOptions parallel = vectorized;
-        parallel.mode = ExecutionMode::PARALLEL;
+    // PARALLEL on one thread must answer as the reference does, both joining t1 then t2.
+    static void ExpectSameAsReference(Database& db, const std::string& sql, size_t want_rows) {
+        reference::Options in_order;
+        in_order.forced_join_order = std::vector<int>{0, 1};
+        QueryOptions parallel{ExecutionMode::PARALLEL};
+        parallel.forced_join_order = in_order.forced_join_order;
         parallel.threads = 1;
-        const QueryResult want = db.ExecuteSQL(sql, vectorized);
+        const QueryResult want = reference::RunQuery(db, sql, in_order);
         ASSERT_EQ(want.tuples.size(), want_rows);
         const QueryResult got = db.ExecuteSQL(sql, parallel);
         EXPECT_TRUE(tpch::SameResult(got, want)) << got.tuples.size() << " rows";
@@ -456,14 +458,14 @@ TEST_F(OrFactoringTest, AmbiguousColumnsAreNeverFactored) {
          "1|20|10\n2|40|30\n");
 
     const std::string sql = "SELECT a_y, b_y FROM t1, t2 WHERE a_k = b_k AND ((b_y = x AND a_y = 1) OR (b_y = x AND a_y = 2))";
-    QueryOptions vectorized{ExecutionMode::VECTORIZED};
-    vectorized.forced_join_order = std::vector<int>{0, 1};
-    QueryOptions parallel = vectorized;
-    parallel.mode = ExecutionMode::PARALLEL;
+    reference::Options in_order;
+    in_order.forced_join_order = std::vector<int>{0, 1};
+    QueryOptions parallel{ExecutionMode::PARALLEL};
+    parallel.forced_join_order = in_order.forced_join_order;
     parallel.threads = 1;
 
     // Above the join x reads t1's column, so both rows match.
-    const QueryResult want = db->ExecuteSQL(sql, vectorized);
+    const QueryResult want = reference::RunQuery(*db, sql, in_order);
     ASSERT_EQ(want.tuples.size(), 2u);
     const QueryResult got = db->ExecuteSQL(sql, parallel);
     EXPECT_TRUE(tpch::SameResult(got, want)) << got.tuples.size() << " rows";
@@ -487,7 +489,7 @@ TEST_F(OrFactoringTest, AmbiguousColumnsAreNeverFactored) {
 TEST_F(OrFactoringTest, QualifiedSharedColumnsAreNeverFactored) {
     auto db = LoadSharedX("qualified", "1|20|1\n2|30|2\n", "1|99|10\n2|40|30\n");
     const std::string sql = "SELECT a_k, b_k FROM t1, t2 WHERE a_k = b_k AND ((t2.x = 20 AND a_y = 1) OR (t2.x = 40 AND a_y = 2))";
-    ExpectSameAsVectorized(*db, sql, 1);
+    ExpectSameAsReference(*db, sql, 1);
     EXPECT_EQ(ScanFilter(*db, sql, "t2"), "");
     EXPECT_EQ(ScanFilter(*db, sql, "t1"), Text(*ParseWhere("a_y = 1 OR a_y = 2")));
 }
@@ -497,7 +499,7 @@ TEST_F(OrFactoringTest, QualifierNamingAnotherTableIsNeverFactored) {
     auto db = LoadSharedX("other_table", "1|20|1\n2|30|2\n", "1|99|10\n2|40|30\n");
     const std::string sql =
         "SELECT a_k, b_k FROM t1, t2 WHERE a_k = b_k AND ((t1.b_y = 10 AND a_y = 1 AND b_k = 1) OR (t1.b_y = 30 AND a_y = 2 AND b_k = 2))";
-    ExpectSameAsVectorized(*db, sql, 2);
+    ExpectSameAsReference(*db, sql, 2);
     EXPECT_EQ(ScanFilter(*db, sql, "t1"), Text(*ParseWhere("a_y = 1 OR a_y = 2")));
     EXPECT_EQ(ScanFilter(*db, sql, "t2"), Text(*ParseWhere("b_k = 1 OR b_k = 2")));
 }
@@ -518,7 +520,10 @@ TEST_F(OrFactoringTest, Q19NewModePlan) {
                     ASSERT_NE(db->GetCatalog()->CreateIndex(idx.index_name, idx.table_name, idx.column_name), nullptr);
                 }
             }
-            const auto [tuple_plan, tuple_join] = PlanQuery(*db, q19->sql, ExecutionMode::TUPLE);
+            // The reference plans as tuple mode did.
+            const reference::PlannedQuery tuple = reference::Plan(*db, q19->sql);
+            const auto& tuple_plan = tuple.plan;
+            const auto& tuple_join = tuple.join;
             const auto [plan, join] = PlanQuery(*db, q19->sql, ExecutionMode::PARALLEL);
 
             // The join order recorded when this was written: part (slot 1), then lineitem.
@@ -580,23 +585,26 @@ TEST_F(OrFactoringTest, Q19NewModePlan) {
     }
 }
 
-// Q19 in the parallel executor still matches vectorized execution.
+// Q19 in the parallel executor still matches SQLite's answer.
 TEST_F(OrFactoringTest, Q19AnswerUnchanged) {
     if (data_dir_.empty()) GTEST_SKIP() << "TPC-H SF=0.01 data not found. Run bench/tpch/generate_tpch_data.sh first.";
     auto db = LoadColumnar();
     const auto q19 = tpch::FindQuery("Q19");
     ASSERT_TRUE(q19.has_value());
 
-    const QueryResult vectorized = db->ExecuteSQL(q19->sql, QueryOptions{ExecutionMode::VECTORIZED});
+    test::CsvTable want;
+    ASSERT_EQ(test::ReadSqliteAnswer("Q19", &want), "");
     for (const unsigned threads : {1u, 4u}) {
         QueryOptions options{ExecutionMode::PARALLEL};
         options.threads = threads;
         const QueryResult parallel = db->ExecuteSQL(q19->sql, options);
         ASSERT_EQ(parallel.tuples.size(), 1u) << threads;
-        EXPECT_TRUE(tpch::SameResult(parallel, vectorized)) << threads << " threads";
+        EXPECT_EQ(test::SqliteAnswerDifference("Q19", parallel), "") << threads << " threads";
     }
-    ASSERT_EQ(vectorized.tuples.size(), 1u);
-    EXPECT_GT(vectorized.tuples[0].GetValue(vectorized.schema, 0).decimal_, 0.0);
+    ASSERT_EQ(want.rows.size(), 1u);
+    double revenue = 0.0;
+    ASSERT_TRUE(test::ParseAnswerNumber(want.rows[0][0], &revenue)) << want.rows[0][0];
+    EXPECT_GT(revenue, 0.0);
 }
 
 // Tuple and vectorized Q19 plans stay as they were: no implied filters, the same tree.

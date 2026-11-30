@@ -22,6 +22,7 @@
 #include "executor/parallel/memory_budget.hpp"
 #include "executor/parallel/parallel_executor.hpp"
 #include "integration/parallel_random_queries.hpp"
+#include "reference/reference.hpp"
 #include "tpch/tpch_workload.hpp"
 
 // The parallel executor at several thread counts: answers that must not change
@@ -230,7 +231,7 @@ protected:
     }
 
     // After an error: no pin left, the mode off, the pool drops,
-    // and both modes still answer, the parallel one on several workers.
+    // and the parallel executor (on several workers) and the reference still answer.
     static void ExpectCleanAfterError() {
         BufferPoolManager* bpm = Db().GetBufferPoolManager();
         for (size_t f = 0; f < bpm->GetPoolSize(); ++f) {
@@ -242,9 +243,9 @@ protected:
         ASSERT_EQ(parallel.tuples.size(), 1u);
         EXPECT_EQ(parallel.tuples[0].GetValue(parallel.schema, 0).bigint_, 2000000);
         EXPECT_GT(Db().LastParallelStats().morsels, 30u) << "the scan spans many row groups";
-        const QueryResult tuple = Db().ExecuteSQL("SELECT COUNT(*) FROM wide40 WHERE w_id < 1000", ExecutionMode::TUPLE);
-        ASSERT_EQ(tuple.tuples.size(), 1u);
-        EXPECT_EQ(tuple.tuples[0].GetValue(tuple.schema, 0).integer_, 1000);
+        const QueryResult ref = reference::RunQuery(Db(), "SELECT COUNT(*) FROM wide40 WHERE w_id < 1000");
+        ASSERT_EQ(ref.tuples.size(), 1u);
+        EXPECT_EQ(ref.tuples[0].GetValue(ref.schema, 0).integer_, 1000);
     }
 
     // One shard of the random queries: every kRandomShards-th seed from shard + 1.

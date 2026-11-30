@@ -6,6 +6,36 @@ macro(shilmandb_add_test TEST_NAME TEST_SOURCE)
     gtest_discover_tests(${TEST_NAME})
 endmacro()
 
+# SQLite's committed TPC-H answers at SF=0.01, for the tests that check against them
+set(TPCH_SQLITE_ANSWERS_DIR "${CMAKE_SOURCE_DIR}/test/integration/data/tpch_sqlite_sf0.01")
+
+# The parallel executor's reference in tests: a frozen copy of the old tuple executor.
+# Its objects go into each test that links it.
+add_library(shilmandb_reference OBJECT
+    reference/aggregate_executor.cpp
+    reference/aggregate_state.cpp
+    reference/columnar_scan_executor.cpp
+    reference/executor_factory.cpp
+    reference/expression_evaluator.cpp
+    reference/filter_executor.cpp
+    reference/hash_join_executor.cpp
+    reference/index_scan_executor.cpp
+    reference/limit_executor.cpp
+    reference/nested_loop_join_executor.cpp
+    reference/profiling_executor.cpp
+    reference/projection_executor.cpp
+    reference/reference.cpp
+    reference/sort_executor.cpp
+)
+# Those tests link the core already, and linking it twice makes Apple's linker warn,
+# so where CMake can, the reference takes only the core's compile settings.
+if(CMAKE_VERSION VERSION_LESS 3.27)
+    target_link_libraries(shilmandb_reference PUBLIC shilmandb_core)
+else()
+    target_link_libraries(shilmandb_reference PRIVATE $<COMPILE_ONLY:shilmandb_core>)
+endif()
+target_include_directories(shilmandb_reference PUBLIC ${CMAKE_SOURCE_DIR}/test)
+
 # Uncomment each line as you create the corresponding test file:
 
 # Types tests
@@ -82,6 +112,7 @@ target_include_directories(plan_dump_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 target_compile_definitions(plan_dump_test PRIVATE PLAN_DUMP_GOLDEN_PATH="${CMAKE_SOURCE_DIR}/test/planner/golden/tpch_plans.txt")
 shilmandb_add_test(or_factoring_test planner/or_factoring_test.cpp)
 target_include_directories(or_factoring_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(or_factoring_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
 shilmandb_add_test(columnar_scan_cost_test planner/columnar_scan_cost_test.cpp)
 
 # Executor tests
@@ -118,11 +149,14 @@ shilmandb_add_test(parallel_sort_test executor/parallel/sort_test.cpp)
 shilmandb_add_test(parallel_nested_loop_join_test executor/parallel/nested_loop_join_test.cpp)
 shilmandb_add_test(parallel_hash_aggregate_test executor/parallel/hash_aggregate_test.cpp)
 target_include_directories(parallel_hash_aggregate_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(parallel_hash_aggregate_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
 shilmandb_add_test(parallel_hash_join_test executor/parallel/hash_join_test.cpp)
 target_include_directories(parallel_hash_join_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(parallel_hash_join_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
 shilmandb_add_test(parallel_worker_pool_test executor/parallel/worker_pool_test.cpp)
 shilmandb_add_test(parallel_index_scan_source_test executor/parallel/index_scan_source_test.cpp)
 target_include_directories(parallel_index_scan_source_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(parallel_index_scan_source_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
 shilmandb_add_test(parallel_memory_budget_test executor/parallel/memory_budget_test.cpp)
 shilmandb_add_test(parallel_temp_file_test executor/parallel/temp_file_test.cpp)
 shilmandb_add_test(parallel_spill_writer_test executor/parallel/spill_writer_test.cpp)
@@ -131,9 +165,11 @@ shilmandb_add_test(parallel_spill_writer_test executor/parallel/spill_writer_tes
 shilmandb_add_test(end_to_end_test integration/end_to_end_test.cpp)
 shilmandb_add_test(sqlite_comparison_test integration/sqlite_comparison_test.cpp)
 target_include_directories(sqlite_comparison_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(sqlite_comparison_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
 shilmandb_add_test(vectorized_database_parity_test integration/vectorized_database_parity_test.cpp)
 shilmandb_add_test(vectorized_tpch_parity_test integration/vectorized_tpch_parity_test.cpp)
 target_include_directories(vectorized_tpch_parity_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(vectorized_tpch_parity_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
 shilmandb_add_test(query_profile_test integration/query_profile_test.cpp)
 shilmandb_add_test(join_predicate_placement_test integration/join_predicate_placement_test.cpp)
 shilmandb_add_test(join_order_parity_test integration/join_order_parity_test.cpp)
@@ -146,9 +182,11 @@ shilmandb_add_test(columnar_database_test integration/columnar_database_test.cpp
 shilmandb_add_test(columnar_index_test integration/columnar_index_test.cpp)
 shilmandb_add_test(columnar_tpch_test integration/columnar_tpch_test.cpp)
 target_include_directories(columnar_tpch_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(columnar_tpch_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
 shilmandb_add_test(parallel_basic_test integration/parallel_basic_test.cpp)
 shilmandb_add_test(parallel_tpch_test integration/parallel_tpch_test.cpp)
 target_include_directories(parallel_tpch_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(parallel_tpch_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
 shilmandb_add_test(parallel_differential_test integration/parallel_differential_test.cpp)
 target_include_directories(parallel_differential_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 shilmandb_add_test(parallel_threads_test integration/parallel_threads_test.cpp)
@@ -182,3 +220,28 @@ if(APPLE)
 endif()
 shilmandb_add_test(eviction_policy_tpch_test integration/eviction_policy_tpch_test.cpp)
 target_include_directories(eviction_policy_tpch_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+
+# The reference's own tests
+shilmandb_add_test(reference_plans_test reference/reference_plans_test.cpp)
+target_link_libraries(reference_plans_test PRIVATE shilmandb_reference)
+target_include_directories(reference_plans_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(reference_plans_test PRIVATE REFERENCE_PLANS_PATH="${CMAKE_SOURCE_DIR}/test/reference/tuple_plans.txt")
+shilmandb_add_test(reference_identity_test reference/reference_identity_test.cpp)
+target_link_libraries(reference_identity_test PRIVATE shilmandb_reference)
+target_include_directories(reference_identity_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+shilmandb_add_test(reference_case_expression_test reference/case_expression_test.cpp)
+target_link_libraries(reference_case_expression_test PRIVATE shilmandb_reference)
+shilmandb_add_test(reference_like_expression_test reference/like_expression_test.cpp)
+target_link_libraries(reference_like_expression_test PRIVATE shilmandb_reference)
+shilmandb_add_test(reference_expression_row_test reference/expression_row_test.cpp)
+target_link_libraries(reference_expression_row_test PRIVATE shilmandb_reference)
+
+# Tests that check the parallel executor against the reference
+foreach(reference_user
+        parallel_expression_test parallel_expression_differential_test parallel_scan_source_test
+        parallel_sort_test parallel_nested_loop_join_test parallel_hash_aggregate_test
+        parallel_hash_join_test parallel_index_scan_source_test parallel_basic_test
+        parallel_differential_test parallel_threads_test parallel_analyze_test parallel_spill_test
+        or_factoring_test plan_dump_test join_order_parity_test planner_test columnar_scan_cost_test)
+    target_link_libraries(${reference_user} PRIVATE shilmandb_reference)
+endforeach()

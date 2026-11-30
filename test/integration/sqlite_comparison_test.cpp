@@ -2,6 +2,7 @@
 #include <unistd.h>
 
 #include "engine/database.hpp"
+#include "integration/tpch_sqlite_answers.hpp"
 #include "tpch/tpch_workload.hpp"
 
 #include <filesystem>
@@ -160,6 +161,24 @@ INSTANTIATE_TEST_SUITE_P(Storage, SqliteComparisonTest,
                                            StorageMode{StorageKind::COLUMNAR, ExecutionMode::TUPLE},
                                            StorageMode{StorageKind::COLUMNAR, ExecutionMode::PARALLEL}),
                          [](const ::testing::TestParamInfo<StorageMode>& info) { return NameOf(info.param); });
+
+// ── The 8 queries against SQLite's committed answers, parallel only ─
+
+// This suite's columnar database with its 6 indexes, run by the parallel executor.
+class ParallelSqliteAnswersTest : public SqliteComparisonTest {};
+
+INSTANTIATE_TEST_SUITE_P(Storage, ParallelSqliteAnswersTest,
+                         ::testing::Values(StorageMode{StorageKind::COLUMNAR, ExecutionMode::PARALLEL}),
+                         [](const ::testing::TestParamInfo<StorageMode>& info) { return NameOf(info.param); });
+
+TEST_P(ParallelSqliteAnswersTest, AllQueriesMatchSqlite) {
+    for (const auto& q : tpch::Queries()) {
+        SCOPED_TRACE(q.tag);
+        const QueryResult result = db_->ExecuteSQL(q.sql);
+        ASSERT_FALSE(result.tuples.empty());
+        EXPECT_EQ(test::SqliteAnswerDifference(q.tag, result), "");
+    }
+}
 
 // ── Q1: Pricing Summary ─────────────────────────────────────────────
 

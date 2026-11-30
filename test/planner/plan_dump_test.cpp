@@ -14,6 +14,7 @@
 #include "planner/plan_node.hpp"
 #include "planner/planner.hpp"
 #include "planner/plan_dump.hpp"
+#include "reference/reference.hpp"
 #include "tpch/tpch_workload.hpp"
 
 #include <algorithm>
@@ -80,6 +81,12 @@ PlannedQuery PlanThroughDatabase(const Database& db, const std::string& sql, con
     out.join = planner.GetJoinOrderInfo();
     out.steps = planner.GetStepNodes();
     return out;
+}
+
+// Plans sql as tuple mode did, through the reference's planner.
+PlannedQuery PlanAsReference(const Database& db, const std::string& sql) {
+    reference::PlannedQuery planned = reference::Plan(db, sql);
+    return PlannedQuery{std::move(planned.plan), std::move(planned.join), std::move(planned.steps)};
 }
 
 // Every field of two join decisions, doubles compared exactly.
@@ -301,9 +308,13 @@ TEST_F(PlanDumpTest, JoinNodesCarryEstimates) {
     const auto q5 = tpch::FindQuery("Q5");
     ASSERT_TRUE(q5.has_value());
 
-    for (const ExecutionMode mode : {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED, ExecutionMode::PARALLEL}) {
-        const std::string what = "Q5 mode " + std::to_string(static_cast<int>(mode));
-        const PlannedQuery planned = PlanThroughDatabase(*db, q5->sql, QueryOptions{mode});
+    // Parallel planning off (the reference's planner), vectorized mode's, and parallel planning.
+    std::vector<std::pair<std::string, PlannedQuery>> q5_plans;
+    q5_plans.emplace_back("reference", PlanAsReference(*db, q5->sql));
+    q5_plans.emplace_back("vectorized", PlanThroughDatabase(*db, q5->sql, QueryOptions{ExecutionMode::VECTORIZED}));
+    q5_plans.emplace_back("parallel", PlanThroughDatabase(*db, q5->sql, QueryOptions{ExecutionMode::PARALLEL}));
+    for (const auto& [name, planned] : q5_plans) {
+        const std::string what = "Q5 " + name;
         ASSERT_EQ(planned.join.order.size(), 5u) << what;
         ExpectJoinEstimates(planned, what);
     }
@@ -314,10 +325,11 @@ TEST_F(PlanDumpTest, JoinNodesCarryEstimates) {
     queries.emplace_back("nested loop", "SELECT n_name, r_name FROM nation, region WHERE n_regionkey < r_regionkey");
     size_t nested_loops = 0;
     for (const auto& [tag, sql] : queries) {
-        for (const ExecutionMode mode : {ExecutionMode::TUPLE, ExecutionMode::PARALLEL}) {
-            const PlannedQuery planned = PlanThroughDatabase(*db, sql, QueryOptions{mode});
+        for (const bool parallel : {false, true}) {
+            const PlannedQuery planned =
+                parallel ? PlanThroughDatabase(*db, sql, QueryOptions{ExecutionMode::PARALLEL}) : PlanAsReference(*db, sql);
             if (planned.join.order.size() < 2) continue;
-            ExpectJoinEstimates(planned, tag + " mode " + std::to_string(static_cast<int>(mode)));
+            ExpectJoinEstimates(planned, tag + (parallel ? " parallel" : " reference"));
             nested_loops += CountNodes(*planned.plan, PlanNodeType::NESTED_LOOP_JOIN);
         }
     }
@@ -340,10 +352,12 @@ TEST_F(PlanDumpTest, WhereJoinsCountInParallelPlanning) {
         const std::string name = storage == StorageKind::COLUMNAR ? "columnar" : "row";
         auto db = Load(storage);
 
-        // Off: exactly today's order and estimates.
-        for (const ExecutionMode mode : {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED}) {
-            const std::string what = name + " mode " + std::to_string(static_cast<int>(mode));
-            const JoinOrderInfo off = db->ExplainJoinOrder(q10->sql, QueryOptions{mode});
+        // Off: exactly today's order and estimates, through the reference's planner
+        // (it only plans here, so the row database too) and vectorized mode's.
+        std::vector<std::pair<std::string, JoinOrderInfo>> offs;
+        offs.emplace_back(name + " reference", reference::Plan(*db, q10->sql).join);
+        offs.emplace_back(name + " vectorized", db->ExplainJoinOrder(q10->sql, QueryOptions{ExecutionMode::VECTORIZED}));
+        for (const auto& [what, off] : offs) {
             EXPECT_EQ(off.source, JoinOrderSource::CLASSICAL) << what;
             EXPECT_EQ(off.order, today_order) << what;
             EXPECT_EQ(off.edges, today_edges) << what;
@@ -359,11 +373,15 @@ TEST_F(PlanDumpTest, WhereJoinsCountInParallelPlanning) {
         EXPECT_EQ(on.est_scan_rows, today_scan_rows) << name;
         ASSERT_EQ(on.est_step_rows.size(), 4u) << name;
 
-        // The order may differ from today's, so measure that order's steps in tuple mode.
-        QueryOptions forced;
+        // The order may differ from today's, so measure that order's steps through the
+        // reference; it reads columnar tables only, so the row store's run stays in tuple mode.
+        reference::Options forced;
         forced.analyze = true;
         forced.forced_join_order = on.order;
-        const QueryResult run = db->ExecuteSQL(q10->sql, forced);
+        QueryOptions forced_tuple{ExecutionMode::TUPLE};
+        forced_tuple.analyze = true;
+        forced_tuple.forced_join_order = on.order;
+        const QueryResult run = storage == StorageKind::COLUMNAR ? reference::RunQuery(*db, q10->sql, forced) : db->ExecuteSQL(q10->sql, forced_tuple);
         ASSERT_EQ(run.profile.step_rows.size(), 4u) << name;
 
         std::string order_text;
@@ -382,15 +400,15 @@ TEST_F(PlanDumpTest, WhereJoinsCountInParallelPlanning) {
         // Without the WHERE joins the same order prices as cross products, past the bound.
         EXPECT_TRUE(today_far_off) << name;
 
-        // Parallel planning picks the order and types COUNT columns BIGINT: tuple mode forced
-        // to that order plans the same tree once its COUNT columns are retyped.
+        // Parallel planning picks the order and types COUNT columns BIGINT: the reference,
+        // forced to that order, plans the same tree once its COUNT columns are retyped.
         // Q19's OR is factored in parallel planning; OrFactoringTest.Q19NewModePlan checks it.
         for (const auto& q : tpch::Queries()) {
             if (q.tag == "Q19") continue;
             const PlannedQuery parallel = PlanThroughDatabase(*db, q.sql, QueryOptions{ExecutionMode::PARALLEL});
-            QueryOptions same_order;
+            reference::Options same_order;
             same_order.forced_join_order = parallel.join.order;
-            PlannedQuery tuple = PlanThroughDatabase(*db, q.sql, same_order);
+            reference::PlannedQuery tuple = reference::Plan(*db, q.sql, same_order);
             const std::string tuple_dump = test::DumpPlan(*tuple.plan);
             const std::string parallel_dump = test::DumpPlan(*parallel.plan);
             const size_t retyped = test::RetypeCountColumns(*tuple.plan);

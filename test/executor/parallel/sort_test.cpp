@@ -37,6 +37,7 @@
 #include "executor/parallel/temp_file.hpp"
 #include "executor/parallel/worker_pool.hpp"
 #include "parser/ast.hpp"
+#include "reference/reference.hpp"
 #include "storage/columnar/columnar_table.hpp"
 
 namespace shilmandb::parallel {
@@ -363,6 +364,9 @@ protected:
         options.threads = threads;
         return db_->ExecuteSQL(sql, options);
     }
+
+    // Runs sql through the reference.
+    QueryResult Reference(const std::string& sql) { return reference::RunQuery(*db_, sql); }
 };
 
 TEST_F(ParallelSortTest, SortMatchesSortExecutorOnDistinctKeys) {
@@ -370,7 +374,7 @@ TEST_F(ParallelSortTest, SortMatchesSortExecutorOnDistinctKeys) {
     const auto check = [&](const std::string& table, uint32_t rows, const std::vector<std::string>& orders) {
         for (const std::string& order : orders) {
             const std::string sql = "SELECT k, g, m, f, d, s FROM " + table + " ORDER BY " + order;
-            const QueryResult want = Run(sql, ExecutionMode::VECTORIZED);
+            const QueryResult want = Reference(sql);
             ASSERT_EQ(want.tuples.size(), rows) << sql;
             EXPECT_EQ(OrderedDifference(Run(sql, ExecutionMode::PARALLEL), want), "") << sql;
         }
@@ -387,9 +391,9 @@ TEST_F(ParallelSortTest, SortMatchesSortExecutorOnDistinctKeys) {
 
     // A key the result doesn't show, and fewer columns kept than the table has.
     const std::string fewer = "SELECT s, k FROM v ORDER BY k + 1";
-    EXPECT_EQ(OrderedDifference(Run(fewer, ExecutionMode::PARALLEL), Run(fewer, ExecutionMode::VECTORIZED)), "");
+    EXPECT_EQ(OrderedDifference(Run(fewer, ExecutionMode::PARALLEL), Reference(fewer)), "");
     const std::string filtered = "SELECT m, k FROM u WHERE g = 4 ORDER BY m DESC";
-    EXPECT_EQ(OrderedDifference(Run(filtered, ExecutionMode::PARALLEL), Run(filtered, ExecutionMode::VECTORIZED)), "");
+    EXPECT_EQ(OrderedDifference(Run(filtered, ExecutionMode::PARALLEL), Reference(filtered)), "");
 }
 
 TEST_F(ParallelSortTest, TiesBrokenByRemainingColumns) {
@@ -469,7 +473,7 @@ TEST_F(ParallelSortTest, TopNPastTheEnd) {
     EXPECT_TRUE(keys("SELECT k FROM three WHERE k > 5 ORDER BY k").empty());
 
     const std::string sql = "SELECT s, k FROM three ORDER BY k DESC LIMIT 10";
-    EXPECT_EQ(OrderedDifference(Run(sql, ExecutionMode::PARALLEL), Run(sql, ExecutionMode::VECTORIZED)), "");
+    EXPECT_EQ(OrderedDifference(Run(sql, ExecutionMode::PARALLEL), Reference(sql)), "");
 }
 
 TEST_F(ParallelSortTest, TopNEqualsSortThenLimit) {
@@ -488,13 +492,13 @@ TEST_F(ParallelSortTest, TopNEqualsSortThenLimit) {
     Load("u", UniqueSchema(), UniqueText(kUniqueRows));
     const std::string unique = "SELECT k, s, m FROM u ORDER BY s DESC";
     const QueryResult all = Run(unique, ExecutionMode::PARALLEL);
-    EXPECT_EQ(OrderedDifference(all, Run(unique, ExecutionMode::VECTORIZED)), "");
+    EXPECT_EQ(OrderedDifference(all, Reference(unique)), "");
     for (const size_t n : {size_t{1}, size_t{100}, size_t{2049}, size_t{65537}, size_t{kUniqueRows + 1}}) {
         const std::string sql = unique + " LIMIT " + std::to_string(n);
         EXPECT_EQ(OrderedDifference(Run(sql, ExecutionMode::PARALLEL), Prefix(all, n)), "") << sql;
     }
     const std::string limited = unique + " LIMIT 333";
-    EXPECT_EQ(OrderedDifference(Run(limited, ExecutionMode::PARALLEL), Run(limited, ExecutionMode::VECTORIZED)), "");
+    EXPECT_EQ(OrderedDifference(Run(limited, ExecutionMode::PARALLEL), Reference(limited)), "");
 }
 
 TEST_F(ParallelSortTest, SortStringsOutliveMorsel) {
@@ -520,7 +524,7 @@ TEST_F(ParallelSortTest, SortStringsOutliveMorsel) {
     };
     for (const std::string& sql : queries) {
         const QueryResult got = Run(sql, ExecutionMode::PARALLEL);
-        EXPECT_EQ(OrderedDifference(got, Run(sql, ExecutionMode::VECTORIZED)), "") << sql;
+        EXPECT_EQ(OrderedDifference(got, Reference(sql)), "") << sql;
     }
 
     // The exact bytes of every long note come back.

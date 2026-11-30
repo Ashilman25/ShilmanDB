@@ -22,6 +22,7 @@
 #include "parser/parser.hpp"
 #include "planner/plan_dump.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 
 namespace shilmandb {
 namespace {
@@ -219,8 +220,11 @@ protected:
         return planner.Plan(std::move(*stmt));
     }
 
-    // sql's COUNT columns in today's plan, which parallel plans type BIGINT.
-    std::vector<bool> Counts(const std::string& sql) { return test::CountColumns(*PlanFor(sql, ExecutionMode::VECTORIZED)); }
+    // Runs sql through the reference.
+    QueryResult Reference(const std::string& sql) { return reference::RunQuery(*db_, sql); }
+
+    // sql's COUNT columns in the reference's plan, which parallel plans type BIGINT.
+    std::vector<bool> Counts(const std::string& sql) { return test::CountColumns(*reference::Plan(*db_, sql).plan); }
 
     // Pages of the listed columns of t in row groups [from, to).
     uint64_t PagesOf(const std::vector<uint32_t>& columns, size_t from, size_t to) {
@@ -235,7 +239,7 @@ protected:
 
 TEST_F(ParallelBasicTest, ScanProjectFilterLimit) {
     const std::string sql = "SELECT a, b * 2 FROM t WHERE c < 100";
-    const QueryResult want = Run(sql, ExecutionMode::VECTORIZED);
+    const QueryResult want = Reference(sql);
     ASSERT_EQ(want.tuples.size(), 20000u);
     const QueryResult got = Run(sql, ExecutionMode::PARALLEL);
     EXPECT_EQ(Difference(got, want), "");
@@ -243,7 +247,7 @@ TEST_F(ParallelBasicTest, ScanProjectFilterLimit) {
 
     // Every storage type passes through to the result as today's scan gives it.
     const std::string all = "SELECT * FROM t WHERE c < 100";
-    EXPECT_EQ(Difference(Run(all, ExecutionMode::PARALLEL), Run(all, ExecutionMode::VECTORIZED)), "");
+    EXPECT_EQ(Difference(Run(all, ExecutionMode::PARALLEL), Reference(all)), "");
 
     // A scan that hands up no column still counts its rows.
     const QueryResult constant = Run("SELECT 7 FROM t", ExecutionMode::PARALLEL);
@@ -253,7 +257,7 @@ TEST_F(ParallelBasicTest, ScanProjectFilterLimit) {
 
     // Computed values of each kind.
     const std::string computed = "SELECT a, k + b, f * 2, d - 1, -c, i, j FROM t WHERE c < 100 AND i <> 'beta'";
-    EXPECT_EQ(Difference(Run(computed, ExecutionMode::PARALLEL), Run(computed, ExecutionMode::VECTORIZED)), "");
+    EXPECT_EQ(Difference(Run(computed, ExecutionMode::PARALLEL), Reference(computed)), "");
 
     // A LIMIT gives 7 rows of the full answer, reading only the first group.
     std::map<std::string, Row> full;
@@ -301,7 +305,7 @@ TEST_F(ParallelBasicTest, PassThroughValuesAreBitIdentical) {
     // NUMERIC(15,2) and DOUBLE leave exactly as today's scan gives them, bit for bit.
     const std::string sql = "SELECT a, b, f FROM t";
     const QueryResult got = Run(sql, ExecutionMode::PARALLEL);
-    const QueryResult want = Run(sql, ExecutionMode::VECTORIZED);
+    const QueryResult want = Reference(sql);
     ASSERT_EQ(got.schema.GetColumn(1).type, TypeId::DECIMAL);
     ASSERT_EQ(got.schema.GetColumn(2).type, TypeId::DECIMAL);
     const auto x = PassThroughBits(got);
@@ -322,21 +326,24 @@ TEST_F(ParallelBasicTest, FilterKeepsNothingInSomeBatches) {
     const QueryResult empty = Run(none, ExecutionMode::PARALLEL);
     EXPECT_TRUE(empty.tuples.empty());
     EXPECT_GE(bpm->GetMissCount(), PagesOf({0}, 0, kGroups));
-    EXPECT_EQ(Difference(empty, Run(none, ExecutionMode::VECTORIZED)), "");
+    EXPECT_EQ(Difference(empty, Reference(none)), "");
 
     // Rows that span two groups; every other batch keeps none.
     const std::string some = "SELECT a, c, i FROM t WHERE a + 0 >= 131000 AND a + 0 < 133000";
     const QueryResult got = Run(some, ExecutionMode::PARALLEL);
     EXPECT_EQ(got.tuples.size(), 2000u);
-    EXPECT_EQ(Difference(got, Run(some, ExecutionMode::VECTORIZED)), "");
+    EXPECT_EQ(Difference(got, Reference(some)), "");
 }
 
 TEST_F(ParallelBasicTest, RowStoreTableIsRefused) {
-    db_->LoadTable("r", Schema({Column("ra", TypeId::INTEGER)}), WriteTbl("r", "1\n2\n"));
+    LoadOptions row;
+    row.storage = StorageKind::ROW;
+    db_->LoadTable("r", Schema({Column("ra", TypeId::INTEGER)}), WriteTbl("r", "1\n2\n"), row);
     const std::string want = "the parallel executor reads only columnar tables: r";
     EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT ra FROM r", ExecutionMode::PARALLEL); }), want);
     // Checked before anything else compiles, here under a join.
     EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT a FROM t, r WHERE a = ra", ExecutionMode::PARALLEL); }), want);
+    // The reference reads columnar tables only, so tuple mode answers here.
     EXPECT_EQ(Run("SELECT ra FROM r", ExecutionMode::TUPLE).tuples.size(), 2u);
 }
 
@@ -369,9 +376,12 @@ TEST_F(ParallelBasicTest, IndexScanReadsTheIndexRange) {
     };
     for (const Case& c : cases) {
         SCOPED_TRACE(c.sql);
-        for (ExecutionMode mode : {ExecutionMode::VECTORIZED, ExecutionMode::PARALLEL}) {
+        // The reference's plan and the parallel executor's.
+        std::vector<std::unique_ptr<PlanNode>> plans;
+        plans.push_back(reference::Plan(*db_, c.sql).plan);
+        plans.push_back(PlanFor(c.sql, ExecutionMode::PARALLEL));
+        for (const auto& plan : plans) {
             const IndexScanPlanNode* scan = nullptr;
-            const auto plan = PlanFor(c.sql, mode);
             std::vector<const PlanNode*> stack{plan.get()};
             while (!stack.empty()) {
                 const PlanNode* node = stack.back();
@@ -383,7 +393,7 @@ TEST_F(ParallelBasicTest, IndexScanReadsTheIndexRange) {
             EXPECT_EQ(scan->low_key.has_value(), c.low);
             EXPECT_EQ(scan->high_key.has_value(), c.high);
         }
-        const QueryResult want = Run(c.sql, ExecutionMode::VECTORIZED);
+        const QueryResult want = Reference(c.sql);
         EXPECT_EQ(want.tuples.size(), c.rows);
         EXPECT_EQ(Difference(Run(c.sql, ExecutionMode::PARALLEL), want, Counts(c.sql)), "");
     }
@@ -428,7 +438,7 @@ TEST_F(ParallelBasicTest, IntendedDifferenceSelectStarJoinColumnOrder) {
     db_->LoadTable("jc", Schema({Column("jc_s", ColumnType::Integer()), Column("jc_v", ColumnType::Text())}), WriteTbl("jc", jc), Columnar());
 
     const std::string sql = "SELECT * FROM ja, jb, jc WHERE ja_k = jb_k AND jb_s = jc_s";
-    const QueryResult want = Run(sql, ExecutionMode::VECTORIZED);
+    const QueryResult want = Reference(sql);
     const QueryResult got = Run(sql, ExecutionMode::PARALLEL);
     ASSERT_EQ(want.tuples.size(), 1000u);
 
@@ -439,7 +449,7 @@ TEST_F(ParallelBasicTest, IntendedDifferenceSelectStarJoinColumnOrder) {
     };
     std::vector<std::string> got_names = names(got.schema);
     std::vector<std::string> want_names = names(want.schema);
-    EXPECT_EQ(want_names, names(Run(sql, ExecutionMode::TUPLE).schema));
+    EXPECT_EQ(want_names, names(Run(sql, ExecutionMode::VECTORIZED).schema));
     EXPECT_NE(got_names, want_names) << "the two modes now list the columns alike";
     std::sort(got_names.begin(), got_names.end());
     std::sort(want_names.begin(), want_names.end());
@@ -462,7 +472,7 @@ TEST_F(ParallelBasicTest, NullIsRefused) {
     db_->LoadTable("n", schema, WriteTbl("n", "1|5\n|6\n3|7\n"), options);
 
     const std::string today = "column 'x' holds NULLs, which queries can't read yet";
-    EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT x FROM n", ExecutionMode::VECTORIZED); }), today);
+    EXPECT_EQ(ErrorOf([&] { (void)Reference("SELECT x FROM n"); }), today);
     EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT x FROM n", ExecutionMode::PARALLEL); }), today);
     // Only the columns a query reads are checked.
     EXPECT_EQ(Run("SELECT y FROM n", ExecutionMode::PARALLEL).tuples.size(), 3u);
@@ -472,14 +482,14 @@ TEST_F(ParallelBasicTest, NullIsRefused) {
 TEST_F(ParallelBasicTest, ErrorLeavesNothingPinned) {
     // a reaches 150000 in the third row group, after two groups ran.
     const std::string sql = "SELECT 10 / (a - 150000) FROM t";
-    EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::VECTORIZED); }), "Division by zero");
+    EXPECT_EQ(ErrorOf([&] { (void)Reference(sql); }), "Division by zero");
     EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::PARALLEL); }), "Division by zero");
 
     auto* bpm = db_->GetBufferPoolManager();
     EXPECT_NO_THROW(bpm->DropAllPages());
     const std::string next = "SELECT a FROM t WHERE a < 10";
     EXPECT_EQ(Run(next, ExecutionMode::PARALLEL).tuples.size(), 10u);
-    EXPECT_EQ(Run(next, ExecutionMode::TUPLE).tuples.size(), 10u);
+    EXPECT_EQ(Reference(next).tuples.size(), 10u);
 }
 
 TEST_F(ParallelBasicTest, AnalyzeFillsTheProfile) {

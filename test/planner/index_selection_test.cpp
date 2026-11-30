@@ -12,6 +12,8 @@
 #include "buffer/lru_eviction_policy.hpp"
 #include "storage/disk_manager.hpp"
 #include "catalog/catalog.hpp"
+#include "engine/database.hpp"
+#include "integration/columnar_rows.hpp"
 #include <filesystem>
 #include <cmath>
 #include <memory>
@@ -185,8 +187,8 @@ TEST(IndexSelectorMatchTest, CombinedRangeBothBounds) {
 //
 // These tests invoke SelectScanStrategy end-to-end. Each test manually sets
 // TableStats on the created TableInfo (no row insertion) because the cost model
-// only consults stats, never scans tuples. Indexes are created on empty tables;
-// Catalog::CreateIndex handles the empty-heap case by iterating zero rows.
+// only consults stats, never scans tuples. Tests with an index make t an empty
+// columnar table, since an index needs storage; its page count stays 0.
 
 class IndexSelectorStrategyTest : public ::testing::Test {
 protected:
@@ -239,10 +241,10 @@ TEST_F(IndexSelectorStrategyTest, NoIndexAvailable) {
 }
 
 TEST_F(IndexSelectorStrategyTest, PredicateOnNonIndexedColumn) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
 
-    auto* ti = catalog.CreateTable("t", Schema({
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({
         Column("id",    TypeId::INTEGER),
         Column("other", TypeId::INTEGER)
     }));
@@ -269,10 +271,10 @@ TEST_F(IndexSelectorStrategyTest, PredicateOnNonIndexedColumn) {
 // seq_cost = 1 page + 1000 * 0.01 = 11
 // idx_cost = 2 * 2.0 + 200 * 4.0 + 200 * 0.01 = 806
 TEST_F(IndexSelectorStrategyTest, HighSelectivityUsesSeqScan) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
 
-    auto* ti = catalog.CreateTable("t", Schema({Column("id", TypeId::INTEGER)}));
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({Column("id", TypeId::INTEGER)}));
     ASSERT_NE(ti, nullptr);
     ti->stats.row_count = 1000;
     ti->stats.distinct_counts["id"] = 5;
@@ -295,10 +297,10 @@ TEST_F(IndexSelectorStrategyTest, HighSelectivityUsesSeqScan) {
 // seq_cost is about 489 * 0.6 + 1M * 0.06 = 60,300 us
 // idx_cost is about 3 * 0.6 + 100 * 0.67 = 69 us
 TEST_F(IndexSelectorStrategyTest, LowSelectivityUsesIndexScan) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
 
-    auto* ti = catalog.CreateTable("t", Schema({Column("id", TypeId::INTEGER)}));
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({Column("id", TypeId::INTEGER)}));
     ASSERT_NE(ti, nullptr);
     ti->stats.row_count = 1000000;
     ti->stats.distinct_counts["id"] = 10000;
@@ -324,10 +326,10 @@ TEST_F(IndexSelectorStrategyTest, LowSelectivityUsesIndexScan) {
 }
 
 TEST_F(IndexSelectorStrategyTest, EqualityPredicatePointLookup) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
 
-    auto* ti = catalog.CreateTable("t", Schema({Column("id", TypeId::INTEGER)}));
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({Column("id", TypeId::INTEGER)}));
     ASSERT_NE(ti, nullptr);
     ti->stats.row_count = 1000000;
     ti->stats.distinct_counts["id"] = 10000;
@@ -352,10 +354,10 @@ TEST_F(IndexSelectorStrategyTest, EqualityPredicatePointLookup) {
 
 // Non-index predicate stays in residual so caller wraps it in a Filter above IndexScan.
 TEST_F(IndexSelectorStrategyTest, ResidualFilterPreserved) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
 
-    auto* ti = catalog.CreateTable("t", Schema({
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({
         Column("id",    TypeId::INTEGER),
         Column("other", TypeId::INTEGER)
     }));
@@ -389,10 +391,10 @@ TEST_F(IndexSelectorStrategyTest, ResidualFilterPreserved) {
 // idx_b: sel=1e-2 -> matching=10000 -> idx_cost=40106
 // idx_a wins; idx_b's predicate stays in residual.
 TEST_F(IndexSelectorStrategyTest, MultipleIndexesBestChosen) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
 
-    auto* ti = catalog.CreateTable("t", Schema({
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({
         Column("a", TypeId::INTEGER),
         Column("b", TypeId::INTEGER)
     }));
@@ -439,10 +441,10 @@ TEST_F(IndexSelectorStrategyTest, CostCrossoverPoint) {
     for (const auto& c : cases) {
         // Each iteration gets a fresh DB file + BPM to avoid catalog reuse issues.
         std::filesystem::remove(test_file_);
-        auto bundle = MakeBPM(test_file_);
-        Catalog catalog(bundle.bpm.get());
+        Database db(test_file_);
+        Catalog& catalog = *db.GetCatalog();
 
-        auto* ti = catalog.CreateTable("t", Schema({Column("id", TypeId::INTEGER)}));
+        auto* ti = test::EmptyColumnarTable(db, "t", Schema({Column("id", TypeId::INTEGER)}));
         ASSERT_NE(ti, nullptr);
         ti->stats.row_count = 1000000;
         ti->stats.distinct_counts["id"] = c.distinct;
@@ -464,10 +466,10 @@ TEST_F(IndexSelectorStrategyTest, CostCrossoverPoint) {
 
 // Literal on the left (`42 = id`) must normalize to the same IndexScan as `id = 42`.
 TEST_F(IndexSelectorStrategyTest, LiteralOnLeftIsNormalized) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
 
-    auto* ti = catalog.CreateTable("t", Schema({Column("id", TypeId::INTEGER)}));
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({Column("id", TypeId::INTEGER)}));
     ASSERT_NE(ti, nullptr);
     ti->stats.row_count = 1000000;
     ti->stats.distinct_counts["id"] = 10000;
@@ -493,8 +495,8 @@ TEST_F(IndexSelectorStrategyTest, LiteralOnLeftIsNormalized) {
 // --- Date ranges and key types ---
 
 // Table t(id BIGINT, d DATE) with stats shaped like lineitem's ship date.
-static TableInfo* MakeDateTable(Catalog& catalog) {
-    auto* ti = catalog.CreateTable("t", Schema({
+static TableInfo* MakeDateTable(Database& db) {
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({
         Column("id", TypeId::BIGINT),
         Column("d",  TypeId::DATE)
     }));
@@ -502,15 +504,15 @@ static TableInfo* MakeDateTable(Catalog& catalog) {
     ti->stats.distinct_counts["d"] = 2522;
     ti->stats.min_max["d"] = {Value::FromString(TypeId::DATE, "1992-01-04"),
                               Value::FromString(TypeId::DATE, "1998-11-29")};
-    (void)catalog.CreateIndex("idx_t_d", "t", "d");
+    (void)db.GetCatalog()->CreateIndex("idx_t_d", "t", "d");
     return ti;
 }
 
 // The same 3.6% range flips from index to table scan when page reads get expensive.
 TEST_F(IndexSelectorStrategyTest, CrossoverMovesWithReadCost) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
-    auto* ti = catalog.CreateTable("t", Schema({Column("id", TypeId::BIGINT), Column("d", TypeId::DATE)}));
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({Column("id", TypeId::BIGINT), Column("d", TypeId::DATE)}));
     ASSERT_NE(ti, nullptr);
     ti->stats.row_count = 60175;
     ti->stats.page_count = 1121;
@@ -532,9 +534,9 @@ TEST_F(IndexSelectorStrategyTest, CrossoverMovesWithReadCost) {
 }
 
 TEST_F(IndexSelectorStrategyTest, YearRangeOnDateIndexUsesSeqScan) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
-    auto* ti = MakeDateTable(catalog);
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
+    auto* ti = MakeDateTable(db);
 
     std::vector<std::unique_ptr<Expression>> preds;
     preds.push_back(MakeBinOp(BinaryOp::Op::GTE, MakeColRef("d"), MakeStrLit("1994-01-01")));
@@ -549,9 +551,9 @@ TEST_F(IndexSelectorStrategyTest, YearRangeOnDateIndexUsesSeqScan) {
 }
 
 TEST_F(IndexSelectorStrategyTest, OneDayRangeUsesIndexScanWithDateKeys) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
-    auto* ti = MakeDateTable(catalog);
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
+    auto* ti = MakeDateTable(db);
 
     std::vector<std::unique_ptr<Expression>> preds;
     preds.push_back(MakeBinOp(BinaryOp::Op::GTE, MakeColRef("d"), MakeStrLit("1995-06-17")));
@@ -575,9 +577,9 @@ TEST_F(IndexSelectorStrategyTest, OneDayRangeUsesIndexScanWithDateKeys) {
 }
 
 TEST_F(IndexSelectorStrategyTest, OneDayBetweenUsesIndexScan) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
-    auto* ti = MakeDateTable(catalog);
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
+    auto* ti = MakeDateTable(db);
 
     std::vector<std::unique_ptr<Expression>> preds;
     preds.push_back(MakeBinOp(BinaryOp::Op::GTE, MakeColRef("d"), MakeStrLit("1995-06-17")));
@@ -601,10 +603,10 @@ TEST_F(IndexSelectorStrategyTest, OneDayBetweenUsesIndexScan) {
 
 // An INTEGER literal against a BIGINT key becomes a BIGINT key.
 TEST_F(IndexSelectorStrategyTest, IntegerKeyWidenedToBigint) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
 
-    auto* ti = catalog.CreateTable("t", Schema({Column("id", TypeId::BIGINT)}));
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({Column("id", TypeId::BIGINT)}));
     ASSERT_NE(ti, nullptr);
     ti->stats.row_count = 1000000;
     ti->stats.distinct_counts["id"] = 1000000;

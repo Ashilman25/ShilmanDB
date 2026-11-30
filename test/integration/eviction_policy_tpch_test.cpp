@@ -35,6 +35,7 @@ std::string TempDb(const std::string& what) {
 }
 
 // Loads SF=0.01 into a database with the given policy and runs the 8 TPC-H queries.
+// One thread, so every policy sees the same pages in the same order.
 std::vector<QueryResult> RunQueries(EvictionPolicyKind kind, const std::string& data_dir) {
     constexpr size_t kPoolSize = 128;  // small, so the queries evict
     const std::string file = TempDb(std::string(EvictionPolicyKindName(kind)));
@@ -43,9 +44,13 @@ std::vector<QueryResult> RunQueries(EvictionPolicyKind kind, const std::string& 
     std::vector<QueryResult> results;
     {
         Database db(file, kPoolSize, kind);
-        tpch::LoadTables(db, data_dir);
+        LoadOptions columnar;
+        columnar.storage = StorageKind::COLUMNAR;
+        tpch::LoadTables(db, data_dir, columnar);
+        QueryOptions serial{ExecutionMode::PARALLEL};
+        serial.threads = 1;
         for (const auto& query : tpch::Queries()) {
-            results.push_back(db.ExecuteSQL(query.sql));
+            results.push_back(db.ExecuteSQL(query.sql, serial));
         }
     }
     std::filesystem::remove(file);

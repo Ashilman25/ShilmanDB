@@ -5,6 +5,8 @@
 #include "engine/database.hpp"
 #include "executor/executor_context.hpp"
 #include "executor/executor_factory.hpp"
+#include "integration/columnar_rows.hpp"
+#include "integration/tpch_sqlite_answers.hpp"
 #include "planner/plan_node.hpp"
 #include "tpch/tpch_workload.hpp"
 
@@ -49,7 +51,20 @@ std::string FindDataDir() {
 }
 
 const char* ModeName(ExecutionMode mode) {
-    return mode == ExecutionMode::TUPLE ? "tuple" : "vectorized";
+    switch (mode) {
+        case ExecutionMode::TUPLE: return "tuple";
+        case ExecutionMode::VECTORIZED: return "vectorized";
+        case ExecutionMode::PARALLEL: return "parallel";
+    }
+    return "?";
+}
+
+// Options for mode. The parallel executor runs on one thread, so rows keep file order.
+QueryOptions OptionsFor(ExecutionMode mode, bool analyze = false) {
+    QueryOptions options{mode};
+    options.analyze = analyze;
+    if (mode == ExecutionMode::PARALLEL) options.threads = 1;
+    return options;
 }
 
 // Hex of the bytes behind p.
@@ -167,11 +182,9 @@ struct QueryRun {
     PlanShape plan;
 };
 
-// Operators come from a tuple-mode analyze run; analyze has no vectorized mode.
-std::vector<std::pair<std::string, int>> OperatorsOf(Database& db, const std::string& sql) {
-    QueryOptions options;
-    options.analyze = true;
-    const auto analyzed = db.ExecuteSQL(sql, options);
+// Operators from an analyze run in mode; analyze has no vectorized mode.
+std::vector<std::pair<std::string, int>> OperatorsOf(Database& db, const std::string& sql, ExecutionMode mode) {
+    const auto analyzed = db.ExecuteSQL(sql, OptionsFor(mode, true));
     std::vector<std::pair<std::string, int>> ops;
     for (const auto& op : analyzed.profile.operators) ops.emplace_back(op.name, op.depth);
     return ops;
@@ -181,7 +194,7 @@ std::vector<std::pair<std::string, int>> OperatorsOf(Database& db, const std::st
 QueryRun RunQuery(Database& db, const std::string& sql, ExecutionMode mode,
                   const std::vector<std::pair<std::string, int>>& operators) {
     QueryRun run;
-    run.result = db.ExecuteSQL(sql, mode);
+    run.result = db.ExecuteSQL(sql, OptionsFor(mode));
     const JoinOrderInfo& join = run.result.profile.join;
     run.plan.tables = join.tables;
     run.plan.order = join.order;
@@ -263,12 +276,13 @@ protected:
     void SetUp() override { data_dir_ = FindDataDir(); }
 
     // Same plan: same bits. A different plan: same answer within 1e-6, and say so.
+    // The plans' operators come from tuple mode's analyze.
     static void CheckQueries(bool indexes, ExecutionMode mode) {
         Database& row = Get(false, indexes);
         Database& col = Get(true, indexes);
         for (const auto& q : tpch::Queries()) {
-            const auto row_ops = OperatorsOf(row, q.sql);
-            const auto col_ops = OperatorsOf(col, q.sql);
+            const auto row_ops = OperatorsOf(row, q.sql, ExecutionMode::TUPLE);
+            const auto col_ops = OperatorsOf(col, q.sql, ExecutionMode::TUPLE);
             const std::string what = q.tag + " " + ModeName(mode) + " " + (indexes ? "indexes" : "no-indexes");
             const QueryRun r = RunQuery(row, q.sql, mode, row_ops);
             const QueryRun c = RunQuery(col, q.sql, mode, col_ops);
@@ -285,21 +299,34 @@ protected:
         }
     }
 
+    // The columnar database's answers in the parallel executor against SQLite's.
+    static void CheckSqlite(bool indexes) {
+        Database& col = Get(true, indexes);
+        for (const auto& q : tpch::Queries()) {
+            const std::string what = q.tag + (indexes ? " indexes" : " no-indexes");
+            const QueryResult got = col.ExecuteSQL(q.sql, OptionsFor(ExecutionMode::PARALLEL));
+            ASSERT_FALSE(got.tuples.empty()) << what;
+            EXPECT_EQ(test::SqliteAnswerDifference(q.tag, got), "") << what;
+        }
+    }
+
     // Closing and reopening the columnar file changes no answer and no plan.
+    // Vectorized mode's plans come from tuple mode's analyze.
     static void CheckReopen(ExecutionMode mode) {
         const auto queries = tpch::Queries();
+        const ExecutionMode analyze_mode = mode == ExecutionMode::VECTORIZED ? ExecutionMode::TUPLE : mode;
 
         std::vector<QueryRun> before;
         {
             Database& col = Get(true, true);
-            for (const auto& q : queries) before.push_back(RunQuery(col, q.sql, mode, OperatorsOf(col, q.sql)));
+            for (const auto& q : queries) before.push_back(RunQuery(col, q.sql, mode, OperatorsOf(col, q.sql, analyze_mode)));
         }
 
         Database& reopened = ReopenIndexedColumnar();
         for (size_t i = 0; i < queries.size(); ++i) {
             const auto& q = queries[i];
             const std::string what = q.tag + " " + ModeName(mode) + " after reopen";
-            const QueryRun after = RunQuery(reopened, q.sql, mode, OperatorsOf(reopened, q.sql));
+            const QueryRun after = RunQuery(reopened, q.sql, mode, OperatorsOf(reopened, q.sql, analyze_mode));
             ASSERT_FALSE(after.result.tuples.empty()) << what;
             EXPECT_TRUE(BitIdentical(before[i].result, after.result, what));
             EXPECT_TRUE(before[i].plan == after.plan)
@@ -403,39 +430,51 @@ TEST_F(ColumnarTpchTest, ComparisonsCatchDifferences) {
     EXPECT_FALSE(plan == other_depth);
 }
 
-// Every scanned value matches the row store, in both modes.
+// Every scanned value matches the source .tbl fields, parsed as the row store did it.
 TEST_F(ColumnarTpchTest, EveryValueBitIdentical) {
     if (data_dir_.empty()) GTEST_SKIP() << kNoData;
     Database& row = Get(false, false);
     Database& col = Get(true, false);
     for (const auto& td : tpch::TableDescs()) {
         const std::string sql = "SELECT * FROM " + td.name;
-        const auto want = row.ExecuteSQL(sql, ExecutionMode::TUPLE);
-        ASSERT_EQ(want.tuples.size(), row.GetCatalog()->GetTable(td.name)->stats.row_count) << td.name;
+        const QueryResult want = test::TblRows(data_dir_ + td.tbl_file, td.schema);
+        ASSERT_EQ(want.tuples.size(), col.GetCatalog()->GetTable(td.name)->stats.row_count) << td.name;
         ASSERT_GT(want.tuples.size(), 0u) << td.name;
 
+        EXPECT_TRUE(BitIdentical(want, col.ExecuteSQL(sql, OptionsFor(ExecutionMode::PARALLEL)), td.name + " columnar parallel"));
+        // The older executors, until they go.
+        EXPECT_TRUE(BitIdentical(want, row.ExecuteSQL(sql, ExecutionMode::TUPLE), td.name + " row tuple"));
         EXPECT_TRUE(BitIdentical(want, row.ExecuteSQL(sql, ExecutionMode::VECTORIZED), td.name + " row vectorized"));
         EXPECT_TRUE(BitIdentical(want, col.ExecuteSQL(sql, ExecutionMode::TUPLE), td.name + " columnar tuple"));
         EXPECT_TRUE(BitIdentical(want, col.ExecuteSQL(sql, ExecutionMode::VECTORIZED), td.name + " columnar vectorized"));
     }
 }
 
-// Every value fetched through each index matches the row store, in index order.
+// Every row fetched through each index matches a scan of the table, in index order:
+// the scan sorted by key, equal keys in file order, as the tree holds them.
 TEST_F(ColumnarTpchTest, EveryIndexFetchBitIdentical) {
     if (data_dir_.empty()) GTEST_SKIP() << kNoData;
     Database& row = Get(false, true);
     Database& col = Get(true, true);
     for (const auto& idx : tpch::IndexDescs()) {
-        const QueryResult want = ScanWholeIndex(row, idx.table_name, idx.index_name);
-        ASSERT_EQ(want.tuples.size(), row.GetCatalog()->GetTable(idx.table_name)->stats.row_count) << idx.index_name;
+        QueryResult want = col.ExecuteSQL("SELECT * FROM " + idx.table_name, OptionsFor(ExecutionMode::PARALLEL));
+        ASSERT_EQ(want.tuples.size(), col.GetCatalog()->GetTable(idx.table_name)->stats.row_count) << idx.index_name;
         ASSERT_GT(want.tuples.size(), 0u) << idx.index_name;
-        EXPECT_TRUE(BitIdentical(want, ScanWholeIndex(col, idx.table_name, idx.index_name), idx.index_name));
+        const uint32_t key = want.schema.GetColumnIndex(idx.column_name);
+        std::stable_sort(want.tuples.begin(), want.tuples.end(), [&](const Tuple& a, const Tuple& b) {
+            return a.GetValue(want.schema, key) < b.GetValue(want.schema, key);
+        });
+
+        EXPECT_TRUE(BitIdentical(want, test::IndexRows(col, idx.table_name, idx.index_name), idx.index_name + " columnar"));
+        // The older index scans, until they go.
+        EXPECT_TRUE(BitIdentical(want, ScanWholeIndex(row, idx.table_name, idx.index_name), idx.index_name + " row tuple"));
+        EXPECT_TRUE(BitIdentical(want, ScanWholeIndex(col, idx.table_name, idx.index_name), idx.index_name + " columnar tuple"));
     }
 }
 
-TEST_F(ColumnarTpchTest, QueriesMatchRowStoreIndexedTuple) {
+TEST_F(ColumnarTpchTest, QueriesMatchSqliteIndexed) {
     if (data_dir_.empty()) GTEST_SKIP() << kNoData;
-    CheckQueries(true, ExecutionMode::TUPLE);
+    CheckSqlite(true);
 }
 
 TEST_F(ColumnarTpchTest, QueriesMatchRowStoreIndexedVectorized) {
@@ -443,9 +482,9 @@ TEST_F(ColumnarTpchTest, QueriesMatchRowStoreIndexedVectorized) {
     CheckQueries(true, ExecutionMode::VECTORIZED);
 }
 
-TEST_F(ColumnarTpchTest, QueriesMatchRowStoreNoIndexTuple) {
+TEST_F(ColumnarTpchTest, QueriesMatchSqliteNoIndex) {
     if (data_dir_.empty()) GTEST_SKIP() << kNoData;
-    CheckQueries(false, ExecutionMode::TUPLE);
+    CheckSqlite(false);
 }
 
 TEST_F(ColumnarTpchTest, QueriesMatchRowStoreNoIndexVectorized) {
@@ -453,9 +492,9 @@ TEST_F(ColumnarTpchTest, QueriesMatchRowStoreNoIndexVectorized) {
     CheckQueries(false, ExecutionMode::VECTORIZED);
 }
 
-TEST_F(ColumnarTpchTest, ReopenGivesSameAnswersAndPlansTuple) {
+TEST_F(ColumnarTpchTest, ReopenGivesSameAnswersAndPlansParallel) {
     if (data_dir_.empty()) GTEST_SKIP() << kNoData;
-    CheckReopen(ExecutionMode::TUPLE);
+    CheckReopen(ExecutionMode::PARALLEL);
 }
 
 TEST_F(ColumnarTpchTest, ReopenGivesSameAnswersAndPlansVectorized) {

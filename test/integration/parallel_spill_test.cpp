@@ -24,6 +24,7 @@
 #include "engine/database.hpp"
 #include "executor/parallel/memory_budget.hpp"
 #include "executor/parallel/temp_file.hpp"
+#include "reference/reference.hpp"
 #include "tpch/tpch_workload.hpp"
 
 // Spilling end to end: the TPC-H queries with every breaker spilling, at the
@@ -338,9 +339,9 @@ TEST_F(ParallelSpillTest, FailureMidSpillLeavesNothing) {
     Database* db = Db(sf, false);
     if (db == nullptr) GTEST_SKIP() << "TPC-H SF=0.01 data not found. Run bench/tpch/generate_tpch_data.sh first.";
     const std::string no_space = "out of temp space in " + db->GetTempDirectory() + " while spilling: " + std::strerror(ENOSPC);
-    const std::string tuple_sql = "SELECT n_name, r_name FROM nation JOIN region ON n_regionkey = r_regionkey ORDER BY n_name";
-    const QueryResult tuple_want = db->ExecuteSQL(tuple_sql, ExecutionMode::TUPLE);
-    ASSERT_EQ(tuple_want.tuples.size(), 25u);
+    const std::string reference_sql = "SELECT n_name, r_name FROM nation JOIN region ON n_regionkey = r_regionkey ORDER BY n_name";
+    const QueryResult reference_want = reference::RunQuery(*db, reference_sql);
+    ASSERT_EQ(reference_want.tuples.size(), 25u);
 
     // Q3's joins spill, so their spill phase runs; Q1 spills only in aggregate and sort.
     for (const std::string tag : {"Q3", "Q1"}) {
@@ -378,11 +379,11 @@ TEST_F(ParallelSpillTest, FailureMidSpillLeavesNothing) {
             }
             ExpectNothingLeft(*db, descriptors, label);
 
-            // The same database answers again: spilling everything, then in tuple mode.
+            // The same database answers again: spilling everything, then through the reference.
             const QueryResult again = RunParallel(*db, sql, settings);
             EXPECT_EQ(ExactDifference(again, want), "") << label;
             EXPECT_GT(db->LastParallelStats().spill_files, 0u) << label;
-            EXPECT_EQ(ExactDifference(db->ExecuteSQL(tuple_sql, ExecutionMode::TUPLE), tuple_want), "") << label;
+            EXPECT_EQ(ExactDifference(reference::RunQuery(*db, reference_sql), reference_want), "") << label;
         }
         EXPECT_GE(threw, 2) << tag << ": failing from the start, and from the first file, always throws";
         RecordProperty(tag + "_runs_that_threw", threw);

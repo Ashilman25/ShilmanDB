@@ -28,6 +28,7 @@
 #include "executor/parallel/worker_pool.hpp"
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 
 namespace shilmandb::parallel {
 namespace {
@@ -263,9 +264,12 @@ protected:
         return db_->ExecuteSQL(sql, options);
     }
 
-    // PARALLEL against VECTORIZED as multisets; returns the row count.
+    // Runs sql through the reference.
+    QueryResult Reference(const std::string& sql) { return reference::RunQuery(*db_, sql); }
+
+    // PARALLEL against the reference as multisets; returns the row count.
     size_t Check(const std::string& sql) {
-        const QueryResult want = Run(sql, ExecutionMode::VECTORIZED);
+        const QueryResult want = Reference(sql);
         EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), want), "") << sql;
         return want.tuples.size();
     }
@@ -299,7 +303,7 @@ TEST_F(ParallelNestedLoopJoinTest, NestedLoopMatchesReference) {
 
     // A sort above the join, compared in order (the sort keys are unique).
     const std::string sorted = "SELECT a_x, b_y, a_n FROM a JOIN b ON a_x < b_y WHERE a_x + b_y > 600 ORDER BY a_n, b_y";
-    const QueryResult want = Run(sorted, ExecutionMode::VECTORIZED);
+    const QueryResult want = Reference(sorted);
     const QueryResult got = Run(sorted, ExecutionMode::PARALLEL);
     ASSERT_EQ(got.tuples.size(), want.tuples.size());
     ASSERT_GT(got.tuples.size(), 0u);
@@ -316,7 +320,7 @@ TEST_F(ParallelNestedLoopJoinTest, ManyMorselsOnOneSide) {
 
     // Five right rows; the big table on each side of the join in turn.
     const std::string sql = "SELECT big_x, b_y, big_s, b_t FROM big, b WHERE big_x + b_y > 69000 AND b_y < 10";
-    const QueryResult want = Run(sql, ExecutionMode::VECTORIZED);
+    const QueryResult want = Reference(sql);
     EXPECT_GT(want.tuples.size(), 4000u);
     for (const std::vector<int>& order : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
         QueryOptions options;

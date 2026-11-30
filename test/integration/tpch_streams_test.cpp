@@ -408,8 +408,10 @@ protected:
         constexpr size_t kPoolSize = 4096;
         db_ = std::make_unique<Database>(test_file_, kPoolSize);
 
+        LoadOptions columnar;
+        columnar.storage = StorageKind::COLUMNAR;
         for (const auto& td : TableDescs()) {
-            db_->LoadTable(td.name, td.schema, data_dir + td.tbl_file);
+            db_->LoadTable(td.name, td.schema, data_dir + td.tbl_file, columnar);
         }
         for (const auto& idx : IndexDescs()) {
             (void)db_->GetCatalog()->CreateIndex(idx.index_name, idx.table_name, idx.column_name);
@@ -452,10 +454,11 @@ TEST_F(TpchStreamsDataTest, PlanUsesIndexFollowsDatabaseCosts) {
     EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
 }
 
+// Tuple mode follows the scan costs; parallel prices columnar scans its own way.
 TEST_F(TpchStreamsDataTest, ExecuteSqlFollowsDatabaseCosts) {
     const std::string sql =
         "SELECT COUNT(*) FROM lineitem WHERE l_shipdate >= '1995-01-01' AND l_shipdate < '1995-04-01'";
-    QueryOptions options;
+    QueryOptions options{ExecutionMode::TUPLE};
     options.analyze = true;
 
     const auto has_op = [](const QueryResult& r, const std::string& prefix) {
@@ -505,12 +508,12 @@ TEST_F(TpchStreamsDataTest, PlanCheckLeavesPoolAlone) {
 
 TEST_F(TpchStreamsDataTest, WorkloadItemsRun) {
     for (const auto& item : MakeWorkload(Workload::STREAM, 1, 16)) {
-        EXPECT_NO_THROW((void)db_->ExecuteSQL(item.sql)) << item.tag;
+        EXPECT_NO_THROW((void)db_->ExecuteSQL(item.sql, ExecutionMode::PARALLEL)) << item.tag;
     }
 
     // A lookup is one COUNT and SUM, so it always comes back as one row.
     for (const auto& item : MakeLookups(1, 50)) {
-        const auto result = db_->ExecuteSQL(item.sql);
+        const auto result = db_->ExecuteSQL(item.sql, ExecutionMode::PARALLEL);
         EXPECT_EQ(result.tuples.size(), 1u) << item.sql;
     }
 }

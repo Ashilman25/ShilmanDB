@@ -4,11 +4,8 @@
 #include "engine/database.hpp"
 #include "tpch/tpch_workload.hpp"
 #include "executor/vectorized_parity_harness.hpp"
-#include "parser/parser.hpp"
-#include "planner/plan_dump.hpp"
-#include "planner/planner.hpp"
+#include "integration/tpch_sqlite_answers.hpp"
 
-#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -36,7 +33,7 @@ static std::vector<IndexDesc> BuildIndexDescs() {
 
 // ── Fixture: load TPC-H SF=0.01 once per storage for the whole suite ─
 
-// A storage and the mode each query is compared with tuple mode in.
+// A storage and mode: vectorized is checked against tuple mode, parallel against SQLite.
 struct StorageMode {
     StorageKind storage;
     ExecutionMode mode;
@@ -117,58 +114,31 @@ protected:
         db_ = slot.get();
     }
 
-    // Tuple mode against this test's mode: exact for vectorized; parallel sums
-    // exactly, so its DECIMAL cells get SameResult's 1e-6 and the rest stay exact.
-    // Parallel COUNT columns are BIGINT. The parallel executor runs on one thread.
-    void RunParity(const std::string& sql) {
+    // Tuple mode against vectorized mode, exactly. The parallel executor, on one
+    // thread, is checked against SQLite's committed answer to the same query instead.
+    void RunParity(const std::string& tag, const std::string& sql) {
         QueryOptions options;
         options.mode = GetParam().mode;
         options.threads = 1;
+        if (GetParam().mode == ExecutionMode::PARALLEL) {
+            const auto query = tpch::FindQuery(tag);
+            ASSERT_TRUE(query.has_value());
+            ASSERT_EQ(sql, query->sql) << "the committed answer is for the shared query text";
+            const QueryResult got = db_->ExecuteSQL(sql, options);
+            test::CsvTable want;
+            ASSERT_EQ(test::ReadSqliteAnswer(tag, &want), "");
+            ASSERT_EQ(got.tuples.size(), want.rows.size()) << "TPC-H parity: row-count mismatch";
+            const auto columns = test::FindTpchColumns(tag);
+            ASSERT_TRUE(columns.has_value());
+            ASSERT_EQ(test::ColumnTypeDifference(got, columns->types), "") << "parity: column types";
+            EXPECT_EQ(test::SqliteAnswerDifference(tag, got), "") << "parity";
+            return;
+        }
         auto tuple_rs = db_->ExecuteSQL(sql, ExecutionMode::TUPLE);
         auto other_rs = db_->ExecuteSQL(sql, options);
         ASSERT_EQ(tuple_rs.tuples.size(), other_rs.tuples.size())
             << "TPC-H parity: row-count mismatch";
-        if (GetParam().mode == ExecutionMode::VECTORIZED) {
-            test::ExpectRowsEqual(tuple_rs.tuples, other_rs.tuples, tuple_rs.schema);
-            return;
-        }
-        ASSERT_EQ(tuple_rs.schema.GetColumnCount(), other_rs.schema.GetColumnCount());
-        const auto tuple_plan = db_->MakePlanner(QueryOptions{}).Plan(std::move(*Parser(sql).Parse()));
-        const std::vector<bool> counts = test::CountColumns(*tuple_plan);
-        ASSERT_EQ(counts.size(), tuple_rs.schema.GetColumnCount());
-        for (uint32_t c = 0; c < tuple_rs.schema.GetColumnCount(); ++c) {
-            const TypeId today = tuple_rs.schema.GetColumn(c).type;
-            if (counts[c]) ASSERT_EQ(today, TypeId::INTEGER) << "parity: col " << c << " is a COUNT";
-            ASSERT_EQ(counts[c] ? TypeId::BIGINT : today, other_rs.schema.GetColumn(c).type) << "parity: col " << c << " type";
-        }
-        EXPECT_TRUE(tpch::SameResult(tuple_rs, other_rs)) << "parity: " << FirstDifference(tuple_rs, other_rs);
-    }
-
-    // The first row SameResult rejects, both sides as text, for the failure message.
-    static std::string FirstDifference(const QueryResult& a, const QueryResult& b) {
-        for (size_t r = 0; r < a.tuples.size(); ++r) {
-            const QueryResult x{a.schema, {a.tuples[r]}, {}};
-            const QueryResult y{b.schema, {b.tuples[r]}, {}};
-            if (!tpch::SameResult(x, y)) return "row " + std::to_string(r) + ": " + RowText(x) + "vs " + RowText(y);
-        }
-        return "none";
-    }
-
-    // A one-row result's cells; decimals with every digit.
-    static std::string RowText(const QueryResult& one) {
-        std::string out;
-        for (uint32_t c = 0; c < one.schema.GetColumnCount(); ++c) {
-            const Value v = one.tuples[0].GetValue(one.schema, c);
-            if (v.type_ == TypeId::DECIMAL) {
-                char buf[40];
-                std::snprintf(buf, sizeof(buf), "%.17g", v.decimal_);
-                out += buf;
-            } else {
-                out += v.ToString();
-            }
-            out += " | ";
-        }
-        return out;
+        test::ExpectRowsEqual(tuple_rs.tuples, other_rs.tuples, tuple_rs.schema);
     }
 };
 
@@ -198,7 +168,7 @@ INSTANTIATE_TEST_SUITE_P(Storage, VectorizedTpchParityTest,
 // ── Q1: Pricing Summary ─────────────────────────────────────────────
 
 TEST_P(VectorizedTpchParityTest, Q1Parity) {
-    RunParity(
+    RunParity("Q1",
         "SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice), "
         "SUM(l_discount), COUNT(*) "
         "FROM lineitem "
@@ -210,7 +180,7 @@ TEST_P(VectorizedTpchParityTest, Q1Parity) {
 // ── Q3: Shipping Priority ───────────────────────────────────────────
 
 TEST_P(VectorizedTpchParityTest, Q3Parity) {
-    RunParity(
+    RunParity("Q3",
         "SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)), o_orderdate, o_shippriority "
         "FROM customer c "
         "JOIN orders o ON c.c_custkey = o.o_custkey "
@@ -226,7 +196,7 @@ TEST_P(VectorizedTpchParityTest, Q3Parity) {
 // ── Q5: Local Supplier Volume ───────────────────────────────────────
 
 TEST_P(VectorizedTpchParityTest, Q5Parity) {
-    RunParity(
+    RunParity("Q5",
         "SELECT n_name, SUM(l_extendedprice * (1 - l_discount)) "
         "FROM customer c "
         "JOIN orders o ON c.c_custkey = o.o_custkey "
@@ -241,7 +211,7 @@ TEST_P(VectorizedTpchParityTest, Q5Parity) {
 // ── Q6: Revenue Forecast ────────────────────────────────────────────
 
 TEST_P(VectorizedTpchParityTest, Q6Parity) {
-    RunParity(
+    RunParity("Q6",
         "SELECT SUM(l_extendedprice * l_discount) "
         "FROM lineitem "
         "WHERE l_shipdate >= '1994-01-01' AND l_shipdate < '1995-01-01' "
@@ -251,7 +221,7 @@ TEST_P(VectorizedTpchParityTest, Q6Parity) {
 // ── Q10: Returned Item Reporting ────────────────────────────────────
 
 TEST_P(VectorizedTpchParityTest, Q10Parity) {
-    RunParity(
+    RunParity("Q10",
         "SELECT c_custkey, c_name, SUM(l_extendedprice * (1 - l_discount)), "
         "c_acctbal, n_name, c_address, c_phone, c_comment "
         "FROM customer, orders, lineitem, nation "
@@ -266,7 +236,7 @@ TEST_P(VectorizedTpchParityTest, Q10Parity) {
 // ── Q12: Shipping Modes and Order Priority ──────────────────────────
 
 TEST_P(VectorizedTpchParityTest, Q12Parity) {
-    RunParity(
+    RunParity("Q12",
         "SELECT l_shipmode, "
         "SUM(CASE WHEN o_orderpriority = '1-URGENT' OR o_orderpriority = '2-HIGH' THEN 1 ELSE 0 END), "
         "SUM(CASE WHEN o_orderpriority <> '1-URGENT' AND o_orderpriority <> '2-HIGH' THEN 1 ELSE 0 END) "
@@ -282,7 +252,7 @@ TEST_P(VectorizedTpchParityTest, Q12Parity) {
 // ── Q14: Promotion Effect ───────────────────────────────────────────
 
 TEST_P(VectorizedTpchParityTest, Q14Parity) {
-    RunParity(
+    RunParity("Q14",
         "SELECT 100.00 * SUM(CASE WHEN p_type LIKE 'PROMO%' "
         "THEN l_extendedprice * (1 - l_discount) ELSE 0 END) "
         "/ SUM(l_extendedprice * (1 - l_discount)) "
@@ -294,7 +264,7 @@ TEST_P(VectorizedTpchParityTest, Q14Parity) {
 // ── Q19: Discounted Revenue ─────────────────────────────────────────
 
 TEST_P(VectorizedTpchParityTest, Q19Parity) {
-    RunParity(
+    RunParity("Q19",
         "SELECT SUM(l_extendedprice * (1 - l_discount)) "
         "FROM lineitem, part "
         "WHERE p_partkey = l_partkey "
