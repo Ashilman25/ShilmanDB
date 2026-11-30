@@ -769,7 +769,7 @@ struct AggLocal : LocalState {
     EvalScratch scratch;
     MemoryReservation reservation;   // the table's room, plus the writer's buffers once it spills
     size_t counted{0};               // the part of the reservation that counts the table
-    size_t kept{0};                  // room a written-out table held, kept for the next table
+    size_t spare_room{0};            // room a written-out table held, saved for the next table
     bool pooled{false};              // Finalize moved that count into one pooled reservation
     const std::string* temp_dir{nullptr};
     SpillCounters* counters{nullptr};
@@ -782,8 +782,8 @@ enum class SpillAt : uint8_t { CONSUME, FINALIZE };
 
 // What the writer's buffers count: whatever the reservation holds past the table's room.
 size_t WriterBytes(const AggLocal& l) {
-    assert(l.reservation.Bytes() >= l.counted + l.kept && "the table's room is all held");
-    return l.reservation.Bytes() - l.counted - l.kept;
+    assert(l.reservation.Bytes() >= l.counted + l.spare_room && "the table's room is all held");
+    return l.reservation.Bytes() - l.counted - l.spare_room;
 }
 
 // Counts each active row in its group; a global aggregate has just group 0.
@@ -896,13 +896,23 @@ private:
     // Combined part i.
     [[nodiscard]] AggLocal& Part(size_t i) { return static_cast<AggLocal&>(*parts_[i]); }
 
-    // Flushes each part's writer and gives back its kept room,
-    // so each part counts only its table.
+    // Flushes each part's writer and gives back its spare room,
+    // so each part counts only its table. With neither anywhere, the pool isn't woken.
     void KeepOnlyTables(QueryContext& ctx) {
+        const bool any = std::any_of(parts_.begin(), parts_.end(), [](const std::unique_ptr<LocalState>& part) {
+            const auto& p = static_cast<const AggLocal&>(*part);
+            return p.writer != nullptr || p.spare_room > 0;
+        });
+        if (!any) {
+#ifndef NDEBUG
+            for (size_t i = 0; i < parts_.size(); ++i) assert(Part(i).reservation.Bytes() == Part(i).counted && "a part holds only its table's count");
+#endif
+            return;
+        }
         ForEachTask(ctx, parts_.size(), [this](size_t i) {
             AggLocal& p = Part(i);
             if (p.writer) p.writer->Flush();
-            if (p.kept > 0) p.reservation.Shrink(std::exchange(p.kept, 0));
+            if (p.spare_room > 0) p.reservation.Shrink(std::exchange(p.spare_room, 0));
             assert(p.reservation.Bytes() == p.counted && "a part holds only its table's count");
         });
     }
@@ -930,19 +940,19 @@ private:
             if (pooled) return pooled;
             AggLocal& p = Part(stuck[next]);
             for (size_t floor = left[stuck[next]]; floor > 0; floor = p.reservation.LeaveFloor()) SpillTable(p, SpillAt::FINALIZE);
-            size_t kept = next + 1;
+            size_t still = next + 1;
             for (size_t at = next + 1; at < stuck.size(); ++at) {
                 const size_t i = stuck[at];
                 left[i] = Part(i).reservation.LeaveFloor();
-                if (left[i] > 0) stuck[kept++] = i;
+                if (left[i] > 0) stuck[still++] = i;
             }
-            stuck.resize(kept);
+            stuck.resize(still);
         }
         return std::nullopt;
     }
 
     // Pools every part's table count; nullopt, with nothing changed, when refused.
-    // Each part holds only its table: writers were flushed and kept room given back first.
+    // Each part holds only its table: writers were flushed and spare room given back first.
     [[nodiscard]] std::optional<MemoryReservation> PoolTables(QueryContext& ctx) {
         return PoolParts(ctx.budget, parts_.size(), [this](size_t i) -> AggLocal& { return Part(i); }, [](const AggLocal& p) { return p.counted; });
     }
@@ -989,7 +999,7 @@ private:
 
         for (size_t i = 0; i < parts_.size(); ++i) {
             AggLocal& p = Part(i);
-            assert(p.kept == 0 && !p.writer && "an unspilled part holds only its table");
+            assert(p.spare_room == 0 && !p.writer && "an unspilled part holds only its table");
             counted.push_back(p.counted);
             keep.push_back(std::min(p.counted, p.table.arena.BytesUsed()));
             pooled.push_back(p.pooled ? 1 : 0);
@@ -1050,20 +1060,20 @@ private:
         }
     }
 
-    // Brings the table's share of the reservation to its bytes, kept room first;
+    // Brings the table's share of the reservation to its bytes, spare room first;
     // false when the budget refuses, even after the writer frees its buffers.
     [[nodiscard]] bool Recount(AggLocal& l) const {
         assert(!l.pooled && "a pooled table is counted in the pooled reservation");
         const size_t held = TableBytes(l.table, *shape_);
         if (held <= l.counted) {
-            l.kept += l.counted - held;  // tables only grow, so this frees nothing in practice
+            l.spare_room += l.counted - held;  // tables only grow, so this frees nothing in practice
             l.counted = held;
             return true;
         }
-        const size_t from_kept = std::min(l.kept, held - l.counted);
-        const size_t more = held - l.counted - from_kept;
+        const size_t from_spare = std::min(l.spare_room, held - l.counted);
+        const size_t more = held - l.counted - from_spare;
         if (more > 0 && !GrowTable(l, more)) return false;
-        l.kept -= from_kept;
+        l.spare_room -= from_spare;
         l.counted = held;
         return true;
     }
@@ -1083,21 +1093,23 @@ private:
         const GroupShape& shape = *shape_;
         if (l.table.size > 0) {
             table_spills.fetch_add(1, std::memory_order_relaxed);
-            const size_t room = std::min(l.counted + l.kept, kWriterBytes - WriterBytes(l));
+            // The writer's file buffer can put it past kWriterBytes, so this saturates.
+            const size_t writer_bytes = WriterBytes(l);
+            const size_t room = std::min(l.counted + l.spare_room, writer_bytes < kWriterBytes ? kWriterBytes - writer_bytes : 0);
 
             if (room > 0) l.reservation.Shrink(room);
-            const size_t from_kept = std::min(l.kept, room);
-            
-            l.kept -= from_kept;
-            l.counted -= room - from_kept;
+            const size_t from_spare = std::min(l.spare_room, room);
+
+            l.spare_room -= from_spare;
+            l.counted -= room - from_spare;
             if (!l.writer) l.writer = std::make_unique<PartitionedWriter>(shape.spill_arrays, SpillDirectory(l.temp_dir), l.counters, &l.reservation);
             WriteGroups(l.table, shape, l.table.size, [](size_t g) { return static_cast<uint32_t>(g); }, 0, *l.writer);
         }
         l.table = MakeTable(shape);
-        l.kept += std::exchange(l.counted, 0);
+        l.spare_room += std::exchange(l.counted, 0);
         if (at == SpillAt::FINALIZE) {
             if (l.writer) l.writer->Flush();
-            if (l.kept > 0) l.reservation.Shrink(std::exchange(l.kept, 0));
+            if (l.spare_room > 0) l.reservation.Shrink(std::exchange(l.spare_room, 0));
             return;
         }
         if (shape.global) AddGlobalGroup(l.table, shape);
@@ -1112,7 +1124,7 @@ private:
         out.count_offset = count_offset_;
         for (size_t i = 0; i < parts_.size(); ++i) {
             AggLocal& p = Part(i);
-            assert(p.kept == 0 && "kept room was given back before the parts left their floors");
+            assert(p.spare_room == 0 && "spare room was given back before the parts left their floors");
             if (p.writer) {
                 std::optional<SpillFile> file = p.writer->TakeFile();
                 p.writer.reset();  // before its reservation moves
@@ -1456,12 +1468,13 @@ private:
         return true;
     }
 
-    // True when the reservation holds a grant, or the budget can give one.
-    // Without one no split could fit, so the piece merges anyway.
-    [[nodiscard]] static bool CanHoldAGrant(AggSourceLocal& l) {
+    // True when the reservation counts something, or can grow at all: a grant,
+    // or one free floor step on a worker shared by several breakers.
+    // Without it no split could fit, so the piece merges anyway.
+    [[nodiscard]] static bool CanHoldMore(AggSourceLocal& l) {
         if (l.counted > 0) return true;
         if (!l.reservation.Grow(1)) return false;
-        l.reservation.Shrink(1);  // keeps the grant as a spare for the split
+        l.reservation.Shrink(1);  // keeps what it took as a spare for the split
         return true;
     }
 
@@ -1476,7 +1489,7 @@ private:
         const auto room = [&] {
             if (!forced && merge_cap_ != 0 && l.piece.size > merge_cap_) return false;
             if (RecountPiece(l)) return true;
-            if (!forced && !CanHoldAGrant(l)) forced = true;
+            if (!forced && !CanHoldMore(l)) forced = true;
             return forced;
         };
         if (in.file != nullptr) return MergeRuns(*in.file, in.partition, l, room);

@@ -18,9 +18,12 @@ namespace {
 
 constexpr auto kRelaxed = std::memory_order_relaxed;
 
-// The whole units that cover bytes.
+static_assert((kGrantBytes & (kGrantBytes - 1)) == 0 && (kFloorStepBytes & (kFloorStepBytes - 1)) == 0, "units are powers of two");
+
+// The whole units covering bytes; units are powers of two, so a mask does.
 constexpr size_t RoundUp(size_t bytes, size_t unit) {
-    return (bytes / unit + (bytes % unit != 0 ? 1 : 0)) * unit;
+    assert((unit & (unit - 1)) == 0 && "units are powers of two");
+    return (bytes + unit - 1) & ~(unit - 1);
 }
 
 // The whole grants that cover bytes.
@@ -314,7 +317,8 @@ bool MemoryReservation::Pool(const std::vector<PoolPart>& parts) {
 }
 
 // Shared grants go back first, for others, except after LeaveFloor, when the floor
-// must empty for the next pipeline. A spare grant keeps churn off the shared count.
+// must empty for the next pipeline. The spare is a floor unit, shared only past
+// the floor; after LeaveFloor, a spare grant keeps churn off the shared count.
 std::pair<size_t, size_t> MemoryReservation::Needed(bool keep_spare, size_t unit) const {
     const size_t shared_spare = keep_spare ? kGrantBytes : 0;
     if (left_floor_) {
@@ -322,7 +326,7 @@ std::pair<size_t, size_t> MemoryReservation::Needed(bool keep_spare, size_t unit
         return {keep_floor, Cover(from_shared_, Above(bytes_ + shared_spare, keep_floor), kGrantBytes)};
     }
     const size_t floor_spare = keep_spare ? unit : 0;
-    const size_t keep_shared = Cover(from_shared_, Above(bytes_ + shared_spare, from_floor_), kGrantBytes);
+    const size_t keep_shared = Cover(from_shared_, Above(bytes_ + floor_spare, from_floor_), kGrantBytes);
     return {Cover(from_floor_, Above(bytes_ + floor_spare, keep_shared), unit), keep_shared};
 }
 
@@ -349,10 +353,11 @@ bool MemoryReservation::KeepOnFloors(const std::vector<MemoryReservation*>& part
     MemoryBudget* budget = parts.empty() ? nullptr : parts.front()->budget_;
     if (budget == nullptr) return false;
     std::vector<size_t> kept(budget->workers_);
-    
+
     for (unsigned w = 0; w < budget->workers_; ++w) kept[w] = budget->floors_[w].kept.load(kRelaxed);
     for (const MemoryReservation* r : parts) {
         assert(r->budget_ == budget && !r->kept_ && !r->shared_only_ && "kept parts are unkept floor reservations of one budget");
+        if (r->kept_) return false;
         kept[r->worker_] += r->Needed(false, kFloorStepBytes).first;
         if (kept[r->worker_] > test_kept_floor_bytes) return false;
     }

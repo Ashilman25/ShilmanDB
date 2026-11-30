@@ -71,6 +71,15 @@ const VType kWideMoney{Kind::DECIMAL, 2, true, TypeId::DECIMAL};
 const VType kDouble{Kind::DOUBLE, 0, false, TypeId::DECIMAL};
 const VType kDate{Kind::DATE, 0, false, TypeId::DATE};
 
+// Lowers the kept cap while alive; the default cap again afterwards.
+class KeptCapScope {
+public:
+    explicit KeptCapScope(size_t bytes) { SetKeptFloorBytesForTest(bytes); }
+    ~KeptCapScope() { SetKeptFloorBytesForTest(kKeptFloorBytes); }
+    KeptCapScope(const KeptCapScope&) = delete;
+    KeptCapScope& operator=(const KeptCapScope&) = delete;
+};
+
 // Runs fn and returns what it threw, or "" if it didn't throw.
 template <typename Fn>
 std::string ErrorOf(Fn&& fn) {
@@ -2617,6 +2626,7 @@ TEST_F(ParallelHashAggregateSpillTest, PartitionTooBigRepartitions) {
 
     // Every key in one spill partition, each with a 300-byte MIN(s): about 6.6 MB
     // against one free grant per worker, so the budget refuses partway and it splits.
+    // Past one thread a table may fit the kept cap, so cap 0 runs too.
     {
         constexpr uint32_t kRows = 20000;
         std::vector<int64_t> keys;
@@ -2634,15 +2644,18 @@ TEST_F(ParallelHashAggregateSpillTest, PartitionTooBigRepartitions) {
         const AggData data{kRows, make};
         const AggSpillResult want = RunAgg(c, data, Unspilled(1));
         for (const unsigned threads : {1u, kSpillThreads}) {
-            const AggSpillResult got = RunAgg(c, data, FloorsOnly(threads, kWorkerMinimumBytes - kGrantBytes));
-            EXPECT_EQ(GroupDifference(got.rows, want.rows), "") << threads << " threads";
-            // Split among workers, each table may fit the kept cap and stay in memory,
-            // its strings not copied, so the merge may fit: past one thread, check answers only.
-            if (threads > 1) continue;
-            EXPECT_EQ(got.partitions, 1u) << threads << " threads";
-            EXPECT_GE(got.files, 2u) << threads << " threads";
-            EXPECT_GT(got.written, 0u) << threads << " threads";
-            if (threads == 1) EXPECT_EQ(got.files, 2u) << "the sink's file and one split";
+            for (const bool no_keep : {false, true}) {
+                const std::string where = std::to_string(threads) + " threads" + (no_keep ? ", kept cap 0" : "");
+                const KeptCapScope cap(no_keep ? 0 : kKeptFloorBytes);
+                const AggSpillResult got = RunAgg(c, data, FloorsOnly(threads, kWorkerMinimumBytes - kGrantBytes));
+                EXPECT_EQ(GroupDifference(got.rows, want.rows), "") << where;
+                // Kept tables aren't copied, so their merge may fit: answers only.
+                if (!no_keep && threads > 1) continue;
+                EXPECT_EQ(got.partitions, 1u) << where;
+                EXPECT_GE(got.files, 2u) << where;
+                EXPECT_GT(got.written, 0u) << where;
+                if (threads == 1) EXPECT_EQ(got.files, 2u) << where << ": the sink's file and one split";
+            }
         }
     }
 
@@ -2756,14 +2769,17 @@ TEST_F(ParallelHashAggregateSpillTest, StringKeysSurvive) {
         for (const AggCase& c : cases) {
             const AggSpillResult want = RunAgg(c, data, Unspilled(1));
             for (const unsigned threads : {1u, kSpillThreads}) {
-                // Every Consume spills; then one grant per worker,
-                // where each table fits the kept cap and stays.
-                for (const AggSpillConfig& cfg : {Everything(threads), FloorsOnly(threads, kWorkerMinimumBytes - kGrantBytes)}) {
+                // Every Consume spills; then one grant per worker, where each table fits
+                // the kept cap and stays; then the same at cap 0: Finalize writes the keys.
+                for (const int run : {0, 1, 2}) {
+                    const AggSpillConfig cfg = run == 0 ? Everything(threads) : FloorsOnly(threads, kWorkerMinimumBytes - kGrantBytes);
+                    const KeptCapScope cap(run == 2 ? 0 : kKeptFloorBytes);
+                    const std::string where = c.label + ", " + std::to_string(threads) + " threads, coded " + std::to_string(dictionary) + ", run " + std::to_string(run);
                     const AggSpillResult got = RunAgg(c, data, cfg);
-                    EXPECT_EQ(GroupDifference(got.rows, want.rows), "") << c.label << ", " << threads << " threads, coded " << dictionary;
-                    if (!cfg.spill_everything) continue;
-                    EXPECT_GT(got.files, 0u) << c.label << ", " << threads << " threads, coded " << dictionary;
-                    EXPECT_GT(got.written, 0u) << c.label << ", " << threads << " threads, coded " << dictionary;
+                    EXPECT_EQ(GroupDifference(got.rows, want.rows), "") << where;
+                    if (run == 1) continue;
+                    EXPECT_GT(got.files, 0u) << where;
+                    EXPECT_GT(got.written, 0u) << where;
                 }
             }
         }
@@ -3455,7 +3471,8 @@ size_t GrantsFor(size_t bytes) {
     return (bytes + kGrantBytes - 1) / kGrantBytes * kGrantBytes;
 }
 
-// One worker's aggregate fed batch by batch, so a test can act between batches.
+// An aggregate's workers fed batch by batch on the calling thread,
+// so a test can act between batches.
 // The budget comes first, so it outlives every reservation counted in it.
 struct FedAggregate {
     MemoryBudget budget;
@@ -3463,19 +3480,26 @@ struct FedAggregate {
     std::string temp_dir;
     QueryContext ctx{nullptr, nullptr};
     std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> made;
-    std::unique_ptr<LocalState> local;
+    std::vector<std::unique_ptr<LocalState>> locals;  // one per worker
 
-    FedAggregate(const AggCase& c, size_t limit, std::string dir) : budget(limit, 1), temp_dir(std::move(dir)), made(MakeHashAggregate(SpecOf(c))) {
+    FedAggregate(const AggCase& c, size_t limit, std::string dir, unsigned workers = 1)
+        : budget(limit, workers), temp_dir(std::move(dir)), made(MakeHashAggregate(SpecOf(c))) {
         ctx.budget = &budget;
         ctx.spill = &counters;
         ctx.temp_dir = &temp_dir;
-        local = made.first->MakeWorkerLocal(ctx, 0);
+        for (unsigned w = 0; w < workers; ++w) locals.push_back(made.first->MakeWorkerLocal(ctx, w));
     }
 
     // Feeds rows first..first+n-1 in batches of kBatchSize: row first+j has key key_of(j)
     // and its salt is its number. ref sees every row; after_batch runs after each batch.
     void FeedRows(uint64_t first, uint64_t n, const std::function<int64_t(uint64_t)>& key_of, CountSumRef& ref,
                   const std::function<void()>& after_batch = {}) {
+        FeedWorker(0, first, n, key_of, ref, after_batch);
+    }
+
+    // FeedRows for one worker.
+    void FeedWorker(unsigned worker, uint64_t first, uint64_t n, const std::function<int64_t(uint64_t)>& key_of, CountSumRef& ref,
+                    const std::function<void()>& after_batch = {}) {
         Batch b;
         for (uint64_t at = 0; at < n; at += kBatchSize) {
             const auto m = static_cast<uint32_t>(std::min<uint64_t>(kBatchSize, n - at));
@@ -3491,17 +3515,17 @@ struct FedAggregate {
                 b.slots[4].I128()[i] = r.w;
                 b.slots[5].I64()[i] = r.d;
             }
-            made.first->Consume(b, *local);
+            made.first->Consume(b, *locals[worker]);
             if (after_batch) after_batch();
         }
     }
 
-    // The bytes the worker's table counts after the last batch.
-    [[nodiscard]] size_t Counted() const { return AggregateCountedBytesForTest(*local); }
+    // The bytes a worker's table counts after its last batch.
+    [[nodiscard]] size_t Counted(unsigned worker = 0) const { return AggregateCountedBytesForTest(*locals[worker]); }
 
-    // Combines and finalizes the worker, runs after_finalize, then reads every group back.
+    // Combines the workers in order and finalizes, runs after_finalize, then reads every group back.
     std::vector<OutRow> Finish(const AggCase& c, const std::function<void()>& after_finalize = {}) {
-        made.first->Combine(std::move(local));
+        for (auto& local : locals) made.first->Combine(std::move(local));
         made.first->Finalize(ctx);
         if (after_finalize) after_finalize();
         GroupSink out(ApproxSlots(c));
@@ -3515,7 +3539,7 @@ struct FedAggregate {
 
 class ParallelAggregateSpillTest : public ParallelHashAggregateSpillTest {};
 
-TEST_F(ParallelAggregateSpillTest, RefusedTableIsNotRewrittenEveryBatch) {
+TEST_F(ParallelAggregateSpillTest, WriterWithNoRoomIsNotFlushedEveryBatch) {
     // Another reservation holds the worker's whole floor and nothing is shared, so every
     // Recount is refused and each batch's table goes out: 5 groups, or the global one.
     // The writer keeps its file buffer between batches, so 200 batches of tiny blocks
@@ -3553,8 +3577,7 @@ TEST_F(ParallelAggregateSpillTest, RefusedTableIsNotRewrittenEveryBatch) {
             other = MemoryReservation();
             EXPECT_EQ(agg.budget.HeldBytes(), 0u) << c->label;
         }
-        EXPECT_GT(spills, 0u) << c->label;
-        EXPECT_LE(spills, kBatches) << c->label << ": at most once per batch";
+        EXPECT_EQ(spills, kBatches) << c->label << ": with no room, once per batch";
         // At most 1,000 blocks of 64 bytes: 64,000 bytes, under one 64 KiB buffer.
         EXPECT_LE(writes, 1u) << c->label << ": the writer was flushed between batches";
         EXPECT_LE(block_bytes, spills * (blocks_per_spill * sizeof(TempBlockHeader) + groups * group_bytes)) << c->label << ": more than a block per partition";
@@ -3564,7 +3587,7 @@ TEST_F(ParallelAggregateSpillTest, RefusedTableIsNotRewrittenEveryBatch) {
     }
 }
 
-TEST_F(ParallelAggregateSpillTest, KeptRoomStopsTheSpills) {
+TEST_F(ParallelAggregateSpillTest, SpareRoomStopsTheSpills) {
     // One worker with its floor and four shared grants. 90,000 keys take both floor grants,
     // then another reservation takes every grant left, and any grant given back later.
     // A burst of 110,000 new keys spills the table. It keeps the room it held,
@@ -3572,7 +3595,7 @@ TEST_F(ParallelAggregateSpillTest, KeptRoomStopsTheSpills) {
     // Room given back would go to the other reservation, and every pass would spill.
     constexpr int64_t kKeys = 90000;
     constexpr int64_t kBurst = 110000;
-    const AggCase c{{0}, {{Func::COUNT, -1}, {Func::SUM, 2}}, "kept room"};
+    const AggCase c{{0}, {{Func::COUNT, -1}, {Func::SUM, 2}}, "spare room"};
     const size_t descriptors = OpenDescriptors();
     CountSumRef ref;
     std::vector<OutRow> got;
@@ -3611,19 +3634,23 @@ TEST_F(ParallelAggregateSpillTest, KeptRoomStopsTheSpills) {
 }
 
 TEST_F(ParallelAggregateSpillTest, KeptWriterIsFlushedBeforeFinalizePools) {
-    // Distinct keys spill the table; 5 keys after them fit the kept room,
+    // Distinct keys spill the table; 5 keys after them fit the spare room,
     // so its writer still holds buffered states at Finalize. Finalize flushes the writer
-    // and gives back the kept room first, so each part counts only its table.
+    // and gives back the spare room first, so each part counts only its table.
     // With a shared grant to pool into, the pool holds just the table's grants;
     // with only the floor, the table alone stays there in steps, under the kept cap.
+    // With the kept cap at 0 it leaves its floor: written out once, nothing held.
+    enum class Ends { POOLS, STAYS, LEAVES };
     struct Case {
         std::string label;
         size_t limit;
-        int64_t burst;  // its leftover after the spill fits the kept room
-        bool pools;
+        int64_t burst;  // its leftover after the spill fits the spare room
+        Ends ends;
     };
     const AggCase c{{0}, {{Func::COUNT, -1}, {Func::SUM, 2}}, "kept writer"};
-    for (const Case& k : {Case{"pools", kWorkerMinimumBytes + kGrantBytes, 300000, true}, Case{"stays on its floor", kWorkerMinimumBytes, 200000, false}}) {
+    for (const Case& k : {Case{"pools", kWorkerMinimumBytes + kGrantBytes, 300000, Ends::POOLS}, Case{"stays on its floor", kWorkerMinimumBytes, 200000, Ends::STAYS},
+                          Case{"leaves its floor", kWorkerMinimumBytes, 200000, Ends::LEAVES}}) {
+        const KeptCapScope cap(k.ends == Ends::LEAVES ? 0 : kKeptFloorBytes);
         const size_t descriptors = OpenDescriptors();
         CountSumRef ref;
         std::vector<OutRow> got;
@@ -3634,7 +3661,7 @@ TEST_F(ParallelAggregateSpillTest, KeptWriterIsFlushedBeforeFinalizePools) {
             const uint64_t burst = AggregateSpillsForTest() - before;
             ASSERT_GE(burst, 1u) << k.label;
             agg.FeedRows(k.burst, 20 * kBatchSize, [](uint64_t j) { return static_cast<int64_t>(j % 5); }, ref);
-            ASSERT_EQ(AggregateSpillsForTest() - before, burst) << k.label << ": the 5 keys fit the kept room";
+            ASSERT_EQ(AggregateSpillsForTest() - before, burst) << k.label << ": the 5 keys fit the spare room";
 
             const size_t counted = agg.Counted();
             ASSERT_GT(counted, 0u) << k.label;
@@ -3649,13 +3676,16 @@ TEST_F(ParallelAggregateSpillTest, KeptWriterIsFlushedBeforeFinalizePools) {
                 spills = AggregateSpillsForTest() - spills_before;
             });
             EXPECT_GT(writes, 0u) << k.label << ": the writer still held buffered states";
-            if (k.pools) {
+            if (k.ends == Ends::POOLS) {
                 EXPECT_EQ(held, GrantsFor(counted)) << k.label << ": the pool holds the table alone";
                 EXPECT_EQ(spills, 0u) << k.label;
-            } else {
+            } else if (k.ends == Ends::STAYS) {
                 const size_t steps = (counted + kFloorStepBytes - 1) / kFloorStepBytes * kFloorStepBytes;
                 EXPECT_EQ(held, steps) << k.label << ": the floor keeps the table alone";
                 EXPECT_EQ(spills, 0u) << k.label;
+            } else {
+                EXPECT_EQ(held, 0u) << k.label << ": the table left its floor";
+                EXPECT_EQ(spills, 1u) << k.label << ": written out once, at Finalize";
             }
             EXPECT_EQ(agg.budget.HeldBytes(), 0u) << k.label;
         }
@@ -3663,6 +3693,100 @@ TEST_F(ParallelAggregateSpillTest, KeptWriterIsFlushedBeforeFinalizePools) {
         EXPECT_TRUE(TempDirEmpty()) << k.label;
         EXPECT_EQ(OpenDescriptors(), descriptors) << k.label;
     }
+}
+
+TEST_F(ParallelAggregateSpillTest, TwoWorkersOneLeavesItsFloorWhileOneStaysOrPools) {
+    // Two floors and one shared grant. Both workers spill while fed, so both have writers.
+    // Worker 0 ends past the kept cap; worker 1 ends with 5 keys, under it.
+    // Finalize flushes both writers; the pool of both tables needs more than one grant.
+    // Worker 0 is stuck, so it's written out and leaves its floor.
+    // With the kept cap, worker 1 stays on its floor.
+    // At cap 0 it pools into the grant worker 0 freed.
+    const AggCase c{{0}, {{Func::COUNT, -1}, {Func::SUM, 2}}, "two workers"};
+    for (const bool no_keep : {false, true}) {
+        const std::string label = no_keep ? "kept cap 0" : "default kept cap";
+        const KeptCapScope cap(no_keep ? 0 : kKeptFloorBytes);
+        const size_t descriptors = OpenDescriptors();
+        CountSumRef ref;
+        std::vector<OutRow> got;
+        {
+            FedAggregate agg(c, 2 * kWorkerMinimumBytes + kGrantBytes, temp_dir_, 2);
+            const uint64_t before = AggregateSpillsForTest();
+            agg.FeedWorker(0, 0, 300000, [](uint64_t j) { return static_cast<int64_t>(j); }, ref);
+            agg.FeedWorker(0, 300000, 60000, [](uint64_t j) { return static_cast<int64_t>(1000000 + j); }, ref);
+            const uint64_t worker0 = AggregateSpillsForTest() - before;
+            agg.FeedWorker(1, 360000, 200000, [](uint64_t j) { return static_cast<int64_t>(2000000 + j); }, ref);
+            agg.FeedWorker(1, 560000, 20 * kBatchSize, [](uint64_t j) { return static_cast<int64_t>(j % 5); }, ref);
+            ASSERT_GE(worker0, 1u) << label;
+            ASSERT_GT(AggregateSpillsForTest() - before, worker0) << label << ": worker 1 spilled too";
+            const size_t counted1 = agg.Counted(1);
+            ASSERT_GT(agg.Counted(0), kKeptFloorBytes) << label;
+            ASSERT_LE(counted1, kKeptFloorBytes) << label;
+            ASSERT_GT(counted1 + agg.Counted(0), kGrantBytes) << label << ": both tables can't pool into one grant";
+
+            const uint64_t writes_before = TempFile::WriteCallsForTest();
+            const uint64_t spills_before = AggregateSpillsForTest();
+            size_t held = 1;
+            size_t floor0 = 1;
+            size_t floor1 = 1;
+            size_t kept1 = 1;
+            uint64_t writes = 0;
+            uint64_t spills = 0;
+            got = agg.Finish(c, [&] {
+                held = agg.budget.HeldBytes();
+                floor0 = agg.budget.FloorBytes(0);
+                floor1 = agg.budget.FloorBytes(1);
+                kept1 = agg.budget.KeptBytes(1);
+                writes = TempFile::WriteCallsForTest() - writes_before;
+                spills = AggregateSpillsForTest() - spills_before;
+            });
+            const size_t steps1 = (counted1 + kFloorStepBytes - 1) / kFloorStepBytes * kFloorStepBytes;
+            EXPECT_GT(writes, 0u) << label;
+            EXPECT_EQ(spills, 1u) << label << ": only worker 0's table is written at Finalize";
+            EXPECT_EQ(floor0, 0u) << label << ": worker 0 left its floor";
+            EXPECT_EQ(agg.budget.KeptBytes(0), 0u) << label;
+            if (no_keep) {
+                EXPECT_EQ(floor1, 0u) << label << ": worker 1 pooled";
+                EXPECT_EQ(kept1, 0u) << label;
+                EXPECT_EQ(held, GrantsFor(counted1)) << label << ": the pool holds worker 1's table alone";
+            } else {
+                EXPECT_EQ(floor1, steps1) << label << ": worker 1 stays on its floor in steps";
+                EXPECT_EQ(kept1, steps1) << label;
+                EXPECT_EQ(held, steps1) << label;
+            }
+            EXPECT_EQ(agg.budget.HeldBytes(), 0u) << label;
+        }
+        EXPECT_EQ(GroupDifference(got, ref.Grouped()), "") << label;
+        EXPECT_TRUE(TempDirEmpty()) << label;
+        EXPECT_EQ(OpenDescriptors(), descriptors) << label;
+    }
+}
+
+TEST_F(ParallelAggregateSpillTest, KeptWriterFlushFailsInFinalize) {
+    // The kept writer still holds buffered states at Finalize; its flush fails there.
+    const std::string error = "out of temp space in " + temp_dir_ + " while spilling: " + std::strerror(ENOSPC);
+    const AggCase c{{0}, {{Func::COUNT, -1}, {Func::SUM, 2}}, "kept writer"};
+    const size_t descriptors = OpenDescriptors();
+    std::string got_error;
+    {
+        CountSumRef ref;
+        FedAggregate agg(c, kWorkerMinimumBytes + kGrantBytes, temp_dir_);
+        agg.FeedRows(0, 300000, [](uint64_t j) { return static_cast<int64_t>(j); }, ref);
+        agg.FeedRows(300000, 20 * kBatchSize, [](uint64_t j) { return static_cast<int64_t>(j % 5); }, ref);
+        try {
+            FailWritesScope fail(ENOSPC);
+            (void)agg.Finish(c);
+        } catch (const std::exception& e) {
+            got_error = e.what();
+        }
+        agg.made.first.reset();
+        agg.made.second.reset();
+        agg.locals.clear();
+        EXPECT_EQ(agg.budget.HeldBytes(), 0u);
+    }
+    EXPECT_EQ(got_error, error);
+    EXPECT_TRUE(TempDirEmpty());
+    EXPECT_EQ(OpenDescriptors(), descriptors);
 }
 
 TEST_F(ParallelAggregateSpillTest, EmptyGlobalUnderARefusingBudgetGivesOneRow) {

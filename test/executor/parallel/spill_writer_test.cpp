@@ -8,8 +8,10 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -242,7 +244,7 @@ TEST_F(ParallelSpillWriterTest, RefusedWriterStillBuffersItsFile) {
     const uint64_t writes = TempFile::WriteCallsForTest() - before;
     RecordProperty("writes", std::to_string(writes));
     RecordProperty("file_bytes", std::to_string(file->file.Bytes()));
-    // Today's writer made several writes per row; now about one per 64 KiB of blocks.
+    // About one write per 64 KiB of blocks, not several per row.
     EXPECT_LE(writes, file->file.Bytes() / TempFile::kWriteBufferBytes + 2) << file->file.Bytes() << " bytes";
     EXPECT_EQ(no_room.room.Bytes(), 0u);
 
@@ -400,7 +402,7 @@ TEST_F(ParallelSpillWriterTest, RestOverManyBuffersIsSeveralBlocks) {
         file = writer.TakeFile();
     }
     ASSERT_TRUE(file);
-    // Every row has the same payload, so each block but the last holds exactly what fits.
+    // Every row has the same payload, so each block but the last holds what fits.
     const size_t per_block = PartitionedWriter::kPartitionBufferBytes / PayloadOf(batch.rows[0]);
     const size_t blocks = (batch.Size() + per_block - 1) / per_block;
     ASSERT_GT(blocks, 1u);
@@ -415,7 +417,8 @@ TEST_F(ParallelSpillWriterTest, RestOverManyBuffersIsSeveralBlocks) {
 }
 
 TEST_F(ParallelSpillWriterTest, RoomRunsOutPartWayThroughACall) {
-    // One reservation holds all but 2 KiB of the floor; the writer counts its buffers there.
+    // One reservation holds all but 2 KiB of the floor.
+    // The writer counts its buffers there.
     MemoryBudget budget(kWorkerMinimumBytes, 1);
     MemoryReservation reservation(&budget, 0);
     const size_t held = kWorkerMinimumBytes - 2048;
@@ -434,7 +437,8 @@ TEST_F(ParallelSpillWriterTest, RoomRunsOutPartWayThroughACall) {
     }
     ASSERT_TRUE(file);
     EXPECT_EQ(reservation.Bytes(), held);
-    // The refused rest went out first as one block; the buffered rows followed at the flush.
+    // The refused rest went out first as one block;
+    // the buffered rows followed at the flush.
     ASSERT_EQ(file->blocks[12].size(), 2u);
     std::vector<Row> rest = RowsOfBlock(*file, file->blocks[12][0]);
     std::vector<Row> buffered = RowsOfBlock(*file, file->blocks[12][1]);
@@ -475,6 +479,98 @@ TEST_F(ParallelSpillWriterTest, BufferLeftFullByEarlierCallsIsReused) {
     std::vector<const RowSet*> all;
     for (const RowSet& b : batches) all.push_back(&b);
     EXPECT_EQ(ReadBack(*file), Expected(all));
+}
+
+TEST_F(ParallelSpillWriterTest, OversizedRowsInsideALongRest) {
+    // With no room, 3,000 rows go out in capped blocks; three oversized rows sit alone.
+    NoRoom no_room;
+    RowSet batch;
+    for (int64_t i = 0; i < 3000; ++i) {
+        const bool big = i == 700 || i == 701 || i == 2500;
+        batch.Add(i, big ? TextOf(i, PartitionedWriter::kPartitionBufferBytes + 10) : TextOf(i, i % 90), 6);
+    }
+    std::optional<SpillFile> file;
+    {
+        PartitionedWriter writer(kArrays, dir_, &counters_, &no_room.room);
+        const std::vector<uint32_t> rows = batch.Indexes();
+        writer.Add(6, batch.Columns(), rows.data(), rows.size());
+        file = writer.TakeFile();
+    }
+    ASSERT_TRUE(file);
+    ExpectBlocksCapped(*file);
+    EXPECT_EQ(file->rows[6], 3000u);
+    EXPECT_EQ(ReadBack(*file), Expected({&batch}));
+    size_t alone = 0;
+    for (const uint64_t at : file->blocks[6]) alone += RowsOfBlock(*file, at).size() == 1 ? 1 : 0;
+    EXPECT_EQ(alone, 3u);
+}
+
+TEST_F(ParallelSpillWriterTest, RoomRunsOutPartWayWithARestOverABuffer) {
+    // Like RoomRunsOutPartWayThroughACall, with 2,000 rows: the rest needs several blocks.
+    MemoryBudget budget(kWorkerMinimumBytes, 1);
+    MemoryReservation reservation(&budget, 0);
+    const size_t held = kWorkerMinimumBytes - 2048;
+    ASSERT_TRUE(reservation.Grow(held));
+    RowSet batch;
+    for (int64_t i = 0; i < 2000; ++i) batch.Add(i, TextOf(i, 60 + i % 50), 12);
+    std::optional<SpillFile> file;
+    {
+        PartitionedWriter writer(kArrays, dir_, &counters_, &reservation);
+        const std::vector<uint32_t> rows = batch.Indexes();
+        writer.Add(12, batch.Columns(), rows.data(), rows.size());
+        writer.Add(12, batch.Columns(), rows.data(), 5);
+        file = writer.TakeFile();
+    }
+    ASSERT_TRUE(file);
+    EXPECT_EQ(reservation.Bytes(), held);
+    ExpectBlocksCapped(*file);
+    std::vector<const RowSet*> all{&batch};
+    RowSet first5;
+    for (int64_t i = 0; i < 5; ++i) first5.Add(i, batch.rows[i].second, 12);
+    all.push_back(&first5);
+    EXPECT_EQ(ReadBack(*file), Expected(all));
+    EXPECT_GT(file->blocks[12].size(), 2u);
+}
+
+TEST_F(ParallelSpillWriterTest, FailedWriteMidRestLeavesNothing) {
+    // The second call's rest flushes the file buffer, and that write fails.
+    NoRoom no_room;
+    RowSet batch;
+    for (int64_t i = 0; i < 2048; ++i) batch.Add(i, TextOf(i, 200), static_cast<size_t>(i % 3));
+    const std::string error = "out of temp space in " + dir_ + " while spilling: " + std::strerror(ENOSPC);
+    std::string got;
+    {
+        PartitionedWriter writer(kArrays, dir_, &counters_, &no_room.room);
+        writer.AddByPartition(batch.Columns(), batch.parts.data(), batch.Size());
+        TempFile::FailWritesForTest(ENOSPC);
+        got = ErrorOf([&] { writer.AddByPartition(batch.Columns(), batch.parts.data(), batch.Size()); });
+        TempFile::FailWritesForTest(0);
+    }
+    EXPECT_EQ(got, error);
+    EXPECT_EQ(no_room.room.Bytes(), 0u);
+    EXPECT_EQ(no_room.budget.HeldBytes(), kWorkerMinimumBytes);
+    EXPECT_TRUE(!std::filesystem::exists(dir_) || std::filesystem::is_empty(dir_));
+}
+
+TEST_F(ParallelSpillWriterTest, FailedFlushWithSomeRoomGivesTheRoomBack) {
+    // Buffers counted in the reservation, then the flush in TakeFile fails.
+    MemoryBudget budget(kWorkerMinimumBytes, 1);
+    MemoryReservation reservation(&budget, 0);
+    const size_t held = kWorkerMinimumBytes - 300 * 1024;
+    ASSERT_TRUE(reservation.Grow(held));
+    RowSet batch;
+    for (int64_t i = 0; i < 2048; ++i) batch.Add(i, TextOf(i, 100), static_cast<size_t>(i % 7));
+    std::string got;
+    {
+        PartitionedWriter writer(kArrays, dir_, &counters_, &reservation);
+        writer.AddByPartition(batch.Columns(), batch.parts.data(), batch.Size());
+        EXPECT_GT(reservation.Bytes(), held);
+        TempFile::FailWritesForTest(ENOSPC);
+        got = ErrorOf([&] { (void)writer.TakeFile(); });
+        TempFile::FailWritesForTest(0);
+    }
+    EXPECT_NE(got, "");
+    EXPECT_EQ(reservation.Bytes(), held);
 }
 
 }  // namespace shilmandb::parallel

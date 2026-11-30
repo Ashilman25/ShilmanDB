@@ -265,7 +265,8 @@ TEST_F(ParallelTempFileTest, SmallBlocksGoOutInWholeBuffers) {
         rows += n;
     }
     f.FinishWriting();
-    // A block that fits the buffer never goes out in pieces, so no checksum is written alone.
+    // A block that fits the buffer never goes out in pieces,
+    // so no checksum is written alone.
     const uint64_t writes = TempFile::WriteCallsForTest() - before;
     RecordProperty("writes", std::to_string(writes));
     RecordProperty("file_bytes", std::to_string(f.Bytes()));

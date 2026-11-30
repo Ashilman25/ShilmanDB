@@ -63,8 +63,9 @@ PartitionedWriter::~PartitionedWriter() {
     if (reservation_ != nullptr && charged_ > 0) reservation_->Shrink(charged_);
 }
 
-// Buffers each row where its partition has room. From the first row refused room, the rest
-// of the call goes out in blocks of at most a buffer; an oversized row is a block alone.
+// Buffers each row where its partition has room. From the first row refused room,
+// the rest of the call goes out in blocks of at most a buffer.
+// An oversized row is a block alone.
 void PartitionedWriter::Add(size_t partition, const std::vector<const ColumnBuffer*>& columns, const uint32_t* rows, size_t n) {
     if (partition >= kSpillPartitions) throw DatabaseException("spill partition " + std::to_string(partition) + " is out of range");
     if (columns.size() != arrays_.size()) throw DatabaseException("a spilled row needs one column per array kind");
@@ -198,11 +199,13 @@ void PartitionedWriter::WriteRest(size_t partition, const std::vector<const Colu
     size_t first = 0;  // where the block being gathered starts
     size_t kept = 0;   // its rows, oversized ones left out
     size_t bytes = 0;  // their payload
+    // The block counts its own rows; Debug checks they are the ones kept here.
     const auto write_block = [&](size_t end) {
-        const uint64_t at = File().WriteRowsUpTo(columns, arrays_, rows + first, end - first, kPartitionBufferBytes);
-        Record(partition, at, kept);
+        const TempFile::RowsBlock block = File().WriteRowsUpTo(columns, arrays_, rows + first, end - first, kPartitionBufferBytes);
+        assert(block.rows == kept && "the block left out other rows than the writer did");
+        Record(partition, block.offset, block.rows);
     };
-    
+
     for (size_t i = 0; i < n; ++i) {
         const size_t row_bytes = SizeRow(columns, rows[i]);
         if (row_bytes > kPartitionBufferBytes) {
@@ -271,6 +274,11 @@ std::optional<SpillFile> PartitionedWriter::TakeFile() {
     std::optional<SpillFile> out = std::move(spilled_);
     spilled_.reset();
     return out;
+}
+
+// What Flush leaves: empty buffers, nothing charged.
+bool PartitionedWriter::Flushed() const {
+    return charged_ == 0 && std::all_of(buffers_.begin(), buffers_.end(), [](const Buffer& b) { return b.rows == 0; });
 }
 
 // True if the reservation took the bytes, or there's no reservation.

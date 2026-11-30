@@ -396,6 +396,7 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchVectorized) {
     int tiny_runs[2] = {0, 0};     // by spill_everything
     int tiny_spilled[2] = {0, 0};
     int tiny_no_keep[2] = {0, 0};  // tiny runs that keep nothing on the floors, and those that spilled
+    int tiny_default_spilled = 0;  // tiny runs at the default kept cap, not spilling everything, that spilled
     int tiny_exact = 0;            // tiny-budget answers compared bit for bit
     for (int seed = 1 + GetParam(); seed <= kSeeds; seed += kShards) {
         Rng rng = SeedRng(seed);
@@ -438,6 +439,7 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchVectorized) {
                 ++tiny_no_keep[0];
                 if (tiny_spill) ++tiny_no_keep[1];
             }
+            if (!spill_all && !no_keep && tiny_spill) ++tiny_default_spilled;
 
             if (want.threw || got.threw) ++errors;
             if (!want.threw && !got.threw) {
@@ -490,6 +492,8 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchVectorized) {
     EXPECT_GT(tiny_spilled[1], 0) << "some runs spill everything";
     EXPECT_GT(tiny_spilled[0], 0) << "some tiny-budget runs spill on their own";
     EXPECT_GT(tiny_no_keep[1], 0) << "runs that keep nothing on the floors spill as before";
+    // One thread and fixed seeds, so this count doesn't move with the machine.
+    EXPECT_GT(tiny_default_spilled, 0) << "some runs at the default kept cap still spill";
     EXPECT_GT(tiny_exact, 0) << "some tiny-budget answers are compared bit for bit";
     // Counts for the record, read from --gtest_output=xml.
     RecordProperty("errors", errors);
@@ -503,6 +507,7 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchVectorized) {
     RecordProperty("tiny_everything_spilled", tiny_spilled[1]);
     RecordProperty("tiny_no_keep_runs", tiny_no_keep[0]);
     RecordProperty("tiny_no_keep_spilled", tiny_no_keep[1]);
+    RecordProperty("tiny_default_spilled", tiny_default_spilled);
     RecordProperty("tiny_exact", tiny_exact);
     for (const auto& [shape, count] : shapes) RecordProperty(shape, count);
 }

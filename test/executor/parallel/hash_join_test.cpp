@@ -1620,6 +1620,15 @@ public:
     LoadCapScope& operator=(const LoadCapScope&) = delete;
 };
 
+// Lowers the kept cap while alive; the default cap again afterwards.
+class KeptCapScope {
+public:
+    explicit KeptCapScope(size_t bytes) { SetKeptFloorBytesForTest(bytes); }
+    ~KeptCapScope() { SetKeptFloorBytesForTest(kKeptFloorBytes); }
+    KeptCapScope(const KeptCapScope&) = delete;
+    KeptCapScope& operator=(const KeptCapScope&) = delete;
+};
+
 // Runs a hook with each new temp file's path while alive.
 class OpenHookScope {
 public:
@@ -2482,8 +2491,8 @@ TEST_F(ParallelHashJoinSpillTest, TablesKeepWorkerAndArrivalOrder) {
 
 TEST_F(ParallelHashJoinSpillTest, FinalizeSpillsWhatCantLeaveTheFloor) {
     // Each worker's rows fit its floor, so Consume never spills; with no shared room
-    // they can't leave the floor at Finalize; they fit the kept cap, so they stay.
-    // (Past the cap they go to disk there: BuildPastTheKeptCapLeavesTheFloorsAsBefore.)
+    // they can't leave the floor at Finalize. They fit the kept cap, so they stay;
+    // with the cap at 0 they go to disk there.
     JoinCase c;
     c.label = "finalize spill";
     c.build = SideData{20000, [](uint32_t i) { return PlainRow(i % 2000, i); }};
@@ -2498,6 +2507,13 @@ TEST_F(ParallelHashJoinSpillTest, FinalizeSpillsWhatCantLeaveTheFloor) {
         EXPECT_EQ(got.files, 0u);
         EXPECT_EQ(got.written, 0u);
         EXPECT_EQ(got.Join().spilled_partitions, 0u);
+
+        const KeptCapScope no_keep(0);
+        const JoinSpillResult spilled = RunJoin(c, cfg);
+        EXPECT_EQ(BytesDifference(spilled.rows, want.rows), "") << threads << " threads, kept cap 0";
+        EXPECT_GT(spilled.files, 0u) << threads << " threads, kept cap 0";
+        EXPECT_GT(spilled.written, 0u) << threads << " threads, kept cap 0";
+        EXPECT_GT(spilled.Join().spilled_partitions, 0u) << threads << " threads, kept cap 0";
     }
 }
 

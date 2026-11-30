@@ -75,6 +75,9 @@ public:
     // Flushes, then hands over the file; nullopt if no row was ever added.
     [[nodiscard]] std::optional<SpillFile> TakeFile();
 
+    // True when no row waits in a buffer and the writer counts no bytes.
+    [[nodiscard]] bool Flushed() const;
+
 private:
     // One partition's rows in payload form, waiting to be written as one block.
     struct Buffer {

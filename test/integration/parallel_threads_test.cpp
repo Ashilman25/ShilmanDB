@@ -473,6 +473,7 @@ void ParallelThreadsTest::RandomShard(int shard) {
     int tiny_runs[2] = {0, 0};     // by spill_everything
     int tiny_spilled[2] = {0, 0};
     int tiny_no_keep[2] = {0, 0};  // tiny runs that keep nothing on the floors, and those that spilled
+    int tiny_default_spilled = 0;  // tiny runs at the default kept cap, not spilling everything, that spilled
     for (int seed = 1 + shard; seed <= kRandomSeeds; seed += kRandomShards) {
         test::Rng rng = test::SeedRng(seed);
         // Each seed gets a table of 2 or 3 row groups, so 4 threads use several workers.
@@ -512,6 +513,7 @@ void ParallelThreadsTest::RandomShard(int shard) {
                     ++tiny_no_keep[0];
                     if (tiny_spill) ++tiny_no_keep[1];
                 }
+                if (!spill_all && !no_keep && tiny_spill) ++tiny_default_spilled;
                 Outcome unlimited;
                 if (q.limit >= 0 && !one.threw) unlimited = RunCaught(db, q.Sql(false), 1);
                 // How a 4-thread outcome differs from the 1-thread one, or "".
@@ -556,6 +558,8 @@ void ParallelThreadsTest::RandomShard(int shard) {
     RecordProperty("tiny_everything_spilled", tiny_spilled[1]);
     RecordProperty("tiny_no_keep_runs", tiny_no_keep[0]);
     RecordProperty("tiny_no_keep_spilled", tiny_no_keep[1]);
+    // Recorded, not checked: on a starved CI runner 4 workers can spill differently.
+    RecordProperty("tiny_default_spilled", tiny_default_spilled);
 }
 
 }  // namespace

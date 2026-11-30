@@ -462,7 +462,7 @@ public:
         BuildTable& t = table_.Mutable();
         t.store = ColumnStore(arrays_.size());
         std::vector<ColumnStore*> stores;  // every part's rows, in table order
-        std::vector<size_t> kept;          // per reservation in t, the rows it counts
+        std::vector<size_t> counted_rows;  // per reservation in t, the rows it counts
         size_t pooled_rows = 0;
         for (size_t i = 0; i < parts_.size(); ++i) {
             BuildLocal& p = Part(i);
@@ -479,12 +479,12 @@ public:
                 stores.push_back(&held.store);
                 rows += held.store.rows;
             }
-            kept.push_back(p.pooled ? 0 : rows);
+            counted_rows.push_back(p.pooled ? 0 : rows);
             if (p.pooled) pooled_rows += rows;
             t.reservations.push_back(std::move(p.reservation));
         }
         if (pooled) {
-            kept.push_back(pooled_rows);
+            counted_rows.push_back(pooled_rows);
             t.reservations.push_back(std::move(*pooled));
         }
         AbsorbAll(t.store, arrays_, stores);
@@ -507,9 +507,9 @@ public:
         // The partitions hold the hashes now, so the column and its count go.
         // LeaveFloor then gives back the spare grant Shrink keeps; kept rows keep none and stay.
         t.store.columns[kHashColumn] = ColumnBuffer();
-        for (size_t i = 0; i < kept.size(); ++i) {
+        for (size_t i = 0; i < counted_rows.size(); ++i) {
             MemoryReservation& r = t.reservations[i];
-            r.Shrink(std::min(r.Bytes(), kept[i] * sizeof(int64_t)));
+            r.Shrink(std::min(r.Bytes(), counted_rows[i] * sizeof(int64_t)));
             (void)r.LeaveFloor();
         }
         ForEachTask(ctx, count, [&t](size_t p) { LinkChains(t.partitions[p].hashes.data(), t.partitions[p].hashes.size(), t.partitions[p].chains); });
@@ -691,7 +691,7 @@ private:
     }
 
     // Pools every part's rows off the floors once marked rows hit disk; returns the pool.
-    // Refused, the rows stay on their floors if every part fits the kept cap;
+    // Refused, what's still on the floors stays there if every part fits the kept cap;
     // else parts leave their floors and spill in rounds, retrying the pool after each.
     [[nodiscard]] std::optional<MemoryReservation> LeaveFloors(QueryContext& ctx) {
         const bool any_marked = marked_.load(std::memory_order_relaxed) != 0;
@@ -720,13 +720,13 @@ private:
             }
         }
         if (!busy.empty()) round(busy);
-        bool kept = false;
+        bool on_floors = false;  // KeepRows kept every part on its floor
         if (any_marked) {
             pooled = PoolRows(ctx);
-            kept = !pooled && KeepRows(ctx);
+            on_floors = !pooled && KeepRows(ctx);
         }
 
-        while (!pooled && !kept && std::any_of(stuck.begin(), stuck.end(), [](size_t s) { return s > 0; })) {
+        while (!pooled && !on_floors && std::any_of(stuck.begin(), stuck.end(), [](size_t s) { return s > 0; })) {
             // Rows still in arrival order sort by partition, so each partition's bytes are known.
             std::vector<size_t> arrival;
             for (size_t i = 0; i < parts_.size(); ++i) {
@@ -766,6 +766,7 @@ private:
         for (size_t i = 0; i < parts_.size(); ++i) {
             BuildLocal& p = Part(i);
             if (p.held > p.counted) return false;
+            assert((!p.writer || p.writer->Flushed()) && "a kept part's reservation counts only its rows");
             parts.push_back(&p.reservation);
         }
         return MemoryReservation::KeepOnFloors(parts);
@@ -1178,11 +1179,12 @@ private:
         ++at.block;
     }
 
-    // True when the budget can give the reservation a grant (no rows are loaded here).
-    // Without one no split could fit, so the piece loads in chunks instead.
-    [[nodiscard]] static bool CanHoldAGrant(ProbeLocal& l) {
+    // True when the reservation can grow at all (no rows are loaded here): a grant,
+    // or one free floor step on a worker shared by several breakers.
+    // Without it no split could fit, so the piece loads in chunks instead.
+    [[nodiscard]] static bool CanHoldMore(ProbeLocal& l) {
         if (!l.reservation.Grow(1)) return false;
-        l.reservation.Shrink(1);  // keeps the grant as a spare for the split
+        l.reservation.Shrink(1);  // keeps what it took as a spare for the split
         return true;
     }
 
@@ -1212,7 +1214,7 @@ private:
             LoadWhole(l, rows);
         } else {
             if (!l.piece.chunked) {
-                if (l.piece.level < kMaxSpillLevel && (over_cap || CanHoldAGrant(l))) {
+                if (l.piece.level < kMaxSpillLevel && (over_cap || CanHoldMore(l))) {
                     Split(l);
                     return;
                 }

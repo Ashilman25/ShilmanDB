@@ -39,6 +39,15 @@ constexpr unsigned kThreadCounts[] = {1, 2, 4, 18};
 constexpr unsigned kFailureThreads = 18;
 constexpr size_t kPoolPages = 4096;
 
+// Lowers the kept cap while alive; the default cap again afterwards.
+class KeptCapScope {
+public:
+    explicit KeptCapScope(size_t bytes) { parallel::SetKeptFloorBytesForTest(bytes); }
+    ~KeptCapScope() { parallel::SetKeptFloorBytesForTest(parallel::kKeptFloorBytes); }
+    KeptCapScope(const KeptCapScope&) = delete;
+    KeptCapScope& operator=(const KeptCapScope&) = delete;
+};
+
 // One scale factor's data directory ("0.01" or "0.1"), or "" without the data.
 std::string FindDataDir(const std::string& sf) {
     for (const std::string up : {"", "../", "../../"}) {
@@ -272,6 +281,17 @@ TEST_P(ParallelSpillTest, TinyBudgetMatches) {
             EXPECT_EQ(stats.spill_bytes_written, 0u) << kept_rule;
         }
         RecordProperty(q.tag + "_spill_bytes_written", std::to_string(stats.spill_bytes_written));
+
+        // At kept cap 0 every finished state leaves its floor, so every query spills.
+        const KeptCapScope no_keep(0);
+        const QueryResult spilled = RunParallel(*db_, q.sql, settings);
+        const ParallelQueryStats no_keep_stats = db_->LastParallelStats();
+        EXPECT_EQ(ExactDifference(spilled, want), "") << "kept cap 0";
+        EXPECT_LE(no_keep_stats.peak_tracked_bytes, floors) << "kept cap 0";
+        const char* const floors_rule = "with no shared room and no kept cap, kept state spills at Finalize";
+        EXPECT_GT(no_keep_stats.spill_files, 0u) << floors_rule;
+        EXPECT_GT(no_keep_stats.spill_bytes_written, 0u) << floors_rule;
+        RecordProperty(q.tag + "_no_keep_spill_bytes_written", std::to_string(no_keep_stats.spill_bytes_written));
     }
     EXPECT_TRUE(TempDirEmpty(*db_));
 }

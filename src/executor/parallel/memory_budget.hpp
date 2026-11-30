@@ -67,8 +67,8 @@ private:
     // Each on its own cache line, so workers never write to a shared one.
     struct alignas(128) WorkerFloor {
         std::atomic<size_t> used{0};
-        std::atomic<unsigned> reservations{0}; 
-        std::atomic<size_t> kept{0};           
+        std::atomic<unsigned> reservations{0};
+        std::atomic<size_t> kept{0};
     };
 
     // A worker's floor unit: a grant for its only reservation, else a step.
@@ -138,13 +138,16 @@ public:
 
     // At Finalize, when nothing can pool: keeps finished parts on their floors, in steps,
     // if each worker's kept state stays within kKeptFloorBytes. All or nothing.
+    // One caller at a time: at Finalize, on the calling thread.
     [[nodiscard]] static bool KeepOnFloors(const std::vector<MemoryReservation*>& parts);
 
+    // True once KeepOnFloors kept this reservation.
     [[nodiscard]] bool Kept() const { return kept_; }
 
 private:
-    // What still covers bytes_: floor bytes in whole units, then shared grants,
-    // past a spare if asked. Shared grants go first, unless the floor must empty.
+    // What still covers bytes_, {floor bytes in whole units, shared grants}, past a spare
+    // if asked. Floor bytes cover first, so shared grants go back first;
+    // after LeaveFloor shared grants cover first, so floor bytes go back first.
     [[nodiscard]] std::pair<size_t, size_t> Needed(bool keep_spare, size_t unit) const;
 
     // Hands back shared grants and floor units no longer needed, past a spare if asked.
@@ -184,7 +187,8 @@ template <typename PartAt, typename BytesOf>
 
 [[nodiscard]] size_t DefaultMemoryLimit();  // physical memory / 4
 
-// Tests only: lowers the kept cap to `bytes` (0 keeps nothing); kKeptFloorBytes restores it.
+// Tests only: lowers the kept cap to `bytes`; kKeptFloorBytes restores it.
+// At 0 no floor bytes are kept; a part needing none is still marked kept.
 // Set on the calling thread between queries; KeepOnFloors reads it at Finalize.
 void SetKeptFloorBytesForTest(size_t bytes);
 

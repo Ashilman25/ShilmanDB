@@ -38,10 +38,12 @@ public:
     TempFile(const TempFile&) = delete;
     TempFile& operator=(const TempFile&) = delete;
 
-    // Writes rows [first, first + n) as one block; returns the block's offset
+    // Writes rows [first, first + n) as one block; returns the block's offset.
+    // Strings are copied, so the columns may die once this returns.
     uint64_t WriteBlock(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, size_t first, size_t n);
 
-    // Writes rows[0..n) of these columns as one block, gathered by index; returns its offset
+    // Writes rows[0..n) of these columns as one block, gathered by index; returns its offset.
+    // Strings are copied, so the columns may die once this returns.
     uint64_t WriteRows(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n);
 
     // Writes out the write buffer and frees it. Call before reading.
@@ -85,8 +87,14 @@ private:
     // Writes one block from pieces already in payload form; returns where it starts.
     uint64_t WriteEncodedBlock(uint32_t columns, uint64_t rows, const std::vector<std::vector<char>>& pieces);
 
+    // Where a gathered block starts and how many rows it holds.
+    struct RowsBlock {
+        uint64_t offset;
+        uint64_t rows;
+    };
+
     // WriteRows, leaving out every row whose payload passes max_row_bytes.
-    uint64_t WriteRowsUpTo(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n, uint64_t max_row_bytes);
+    RowsBlock WriteRowsUpTo(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n, uint64_t max_row_bytes);
 
     // A block is written as BeginBlock, Put for each payload piece, then EndBlock.
     void BeginBlock(uint32_t columns, uint64_t rows, uint64_t payload_bytes);

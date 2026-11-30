@@ -565,6 +565,65 @@ TEST_F(ParallelMemoryBudgetTest, MovesHandOverTheBytes) {
     EXPECT_EQ(b.HeldBytes(), 0u);
 }
 
+TEST_F(ParallelMemoryBudgetTest, MovesCarryTheWorkersReservationCount) {
+    // A worker's floor unit shows how many reservations it counts:
+    // a grant for one, a step for two or more.
+    MemoryBudget b(kWorkerMinimumBytes, 1);
+    {
+        // Move construction: the new one takes the old one's place in the count.
+        MemoryReservation a(&b, 0);
+        auto moved = std::make_unique<MemoryReservation>(std::move(a));
+        ASSERT_TRUE(moved->Grow(1));
+        EXPECT_EQ(b.FloorBytes(0), kGrantBytes) << "one reservation counted, not two";
+        {
+            MemoryReservation gone(std::move(*moved));
+            moved.reset();  // destroying a moved-from reservation leaves the count alone
+            MemoryReservation next(&b, 0);
+            ASSERT_TRUE(next.Grow(1));
+            EXPECT_EQ(b.FloorBytes(0), kGrantBytes + kFloorStepBytes) << "two counted: next takes a step";
+        }
+        EXPECT_EQ(b.FloorBytes(0), 0u);
+    }
+    {
+        // Move assignment: the target leaves the count, then takes the source's place.
+        MemoryReservation x(&b, 0);
+        auto y = std::make_unique<MemoryReservation>(&b, 0);
+        x = std::move(*y);
+        y.reset();
+        ASSERT_TRUE(x.Grow(1));
+        EXPECT_EQ(b.FloorBytes(0), kGrantBytes) << "one reservation counted after the assignment";
+        MemoryReservation z(&b, 0);
+        ASSERT_TRUE(z.Grow(1));
+        EXPECT_EQ(b.FloorBytes(0), kGrantBytes + kFloorStepBytes) << "two counted: z takes a step";
+    }
+    EXPECT_EQ(b.HeldBytes(), 0u);
+}
+
+TEST_F(ParallelMemoryBudgetTest, PooledReservationLeavesTheCountOnce) {
+    // One worker, one shared grant. The pooled reservation stops counting on the floor
+    // when it pools, and neither its move nor its end counts it out again.
+    MemoryBudget b(kWorkerMinimumBytes + kGrantBytes, 1);
+    MemoryReservation part(&b, 0);
+    {
+        auto pooled = std::make_unique<MemoryReservation>(&b, 0);
+        ASSERT_TRUE(part.Grow(kMiB));
+        ASSERT_TRUE(pooled->Pool({PoolPart{&part, kMiB}}));
+        EXPECT_EQ(b.FloorBytes(0), 0u);
+
+        // Only part counts now, so it takes a whole grant.
+        ASSERT_TRUE(part.Grow(1));
+        EXPECT_EQ(b.FloorBytes(0), kGrantBytes) << "the pooled one left the count";
+
+        MemoryReservation moved(std::move(*pooled));
+        pooled.reset();
+        EXPECT_EQ(moved.Bytes(), kMiB);
+    }
+    // Still one counted: a second one takes a step, so nothing was counted out twice.
+    MemoryReservation next(&b, 0);
+    ASSERT_TRUE(next.Grow(1));
+    EXPECT_EQ(b.FloorBytes(0), kGrantBytes + kFloorStepBytes);
+}
+
 TEST_F(ParallelMemoryBudgetTest, NoBudgetAlwaysGrows) {
     MemoryReservation r;
     EXPECT_TRUE(r.Grow(std::numeric_limits<size_t>::max() / 2));
@@ -616,7 +675,7 @@ TEST_F(ParallelMemoryBudgetTest, ManyThreadsNeverPassTheCeiling) {
 }
 
 TEST_F(ParallelMemoryBudgetTest, SixReservationsOnAWorkerAllGetRoom) {
-    // Just one worker's floor, shared by six breakers that ask for 100 KB at a time.
+    // One worker's floor, shared by six breakers that ask for 100 KB at a time.
     MemoryBudget b(kWorkerMinimumBytes, 1);
     {
         std::vector<MemoryReservation> six;
@@ -648,8 +707,8 @@ TEST_F(ParallelMemoryBudgetTest, LoneReservationSwitchesToStepsAtItsNextTake) {
     ASSERT_TRUE(first.Grow(1));
     EXPECT_EQ(b.FloorBytes(0), kGrantBytes) << "alone on its worker, it takes whole grants";
 
-    // A second breaker on the worker. The first keeps its grant until it next takes more;
-    // from then on its floor bytes round to steps, so a Shrink trims them.
+    // A second breaker on the worker. The first keeps its grant until it next takes
+    // more; from then on its floor bytes round to steps, so a Shrink trims them.
     MemoryReservation second(&b, 0);
     first.Shrink(0);
     EXPECT_EQ(b.FloorBytes(0), kGrantBytes);
@@ -687,7 +746,8 @@ TEST_F(ParallelMemoryBudgetTest, SharedFloorSpareIsAStepAndSharedSpareAGrant) {
     EXPECT_TRUE(small.Grow(kWorkerMinimumBytes - 2 * kFloorStepBytes));
     EXPECT_EQ(b.FloorBytes(0), kWorkerMinimumBytes);
 
-    // Past the floor, big takes a shared grant and keeps it while it swings by less than one.
+    // Past the floor, big takes a shared grant.
+    // It keeps it while it swings by less than one.
     ASSERT_TRUE(big.Grow(kGrantBytes - kFloorStepBytes));
     const size_t shared = b.HeldBytes() - b.FloorBytes(0);
     EXPECT_EQ(shared, kGrantBytes);
@@ -698,6 +758,30 @@ TEST_F(ParallelMemoryBudgetTest, SharedFloorSpareIsAStepAndSharedSpareAGrant) {
         EXPECT_EQ(b.HeldBytes() - b.FloorBytes(0), shared) << "round " << i;
     }
     EXPECT_LE(b.FloorBytes(0), kWorkerMinimumBytes);
+}
+
+TEST_F(ParallelMemoryBudgetTest, ShrinkGivesBackTheSharedGrantWhenTheFloorCovers) {
+    // Two breakers on one worker, one grant of room beyond its floor.
+    // a takes the floor's last 2 MiB and a shared grant.
+    // Then c frees its 6 MiB.
+    MemoryBudget b(kWorkerMinimumBytes + kGrantBytes, 1);
+    MemoryReservation c(&b, 0);
+    MemoryReservation a(&b, 0);
+    ASSERT_TRUE(c.Grow(6 * kMiB));
+    ASSERT_TRUE(a.Grow(3 * kMiB));
+    ASSERT_EQ(b.HeldBytes() - b.FloorBytes(0), kGrantBytes);
+    c.Shrink(6 * kMiB);
+
+    // a's 1 MiB and its spare step fit the floor it holds,
+    // so the shared grant goes back.
+    a.Shrink(2 * kMiB);
+    EXPECT_EQ(b.HeldBytes() - b.FloorBytes(0), 0u) << "no shared grant kept as a spare";
+    EXPECT_EQ(b.FloorBytes(0), kMiB + 2 * kFloorStepBytes) << "a's byte count and spare step, and c's spare step";
+
+    // So another breaker can take the shared grant.
+    MemoryReservation other(&b, 0);
+    ASSERT_TRUE(other.Pool({}));
+    EXPECT_TRUE(other.Grow(1));
 }
 
 TEST_F(ParallelMemoryBudgetTest, LeaveFloorMovesStepsIntoWholeSharedGrants) {
@@ -771,8 +855,9 @@ TEST_F(ParallelMemoryBudgetTest, PoolTakesPartsHeldInSteps) {
 }
 
 TEST_F(ParallelMemoryBudgetTest, FloorsAndCeilingHoldUnderRandomSharing) {
-    // 16 threads over 12 workers: workers 0-3 have two threads, the rest one. Each thread
-    // makes and drops up to three reservations, so a worker goes from one breaker to several.
+    // 16 threads over 12 workers: workers 0-3 have two threads, the rest one.
+    // Each thread makes and drops up to three reservations,
+    // so a worker goes from one breaker to several.
     constexpr unsigned kThreads = 16;
     constexpr unsigned kWorkers = 12;
     MemoryBudget b(kWorkers * kWorkerMinimumBytes + 24 * kMiB, kWorkers);

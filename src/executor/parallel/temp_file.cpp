@@ -117,13 +117,12 @@ uint64_t RowPayloadBytes(const std::vector<const ColumnBuffer*>& columns, const 
     return bytes;
 }
 
-// Hands put each kept row's value_of(row), a stack chunk at a time.
-template <typename T, typename ValueOf, typename Keep, typename PutBytes>
-void PutGathered(const uint32_t* rows, size_t n, ValueOf value_of, Keep keep, PutBytes put) {
+// Hands put each row's value_of(row), a stack chunk at a time.
+template <typename T, typename ValueOf, typename PutBytes>
+void PutGathered(const uint32_t* rows, size_t n, ValueOf value_of, PutBytes put) {
     T chunk[kGatherChunk];
     size_t k = 0;
     for (size_t i = 0; i < n; ++i) {
-        if (!keep(rows[i])) continue;
         chunk[k++] = value_of(rows[i]);
         if (k == kGatherChunk) {
             put(chunk, sizeof(chunk));
@@ -246,47 +245,52 @@ uint64_t TempFile::WriteEncodedBlock(uint32_t columns, uint64_t rows, const std:
 
 // Keeps every row: none passes the largest size.
 uint64_t TempFile::WriteRows(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n) {
-    return WriteRowsUpTo(columns, arrays, rows, n, std::numeric_limits<uint64_t>::max());
+    return WriteRowsUpTo(columns, arrays, rows, n, std::numeric_limits<uint64_t>::max()).offset;
 }
 
-// Sizes the kept rows first (checking each is in its columns), since the header carries them.
-// Each row is checked again per column only when some row is left out.
-uint64_t TempFile::WriteRowsUpTo(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n, uint64_t max_row_bytes) {
+// Sizes each row once, checking it's in its columns, since the header carries the payload.
+// Left-out rows are dropped from the list the columns are gathered by.
+TempFile::RowsBlock TempFile::WriteRowsUpTo(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n,
+                                            uint64_t max_row_bytes) {
     if (columns.size() != arrays.size()) throw DatabaseException("a temp block needs one array kind per column");
     uint64_t payload = 0;
-    uint64_t kept = 0;
+    std::vector<uint32_t> kept_rows;  // filled only once a row is left out
+    bool all = true;
     for (size_t i = 0; i < n; ++i) {
         const uint64_t bytes = RowPayloadBytes(columns, arrays, rows[i]);
-        if (bytes > max_row_bytes) continue;
+        if (bytes > max_row_bytes) {
+            if (all) kept_rows.assign(rows, rows + i);
+            all = false;
+            continue;
+        }
+        if (!all) kept_rows.push_back(rows[i]);
         payload += bytes;
-        ++kept;
     }
-    const bool all = kept == n;
-    const auto keep = [&](uint32_t row) { return all || RowPayloadBytes(columns, arrays, row) <= max_row_bytes; };
+    const uint32_t* kept = all ? rows : kept_rows.data();
+    const size_t count = all ? n : kept_rows.size();
     const auto put = [this](const void* data, size_t bytes) { Put(data, bytes); };
 
     const uint64_t start = Bytes();
-    BeginBlock(static_cast<uint32_t>(columns.size()), kept, payload);
+    BeginBlock(static_cast<uint32_t>(columns.size()), count, payload);
     for (size_t c = 0; c < columns.size(); ++c) {
         const ColumnBuffer& col = *columns[c];
         switch (arrays[c]) {
-            case ValueArray::I64: PutGathered<int64_t>(rows, n, [&col](uint32_t r) { return col.i64[r]; }, keep, put); break;
-            case ValueArray::I128: PutGathered<__int128>(rows, n, [&col](uint32_t r) { return col.i128[r]; }, keep, put); break;
-            case ValueArray::F64: PutGathered<double>(rows, n, [&col](uint32_t r) { return col.f64[r]; }, keep, put); break;
+            case ValueArray::I64: PutGathered<int64_t>(kept, count, [&col](uint32_t r) { return col.i64[r]; }, put); break;
+            case ValueArray::I128: PutGathered<__int128>(kept, count, [&col](uint32_t r) { return col.i128[r]; }, put); break;
+            case ValueArray::F64: PutGathered<double>(kept, count, [&col](uint32_t r) { return col.f64[r]; }, put); break;
             case ValueArray::STR:
-                PutGathered<uint32_t>(rows, n, [&col](uint32_t r) { return col.str[r].size; }, keep, put);
-                for (size_t i = 0; i < n; ++i) {
-                    if (keep(rows[i])) Put(col.str[rows[i]].data, col.str[rows[i]].size);
-                }
+                PutGathered<uint32_t>(kept, count, [&col](uint32_t r) { return col.str[r].size; }, put);
+                for (size_t i = 0; i < count; ++i) Put(col.str[kept[i]].data, col.str[kept[i]].size);
                 break;
         }
     }
     EndBlock();
-    return start;
+    return RowsBlock{start, count};
 }
 
 // The header goes out with a zero CRC; EndBlock fills it in.
-// A block that fits the buffer starts in it whole, so its CRC is never written alone.
+// A block that fits the buffer starts in it whole,
+// so its CRC is never written alone.
 void TempFile::BeginBlock(uint32_t columns, uint64_t rows, uint64_t payload_bytes) {
     assert(!in_block_ && "a temp block is already open");
     TempBlockHeader header{0, columns, rows, payload_bytes};
