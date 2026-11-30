@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace shilmandb::parallel {
@@ -24,6 +25,9 @@ std::atomic<int> test_write_errno{0};
 // Set only by tests, while no other thread opens a temp file.
 std::function<void(const std::string&)> test_open_hook;
 
+// Every pwrite any temp file makes, counted for tests.
+std::atomic<uint64_t> write_calls{0};
+
 // Makes each file name in this process unique.
 std::atomic<uint64_t> next_file_id{0};
 
@@ -32,6 +36,9 @@ constexpr size_t kMaxIoBytes = size_t{1} << 30;
 
 // How many string lengths are encoded at a time.
 constexpr size_t kLengthChunk = 1024;
+
+// How many values a gathered write collects on the stack before putting them.
+constexpr size_t kGatherChunk = 512;
 
 // The error for any failure to make, open or write a temp file.
 [[noreturn]] void ThrowNoSpace(const std::string& dir, int error_number) {
@@ -89,6 +96,41 @@ size_t WidthOf(ValueArray a) {
         case ValueArray::STR: break;
     }
     return 0;
+}
+
+// A row's payload bytes: each fixed value's width, each string's length and bytes.
+uint64_t RowPayloadBytes(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, uint32_t row) {
+    uint64_t bytes = 0;
+    for (size_t c = 0; c < columns.size(); ++c) {
+        const ColumnBuffer& col = *columns[c];
+        switch (arrays[c]) {
+            case ValueArray::I64: assert(row < col.i64.size() && "temp block row past the column"); break;
+            case ValueArray::I128: assert(row < col.i128.size() && "temp block row past the column"); break;
+            case ValueArray::F64: assert(row < col.f64.size() && "temp block row past the column"); break;
+            case ValueArray::STR:
+                assert(row < col.str.size() && "temp block row past the column");
+                bytes += sizeof(uint32_t) + col.str[row].size;
+                continue;
+        }
+        bytes += WidthOf(arrays[c]);
+    }
+    return bytes;
+}
+
+// Hands put each kept row's value_of(row), a stack chunk at a time.
+template <typename T, typename ValueOf, typename Keep, typename PutBytes>
+void PutGathered(const uint32_t* rows, size_t n, ValueOf value_of, Keep keep, PutBytes put) {
+    T chunk[kGatherChunk];
+    size_t k = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!keep(rows[i])) continue;
+        chunk[k++] = value_of(rows[i]);
+        if (k == kGatherChunk) {
+            put(chunk, sizeof(chunk));
+            k = 0;
+        }
+    }
+    if (k > 0) put(chunk, k * sizeof(T));
 }
 
 // Appends rows values of type T, copied from bytes, to v.
@@ -202,7 +244,49 @@ uint64_t TempFile::WriteEncodedBlock(uint32_t columns, uint64_t rows, const std:
     return start;
 }
 
+// Keeps every row: none passes the largest size.
+uint64_t TempFile::WriteRows(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n) {
+    return WriteRowsUpTo(columns, arrays, rows, n, std::numeric_limits<uint64_t>::max());
+}
+
+// Sizes the kept rows first (checking each is in its columns), since the header carries them.
+// Each row is checked again per column only when some row is left out.
+uint64_t TempFile::WriteRowsUpTo(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n, uint64_t max_row_bytes) {
+    if (columns.size() != arrays.size()) throw DatabaseException("a temp block needs one array kind per column");
+    uint64_t payload = 0;
+    uint64_t kept = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t bytes = RowPayloadBytes(columns, arrays, rows[i]);
+        if (bytes > max_row_bytes) continue;
+        payload += bytes;
+        ++kept;
+    }
+    const bool all = kept == n;
+    const auto keep = [&](uint32_t row) { return all || RowPayloadBytes(columns, arrays, row) <= max_row_bytes; };
+    const auto put = [this](const void* data, size_t bytes) { Put(data, bytes); };
+
+    const uint64_t start = Bytes();
+    BeginBlock(static_cast<uint32_t>(columns.size()), kept, payload);
+    for (size_t c = 0; c < columns.size(); ++c) {
+        const ColumnBuffer& col = *columns[c];
+        switch (arrays[c]) {
+            case ValueArray::I64: PutGathered<int64_t>(rows, n, [&col](uint32_t r) { return col.i64[r]; }, keep, put); break;
+            case ValueArray::I128: PutGathered<__int128>(rows, n, [&col](uint32_t r) { return col.i128[r]; }, keep, put); break;
+            case ValueArray::F64: PutGathered<double>(rows, n, [&col](uint32_t r) { return col.f64[r]; }, keep, put); break;
+            case ValueArray::STR:
+                PutGathered<uint32_t>(rows, n, [&col](uint32_t r) { return col.str[r].size; }, keep, put);
+                for (size_t i = 0; i < n; ++i) {
+                    if (keep(rows[i])) Put(col.str[rows[i]].data, col.str[rows[i]].size);
+                }
+                break;
+        }
+    }
+    EndBlock();
+    return start;
+}
+
 // The header goes out with a zero CRC; EndBlock fills it in.
+// A block that fits the buffer starts in it whole, so its CRC is never written alone.
 void TempFile::BeginBlock(uint32_t columns, uint64_t rows, uint64_t payload_bytes) {
     assert(!in_block_ && "a temp block is already open");
     TempBlockHeader header{0, columns, rows, payload_bytes};
@@ -211,15 +295,12 @@ void TempFile::BeginBlock(uint32_t columns, uint64_t rows, uint64_t payload_byte
     block_crc_ = Crc32c(reinterpret_cast<const char*>(&header) + sizeof(header.crc), sizeof(header) - sizeof(header.crc));
     in_block_ = true;
 
-    if (buffer_.size() + sizeof(header) > buffer_bytes_) FlushBuffer();
-    if (sizeof(header) <= buffer_bytes_) {
-        if (buffer_.capacity() < buffer_bytes_) buffer_.reserve(buffer_bytes_);
-        const char* p = reinterpret_cast<const char*>(&header);
-        buffer_.insert(buffer_.end(), p, p + sizeof(header));
-    } else {
-        WriteAt(&header, sizeof(header), flushed_);
-        flushed_ += sizeof(header);
-    }
+    const uint64_t block_bytes = sizeof(header) + payload_bytes;
+    const uint64_t first_piece = block_bytes <= kWriteBufferBytes ? block_bytes : sizeof(header);
+    if (buffer_.size() + first_piece > kWriteBufferBytes) FlushBuffer();
+    if (buffer_.capacity() < kWriteBufferBytes) buffer_.reserve(kWriteBufferBytes);
+    const char* p = reinterpret_cast<const char*>(&header);
+    buffer_.insert(buffer_.end(), p, p + sizeof(header));
 }
 
 // Adds payload bytes to the checksum and the buffer; bigger pieces go straight out.
@@ -228,9 +309,9 @@ void TempFile::Put(const void* data, size_t n) {
     if (n == 0) return;
     block_crc_ = Crc32c(data, n, block_crc_);
     block_left_ -= n;
-    if (buffer_.size() + n > buffer_bytes_) FlushBuffer();
-    if (n <= buffer_bytes_) {
-        if (buffer_.capacity() < buffer_bytes_) buffer_.reserve(buffer_bytes_);
+    if (buffer_.size() + n > kWriteBufferBytes) FlushBuffer();
+    if (n <= kWriteBufferBytes) {
+        if (buffer_.capacity() < kWriteBufferBytes) buffer_.reserve(kWriteBufferBytes);
         const char* p = static_cast<const char*>(data);
         buffer_.insert(buffer_.end(), p, p + n);
     } else {
@@ -258,14 +339,6 @@ void TempFile::FinishWriting() {
     std::vector<char>().swap(buffer_);
 }
 
-// Writes out what's buffered first, so no bytes are lost.
-void TempFile::SetWriteBuffer(size_t bytes) {
-    assert(!in_block_ && "a temp block is still open");
-    FlushBuffer();
-    std::vector<char>().swap(buffer_);
-    buffer_bytes_ = bytes;
-}
-
 // Writes the buffer at the end of the file and empties it.
 void TempFile::FlushBuffer() {
     if (buffer_.empty()) return;
@@ -284,6 +357,7 @@ void TempFile::WriteAt(const void* data, size_t n, uint64_t offset) {
         if (fail != 0) {
             errno = fail;
         } else {
+            write_calls.fetch_add(1, std::memory_order_relaxed);
             wrote = ::pwrite(fd_.Get(), p, std::min(n, kMaxIoBytes), static_cast<off_t>(offset));
         }
         if (wrote < 0) {
@@ -392,6 +466,11 @@ bool TempFile::ReadBlock(uint64_t* offset, std::vector<ColumnBuffer>& out, const
 // Read by every write, from any thread.
 void TempFile::FailWritesForTest(int error_number) {
     test_write_errno.store(error_number, std::memory_order_relaxed);
+}
+
+// Read from any thread.
+uint64_t TempFile::WriteCallsForTest() {
+    return write_calls.load(std::memory_order_relaxed);
 }
 
 // Set only while no other thread opens a temp file.

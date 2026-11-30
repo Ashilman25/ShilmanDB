@@ -75,6 +75,12 @@ struct SecondDescriptorScope {
         b = static_cast<unsigned char>(~b);
         return ::pwrite(fd, &b, 1, static_cast<off_t>(offset)) == 1;
     }
+    // The file's first n bytes, as they are on disk.
+    [[nodiscard]] std::vector<char> Contents(uint64_t n) const {
+        std::vector<char> bytes(n);
+        EXPECT_EQ(::pread(fd, bytes.data(), n, 0), static_cast<ssize_t>(n));
+        return bytes;
+    }
 };
 
 // One row of the mixed test table, owned.
@@ -193,6 +199,82 @@ TEST_F(ParallelTempFileTest, RoundTripsEveryKind) {
     EXPECT_EQ(at, offsets[2]);
     ASSERT_EQ(second[0].i64.size(), 5u);
     EXPECT_EQ(second[0].i64[0], want_i64[4]);
+}
+
+TEST_F(ParallelTempFileTest, WriteRowsMatchesWriteBlock) {
+    const std::vector<ValueArray> arrays = {ValueArray::I64, ValueArray::I128, ValueArray::F64, ValueArray::STR};
+    std::mt19937_64 rng(5);
+    StringArena arena;
+    ColumnBuffer c0, c1, c2, c3;
+    for (int i = 0; i < 1500; ++i) {
+        c0.i64.push_back(static_cast<int64_t>(rng()));
+        c1.i128.push_back(static_cast<__int128>(static_cast<int64_t>(rng())) * 1'000'000'007);
+        c2.f64.push_back(i % 50 == 0 ? FromBits(0x7ff8000000004321ULL) : static_cast<double>(static_cast<int64_t>(rng())) / 7);
+        const size_t len = i % 300 == 0 ? 8000 : rng() % 40;
+        std::string s(len, static_cast<char>('a' + i % 26));
+        if (i % 7 == 0) s += "caf\xc3\xa9";
+        c3.str.push_back(arena.Copy(s));
+    }
+    // Rows out of order, some twice, more than one gather chunk's worth.
+    std::vector<uint32_t> rows;
+    for (int i = 0; i < 3000; ++i) rows.push_back(static_cast<uint32_t>(rng() % 1500));
+    // The same rows copied in order, for WriteBlock.
+    ColumnBuffer g0, g1, g2, g3;
+    for (const uint32_t r : rows) {
+        g0.i64.push_back(c0.i64[r]);
+        g1.i128.push_back(c1.i128[r]);
+        g2.f64.push_back(c2.f64[r]);
+        g3.str.push_back(c3.str[r]);
+    }
+
+    std::vector<char> by_rows, by_block;
+    {
+        SecondDescriptorScope second;
+        TempFile f(dir_, nullptr);
+        ASSERT_GE(second.fd, 0);
+        EXPECT_EQ(f.WriteRows({&c0, &c1, &c2, &c3}, arrays, rows.data(), rows.size()), 0u);
+        (void)f.WriteRows({&c0, &c1, &c2, &c3}, arrays, rows.data(), 0);
+        (void)f.WriteRows({&c0, &c1, &c2, &c3}, arrays, rows.data() + 10, 3);
+        f.FinishWriting();
+        by_rows = second.Contents(f.Bytes());
+    }
+    {
+        SecondDescriptorScope second;
+        TempFile f(dir_, nullptr);
+        ASSERT_GE(second.fd, 0);
+        (void)f.WriteBlock({&g0, &g1, &g2, &g3}, arrays, 0, rows.size());
+        (void)f.WriteBlock({&g0, &g1, &g2, &g3}, arrays, 0, 0);
+        (void)f.WriteBlock({&g0, &g1, &g2, &g3}, arrays, 10, 3);
+        f.FinishWriting();
+        by_block = second.Contents(f.Bytes());
+    }
+    EXPECT_GT(by_rows.size(), sizeof(TempBlockHeader) * 3);
+    EXPECT_TRUE(by_rows == by_block) << by_rows.size() << " bytes against " << by_block.size();
+}
+
+TEST_F(ParallelTempFileTest, SmallBlocksGoOutInWholeBuffers) {
+    ColumnBuffer col;
+    for (int i = 0; i < 64; ++i) col.i64.push_back(i * 3);
+    std::mt19937_64 rng(3);
+    const uint64_t before = TempFile::WriteCallsForTest();
+    TempFile f(dir_, nullptr);
+    size_t rows = 0;
+    for (int b = 0; b < 5000; ++b) {
+        const size_t n = 1 + rng() % 64;
+        (void)f.WriteBlock({&col}, {ValueArray::I64}, 0, n);
+        rows += n;
+    }
+    f.FinishWriting();
+    // A block that fits the buffer never goes out in pieces, so no checksum is written alone.
+    const uint64_t writes = TempFile::WriteCallsForTest() - before;
+    RecordProperty("writes", std::to_string(writes));
+    RecordProperty("file_bytes", std::to_string(f.Bytes()));
+    EXPECT_LE(writes, f.Bytes() / TempFile::kWriteBufferBytes + 2) << f.Bytes() << " bytes";
+
+    StringArena arena;
+    std::vector<ColumnBuffer> out;
+    EXPECT_EQ(ReadAll(f, out, {ValueArray::I64}, arena), 5000u);
+    EXPECT_EQ(out[0].i64.size(), rows);
 }
 
 TEST_F(ParallelTempFileTest, DamagedBlockIsRefused) {
@@ -488,11 +570,19 @@ TEST_F(ParallelTempFileTest, PartitionedWriterFlushesWhenRefused) {
         ASSERT_TRUE(spilled.has_value());
         EXPECT_EQ(reservation.Bytes(), held);
         ExpectPartitionsMatch(*spilled, table);
-        // With no room, every row is its own block; with a little, buffers still fill.
+        // With no room, each call writes one block per partition it adds to
+        // (AddRows makes one call per even row, then one per partition for the odd rows).
+        // With a little, buffers still fill.
         size_t blocks = 0;
         for (size_t p = 0; p < kSpillPartitions; ++p) blocks += spilled->blocks[p].size();
         if (room == 0) {
-            EXPECT_EQ(blocks, table.rows.size());
+            // Each partition's grouped rows fit one buffer's payload, so they're one block.
+            std::map<size_t, size_t> odd_payload;
+            for (size_t i = 1; i < table.rows.size(); i += 2) {
+                odd_payload[table.PartitionOfRow(i)] += sizeof(int64_t) + sizeof(uint32_t) + std::get<1>(table.rows[i]).size() + sizeof(double);
+            }
+            for (const auto& [p, bytes] : odd_payload) ASSERT_LE(bytes, PartitionedWriter::kPartitionBufferBytes) << p;
+            EXPECT_EQ(blocks, (table.rows.size() + 1) / 2 + odd_payload.size());
         } else {
             EXPECT_LT(blocks, table.rows.size() / 4);
         }
