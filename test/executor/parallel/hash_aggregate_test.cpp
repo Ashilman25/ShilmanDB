@@ -3311,5 +3311,313 @@ TEST_F(ParallelHashAggregateSpillTest, DamagedMergeReadLeavesNothing) {
     }
 }
 
+//  A spilled aggregate keeps its writer and room
+
+// COUNT(*) and SUM(m), by key and in all, kept exactly as rows are fed.
+struct CountSumRef {
+    std::map<int64_t, std::pair<int64_t, __int128>> by_key;
+
+    void Add(const AggRow& r) {
+        auto& e = by_key[r.k];
+        ++e.first;
+        e.second += r.cents;
+    }
+
+    // GROUP BY k as the aggregate's bytes: key, count, sum.
+    [[nodiscard]] std::vector<OutRow> Grouped() const {
+        std::vector<OutRow> want;
+        for (const auto& [k, e] : by_key) {
+            OutRow row;
+            AppendRaw(row.exact, &k, sizeof(k));
+            AppendRaw(row.exact, &e.first, sizeof(int64_t));
+            AppendRaw(row.exact, &e.second, sizeof(__int128));
+            want.push_back(std::move(row));
+        }
+        return want;
+    }
+
+    // The global row as the aggregate's bytes: count, sum.
+    [[nodiscard]] std::vector<OutRow> Global() const {
+        int64_t count = 0;
+        __int128 sum = 0;
+        for (const auto& entry : by_key) {
+            count += entry.second.first;
+            sum += entry.second.second;
+        }
+        std::vector<OutRow> want(1);
+        AppendRaw(want[0].exact, &count, sizeof(count));
+        AppendRaw(want[0].exact, &sum, sizeof(sum));
+        return want;
+    }
+};
+
+// The whole grants that cover bytes.
+size_t GrantsFor(size_t bytes) {
+    return (bytes + kGrantBytes - 1) / kGrantBytes * kGrantBytes;
+}
+
+// One worker's aggregate fed batch by batch, so a test can act between batches.
+// The budget comes first, so it outlives every reservation counted in it.
+struct FedAggregate {
+    MemoryBudget budget;
+    SpillCounters counters;
+    std::string temp_dir;
+    QueryContext ctx{nullptr, nullptr};
+    std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> made;
+    std::unique_ptr<LocalState> local;
+
+    FedAggregate(const AggCase& c, size_t limit, std::string dir) : budget(limit, 1), temp_dir(std::move(dir)), made(MakeHashAggregate(SpecOf(c))) {
+        ctx.budget = &budget;
+        ctx.spill = &counters;
+        ctx.temp_dir = &temp_dir;
+        local = made.first->MakeWorkerLocal(ctx, 0);
+    }
+
+    // Feeds rows first..first+n-1 in batches of kBatchSize: row first+j has key key_of(j)
+    // and its salt is its number. ref sees every row; after_batch runs after each batch.
+    void FeedRows(uint64_t first, uint64_t n, const std::function<int64_t(uint64_t)>& key_of, CountSumRef& ref,
+                  const std::function<void()>& after_batch = {}) {
+        Batch b;
+        for (uint64_t at = 0; at < n; at += kBatchSize) {
+            const auto m = static_cast<uint32_t>(std::min<uint64_t>(kBatchSize, n - at));
+            ShapeBatch(b, AggLayout().slot_types);
+            b.Reset(m);
+            for (uint32_t i = 0; i < m; ++i) {
+                const AggRow r = KeyRow(key_of(at + i), static_cast<int64_t>(first + at + i));
+                ref.Add(r);
+                b.slots[0].I64()[i] = r.k;
+                b.slots[1].Str()[i] = StringRef{kWords[2], 0};
+                b.slots[2].I64()[i] = r.cents;
+                b.slots[3].F64()[i] = r.f;
+                b.slots[4].I128()[i] = r.w;
+                b.slots[5].I64()[i] = r.d;
+            }
+            made.first->Consume(b, *local);
+            if (after_batch) after_batch();
+        }
+    }
+
+    // The bytes the worker's table counts after the last batch.
+    [[nodiscard]] size_t Counted() const { return AggregateCountedBytesForTest(*local); }
+
+    // Combines and finalizes the worker, runs after_finalize, then reads every group back.
+    std::vector<OutRow> Finish(const AggCase& c, const std::function<void()>& after_finalize = {}) {
+        made.first->Combine(std::move(local));
+        made.first->Finalize(ctx);
+        if (after_finalize) after_finalize();
+        GroupSink out(ApproxSlots(c));
+        Pipeline read{made.second.get(), {}, &out, {0}};
+        RunPipeline(read, ctx);
+        made.first.reset();
+        made.second.reset();
+        return std::move(out.rows);
+    }
+};
+
+class ParallelAggregateSpillTest : public ParallelHashAggregateSpillTest {};
+
+TEST_F(ParallelAggregateSpillTest, RefusedTableIsNotRewrittenEveryBatch) {
+    // Another reservation holds the worker's whole floor and nothing is shared, so every
+    // Recount is refused and each batch's table goes out: 5 groups, or the global one.
+    // The writer keeps its file buffer between batches, so 200 batches of tiny blocks
+    // reach the disk in at most one write, not one per batch.
+    // Each batch writes at most one block per partition.
+    constexpr uint64_t kBatches = 200;
+    constexpr int64_t kGroups = 5;
+    std::set<size_t> partitions;
+    for (int64_t k = 0; k < kGroups; ++k) partitions.insert(KeyPartition(k, 0));
+    const AggCase grouped{{0}, {{Func::COUNT, -1}, {Func::SUM, 2}}, "5 groups"};
+    const AggCase global{{}, {{Func::COUNT, -1}, {Func::SUM, 2}}, "global"};
+    for (const AggCase* c : {&grouped, &global}) {
+        const bool is_global = c == &global;
+        const uint64_t groups = is_global ? 1 : kGroups;
+        // A spilled group's bytes: key, hash, count, sum; the global group has no key.
+        const uint64_t group_bytes = is_global ? 32 : 40;
+        const uint64_t blocks_per_spill = is_global ? 1 : partitions.size();
+        const size_t descriptors = OpenDescriptors();
+        CountSumRef ref;
+        std::vector<OutRow> got;
+        uint64_t spills = 0;
+        uint64_t writes = 0;
+        uint64_t block_bytes = 0;
+        {
+            FedAggregate agg(*c, kWorkerMinimumBytes, temp_dir_);
+            MemoryReservation other(&agg.budget, 0);
+            ASSERT_TRUE(other.Grow(kWorkerMinimumBytes));
+            const uint64_t spills_before = AggregateSpillsForTest();
+            const uint64_t writes_before = TempFile::WriteCallsForTest();
+            agg.FeedRows(0, kBatches * kBatchSize, [](uint64_t j) { return static_cast<int64_t>(j % kGroups); }, ref);
+            spills = AggregateSpillsForTest() - spills_before;
+            writes = TempFile::WriteCallsForTest() - writes_before;
+            block_bytes = agg.counters.bytes_written.load();
+            got = agg.Finish(*c);
+            other = MemoryReservation();
+            EXPECT_EQ(agg.budget.HeldBytes(), 0u) << c->label;
+        }
+        EXPECT_GT(spills, 0u) << c->label;
+        EXPECT_LE(spills, kBatches) << c->label << ": at most once per batch";
+        // At most 1,000 blocks of 64 bytes: 64,000 bytes, under one 64 KiB buffer.
+        EXPECT_LE(writes, 1u) << c->label << ": the writer was flushed between batches";
+        EXPECT_LE(block_bytes, spills * (blocks_per_spill * sizeof(TempBlockHeader) + groups * group_bytes)) << c->label << ": more than a block per partition";
+        EXPECT_EQ(GroupDifference(got, is_global ? ref.Global() : ref.Grouped()), "") << c->label;
+        EXPECT_TRUE(TempDirEmpty()) << c->label;
+        EXPECT_EQ(OpenDescriptors(), descriptors) << c->label;
+    }
+}
+
+TEST_F(ParallelAggregateSpillTest, KeptRoomStopsTheSpills) {
+    // One worker with its floor and four shared grants. 90,000 keys take both floor grants,
+    // then another reservation takes every grant left, and any grant given back later.
+    // A burst of 110,000 new keys spills the table. It keeps the room it held,
+    // so passes over the 90,000 keys again fit: no more spills.
+    // Room given back would go to the other reservation, and every pass would spill.
+    constexpr int64_t kKeys = 90000;
+    constexpr int64_t kBurst = 110000;
+    const AggCase c{{0}, {{Func::COUNT, -1}, {Func::SUM, 2}}, "kept room"};
+    const size_t descriptors = OpenDescriptors();
+    CountSumRef ref;
+    std::vector<OutRow> got;
+    {
+        FedAggregate agg(c, kWorkerMinimumBytes + 4 * kGrantBytes, temp_dir_);
+        uint64_t row = 0;
+        agg.FeedRows(row, kKeys, [](uint64_t j) { return static_cast<int64_t>(j); }, ref);
+        row += kKeys;
+        ASSERT_EQ(agg.budget.HeldBytes(), 2 * kGrantBytes) << "the table holds both floor grants";
+
+        MemoryReservation other(&agg.budget, 0);
+        const auto grab = [&other] {
+            while (other.Grow(kGrantBytes)) {}
+        };
+        grab();
+        ASSERT_EQ(agg.budget.HeldBytes(), agg.budget.Limit());
+
+        const uint64_t before_burst = AggregateSpillsForTest();
+        agg.FeedRows(row, kBurst, [](uint64_t j) { return kKeys + static_cast<int64_t>(j); }, ref, grab);
+        row += kBurst;
+        const uint64_t burst = AggregateSpillsForTest() - before_burst;
+        EXPECT_GE(burst, 1u) << "the burst passes the table's room";
+        EXPECT_LE(burst, 2u);
+
+        const uint64_t before_passes = AggregateSpillsForTest();
+        agg.FeedRows(row, 3 * kKeys, [](uint64_t j) { return static_cast<int64_t>(j % kKeys); }, ref, grab);
+        EXPECT_EQ(AggregateSpillsForTest() - before_passes, 0u) << "the table regrew into the room it kept";
+
+        other = MemoryReservation();
+        got = agg.Finish(c);
+        EXPECT_EQ(agg.budget.HeldBytes(), 0u);
+    }
+    EXPECT_EQ(GroupDifference(got, ref.Grouped()), "");
+    EXPECT_TRUE(TempDirEmpty());
+    EXPECT_EQ(OpenDescriptors(), descriptors);
+}
+
+TEST_F(ParallelAggregateSpillTest, KeptWriterIsFlushedBeforeFinalizePools) {
+    // Distinct keys spill the table; 5 keys after them fit the kept room,
+    // so its writer still holds buffered states at Finalize. Finalize flushes the writer
+    // and gives back the kept room first, so each part counts only its table.
+    // With a shared grant to pool into, the pool holds just the table's grants;
+    // with only the floor, the part leaves it, its table written out, nothing left counted.
+    struct Case {
+        std::string label;
+        size_t limit;
+        int64_t burst;  // its leftover after the spill fits the kept room
+        bool pools;
+    };
+    const AggCase c{{0}, {{Func::COUNT, -1}, {Func::SUM, 2}}, "kept writer"};
+    for (const Case& k : {Case{"pools", kWorkerMinimumBytes + kGrantBytes, 300000, true}, Case{"leaves its floor", kWorkerMinimumBytes, 200000, false}}) {
+        const size_t descriptors = OpenDescriptors();
+        CountSumRef ref;
+        std::vector<OutRow> got;
+        {
+            FedAggregate agg(c, k.limit, temp_dir_);
+            const uint64_t before = AggregateSpillsForTest();
+            agg.FeedRows(0, k.burst, [](uint64_t j) { return static_cast<int64_t>(j); }, ref);
+            const uint64_t burst = AggregateSpillsForTest() - before;
+            ASSERT_GE(burst, 1u) << k.label;
+            agg.FeedRows(k.burst, 20 * kBatchSize, [](uint64_t j) { return static_cast<int64_t>(j % 5); }, ref);
+            ASSERT_EQ(AggregateSpillsForTest() - before, burst) << k.label << ": the 5 keys fit the kept room";
+
+            const size_t counted = agg.Counted();
+            ASSERT_GT(counted, 0u) << k.label;
+            const uint64_t writes_before = TempFile::WriteCallsForTest();
+            const uint64_t spills_before = AggregateSpillsForTest();
+            size_t held = 0;
+            uint64_t writes = 0;
+            uint64_t spills = 0;
+            got = agg.Finish(c, [&] {
+                held = agg.budget.HeldBytes();
+                writes = TempFile::WriteCallsForTest() - writes_before;
+                spills = AggregateSpillsForTest() - spills_before;
+            });
+            EXPECT_GT(writes, 0u) << k.label << ": the writer still held buffered states";
+            if (k.pools) {
+                EXPECT_EQ(held, GrantsFor(counted)) << k.label << ": the pool holds the table alone";
+                EXPECT_EQ(spills, 0u) << k.label;
+            } else {
+                EXPECT_EQ(held, 0u) << k.label << ": the table went out and nothing stays counted";
+                EXPECT_EQ(spills, 1u) << k.label;
+            }
+            EXPECT_EQ(agg.budget.HeldBytes(), 0u) << k.label;
+        }
+        EXPECT_EQ(GroupDifference(got, ref.Grouped()), "") << k.label;
+        EXPECT_TRUE(TempDirEmpty()) << k.label;
+        EXPECT_EQ(OpenDescriptors(), descriptors) << k.label;
+    }
+}
+
+TEST_F(ParallelAggregateSpillTest, EmptyGlobalUnderARefusingBudgetGivesOneRow) {
+    // No rows, every grant refused (each floor held, nothing shared): one row, COUNT 0.
+    const AggCase c{{}, {{Func::COUNT, -1}, {Func::SUM, 2}}, "empty global"};
+    const std::vector<OutRow> want = CountSumRef{}.Global();
+    const AggData none{0, [](uint32_t) { return AggRow{}; }};
+    for (const unsigned threads : {1u, kSpillThreads}) {
+        for (const AggSpillConfig& cfg : {FloorsOnly(threads, kWorkerMinimumBytes), Everything(threads, kWorkerMinimumBytes)}) {
+            const AggSpillResult got = RunAgg(c, none, cfg);
+            EXPECT_EQ(GroupDifference(got.rows, want), "") << threads << " threads, everything " << cfg.spill_everything;
+            EXPECT_EQ(got.files, 0u) << threads << " threads, everything " << cfg.spill_everything;
+        }
+    }
+    // Hand-fed: the worker's local never sees a batch.
+    std::vector<OutRow> got;
+    {
+        FedAggregate agg(c, kWorkerMinimumBytes, temp_dir_);
+        MemoryReservation other(&agg.budget, 0);
+        ASSERT_TRUE(other.Grow(kWorkerMinimumBytes));
+        got = agg.Finish(c);
+        other = MemoryReservation();
+        EXPECT_EQ(agg.budget.HeldBytes(), 0u);
+    }
+    EXPECT_EQ(GroupDifference(got, want), "");
+    EXPECT_TRUE(TempDirEmpty());
+}
+
+TEST_F(ParallelAggregateSpillTest, LimitAboveASpilledAggregate) {
+    // 70,000 rows (two row groups) over 5,000 keys. Spilling everything, alone or on the
+    // floors, a LIMIT 7 above the groups gives 7 unspilled rows, nothing left behind.
+    std::string text;
+    for (uint32_t r = 0; r < kStrRows; ++r) text += std::to_string(r % 5000) + "|" + Money(static_cast<int64_t>(r % 977) * 31 - 15000) + "|\n";
+    Load("lim", Schema({Column("k", ColumnType::Integer()), Column("m", ColumnType::Numeric(15, 2))}), text);
+    const std::string all = "SELECT k, COUNT(*), SUM(m) FROM lim GROUP BY k";
+    const QueryResult full = RunWith(*db_, all, 1, false);
+    ASSERT_EQ(full.tuples.size(), 5000u);
+    std::set<std::string> rows;
+    for (const Tuple& t : full.tuples) rows.emplace(t.GetData(), t.GetLength());
+    for (const unsigned threads : {1u, 2u, kSpillThreads}) {
+        for (const bool floors : {false, true}) {
+            QueryOptions options;
+            options.mode = ExecutionMode::PARALLEL;
+            options.threads = threads;
+            options.spill_everything = true;
+            if (floors) options.memory_limit = threads * kWorkerMinimumBytes;
+            const QueryResult got = db_->ExecuteSQL(all + " LIMIT 7", options);
+            const std::string where = std::to_string(threads) + " threads" + (floors ? ", floors only" : "");
+            ASSERT_EQ(got.tuples.size(), 7u) << where;
+            for (const Tuple& t : got.tuples) EXPECT_EQ(rows.count(std::string(t.GetData(), t.GetLength())), 1u) << where;
+            EXPECT_GT(db_->LastParallelStats().spill_files, 0u) << where;
+            EXPECT_TRUE(TempDirEmpty()) << where;
+        }
+    }
+}
+
 }  // namespace
 }  // namespace shilmandb::parallel

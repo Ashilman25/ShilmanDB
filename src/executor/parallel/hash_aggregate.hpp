@@ -51,4 +51,8 @@ void OffsetCountsForTest(Sink& aggregate_sink, int64_t offset);
 // Read by the aggregate's source when it prepares.
 void SetAggregateMergeGroupsForTest(size_t most);
 
+// Tests only: how many times any aggregate sink in this process wrote its table out,
+// in Consume or in Finalize. Tests take a difference.
+[[nodiscard]] uint64_t AggregateSpillsForTest();
+
 }  // namespace shilmandb::parallel

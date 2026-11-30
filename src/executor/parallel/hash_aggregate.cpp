@@ -9,6 +9,7 @@
 #include "storage/columnar/string_arena.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -43,6 +44,9 @@ constexpr size_t kWriterBytes = kSpillPartitions * PartitionedWriter::kPartition
 // Set only by tests, on the calling thread.
 // A merge of spilled groups splits past this many groups; 0 means no cap.
 size_t test_merge_groups = 0;
+
+// Tables written out by any aggregate sink; read only by tests.
+std::atomic<uint64_t> table_spills{0};
 
 // How an aggregate keeps its state.
 enum class StateKind : uint8_t { COUNT, SUM_EXACT, SUM_DOUBLE, AVG_EXACT, AVG_DOUBLE, MIN, MAX, NOT_NUMERIC };
@@ -763,14 +767,24 @@ struct AggLocal : LocalState {
     std::vector<uint32_t> group_of;  // per active row
     std::vector<uint32_t> pending;   // groups holding a batch's MIN / MAX string
     EvalScratch scratch;
-    MemoryReservation reservation;   // the table's estimated bytes, and the writer's buffers while it writes
+    MemoryReservation reservation;   // the table's room, plus the writer's buffers once it spills
     size_t counted{0};               // the part of the reservation that counts the table
+    size_t kept{0};                  // room a written-out table held, kept for the next table
     bool pooled{false};              // Finalize moved that count into one pooled reservation
     const std::string* temp_dir{nullptr};
     SpillCounters* counters{nullptr};
     bool spill_everything{false};
-    std::unique_ptr<PartitionedWriter> writer;  // made on the first spill; after the reservation it counts in
+    std::unique_ptr<PartitionedWriter> writer;  // made on the first spill, kept until Finalize; after the reservation it counts in
 };
+
+// Where SpillTable runs: in Consume the writer and room stay, at Finalize both go.
+enum class SpillAt : uint8_t { CONSUME, FINALIZE };
+
+// What the writer's buffers count: whatever the reservation holds past the table's room.
+size_t WriterBytes(const AggLocal& l) {
+    assert(l.reservation.Bytes() >= l.counted + l.kept && "the table's room is all held");
+    return l.reservation.Bytes() - l.counted - l.kept;
+}
 
 // Counts each active row in its group; a global aggregate has just group 0.
 void CountRows(std::vector<int64_t>& count, const uint32_t* group, uint32_t n, bool global) {
@@ -829,7 +843,7 @@ public:
         if (n == 0) return;
         if (!shape_->global) AssignGroups(in, l, n);
         for (size_t a = 0; a < shape_->aggs.size(); ++a) Update(a, in, l, n);
-        if (l.spill_everything || !Recount(l)) SpillTable(l, true);
+        if (l.spill_everything || !Recount(l)) SpillTable(l, SpillAt::CONSUME);
     }
 
     // Keeps the worker's table, arena and all, until Finalize.
@@ -838,6 +852,7 @@ public:
     // Tables leave the floors, spilling what must; unspilled with room, they merge in memory.
     // Otherwise the source merges them with any runs, one spill partition per morsel.
     void Finalize(QueryContext& ctx) override {
+        KeepOnlyTables(ctx);
         std::optional<MemoryReservation> pooled = LeaveFloors(ctx);
         const bool spilled = std::any_of(parts_.begin(), parts_.end(), [](const std::unique_ptr<LocalState>& part) {
             return static_cast<const AggLocal&>(*part).writer != nullptr;
@@ -880,6 +895,17 @@ private:
     // Combined part i.
     [[nodiscard]] AggLocal& Part(size_t i) { return static_cast<AggLocal&>(*parts_[i]); }
 
+    // Flushes each part's writer and gives back its kept room,
+    // so each part counts only its table.
+    void KeepOnlyTables(QueryContext& ctx) {
+        ForEachTask(ctx, parts_.size(), [this](size_t i) {
+            AggLocal& p = Part(i);
+            if (p.writer) p.writer->Flush();
+            if (p.kept > 0) p.reservation.Shrink(std::exchange(p.kept, 0));
+            assert(p.reservation.Bytes() == p.counted && "a part holds only its table's count");
+        });
+    }
+
     // Pools every table's count; refused, parts leave their floors, stuck ones spilling largest first.
     // After each spill the rest retry, then the pool. Returns the pool, if any.
     [[nodiscard]] std::optional<MemoryReservation> LeaveFloors(QueryContext& ctx) {
@@ -898,7 +924,7 @@ private:
             if (next > 0) pooled = PoolTables(ctx);
             if (pooled) return pooled;
             AggLocal& p = Part(stuck[next]);
-            for (size_t floor = left[stuck[next]]; floor > 0; floor = p.reservation.LeaveFloor()) SpillTable(p, false);
+            for (size_t floor = left[stuck[next]]; floor > 0; floor = p.reservation.LeaveFloor()) SpillTable(p, SpillAt::FINALIZE);
             size_t kept = next + 1;
             for (size_t at = next + 1; at < stuck.size(); ++at) {
                 const size_t i = stuck[at];
@@ -911,7 +937,7 @@ private:
     }
 
     // Pools every part's table count; nullopt, with nothing changed, when refused.
-    // Writers are flushed after each spill, so the parts keep nothing else.
+    // Each part holds only its table: writers were flushed and kept room given back first.
     [[nodiscard]] std::optional<MemoryReservation> PoolTables(QueryContext& ctx) {
         return PoolParts(ctx.budget, parts_.size(), [this](size_t i) -> AggLocal& { return Part(i); }, [](const AggLocal& p) { return p.counted; });
     }
@@ -957,6 +983,7 @@ private:
         std::vector<uint8_t> pooled;  // per part: 1 when merge holds its count instead
         for (size_t i = 0; i < parts_.size(); ++i) {
             AggLocal& p = Part(i);
+            assert(p.kept == 0 && !p.writer && "an unspilled part holds only its table");
             counted.push_back(p.counted);
             keep.push_back(std::min(p.counted, p.table.arena.BytesUsed()));
             pooled.push_back(p.pooled ? 1 : 0);
@@ -1017,34 +1044,56 @@ private:
         }
     }
 
-    // Brings the table's share of the reservation to its bytes; false when the budget refuses.
+    // Brings the table's share of the reservation to its bytes, kept room first;
+    // false when the budget refuses, even after the writer frees its buffers.
     [[nodiscard]] bool Recount(AggLocal& l) const {
         assert(!l.pooled && "a pooled table is counted in the pooled reservation");
         const size_t held = TableBytes(l.table, *shape_);
-        if (held < l.counted) {
-            l.reservation.Shrink(l.counted - held);
-        } else if (held > l.counted && !l.reservation.Grow(held - l.counted)) {
-            return false;
+        if (held <= l.counted) {
+            l.kept += l.counted - held;  // tables only grow, so this frees nothing in practice
+            l.counted = held;
+            return true;
         }
+        const size_t from_kept = std::min(l.kept, held - l.counted);
+        const size_t more = held - l.counted - from_kept;
+        if (more > 0 && !GrowTable(l, more)) return false;
+        l.kept -= from_kept;
         l.counted = held;
         return true;
     }
 
-    // Writes every group to disk by spill partition, then starts a fresh table; refill gives
-    // a global table its group back. It stays counted until freed, less the writer's room.
-    void SpillTable(AggLocal& l, bool refill) const {
+    // Grows the reservation for the table. Refused, a writer holding counted buffers
+    // writes them out to free their room, then it tries once more.
+    [[nodiscard]] static bool GrowTable(AggLocal& l, size_t bytes) {
+        if (l.reservation.Grow(bytes)) return true;
+        if (!l.writer || WriterBytes(l) == 0) return false;
+        l.writer->Flush();
+        return l.reservation.Grow(bytes);
+    }
+
+    // Writes every group to disk by spill partition and starts a fresh table.
+    // In Consume the writer and room stay for the next table; at Finalize both go.
+    void SpillTable(AggLocal& l, SpillAt at) const {
         const GroupShape& shape = *shape_;
         if (l.table.size > 0) {
-            const size_t room = std::min(l.counted, kWriterBytes);
+            table_spills.fetch_add(1, std::memory_order_relaxed);
+            // While written the table stays counted, less room for buffers the writer doesn't hold yet.
+            const size_t room = std::min(l.counted + l.kept, kWriterBytes - WriterBytes(l));
             if (room > 0) l.reservation.Shrink(room);
-            l.counted -= room;
+            const size_t from_kept = std::min(l.kept, room);
+            l.kept -= from_kept;
+            l.counted -= room - from_kept;
             if (!l.writer) l.writer = std::make_unique<PartitionedWriter>(shape.spill_arrays, SpillDirectory(l.temp_dir), l.counters, &l.reservation);
             WriteGroups(l.table, shape, l.table.size, [](size_t g) { return static_cast<uint32_t>(g); }, 0, *l.writer);
-            l.writer->Flush();
         }
         l.table = MakeTable(shape);
-        if (l.counted > 0) l.reservation.Shrink(std::exchange(l.counted, 0));
-        if (refill && shape.global) AddGlobalGroup(l.table, shape);
+        l.kept += std::exchange(l.counted, 0);
+        if (at == SpillAt::FINALIZE) {
+            if (l.writer) l.writer->Flush();
+            if (l.kept > 0) l.reservation.Shrink(std::exchange(l.kept, 0));
+            return;
+        }
+        if (shape.global) AddGlobalGroup(l.table, shape);
     }
 
     // Hands the source every worker's table, its spill file and its count, unmerged, and the
@@ -1056,6 +1105,7 @@ private:
         out.count_offset = count_offset_;
         for (size_t i = 0; i < parts_.size(); ++i) {
             AggLocal& p = Part(i);
+            assert(p.kept == 0 && "kept room was given back before the parts left their floors");
             if (p.writer) {
                 std::optional<SpillFile> file = p.writer->TakeFile();
                 p.writer.reset();  // before its reservation moves
@@ -1628,6 +1678,11 @@ size_t AggregateCountedBytesForTest(const LocalState& sink_local) {
 // Read once per aggregate, by its source's Prepare.
 void SetAggregateMergeGroupsForTest(size_t most) {
     test_merge_groups = most;
+}
+
+// A relaxed count, safe under concurrent workers.
+uint64_t AggregateSpillsForTest() {
+    return table_spills.load(std::memory_order_relaxed);
 }
 
 }  // namespace shilmandb::parallel
