@@ -70,13 +70,11 @@ protected:
         db_->LoadTable("t", Schema({Column("k", ColumnType::Integer()), Column("v", ColumnType::Integer())}), tbl_file_, load);
     }
 
-    // Runs the aggregate query in this mode, with these threads and this limit.
-    QueryResult Run(ExecutionMode mode, unsigned threads, std::optional<size_t> limit, bool spill_everything = false) {
+    // Runs the aggregate query with these threads and this limit.
+    QueryResult Run(unsigned threads, std::optional<size_t> limit) {
         QueryOptions options;
-        options.mode = mode;
         options.threads = threads;
         options.memory_limit = limit;
-        options.spill_everything = spill_everything;
         return db_->ExecuteSQL("SELECT k, SUM(v), COUNT(*) FROM t GROUP BY k", options);
     }
 };
@@ -1141,7 +1139,7 @@ TEST_F(ParallelMemoryBudgetTest, DefaultsComeFromTheMachineAndTheFile) {
 TEST_F(ParallelMemoryBudgetTest, StatsReportTheLimit) {
     OpenDatabase();
     for (unsigned threads : {2u, 1u}) {
-        const QueryResult r = Run(ExecutionMode::PARALLEL, threads, 256 * kMiB);
+        const QueryResult r = Run(threads, 256 * kMiB);
         EXPECT_EQ(r.tuples.size(), 50u);
         const ParallelQueryStats& s = db_->LastParallelStats();
         EXPECT_EQ(s.threads, threads);
@@ -1157,27 +1155,20 @@ TEST_F(ParallelMemoryBudgetTest, StatsReportTheLimit) {
     }
 
     // Without a limit the query takes the database's default.
-    (void)Run(ExecutionMode::PARALLEL, 2, std::nullopt);
+    (void)Run(2, std::nullopt);
     EXPECT_EQ(db_->LastParallelStats().memory_limit, db_->GetDefaultMemoryLimit());
     db_->SetDefaultMemoryLimit(64 * kMiB);
-    (void)Run(ExecutionMode::PARALLEL, 2, std::nullopt);
+    (void)Run(2, std::nullopt);
     EXPECT_EQ(db_->LastParallelStats().memory_limit, 64 * kMiB);
-
-    // Tuple and vectorized modes ignore the limit and spill_everything, and leave the stats alone.
-    for (ExecutionMode mode : {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED}) {
-        const QueryResult want = Run(mode, 0, size_t{1}, true);
-        EXPECT_EQ(want.tuples.size(), 50u);
-        EXPECT_EQ(db_->LastParallelStats().memory_limit, 64 * kMiB);
-    }
 }
 
 TEST_F(ParallelMemoryBudgetTest, TooSmallLimitFailsTheQueryOnly) {
     OpenDatabase();
-    (void)Run(ExecutionMode::PARALLEL, 2, 256 * kMiB);
+    (void)Run(2, 256 * kMiB);
     const ParallelQueryStats before = db_->LastParallelStats();
 
     const size_t limit = 2 * kWorkerMinimumBytes - 1;
-    EXPECT_EQ(ErrorOf([&] { (void)Run(ExecutionMode::PARALLEL, 2, limit); }),
+    EXPECT_EQ(ErrorOf([&] { (void)Run(2, limit); }),
               "memory limit 16777215 is too small for 2 threads (needs at least 16777216)");
     // The error keeps the last stats.
     EXPECT_EQ(db_->LastParallelStats().memory_limit, before.memory_limit);
@@ -1185,7 +1176,7 @@ TEST_F(ParallelMemoryBudgetTest, TooSmallLimitFailsTheQueryOnly) {
     EXPECT_EQ(db_->LastParallelStats().peak_tracked_bytes, before.peak_tracked_bytes);
 
     // One thread fits the same limit, and the database still works.
-    const QueryResult r = Run(ExecutionMode::PARALLEL, 1, limit);
+    const QueryResult r = Run(1, limit);
     EXPECT_EQ(r.tuples.size(), 50u);
     EXPECT_EQ(db_->LastParallelStats().memory_limit, limit);
 }

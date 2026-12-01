@@ -349,7 +349,7 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
     return counts;
 }
 
-// The output columns of a TUPLE or VECTORIZED plan that a parallel plan types BIGINT.
+// Output columns a parallel plan types BIGINT, in a plan made with parallel planning off.
 [[nodiscard]] inline std::vector<bool> CountColumns(const PlanNode& node) {
     std::vector<std::vector<bool>> below;
     for (const auto& child : node.children) below.push_back(CountColumns(*child));
@@ -371,7 +371,7 @@ inline std::vector<bool> RetypeCountColumns(PlanNode& node, size_t& retyped) {
     return counts;
 }
 
-// Turns a TUPLE or VECTORIZED plan into the types a parallel plan gives it.
+// Gives a plan made with parallel planning off the types a parallel plan has.
 // Returns how many columns it retyped, across every node.
 inline size_t RetypeCountColumns(PlanNode& root) {
     size_t retyped = 0;

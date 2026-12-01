@@ -374,7 +374,7 @@ TEST_F(ParallelBigValueTest, ScanJoinGroupSortKeepBytes) {
     for (uint32_t r = 0; r < kRowGroupSize; ++r) ASSERT_EQ(whole.GetString(r), s[kGroup1 + r]) << "row " << kGroup1 + r;
 }
 
-TEST_F(ParallelBigValueTest, OtherModesStopAt65535) {
+TEST_F(ParallelBigValueTest, ResultsStopAt65535) {
     const Special& v = Specials();
     std::vector<std::string> mid(300);
     for (size_t i = 0; i < mid.size(); ++i) mid[i] = "m" + std::to_string(i);
@@ -394,28 +394,25 @@ TEST_F(ParallelBigValueTest, OtherModesStopAt65535) {
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return mid[a] != mid[b] ? mid[a] < mid[b] : a < b; });
 
-    for (const ExecutionMode mode : {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED, ExecutionMode::PARALLEL}) {
-        SCOPED_TRACE("mode " + std::to_string(static_cast<int>(mode)));
-        // Values up to 65,535 bytes come back exactly, in any order and sorted.
-        const QueryResult all = Run("SELECT id, s FROM mid", mode);
-        ASSERT_EQ(all.tuples.size(), mid.size());
-        for (size_t i = 0; i < all.tuples.size(); ++i) {
-            const auto id = static_cast<size_t>(IntCell(all, i, 0));
-            ASSERT_LT(id, mid.size());
-            EXPECT_EQ(TextCell(all, i, 1), mid[id]) << "id " << id;
-        }
-        const QueryResult sorted = Run("SELECT id, s FROM mid ORDER BY s, id", mode);
-        ASSERT_EQ(sorted.tuples.size(), mid.size());
-        for (size_t i = 0; i < sorted.tuples.size(); ++i) {
-            EXPECT_EQ(IntCell(sorted, i, 0), static_cast<int64_t>(order[i])) << "row " << i;
-            EXPECT_EQ(TextCell(sorted, i, 1), mid[order[i]]) << "row " << i;
-        }
-
-        // A result row can't hold more than 65,535 bytes of text in any mode.
-        EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT oid, os FROM over WHERE oid = 3", mode); }),
-                  "VARCHAR exceeds maximum length of 65535 bytes");
-        EXPECT_EQ(Run("SELECT oid FROM over", mode).tuples.size(), over.size());
+    // Values up to 65,535 bytes come back exactly, in any order and sorted.
+    const QueryResult all = Run("SELECT id, s FROM mid", ExecutionMode::PARALLEL);
+    ASSERT_EQ(all.tuples.size(), mid.size());
+    for (size_t i = 0; i < all.tuples.size(); ++i) {
+        const auto id = static_cast<size_t>(IntCell(all, i, 0));
+        ASSERT_LT(id, mid.size());
+        EXPECT_EQ(TextCell(all, i, 1), mid[id]) << "id " << id;
     }
+    const QueryResult sorted = Run("SELECT id, s FROM mid ORDER BY s, id", ExecutionMode::PARALLEL);
+    ASSERT_EQ(sorted.tuples.size(), mid.size());
+    for (size_t i = 0; i < sorted.tuples.size(); ++i) {
+        EXPECT_EQ(IntCell(sorted, i, 0), static_cast<int64_t>(order[i])) << "row " << i;
+        EXPECT_EQ(TextCell(sorted, i, 1), mid[order[i]]) << "row " << i;
+    }
+
+    // A result row can't hold more than 65,535 bytes of text.
+    EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT oid, os FROM over WHERE oid = 3", ExecutionMode::PARALLEL); }),
+              "VARCHAR exceeds maximum length of 65535 bytes");
+    EXPECT_EQ(Run("SELECT oid FROM over", ExecutionMode::PARALLEL).tuples.size(), over.size());
 }
 
 TEST_F(ParallelBigValueTest, BatchEndsAtTheByteCap) {

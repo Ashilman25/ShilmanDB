@@ -83,7 +83,7 @@ bool HasStringColumn(const Schema& schema) {
     return std::any_of(columns.begin(), columns.end(), [](const Column& c) { return PhysicalKindOf(c.storage_type) == PhysicalKind::STRING; });
 }
 
-// Only these executor types get a range, as in the row store's stats.
+// Only these executor types get a range, as TableStats::min_max says.
 bool KeepsRange(TypeId type) {
     return type == TypeId::INTEGER || type == TypeId::BIGINT || type == TypeId::DECIMAL || type == TypeId::DATE;
 }

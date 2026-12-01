@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <utility>
 
 namespace shilmandb::parallel {
@@ -51,21 +52,30 @@ constexpr size_t kGatherChunk = 512;
 }
 
 // Makes one directory; fine if it's already one, even one another worker just made.
-void MakeOneDirectory(const std::string& path, const std::string& dir) {
+// True only when this call made it.
+bool MakeOneDirectory(const std::string& path, const std::string& dir) {
     struct stat st {};
-    if (::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return;
-    if (::mkdir(path.c_str(), 0700) == 0) return;
+    if (::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return false;
+    if (::mkdir(path.c_str(), 0700) == 0) return true;
     const int error_number = errno;
+    
     if (error_number != EEXIST) ThrowNoSpace(dir, error_number);
     if (::stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) ThrowNoSpace(dir, ENOTDIR);
+    return false;
 }
 
-// Makes dir and any missing parents.
-void MakeDirectory(const std::string& dir) {
+// Makes dir and any missing parents, noting in counters each one it made.
+void MakeDirectory(const std::string& dir, SpillCounters* counters) {
+    const auto make = [&dir, counters](const std::string& path) {
+        if (!MakeOneDirectory(path, dir) || counters == nullptr) return;
+        const std::lock_guard<std::mutex> lock(counters->dirs_mutex);
+        counters->made_dirs.push_back(path);
+    };
+
     for (size_t slash = dir.find('/', 1); slash != std::string::npos; slash = dir.find('/', slash + 1)) {
-        MakeOneDirectory(dir.substr(0, slash), dir);
+        make(dir.substr(0, slash));
     }
-    MakeOneDirectory(dir, dir);
+    make(dir);
 }
 
 // Adds the time it's alive to the counters' nanos, if there are counters.
@@ -165,7 +175,7 @@ TempFile::Descriptor& TempFile::Descriptor::operator=(Descriptor&& other) noexce
 // Opens a new file only this process can name, then unlinks it before any write.
 // If that fails, unlink is tried once more so no named file is left.
 TempFile::TempFile(const std::string& dir, SpillCounters* counters) : dir_(dir), counters_(counters) {
-    MakeDirectory(dir_);
+    MakeDirectory(dir_, counters_);
     std::string path;
     int fd = -1;
     for (int attempt = 0; fd < 0; ++attempt) {
@@ -512,6 +522,17 @@ const std::string& SpillDirectory(const std::string* dir) {
     assert(dir != nullptr && "spilling needs a temp directory");
     if (dir == nullptr) throw DatabaseException("spilling needs a temp directory");
     return *dir;
+}
+
+// A child's path is longer than its parent's, so longest first is deepest first.
+void RemoveMadeDirectories(SpillCounters& counters) {
+    std::vector<std::string> dirs;
+    {
+        const std::lock_guard<std::mutex> lock(counters.dirs_mutex);
+        dirs.swap(counters.made_dirs);
+    }
+    std::sort(dirs.begin(), dirs.end(), [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+    for (const std::string& dir : dirs) (void)::rmdir(dir.c_str());
 }
 
 }  // namespace shilmandb::parallel

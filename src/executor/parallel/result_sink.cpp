@@ -19,7 +19,7 @@ struct ResultLocal : LocalState {
     size_t rows{0};
 };
 
-// Row r as the Value today's columnar scan would give, built with its type's constructor.
+// Row r as the Value ToExecutorValue gives, built with its type's constructor.
 Value MakeValue(const VType& t, const ColumnBuffer& buf, size_t r) {
     switch (t.kind) {
         case Kind::INTEGER:

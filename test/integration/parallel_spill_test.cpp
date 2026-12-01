@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -430,6 +431,102 @@ TEST_F(ParallelSpillTest, FailureMidSpillLeavesNothing) {
         ExpectNothingLeft(*db, descriptors, label);
         EXPECT_EQ(ExactDifference(RunParallel(*db, q3, settings), want), "") << label << ": after the damaged block";
     }
+}
+
+// A grouped, sorted query on one small columnar table of several row groups,
+// for what spilling leaves behind in the temp directory.
+class ParallelTempDirectoryTest : public ::testing::Test {
+protected:
+    static constexpr int64_t kRows = 150000;
+    static constexpr int64_t kGroups = 97;
+    static constexpr const char* kSql = "SELECT b, COUNT(*), SUM(a) FROM t GROUP BY b ORDER BY b";
+    std::string base_;
+    std::unique_ptr<Database> db_;
+
+    void SetUp() override {
+        base_ = (std::filesystem::temp_directory_path() / ("shilmandb_parallel_temp_dir_test_" + std::to_string(::getpid()))).string();
+        RemoveFiles();
+        {
+            std::ofstream tbl(base_ + ".tbl");
+            for (int64_t n = 0; n < kRows; ++n) tbl << n << "|" << n % kGroups << "\n";
+        }
+        db_ = std::make_unique<Database>(base_ + ".db", kPoolPages);
+        LoadOptions options;
+        options.storage = StorageKind::COLUMNAR;
+        db_->LoadTable("t", Schema({Column("a", ColumnType::BigInt()), Column("b", ColumnType::BigInt())}), base_ + ".tbl", options);
+    }
+
+    void TearDown() override {
+        db_.reset();
+        RemoveFiles();
+    }
+
+    // Removes every file and directory this test may have made.
+    void RemoveFiles() const {
+        for (const std::string suffix : {".db", ".tbl"}) std::filesystem::remove(base_ + suffix);
+        for (const std::string suffix : {".db.tmp", "_outer", "_existing", "_failing"}) std::filesystem::remove_all(base_ + suffix);
+    }
+
+    // Runs the query with every breaker spilling; fails the test if it didn't spill.
+    void RunSpilling(unsigned threads) {
+        RunSettings settings;
+        settings.threads = threads;
+        settings.spill_everything = true;
+        const QueryResult result = RunParallel(*db_, kSql, settings);
+        EXPECT_EQ(result.tuples.size(), static_cast<size_t>(kGroups));
+        ASSERT_GT(db_->LastParallelStats().spill_files, 0u) << "the query has to spill for this test to mean anything";
+    }
+};
+
+TEST_F(ParallelTempDirectoryTest, DefaultDirectoryGoesAfterSpilling) {
+    const std::string dir = db_->GetTempDirectory();
+    ASSERT_EQ(dir, base_ + ".db.tmp");
+    ASSERT_FALSE(std::filesystem::exists(dir));
+    RunSpilling(4);
+    EXPECT_FALSE(std::filesystem::exists(dir));
+}
+
+TEST_F(ParallelTempDirectoryTest, MissingNestedDirectoriesGo) {
+    const std::string outer = base_ + "_outer";
+    ASSERT_FALSE(std::filesystem::exists(outer));
+    db_->SetTempDirectory(outer + "/inner");
+    RunSpilling(4);
+    EXPECT_FALSE(std::filesystem::exists(outer + "/inner"));
+    EXPECT_FALSE(std::filesystem::exists(outer));
+}
+
+TEST_F(ParallelTempDirectoryTest, DirectoriesThatWereThereStay) {
+    const std::string existing = base_ + "_existing";
+    ASSERT_TRUE(std::filesystem::create_directory(existing));
+
+    // A missing directory under it goes; it stays
+    db_->SetTempDirectory(existing + "/inner");
+    RunSpilling(1);
+    EXPECT_FALSE(std::filesystem::exists(existing + "/inner"));
+    EXPECT_TRUE(std::filesystem::is_directory(existing));
+
+    // As the temp directory itself, it stays too
+    db_->SetTempDirectory(existing);
+    RunSpilling(1);
+    EXPECT_TRUE(std::filesystem::is_directory(existing));
+    EXPECT_TRUE(std::filesystem::is_empty(existing));
+}
+
+TEST_F(ParallelTempDirectoryTest, FailedSpillLeavesNoDirectory) {
+    const std::string failing = base_ + "_failing";
+    const std::string dir = failing + "/inner";
+    db_->SetTempDirectory(dir);
+    RunSettings settings;
+    settings.threads = 4;
+    settings.spill_everything = true;
+    std::string error;
+    {
+        const FailWritesScope fail(ENOSPC);
+        error = RunCaught(*db_, kSql, settings);
+    }
+    EXPECT_EQ(error, "out of temp space in " + dir + " while spilling: " + std::strerror(ENOSPC));
+    EXPECT_FALSE(std::filesystem::exists(dir));
+    EXPECT_FALSE(std::filesystem::exists(failing));
 }
 
 }  // namespace

@@ -17,7 +17,6 @@
 #include "parser/parser.hpp"
 #include "planner/cost_model.hpp"
 #include "planner/index_selector.hpp"
-#include "planner/plan_dump.hpp"
 #include "planner/plan_node.hpp"
 #include "planner/planner.hpp"
 #include "reference/reference.hpp"
@@ -32,7 +31,6 @@ constexpr uint32_t kGroupRows = 65536;
 constexpr uint32_t kRows = 4 * kGroupRows;  // cs: 4 row groups
 constexpr uint32_t kWideRows = 20000;       // w18
 constexpr uint32_t kW19Rows = 2000;         // w19
-constexpr uint32_t kRowStoreRows = 5000;    // rs
 
 // cs's columns, by number.
 constexpr uint32_t kId = 0, kK = 1, kAmt = 2, kNote = 3, kTag = 4;
@@ -102,8 +100,7 @@ protected:
         std::filesystem::remove(file_);
     }
 
-    // cs (columnar, indexes on id and k), w18 (columnar, a wide NUMERIC with an index)
-    // and rs (row store, an index on k).
+    // cs (indexes on id and k) and w18 (a wide NUMERIC with an index), both columnar.
     static Database& Db() {
         if (db_) return *db_;
         std::filesystem::remove(file_);
@@ -152,25 +149,14 @@ protected:
                        w19, columnar);
         std::filesystem::remove(w19);
 
-        const std::string rs = file_ + "_rs.tbl";
-        {
-            std::ofstream f(rs, std::ios::binary);
-            for (uint32_t r = 0; r < kRowStoreRows; ++r) f << r << "|" << (r * 7919u) % kRowStoreRows << "\n";
-        }
-        LoadOptions row;
-        row.storage = StorageKind::ROW;
-        db_->LoadTable("rs", Schema({Column("rs_id", TypeId::INTEGER), Column("rs_k", TypeId::INTEGER)}), rs, row);
-        std::filesystem::remove(rs);
-
         auto* catalog = db_->GetCatalog();
         (void)catalog->CreateIndex("cs_id", "cs", "id");
         (void)catalog->CreateIndex("cs_k", "cs", "k");
         (void)catalog->CreateIndex("w18_m18", "w18", "m18");
-        (void)catalog->CreateIndex("rs_k", "rs", "rs_k");
         (void)catalog->CreateIndex("w19_m", "w19", "m");
         (void)catalog->CreateIndex("w19_big", "w19", "big");
         (void)catalog->CreateIndex("w19_n15", "w19", "n15");
-        for (const std::string t : {"cs", "w18", "w19", "rs"}) catalog->UpdateTableStats(t);
+        for (const std::string t : {"cs", "w18", "w19"}) catalog->UpdateTableStats(t);
         return *db_;
     }
 
@@ -227,39 +213,6 @@ TEST_F(ColumnarScanCostTest, ExpectedPagesTouchedBounds) {
         EXPECT_GT(touched, last) << k;
         last = touched;
     }
-}
-
-TEST_F(ColumnarScanCostTest, RowModesIgnoreColumnarCosts) {
-    // Today's plans don't move whatever the override says; nor do row-store tables' in any mode.
-    Database& db = Db();
-    const std::vector<std::string> queries = {
-        "SELECT id, k, amt FROM cs WHERE k >= 1000 AND k <= 1261",
-        "SELECT id, k, amt FROM cs WHERE k >= 1000 AND k <= 132071",
-        "SELECT note FROM cs WHERE id >= 70000 AND id <= 70500 AND amt < 50.00",
-        "SELECT w_id FROM w18 WHERE m18 = 1234567890123456.78",
-        "SELECT rs_id FROM rs WHERE rs_k >= 10 AND rs_k <= 20",
-        "SELECT rs_id FROM rs WHERE rs_k >= 10",
-    };
-    const std::vector<std::optional<ColumnarScanCosts>> overrides = {std::nullopt, ForceSeq(), ForceIndex(), ColumnarScanCosts{5.0, 1.0, 3.0, 2.0}};
-    for (const std::string& sql : queries) {
-        SCOPED_TRACE(sql);
-        const bool row_store = sql.find("FROM rs") != std::string::npos;
-        std::vector<ExecutionMode> modes = {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED};
-        if (row_store) modes.push_back(ExecutionMode::PARALLEL);
-        for (ExecutionMode mode : modes) {
-            db.SetColumnarScanCosts(std::nullopt);
-            const std::string want = test::DumpPlan(*PlanFor(sql, mode));
-            for (const auto& o : overrides) {
-                db.SetColumnarScanCosts(o);
-                EXPECT_EQ(test::DumpPlan(*PlanFor(sql, mode)), want) << "mode " << static_cast<int>(mode);
-            }
-        }
-    }
-    db.SetColumnarScanCosts(std::nullopt);
-    // The row store picks its index for a narrow range
-    // and a table scan for a wide one, as today.
-    EXPECT_TRUE(UsesIndex("SELECT rs_id FROM rs WHERE rs_k >= 10 AND rs_k <= 20"));
-    EXPECT_FALSE(UsesIndex("SELECT rs_id FROM rs WHERE rs_k >= 10"));
 }
 
 TEST_F(ColumnarScanCostTest, PicksScanWhenIndexTouchesEveryPage) {

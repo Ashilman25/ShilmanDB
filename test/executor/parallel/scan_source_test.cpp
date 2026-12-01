@@ -452,7 +452,7 @@ TEST_F(ParallelScanSourceTest, DenseAndSparsePathsAgree) {
             saw_by_row = saw_by_row || (s < d && u == s);
         }
 
-        // The whole engine gives what the reference (today's tuple mode) gives.
+        // The whole engine gives what the reference (the old tuple mode) gives.
         std::string sql = "SELECT ";
         for (size_t k = 0; k < columns.size(); ++k) sql += (k > 0 ? ", " : "") + std::string(kNames[columns[k]]);
         sql += " FROM t WHERE " + where;
@@ -693,6 +693,13 @@ TEST_F(ParallelScanSourceTest, CountersCountRowsAndGroups) {
     EXPECT_EQ(run.counters.rows_decoded[kA], kRows);
     EXPECT_EQ(run.counters.rows_decoded[kTs], kRows);
     EXPECT_EQ(run.counters.rows_decoded[kB], 0u);
+}
+
+TEST_F(ParallelScanSourceTest, ReadColumnsChecksTheListedColumns) {
+    const TableInfo& info = *db_->GetCatalog()->GetTable("t");
+    EXPECT_EQ(ColumnarReadColumns(info, std::nullopt), (std::vector<uint32_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+    EXPECT_EQ(ColumnarReadColumns(info, std::vector<uint32_t>{kTs, kA}), (std::vector<uint32_t>{kTs, kA}));
+    EXPECT_EQ(ErrorOf([&] { (void)ColumnarReadColumns(info, std::vector<uint32_t>{kA, kColumns}); }), "t: no column 8 to read");
 }
 
 TEST_F(ParallelScanSourceTest, NullInFilterColumnIsRefused) {

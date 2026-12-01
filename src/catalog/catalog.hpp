@@ -1,6 +1,5 @@
 #pragma once
 #include "buffer/buffer_pool_manager.hpp"
-#include "storage/table_heap.hpp"
 #include "index/btree_index.hpp"
 #include "catalog/schema.hpp"
 #include "catalog/table_stats.hpp"
@@ -16,17 +15,15 @@ namespace shilmandb {
 class ColumnarFile;
 struct BulkLoadOptions;
 
-enum class StorageKind { ROW, COLUMNAR };
+enum class StorageKind { COLUMNAR };
 
 struct TableInfo {
     std::string name;
     Schema schema;
-    std::unique_ptr<TableHeap> table;
-    page_id_t first_page_id;
     TableStats stats;
-    StorageKind storage{StorageKind::ROW};
-    std::unique_ptr<ColumnarTable> columnar;  // set when COLUMNAR
-    uint32_t oid{0};                          // 0 for row-store tables
+    StorageKind storage{StorageKind::COLUMNAR};
+    std::unique_ptr<ColumnarTable> columnar;  // null for a table created but never loaded
+    uint32_t oid{0};                          // its id in the file; 0 when never loaded
 };
 
 struct IndexInfo {
@@ -36,7 +33,7 @@ struct IndexInfo {
     uint32_t col_idx;
     std::unique_ptr<BTreeIndex> index;
     page_id_t root_page_id;
-    uint32_t oid{0};  // 0 for row-store indexes
+    uint32_t oid{0};  // its id in the file
 };
 
 class Catalog {
@@ -48,15 +45,18 @@ public:
 
     // Loads a columnar table and commits it to the file.
     // An existing one with the same columns is replaced, indexes rebuilt, in one commit.
+    // A table CreateTable registered is refused.
     TableInfo* LoadColumnarTable(const std::string& name, const Schema& schema, const std::string& path, const BulkLoadOptions& options);
 
+    // Registers a table with no storage: it plans, but every read of it fails.
     [[nodiscard]] TableInfo* CreateTable(const std::string& name, const Schema& schema);
     [[nodiscard]] TableInfo* GetTable(const std::string& name);
 
     [[nodiscard]] IndexInfo* CreateIndex(const std::string& index_name, const std::string& table_name, const std::string& column_name);
     [[nodiscard]] IndexInfo* GetIndex(const std::string& index_name);
     [[nodiscard]] std::vector<IndexInfo*> GetTableIndexes(const std::string& table_name);
-    
+
+    // Changes nothing: stats come from the loader, or are set by hand.
     void UpdateTableStats(const std::string& table_name);
 
 private:
@@ -77,5 +77,8 @@ private:
     std::unordered_map<std::string, std::unique_ptr<TableInfo>> tables_;
     std::unordered_map<std::string, std::unique_ptr<IndexInfo>> indexes_;
 };
+
+// The error for reading a table that CreateTable registered but nothing loaded.
+[[nodiscard]] std::string NeverLoadedError(const std::string& table);
 
 }  // namespace shilmandb

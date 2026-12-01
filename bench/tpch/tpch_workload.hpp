@@ -294,7 +294,7 @@ struct TableLoad {
 };
 
 // Loads all 7 tables from data_dir (which must end with '/'), printing one line per table.
-// The default options load into the row store.
+// The default options load columnar tables.
 inline std::vector<TableLoad> LoadTables(Database& db, const std::string& data_dir, const LoadOptions& options = {}) {
     const bool columnar = options.storage == StorageKind::COLUMNAR;
     std::vector<TableLoad> loads;

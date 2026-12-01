@@ -1,6 +1,5 @@
 #include "engine/database.hpp"
 #include "buffer/eviction_policy_factory.hpp"
-#include "executor/executor.hpp"
 #include "executor/parallel/parallel_executor.hpp"
 #include "common/exception.hpp"
 #include "storage/columnar/bulk_loader.hpp"
@@ -53,7 +52,7 @@ struct Args {
     bool create_indexes{true};
     int warmup_runs{1};
     int timed_runs{5};
-    ExecutionMode exec_mode{ExecutionMode::TUPLE};
+    ExecutionMode exec_mode{ExecutionMode::PARALLEL};
     unsigned threads{0};  // parallel mode only; 0 = one per core
     std::optional<size_t> memory_limit;  // parallel mode only; unset = the database's default
     std::string temp_dir;                // parallel mode only; not given = the database's default
@@ -70,7 +69,7 @@ struct Args {
     std::string dump_page_owners;  // write the page-owner map to this path, then exit
     bool keep_load_pool{false};  // a workload starts with the pool the load left, not an empty one
     bool cold{false};            // single only: empty the pool before every timed run
-    StorageKind storage{StorageKind::ROW};
+    StorageKind storage{StorageKind::COLUMNAR};
     unsigned load_threads{1};    // columnar loader threads; one per core unless --load-threads
     bool reuse_db{false};        // open the columnar file a run left instead of loading
 #ifdef SHILMANDB_HAS_LIBTORCH
@@ -84,11 +83,11 @@ static void PrintUsage(const char* prog) {
               << " [--enable-tracing <path> [--trace-collapse]] [--pool-size <N>] [--create-indexes <true|false>]"
               << " [--warmup <N>] [--runs <N>]"
               << " [--results-dir <path>]"
-              << " [--execution-mode <tuple|vectorized|parallel> [--threads <N>] [--memory-limit <bytes>[K|M|G]] [--temp-dir <path>]]"
+              << " [--execution-mode parallel (the default) [--threads <N>] [--memory-limit <bytes>[K|M|G]] [--temp-dir <path>]]"
               << " [--miss-penalty-us <N>] [--direct-io] [--policy-timing] [--planner-read-us <X>]"
               << " [--workload <single|stream|lookup|mixed>] [--stream-length <N>] [--seed <S>] [--keep-load-pool] [--cold]"
               << " [--dump-page-owners <path>]"
-              << " [--storage <row|columnar>] [--load-threads <N>] [--reuse-db]"
+              << " [--storage columnar (the default)] [--load-threads <N>] [--reuse-db]"
               << " [--eviction-policy <lru|clock|lru2|arc|lirs|learned-v2|learned-v1>] [--eviction-model-path <path>]"
 #ifdef SHILMANDB_HAS_LIBTORCH
               << " [--use-learned-join --join-model-path <path>]"
@@ -194,10 +193,8 @@ static Args ParseArgs(int argc, char* argv[]) {
             args.results_dir = argv[++i];
         } else if (arg == "--execution-mode" && i + 1 < argc) {
             std::string mode_str = argv[++i];
-            if (mode_str == "vectorized") {
-                args.exec_mode = ExecutionMode::VECTORIZED;
-            } else if (mode_str == "tuple") {
-                args.exec_mode = ExecutionMode::TUPLE;
+            if (mode_str == "tuple" || mode_str == "vectorized") {
+                ExitWithError("--execution-mode " + mode_str + " is no longer supported; use --execution-mode parallel");
             } else if (mode_str == "parallel") {
                 args.exec_mode = ExecutionMode::PARALLEL;
             } else {
@@ -273,7 +270,7 @@ static Args ParseArgs(int argc, char* argv[]) {
         } else if (arg == "--storage" && i + 1 < argc) {
             const std::string val = argv[++i];
             if (val == "row") {
-                args.storage = StorageKind::ROW;
+                ExitWithError("--storage row is no longer supported; use --storage columnar");
             } else if (val == "columnar") {
                 args.storage = StorageKind::COLUMNAR;
             } else {
@@ -363,8 +360,6 @@ static Args ParseArgs(int argc, char* argv[]) {
     if (!args.temp_dir.empty() && !parallel_mode) ExitWithError("--temp-dir needs --execution-mode parallel");
     // The parallel executor reads only columnar tables, so every query would fail
     if (parallel_mode && !columnar) ExitWithError("--execution-mode parallel needs --storage columnar");
-    // Page owners walk heap pages, which a columnar table doesn't have
-    if (!args.dump_page_owners.empty() && columnar) ExitWithError("--dump-page-owners needs --storage row");
     // The loader runs at most kMaxLoadThreads workers, so the count printed is the real one
     if (columnar && !load_threads_given) args.load_threads = std::clamp(std::thread::hardware_concurrency(), 1U, kMaxLoadThreads);
     if (!single && !args.stream_length) {
@@ -409,11 +404,8 @@ static double ToMs(std::chrono::nanoseconds t) {
 
 static const char* BoolText(bool b) { return b ? "true" : "false"; }
 
-// "tuple", "vectorized" or "parallel", as run_info.csv records it.
-static const char* ModeName(ExecutionMode mode) {
-    if (mode == ExecutionMode::PARALLEL) return "parallel";
-    return mode == ExecutionMode::VECTORIZED ? "vectorized" : "tuple";
-}
+// The mode as run_info.csv records it; parallel is the only one.
+static const char* ModeName(ExecutionMode /*mode*/) { return "parallel"; }
 
 // The mode, thread count and memory limit every query of this run gets.
 static QueryOptions MakeQueryOptions(const Args& args) {
@@ -1106,10 +1098,11 @@ int main(int argc, char* argv[]) {
         std::vector<std::string> verify_tables = {
             "region", "nation", "part", "supplier", "customer", "orders", "lineitem"
         };
+        const QueryOptions count_options = MakeQueryOptions(args);
         for (const auto& name : verify_tables) {
             std::string sql = "SELECT COUNT(*) FROM " + name;
             try {
-                auto result = db.ExecuteSQL(sql);
+                auto result = db.ExecuteSQL(sql, count_options);
                 if (!result.tuples.empty()) {
                     std::cout << "  " << name << ": " << result.tuples[0].GetValue(result.schema, 0).ToString() << " rows\n";
                 }

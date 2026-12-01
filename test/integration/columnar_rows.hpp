@@ -60,7 +60,7 @@ inline void LoadColumnarRows(Database& db, const std::string& name, const Schema
 }
 
 // An empty columnar table with blank stats, for planning tests that set them by hand.
-// The planner then sees what a new row-store table showed: page count 0, no counts.
+// The planner then sees what a table CreateTable registered shows: page count 0, no counts.
 inline TableInfo* EmptyColumnarTable(Database& db, const std::string& name, const Schema& schema) {
     LoadColumnarRows(db, name, schema, {});
     TableInfo* info = db.GetCatalog()->GetTable(name);

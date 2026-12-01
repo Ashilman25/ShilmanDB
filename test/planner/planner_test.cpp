@@ -865,12 +865,11 @@ TEST_F(ParallelPlanningTest, CountIsBigintOnlyWhenParallel) {
     const std::string sql = "SELECT l_returnflag, COUNT(*) FROM lineitem GROUP BY l_returnflag";
     EXPECT_EQ(PlanFor(sql, ExecutionMode::PARALLEL)->output_schema.GetColumn(1).type, TypeId::BIGINT);
     EXPECT_EQ(reference::Plan(*db_, sql).plan->output_schema.GetColumn(1).type, TypeId::INTEGER);
-    EXPECT_EQ(PlanFor(sql, ExecutionMode::VECTORIZED)->output_schema.GetColumn(1).type, TypeId::INTEGER);
 
     // The aggregate's own columns, an alias, an expression above one and a sort follow.
     const std::string more = "SELECT COUNT(l_quantity) AS n, COUNT(*) + 1, SUM(l_quantity), MIN(l_quantity) "
                              "FROM lineitem ORDER BY n";
-    // The parallel planner, the reference's (parallel planning off), and vectorized mode's.
+    // The parallel planner and the reference's (parallel planning off).
     struct Planned {
         std::string what;
         TypeId count;
@@ -879,7 +878,6 @@ TEST_F(ParallelPlanningTest, CountIsBigintOnlyWhenParallel) {
     std::vector<Planned> plans;
     plans.push_back({"parallel", TypeId::BIGINT, PlanFor(more, ExecutionMode::PARALLEL)});
     plans.push_back({"reference", TypeId::INTEGER, reference::Plan(*db_, more).plan});
-    plans.push_back({"vectorized", TypeId::INTEGER, PlanFor(more, ExecutionMode::VECTORIZED)});
     for (const auto& [what, count, plan] : plans) {
         const std::vector<TypeId> want = {count, count, TypeId::DECIMAL, TypeId::INTEGER};
         ASSERT_EQ(plan->type, PlanNodeType::SORT) << what;

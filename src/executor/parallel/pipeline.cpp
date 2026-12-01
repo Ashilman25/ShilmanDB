@@ -178,7 +178,7 @@ void ChargeTime(OperatorStatsMap& stats, const PlanNode* node, nanoseconds time)
 
 // Sums the workers' steps in worker order and charges them to the steps' plan nodes.
 // The source's node gets the rows read; fused nodes get the rows handed up.
-// Under a LIMIT that stops early, workers read ahead, so rows can pass tuple mode's.
+// Under an early-stopping LIMIT, workers read ahead, so counted rows can pass the limit.
 void ChargeWorkers(const Pipeline& p, const std::vector<Worker>& workers, OperatorStatsMap& stats) {
     const size_t n = p.operators.size();
     std::vector<nanoseconds> time(n + 2, nanoseconds{0});

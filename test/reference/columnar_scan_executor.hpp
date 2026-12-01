@@ -43,7 +43,7 @@ private:
 // The error for reading a column that holds NULLs.
 [[nodiscard]] std::string ColumnarNullError(const std::string& column);
 
-// The error for a row-store table, which the reference doesn't read.
-[[nodiscard]] std::string RowStoreError(const std::string& table);
+// The error for a table with no storage, which the reference can't read.
+[[nodiscard]] std::string NeverLoadedError(const std::string& table);
 
 }  // namespace shilmandb::reference

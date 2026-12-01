@@ -15,6 +15,8 @@
 #include "catalog/catalog.hpp"
 #include "common/exception.hpp"
 #include "engine/database.hpp"
+#include "parser/parser.hpp"
+#include "planner/planner.hpp"
 #include "storage/columnar/bulk_loader.hpp"
 #include "storage/disk_manager.hpp"
 #include "storage/slotted_page.hpp"
@@ -134,8 +136,6 @@ TEST_F(ColumnarDatabaseTest, LoadCloseReopen) {
         ASSERT_NE(info, nullptr);
         EXPECT_EQ(info->storage, StorageKind::COLUMNAR);
         EXPECT_EQ(info->oid, 16384u);
-        EXPECT_EQ(info->table, nullptr);
-        EXPECT_EQ(info->first_page_id, INVALID_PAGE_ID);
         ASSERT_NE(info->columnar, nullptr);
         EXPECT_EQ(info->stats.row_count, 4u);
         loaded = info->stats;
@@ -149,8 +149,6 @@ TEST_F(ColumnarDatabaseTest, LoadCloseReopen) {
     ASSERT_NE(info, nullptr);
     EXPECT_EQ(info->storage, StorageKind::COLUMNAR);
     EXPECT_EQ(info->oid, 16384u);
-    EXPECT_EQ(info->table, nullptr);
-    EXPECT_EQ(info->first_page_id, INVALID_PAGE_ID);
     ASSERT_NE(info->columnar, nullptr);
     EXPECT_EQ(info->columnar->Meta().row_count, 4u);
 
@@ -221,50 +219,39 @@ TEST_F(ColumnarDatabaseTest, LegacyFileRefusedByDatabase) {
     EXPECT_EQ(FileBytes(), before);
 }
 
-// Row-store loads below name their storage, so they stay row loads whatever the default.
-LoadOptions RowStore() {
-    LoadOptions options;
-    options.storage = StorageKind::ROW;
-    return options;
-}
-
-TEST_F(ColumnarDatabaseTest, RowTablesAreSessionOnly) {
-    const std::string tbl = WriteTbl("rows", IntLines(2000));
-    {
-        Database db(db_file_);
-        db.LoadTable("r", TwoInts(), tbl, RowStore());
-        auto* info = db.GetCatalog()->GetTable("r");
-        ASSERT_NE(info, nullptr);
-        EXPECT_EQ(info->storage, StorageKind::ROW);
-        EXPECT_EQ(info->oid, 0u);
-        EXPECT_EQ(info->stats.row_count, 2000u);
-        EXPECT_GT(db.GetDiskManager()->GetNumPages(), 2u);
-    }
-    EXPECT_GT(FileBytes(), 2u * PAGE_SIZE);
-
-    Database db(db_file_);
-    EXPECT_EQ(db.GetCatalog()->GetTable("r"), nullptr);
-    EXPECT_EQ(db.GetDiskManager()->GetNumPages(), 2u);
-    EXPECT_EQ(FileBytes(), 2u * PAGE_SIZE);
-}
-
 TEST_F(ColumnarDatabaseTest, NameCollisions) {
     const std::string tbl = WriteTbl("small", IntLines(10));
     Database db(db_file_);
 
-    db.LoadTable("r", TwoInts(), tbl, RowStore());
-    EXPECT_EQ(ErrorOf([&] { db.LoadTable("r", TwoInts(), tbl, Columnar()); }),
-              "table r already exists as a row-store table");
-    EXPECT_EQ(db.GetCatalog()->GetTable("r")->storage, StorageKind::ROW);
-
     db.LoadTable("c", TwoInts(), tbl, Columnar());
-    EXPECT_EQ(ErrorOf([&] { db.LoadTable("c", TwoInts(), tbl, RowStore()); }), "Failed to create table: c");
     EXPECT_EQ(db.GetCatalog()->CreateTable("c", TwoInts()), nullptr);
     // The same columns again replace the table
     EXPECT_EQ(ErrorOf([&] { db.LoadTable("c", TwoInts(), tbl, Columnar()); }), "");
     ASSERT_NE(nullptr, db.GetCatalog()->GetTable("c"));
     EXPECT_EQ(db.GetCatalog()->GetTable("c")->storage, StorageKind::COLUMNAR);
     EXPECT_EQ(db.GetCatalog()->GetTable("c")->oid, 16384u);
+}
+
+TEST_F(ColumnarDatabaseTest, LoadOverATableWithNoStorageIsRefused) {
+    const std::string tbl = WriteTbl("nostorage", IntLines(10));
+    {
+        Database db(db_file_);
+        auto* info = db.GetCatalog()->CreateTable("n", TwoInts());
+        ASSERT_NE(info, nullptr);
+        const page_id_t pages = db.GetDiskManager()->GetNumPages();
+        const std::string want = "table n already exists as a table with no storage";
+        EXPECT_EQ(ErrorOf([&] { db.LoadTable("n", TwoInts(), tbl, Columnar()); }), want);
+        // Refused before the schema is compared, too.
+        EXPECT_EQ(ErrorOf([&] { db.LoadTable("n", ThreeColumns(), tbl, Columnar()); }), want);
+        EXPECT_EQ(db.GetCatalog()->GetTable("n"), info);
+        EXPECT_EQ(info->columnar, nullptr);
+        EXPECT_EQ(info->oid, 0u);
+        EXPECT_EQ(info->schema.GetColumnCount(), 2u);
+        EXPECT_EQ(db.GetDiskManager()->GetNumPages(), pages);
+    }
+    Database db(db_file_);
+    EXPECT_EQ(db.GetCatalog()->GetTable("n"), nullptr);
+    EXPECT_EQ(db.GetDiskManager()->GetNumPages(), 2u);
 }
 
 TEST_F(ColumnarDatabaseTest, CatalogWithoutFileRefusesColumnar) {
@@ -275,21 +262,6 @@ TEST_F(ColumnarDatabaseTest, CatalogWithoutFileRefusesColumnar) {
     EXPECT_EQ(ErrorOf([&] { (void)catalog.LoadColumnarTable("c", TwoInts(), tbl, BulkLoadOptions{}); }),
               "columnar tables need a database file");
     EXPECT_EQ(catalog.GetTable("c"), nullptr);
-}
-
-TEST_F(ColumnarDatabaseTest, RowLoadRefusesNullText) {
-    const std::string tbl = WriteTbl("nulltext", IntLines(10));
-    Database db(db_file_);
-    LoadOptions options = RowStore();
-    options.null_text = "";
-    EXPECT_EQ(ErrorOf([&] { db.LoadTable("r", TwoInts(), tbl, options); }), "null_text needs columnar storage");
-    EXPECT_EQ(db.GetCatalog()->GetTable("r"), nullptr);
-
-    options.null_text.reset();
-    options.delimiter = ',';
-    db.LoadTable("r", TwoInts(), WriteTbl("commas", "1,2\n3,4\n"), options);
-    ASSERT_NE(db.GetCatalog()->GetTable("r"), nullptr);
-    EXPECT_EQ(db.GetCatalog()->GetTable("r")->stats.row_count, 2u);
 }
 
 TEST_F(ColumnarDatabaseTest, EmptyFile) {
@@ -333,30 +305,15 @@ TEST_F(ColumnarDatabaseTest, FailedLoadThenGoodLoad) {
     EXPECT_EQ(info->columnar->RowGroupCount(), 2u);
 }
 
-TEST_F(ColumnarDatabaseTest, HeapPageIdsShiftByTwo) {
-    Database db(db_file_);
-    auto* info = db.GetCatalog()->CreateTable("t", TwoInts());
-    ASSERT_NE(info, nullptr);
-    EXPECT_EQ(info->first_page_id, 2);
-}
-
-
 TEST_F(ColumnarDatabaseTest, NumericNegativeZeroIsPlusZero) {
     // NUMERIC keeps an exact scaled integer, which has one zero, so "-0.00" reads back
-    // as +0.0. The row store parses the text and gives -0.0. This is the one
-    // NUMERIC(p <= 15) value where the two stores differ; DOUBLE keeps -0.0 in both.
+    // as +0.0. DOUBLE keeps -0.0.
     const std::string tbl = WriteTbl("negzero", "1|-0.00|-0.00|\n");
     const Schema schema({Column("k", ColumnType::Integer()), Column("m", ColumnType::Numeric(15, 2)),
                          Column("d", ColumnType::Double())});
-    const std::string row_file = TempPath("_negzero_row.db");
-    std::filesystem::remove(row_file);
-    tbl_files_.push_back(row_file);  // removed in TearDown, after both databases close
-    Database row(row_file);
-    row.LoadTable("t", schema, tbl, RowStore());
     Database columnar(db_file_);
     columnar.LoadTable("t", schema, tbl, Columnar());
 
-    // The parallel executor reads NUMERIC as its scaled integer too.
     const QueryResult p = columnar.ExecuteSQL("SELECT m, d FROM t", ExecutionMode::PARALLEL);
     ASSERT_EQ(p.tuples.size(), 1u);
     const Value parallel_m = p.tuples[0].GetValue(p.schema, 0);
@@ -366,27 +323,122 @@ TEST_F(ColumnarDatabaseTest, NumericNegativeZeroIsPlusZero) {
     const Value parallel_d = p.tuples[0].GetValue(p.schema, 1);
     ASSERT_EQ(parallel_d.type_, TypeId::DECIMAL);
     EXPECT_TRUE(std::signbit(parallel_d.decimal_)) << "parallel: DOUBLE keeps -0.0";
+}
 
-    for (const ExecutionMode mode : {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED}) {
-        const std::string at = mode == ExecutionMode::TUPLE ? "tuple mode" : "vectorized mode";
-        const QueryResult r = row.ExecuteSQL("SELECT m, d FROM t", mode);
-        const QueryResult c = columnar.ExecuteSQL("SELECT m, d FROM t", mode);
-        ASSERT_EQ(r.tuples.size(), 1u) << at;
-        ASSERT_EQ(c.tuples.size(), 1u) << at;
-
-        const Value row_m = r.tuples[0].GetValue(r.schema, 0);
-        const Value col_m = c.tuples[0].GetValue(c.schema, 0);
-        ASSERT_EQ(col_m.type_, TypeId::DECIMAL) << at;
-        EXPECT_EQ(col_m.decimal_, 0.0) << at;
-        EXPECT_FALSE(std::signbit(col_m.decimal_)) << at << ": columnar NUMERIC has one zero";
-        EXPECT_TRUE(std::signbit(row_m.decimal_)) << at << ": the row store parses -0.0";
-
-        for (const QueryResult* result : {&r, &c}) {
-            const Value d = result->tuples[0].GetValue(result->schema, 1);
-            ASSERT_EQ(d.type_, TypeId::DECIMAL) << at;
-            EXPECT_TRUE(std::signbit(d.decimal_)) << at << (result == &r ? ": row store" : ": columnar") << " DOUBLE";
+// Every row of sql as "a|b|..." text, run in the parallel executor on one thread.
+std::vector<std::string> RowsOf(Database& db, const std::string& sql) {
+    QueryOptions options;
+    options.mode = ExecutionMode::PARALLEL;
+    options.threads = 1;
+    const QueryResult result = db.ExecuteSQL(sql, options);
+    std::vector<std::string> rows;
+    for (const Tuple& tuple : result.tuples) {
+        std::string row;
+        for (uint32_t c = 0; c < result.schema.GetColumnCount(); ++c) {
+            row += (c == 0 ? "" : "|") + tuple.GetValue(result.schema, c).ToString();
         }
+        rows.push_back(row);
     }
+    return rows;
+}
+
+// How a planner with parallel planning off orders the joins of sql.
+JoinOrderInfo SerialJoinOrder(Database& db, const std::string& sql) {
+    Parser parser(sql);
+    auto stmt = parser.Parse();
+    Planner planner(db.GetCatalog());
+    planner.SetScanCosts(db.GetScanCosts());
+    (void)planner.Plan(std::move(*stmt));
+    return planner.GetJoinOrderInfo();
+}
+
+// Loads and queries that name no storage and no mode.
+class DatabaseDefaultsTest : public ColumnarDatabaseTest {};
+
+TEST_F(DatabaseDefaultsTest, OptionsDefaultToColumnarAndParallel) {
+    EXPECT_EQ(LoadOptions{}.storage, StorageKind::COLUMNAR);
+    EXPECT_EQ(QueryOptions{}.mode, ExecutionMode::PARALLEL);
+}
+
+TEST_F(DatabaseDefaultsTest, PlainLoadIsColumnarAndReopens) {
+    const std::string tbl = WriteTbl("plain", IntLines(5));
+    const std::string commas = WriteTbl("commas", "1,2\n3,4\n");
+    {
+        Database db(db_file_);
+        db.LoadTable("t", TwoInts(), tbl);
+        auto* info = db.GetCatalog()->GetTable("t");
+        ASSERT_NE(info, nullptr);
+        EXPECT_EQ(info->storage, StorageKind::COLUMNAR);
+        // The delimiter still reaches the loader
+        db.LoadTable("c", TwoInts(), commas, ',');
+        ASSERT_NE(db.GetCatalog()->GetTable("c"), nullptr);
+        EXPECT_EQ(db.GetCatalog()->GetTable("c")->storage, StorageKind::COLUMNAR);
+    }
+    Database db(db_file_);
+    auto* info = db.GetCatalog()->GetTable("t");
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(info->storage, StorageKind::COLUMNAR);
+    EXPECT_EQ(info->stats.row_count, 5u);
+    EXPECT_EQ(RowsOf(db, "SELECT a, b FROM t ORDER BY a"), (std::vector<std::string>{"1|2", "2|4", "3|6", "4|8", "5|10"}));
+    ASSERT_NE(db.GetCatalog()->GetTable("c"), nullptr);
+    EXPECT_EQ(RowsOf(db, "SELECT a, b FROM c ORDER BY a"), (std::vector<std::string>{"1|2", "3|4"}));
+}
+
+TEST_F(DatabaseDefaultsTest, PlainQueryRunsParallel) {
+    const std::string tbl = WriteTbl("query", IntLines(5));
+    Database db(db_file_);
+    db.LoadTable("t", TwoInts(), tbl, Columnar());
+    ASSERT_EQ(db.LastParallelStats().morsels, 0u);
+
+    const QueryResult result = db.ExecuteSQL("SELECT COUNT(*) FROM t");
+    EXPECT_GT(db.LastParallelStats().morsels, 0u);
+    EXPECT_EQ(db.LastParallelStats().memory_limit, db.GetDefaultMemoryLimit());
+    // A parallel plan types COUNT as BIGINT
+    ASSERT_EQ(result.schema.GetColumnCount(), 1u);
+    EXPECT_EQ(result.schema.GetColumn(0).type, TypeId::BIGINT);
+    ASSERT_EQ(result.tuples.size(), 1u);
+    EXPECT_EQ(result.tuples[0].GetValue(result.schema, 0).ToString(), "5");
+}
+
+TEST_F(DatabaseDefaultsTest, PlainExplainPlansAsParallel) {
+    Database db(db_file_);
+    db.LoadTable("l", TwoInts(), WriteTbl("left", IntLines(200)), Columnar());
+    const Schema right({Column("c", ColumnType::Integer()), Column("d", ColumnType::Integer())});
+    db.LoadTable("r", right, WriteTbl("right", IntLines(50)), Columnar());
+
+    // Parallel planning counts a WHERE equality as a join edge;
+    // serial planning prices it as a cross product.
+    const std::string sql = "SELECT a, d FROM l, r WHERE a = c";
+    QueryOptions parallel;
+    parallel.mode = ExecutionMode::PARALLEL;
+    const JoinOrderInfo want = db.ExplainJoinOrder(sql, parallel);
+    ASSERT_NE(SerialJoinOrder(db, sql).est_step_rows, want.est_step_rows) << "the check can't tell the two plannings apart";
+
+    EXPECT_EQ(db.ExplainJoinOrder(sql).est_step_rows, want.est_step_rows);
+}
+
+TEST_F(DatabaseDefaultsTest, PlainLoadTwiceReplacesOrRefuses) {
+    const std::string first = WriteTbl("first", IntLines(3));
+    const std::string second = WriteTbl("second", "7|70\n8|80\n");
+    const std::string other = WriteTbl("other", "1|10.50|apple\n");
+    const std::vector<std::string> first_rows{"1|2", "2|4", "3|6"};
+    const std::vector<std::string> second_rows{"7|70", "8|80"};
+    const std::string sql = "SELECT a, b FROM t ORDER BY a";
+    {
+        Database db(db_file_);
+        db.LoadTable("t", TwoInts(), first);
+        // Other columns are refused, and the table is untouched
+        EXPECT_EQ(ErrorOf([&] { db.LoadTable("t", ThreeColumns(), other); }), "table t exists with a different schema");
+        EXPECT_EQ(RowsOf(db, sql), first_rows);
+        // The same columns replace it in place
+        db.LoadTable("t", TwoInts(), second);
+        EXPECT_EQ(RowsOf(db, sql), second_rows);
+        ASSERT_NE(db.GetCatalog()->GetTable("t"), nullptr);
+        EXPECT_EQ(db.GetCatalog()->GetTable("t")->oid, 16384u);
+    }
+    Database db(db_file_);
+    ASSERT_NE(db.GetCatalog()->GetTable("t"), nullptr);
+    EXPECT_EQ(RowsOf(db, sql), second_rows);
 }
 
 }  // namespace

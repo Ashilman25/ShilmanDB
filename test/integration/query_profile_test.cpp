@@ -3,7 +3,6 @@
 #include <unistd.h>
 
 #include "engine/database.hpp"
-#include "common/exception.hpp"
 #include "integration/columnar_rows.hpp"
 
 #include <algorithm>
@@ -141,11 +140,6 @@ TEST_F(QueryProfileTest, AnalyzeOperatorTree) {
         EXPECT_GE(op.self_ms, 0.0) << op.name;
         EXPECT_LE(op.self_ms, op.total_ms) << op.name;
     }
-}
-
-TEST_F(QueryProfileTest, AnalyzeVectorizedThrows) {
-    EXPECT_THROW((void)db_->ExecuteSQL(kSql, QueryOptions{ExecutionMode::VECTORIZED, std::nullopt, true}),
-                 DatabaseException);
 }
 
 TEST_F(QueryProfileTest, ExplainDoesNotExecute) {

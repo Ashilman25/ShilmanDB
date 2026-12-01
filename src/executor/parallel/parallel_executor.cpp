@@ -1,6 +1,8 @@
 #include "executor/parallel/parallel_executor.hpp"
 #include "common/exception.hpp"
 #include "executor/parallel/compiler.hpp"
+#include "executor/parallel/memory_budget.hpp"
+#include "executor/parallel/temp_file.hpp"
 #include <algorithm>
 #include <chrono>
 #include <string>
@@ -19,11 +21,27 @@ std::chrono::nanoseconds AddSubtreeTimes(const PlanNode& node, OperatorStatsMap&
     return own.time;
 }
 
+// Removes the temp directories the query's spills made when it goes.
+class MadeDirectoriesCleanup {
+public:
+    explicit MadeDirectoriesCleanup(SpillCounters* spill) : spill_(spill) {}
+    ~MadeDirectoriesCleanup() {
+        if (spill_ != nullptr) RemoveMadeDirectories(*spill_);
+    }
+    MadeDirectoriesCleanup(const MadeDirectoriesCleanup&) = delete;
+    MadeDirectoriesCleanup& operator=(const MadeDirectoriesCleanup&) = delete;
+
+private:
+    SpillCounters* spill_;
+};
+
 }  // namespace
 
 // Compiles, then runs. With analyze on, the own times become totals at the end,
-// as tuple mode reports them.
+// each operator's time including everything below it.
 std::vector<Tuple> RunParallelQuery(const PlanNode& root, QueryContext& ctx) {
+    // Declared first, so it runs after the plan and its spill files are gone
+    const MadeDirectoriesCleanup cleanup(ctx.spill);
     PhysicalPlan plan = CompilePlan(root, ctx);
     std::vector<Tuple> tuples = RunPhysicalPlan(plan, ctx);
     if (ctx.op_stats != nullptr) (void)AddSubtreeTimes(root, *ctx.op_stats);

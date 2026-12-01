@@ -11,6 +11,7 @@
 #include "catalog/catalog.hpp"
 #include "engine/database.hpp"
 #include "index/btree_internal_page.hpp"
+#include "storage/columnar/columnar_meta.hpp"
 #include "storage/slotted_page.hpp"
 
 namespace shilmandb::tpch {
@@ -50,19 +51,22 @@ inline void Claim(std::vector<PageOwner>& owners, page_id_t id, OwnedKind kind, 
 
 }  // namespace detail
 
-// Names the table or index that owns every page of the file.
+// Names the table or index that owns each page; header and catalog pages own nothing.
 [[nodiscard]] inline std::vector<PageOwner> CollectPageOwners(Database& db, const std::vector<std::string>& tables, const std::vector<std::string>& indexes) {
     auto* bpm = db.GetBufferPoolManager();
     std::vector<PageOwner> owners(db.GetDiskManager()->GetNumPages());
 
+    // A chunk's pages are one run: dictionary, data, then big-value pages
     for (size_t t = 0; t < tables.size(); ++t) {
         auto* info = db.GetCatalog()->GetTable(tables[t]);
         if (info == nullptr) throw std::runtime_error("page owners: no table " + tables[t]);
-        for (page_id_t id = info->first_page_id; id != INVALID_PAGE_ID;) {
-            detail::Claim(owners, id, OwnedKind::TABLE, static_cast<int>(t), tables[t]);
-            page_id_t next = INVALID_PAGE_ID;
-            detail::WithPage(bpm, id, [&](const char* data) { next = SlottedPage::GetHeader(data)->next_page_id; });
-            id = next;
+        if (info->columnar == nullptr) continue;  // a table with no storage owns no pages
+        for (const RowGroupMeta& group : info->columnar->Meta().row_groups) {
+            for (const ChunkMeta& chunk : group.chunks) {
+                for (uint32_t i = 0; i < chunk.page_count; ++i) {
+                    detail::Claim(owners, chunk.first_page + i, OwnedKind::TABLE, static_cast<int>(t), tables[t]);
+                }
+            }
         }
     }
 

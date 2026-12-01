@@ -454,32 +454,6 @@ TEST_F(TpchStreamsDataTest, PlanUsesIndexFollowsDatabaseCosts) {
     EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
 }
 
-// Tuple mode follows the scan costs; parallel prices columnar scans its own way.
-TEST_F(TpchStreamsDataTest, ExecuteSqlFollowsDatabaseCosts) {
-    const std::string sql =
-        "SELECT COUNT(*) FROM lineitem WHERE l_shipdate >= '1995-01-01' AND l_shipdate < '1995-04-01'";
-    QueryOptions options{ExecutionMode::TUPLE};
-    options.analyze = true;
-
-    const auto has_op = [](const QueryResult& r, const std::string& prefix) {
-        return std::any_of(r.profile.operators.begin(), r.profile.operators.end(),
-                           [&](const auto& op) { return op.name.rfind(prefix, 0) == 0; });
-    };
-
-    const auto cheap = db_->ExecuteSQL(sql, options);
-    EXPECT_TRUE(has_op(cheap, "IndexScan lineitem"));
-
-    db_->SetScanCosts(ScanCosts::ForPageRead(100));
-    const auto slow = db_->ExecuteSQL(sql, options);
-    EXPECT_TRUE(has_op(slow, "SeqScan lineitem"));
-    EXPECT_FALSE(has_op(slow, "IndexScan"));
-    db_->SetScanCosts(std::nullopt);
-
-    ASSERT_EQ(cheap.tuples.size(), 1u);
-    ASSERT_EQ(slow.tuples.size(), 1u);
-    EXPECT_EQ(cheap.tuples[0].GetValue(cheap.schema, 0).integer_, slow.tuples[0].GetValue(slow.schema, 0).integer_);
-}
-
 TEST_F(TpchStreamsDataTest, PlanUsesIndexIsFalseForScans) {
     const auto q6 = FindQuery("Q6");
     ASSERT_TRUE(q6.has_value());

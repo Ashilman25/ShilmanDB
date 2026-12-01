@@ -335,18 +335,6 @@ TEST_F(ParallelBasicTest, FilterKeepsNothingInSomeBatches) {
     EXPECT_EQ(Difference(got, Reference(some)), "");
 }
 
-TEST_F(ParallelBasicTest, RowStoreTableIsRefused) {
-    LoadOptions row;
-    row.storage = StorageKind::ROW;
-    db_->LoadTable("r", Schema({Column("ra", TypeId::INTEGER)}), WriteTbl("r", "1\n2\n"), row);
-    const std::string want = "the parallel executor reads only columnar tables: r";
-    EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT ra FROM r", ExecutionMode::PARALLEL); }), want);
-    // Checked before anything else compiles, here under a join.
-    EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT a FROM t, r WHERE a = ra", ExecutionMode::PARALLEL); }), want);
-    // The reference reads columnar tables only, so tuple mode answers here.
-    EXPECT_EQ(Run("SELECT ra FROM r", ExecutionMode::TUPLE).tuples.size(), 2u);
-}
-
 TEST_F(ParallelBasicTest, IndexScanReadsTheIndexRange) {
     (void)db_->GetCatalog()->CreateIndex("t_a", "t", "a");
     (void)db_->GetCatalog()->CreateIndex("t_g", "t", "g");
@@ -449,7 +437,6 @@ TEST_F(ParallelBasicTest, IntendedDifferenceSelectStarJoinColumnOrder) {
     };
     std::vector<std::string> got_names = names(got.schema);
     std::vector<std::string> want_names = names(want.schema);
-    EXPECT_EQ(want_names, names(Run(sql, ExecutionMode::VECTORIZED).schema));
     EXPECT_NE(got_names, want_names) << "the two modes now list the columns alike";
     std::sort(got_names.begin(), got_names.end());
     std::sort(want_names.begin(), want_names.end());
@@ -513,6 +500,120 @@ TEST_F(ParallelBasicTest, AnalyzeFillsTheProfile) {
     EXPECT_EQ(r.profile.step_rows, std::vector<uint64_t>{10});
     EXPECT_EQ(r.profile.join.tables, std::vector<std::string>{"t"});
     EXPECT_EQ(r.profile.join.source, JoinOrderSource::SINGLE_TABLE);
+}
+
+const std::string kNeverLoaded = "table 'n' was created but never loaded";
+
+// A loaded table k, and a table n that CreateTable registered with no storage.
+class ParallelNoStorageTest : public ::testing::Test {
+protected:
+    std::string base_ = (std::filesystem::temp_directory_path() /
+                         ("shilmandb_parallel_no_storage_test_" + std::to_string(::getpid())))
+                            .string();
+    std::unique_ptr<Database> db_;
+
+    void SetUp() override {
+        std::filesystem::remove(base_ + ".db");
+        {
+            std::ofstream f(base_ + ".tbl", std::ios::binary);
+            for (int r = 0; r < 1000; ++r) f << r << "|" << r % 10 << "\n";
+        }
+        db_ = std::make_unique<Database>(base_ + ".db", 64);
+        db_->LoadTable("k", Schema({Column("ka", ColumnType::Integer()), Column("kb", ColumnType::Integer())}), base_ + ".tbl", Columnar());
+        ASSERT_NE(db_->GetCatalog()->CreateTable("n", Schema({Column("na", TypeId::INTEGER), Column("nb", TypeId::INTEGER)})), nullptr);
+    }
+
+    void TearDown() override {
+        db_.reset();
+        std::filesystem::remove(base_ + ".db");
+        std::filesystem::remove(base_ + ".tbl");
+    }
+
+    // Runs sql on the given threads and returns what it threw, or "".
+    std::string ErrorOfRun(const std::string& sql, unsigned threads, bool analyze = false) {
+        QueryOptions options;
+        options.threads = threads;
+        options.analyze = analyze;
+        return ErrorOf([&] { (void)db_->ExecuteSQL(sql, options); });
+    }
+
+    // Nothing is pinned and the pool's concurrent mode is off.
+    void ExpectPoolIdle() {
+        auto* bpm = db_->GetBufferPoolManager();
+        EXPECT_FALSE(bpm->IsConcurrent());
+        EXPECT_NO_THROW(bpm->DropAllPages());
+    }
+
+    // The loaded table still answers.
+    void ExpectLoadedTableAnswers() {
+        QueryOptions options;
+        options.threads = 4;
+        EXPECT_EQ(db_->ExecuteSQL("SELECT ka FROM k WHERE kb = 3", options).tuples.size(), 100u);
+    }
+};
+
+TEST_F(ParallelNoStorageTest, EveryReadFailsWithOneError) {
+    for (const unsigned threads : {1u, 4u}) {
+        SCOPED_TRACE(threads);
+        EXPECT_EQ(ErrorOfRun("SELECT na FROM n", threads), kNeverLoaded);
+        ExpectPoolIdle();
+        EXPECT_EQ(ErrorOfRun("SELECT na, nb FROM n WHERE na > 3", threads, true), kNeverLoaded);
+        ExpectPoolIdle();
+        // Refused before the loaded side runs, in either join form.
+        EXPECT_EQ(ErrorOfRun("SELECT ka, nb FROM k, n WHERE ka = na", threads), kNeverLoaded);
+        ExpectPoolIdle();
+        EXPECT_EQ(ErrorOfRun("SELECT ka FROM k JOIN n ON ka = na", threads, true), kNeverLoaded);
+        ExpectPoolIdle();
+    }
+    ExpectLoadedTableAnswers();
+}
+
+TEST_F(ParallelNoStorageTest, CreateIndexFailsAndRegistersNothing) {
+    auto* catalog = db_->GetCatalog();
+    auto* bpm = db_->GetBufferPoolManager();
+    const page_id_t pages = db_->GetDiskManager()->GetNumPages();
+    const uint64_t misses = bpm->GetMissCount();
+    EXPECT_EQ(ErrorOf([&] { (void)catalog->CreateIndex("n_na", "n", "na"); }), kNeverLoaded);
+    EXPECT_EQ(catalog->GetIndex("n_na"), nullptr);
+    EXPECT_TRUE(catalog->GetTableIndexes("n").empty());
+    EXPECT_EQ(db_->GetDiskManager()->GetNumPages(), pages);
+    EXPECT_EQ(bpm->GetMissCount(), misses);
+    ExpectPoolIdle();
+    ExpectLoadedTableAnswers();
+}
+
+TEST_F(ParallelNoStorageTest, PlanningWorksAndReadsNoPage) {
+    auto* bpm = db_->GetBufferPoolManager();
+    const uint64_t hits = bpm->GetHitCount();
+    const uint64_t misses = bpm->GetMissCount();
+
+    const JoinOrderInfo alone = db_->ExplainJoinOrder("SELECT na FROM n WHERE na > 3");
+    EXPECT_EQ(alone.tables, std::vector<std::string>{"n"});
+    const JoinOrderInfo joined = db_->ExplainJoinOrder("SELECT ka, nb FROM k, n WHERE ka = na");
+    EXPECT_EQ(joined.tables, (std::vector<std::string>{"k", "n"}));
+    EXPECT_EQ(joined.order.size(), 2u);
+
+    EXPECT_EQ(bpm->GetHitCount(), hits);
+    EXPECT_EQ(bpm->GetMissCount(), misses);
+    ExpectPoolIdle();
+}
+
+TEST_F(ParallelNoStorageTest, ReferenceFailsTheSameWay) {
+    EXPECT_EQ(ErrorOf([&] { (void)reference::RunQuery(*db_, "SELECT na FROM n"); }), kNeverLoaded);
+    EXPECT_EQ(ErrorOf([&] { (void)reference::RunQuery(*db_, "SELECT ka, nb FROM k, n WHERE ka = na"); }), kNeverLoaded);
+    ExpectPoolIdle();
+    ExpectLoadedTableAnswers();
+}
+
+TEST_F(ParallelNoStorageTest, UpdateTableStatsKeepsHandSetStats) {
+    TableInfo* info = db_->GetCatalog()->GetTable("n");
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(info->columnar, nullptr);
+    info->stats.row_count = 500;
+    info->stats.distinct_counts["na"] = 50;
+    db_->GetCatalog()->UpdateTableStats("n");
+    EXPECT_EQ(info->stats.row_count, 500u);
+    EXPECT_EQ(info->stats.distinct_counts, (std::unordered_map<std::string, uint64_t>{{"na", 50}}));
 }
 
 }  // namespace

@@ -3,7 +3,6 @@
 
 #include "engine/database.hpp"
 #include "tpch/tpch_workload.hpp"
-#include "executor/vectorized_parity_harness.hpp"
 #include "integration/tpch_sqlite_answers.hpp"
 
 #include <filesystem>
@@ -31,22 +30,14 @@ static std::vector<IndexDesc> BuildIndexDescs() {
     };
 }
 
-// ── Fixture: load TPC-H SF=0.01 once per storage for the whole suite ─
+// ── Fixture: load TPC-H SF=0.01 columnar once for the whole suite ─
 
-// A storage and mode: vectorized is checked against tuple mode, parallel against SQLite.
-struct StorageMode {
-    StorageKind storage;
-    ExecutionMode mode;
-};
-
-class VectorizedTpchParityTest : public ::testing::TestWithParam<StorageMode> {
+// The parallel executor on this suite's indexed columnar file, against SQLite's committed answers.
+class ParallelTpchSqliteTest : public ::testing::Test {
 protected:
-    static std::unique_ptr<Database> row_db_;
-    static std::unique_ptr<Database> columnar_db_;
-    static std::string row_file_;
-    static std::string columnar_file_;
+    static std::unique_ptr<Database> db_;
+    static std::string file_;
     static std::string data_dir_;
-    Database* db_{nullptr};
 
     // CTest runs from build/, so ../bench/... is the typical relative path.
     static std::string FindDataDir() {
@@ -63,9 +54,8 @@ protected:
         return {};
     }
 
-    // Loads the TPC-H tables into one storage, then adds the indexes and stats.
-    static std::unique_ptr<Database> Load(const std::string& file, const std::string& data_dir,
-                                          StorageKind storage) {
+    // Loads the TPC-H tables as columnar, then adds the indexes and stats.
+    static std::unique_ptr<Database> Load(const std::string& file, const std::string& data_dir) {
         std::filesystem::remove(file);
 
         // Large pool so eviction does not interfere with correctness.
@@ -73,7 +63,7 @@ protected:
         auto db = std::make_unique<Database>(file, kPoolSize);
 
         LoadOptions options;
-        options.storage = storage;
+        options.storage = StorageKind::COLUMNAR;
         for (const auto& td : tpch::TableDescs()) {
             db->LoadTable(td.name, td.schema, data_dir + td.tbl_file, options);
         }
@@ -88,87 +78,52 @@ protected:
     }
 
     static void SetUpTestSuite() {
-        const auto temp = std::filesystem::temp_directory_path();
-        const std::string pid = std::to_string(::getpid());
-        row_file_ = (temp / ("shilmandb_vec_tpch_parity_test_row_" + pid + ".db")).string();
-        columnar_file_ = (temp / ("shilmandb_vec_tpch_parity_test_col_" + pid + ".db")).string();
+        file_ = (std::filesystem::temp_directory_path() /
+                 ("shilmandb_parallel_tpch_sqlite_test_" + std::to_string(::getpid()) + ".db")).string();
         data_dir_ = FindDataDir();
     }
 
     static void TearDownTestSuite() {
-        row_db_.reset();
-        columnar_db_.reset();
-        std::filesystem::remove(row_file_);
-        std::filesystem::remove(columnar_file_);
+        db_.reset();
+        std::filesystem::remove(file_);
     }
 
-    // Loads only this test's storage, the first time a test asks for it.
+    // Loads the database the first time a test asks for it.
     void SetUp() override {
         if (data_dir_.empty()) {
             GTEST_SKIP() << "TPC-H SF=0.01 data not found. "
                             "Run bench/tpch/generate_tpch_data.sh first.";
         }
-        const bool row = GetParam().storage == StorageKind::ROW;
-        auto& slot = row ? row_db_ : columnar_db_;
-        if (!slot) slot = Load(row ? row_file_ : columnar_file_, data_dir_, GetParam().storage);
-        db_ = slot.get();
+        if (!db_) db_ = Load(file_, data_dir_);
     }
 
-    // Tuple mode against vectorized mode, exactly. The parallel executor, on one
-    // thread, is checked against SQLite's committed answer to the same query instead.
-    void RunParity(const std::string& tag, const std::string& sql) {
+    // The parallel executor, on one thread, against SQLite's committed answer to the same query.
+    static void CheckAnswer(const std::string& tag, const std::string& sql) {
         QueryOptions options;
-        options.mode = GetParam().mode;
+        options.mode = ExecutionMode::PARALLEL;
         options.threads = 1;
-        if (GetParam().mode == ExecutionMode::PARALLEL) {
-            const auto query = tpch::FindQuery(tag);
-            ASSERT_TRUE(query.has_value());
-            ASSERT_EQ(sql, query->sql) << "the committed answer is for the shared query text";
-            const QueryResult got = db_->ExecuteSQL(sql, options);
-            test::CsvTable want;
-            ASSERT_EQ(test::ReadSqliteAnswer(tag, &want), "");
-            ASSERT_EQ(got.tuples.size(), want.rows.size()) << "TPC-H parity: row-count mismatch";
-            const auto columns = test::FindTpchColumns(tag);
-            ASSERT_TRUE(columns.has_value());
-            ASSERT_EQ(test::ColumnTypeDifference(got, columns->types), "") << "parity: column types";
-            EXPECT_EQ(test::SqliteAnswerDifference(tag, got), "") << "parity";
-            return;
-        }
-        auto tuple_rs = db_->ExecuteSQL(sql, ExecutionMode::TUPLE);
-        auto other_rs = db_->ExecuteSQL(sql, options);
-        ASSERT_EQ(tuple_rs.tuples.size(), other_rs.tuples.size())
-            << "TPC-H parity: row-count mismatch";
-        test::ExpectRowsEqual(tuple_rs.tuples, other_rs.tuples, tuple_rs.schema);
+        const auto query = tpch::FindQuery(tag);
+        ASSERT_TRUE(query.has_value());
+        ASSERT_EQ(sql, query->sql) << "the committed answer is for the shared query text";
+        const QueryResult got = db_->ExecuteSQL(sql, options);
+        test::CsvTable want;
+        ASSERT_EQ(test::ReadSqliteAnswer(tag, &want), "");
+        ASSERT_EQ(got.tuples.size(), want.rows.size()) << "row-count mismatch";
+        const auto columns = test::FindTpchColumns(tag);
+        ASSERT_TRUE(columns.has_value());
+        ASSERT_EQ(test::ColumnTypeDifference(got, columns->types), "") << "column types";
+        EXPECT_EQ(test::SqliteAnswerDifference(tag, got), "");
     }
 };
 
-std::unique_ptr<Database> VectorizedTpchParityTest::row_db_;
-std::unique_ptr<Database> VectorizedTpchParityTest::columnar_db_;
-std::string VectorizedTpchParityTest::row_file_;
-std::string VectorizedTpchParityTest::columnar_file_;
-std::string VectorizedTpchParityTest::data_dir_;
-
-// Row, Columnar or Columnar_Parallel; the row store never runs in parallel mode.
-static std::string NameOf(const StorageMode& p) {
-    const std::string storage = p.storage == StorageKind::ROW ? "Row" : "Columnar";
-    return p.mode == ExecutionMode::PARALLEL ? storage + "_Parallel" : storage;
-}
-
-// Names the pair in test output, so ctest shows /Row, /Columnar and /Columnar_Parallel.
-static void PrintTo(const StorageMode& p, std::ostream* os) {
-    *os << NameOf(p);
-}
-
-INSTANTIATE_TEST_SUITE_P(Storage, VectorizedTpchParityTest,
-                         ::testing::Values(StorageMode{StorageKind::ROW, ExecutionMode::VECTORIZED},
-                                           StorageMode{StorageKind::COLUMNAR, ExecutionMode::VECTORIZED},
-                                           StorageMode{StorageKind::COLUMNAR, ExecutionMode::PARALLEL}),
-                         [](const ::testing::TestParamInfo<StorageMode>& info) { return NameOf(info.param); });
+std::unique_ptr<Database> ParallelTpchSqliteTest::db_;
+std::string ParallelTpchSqliteTest::file_;
+std::string ParallelTpchSqliteTest::data_dir_;
 
 // ── Q1: Pricing Summary ─────────────────────────────────────────────
 
-TEST_P(VectorizedTpchParityTest, Q1Parity) {
-    RunParity("Q1",
+TEST_F(ParallelTpchSqliteTest, Q1MatchesSqlite) {
+    CheckAnswer("Q1",
         "SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice), "
         "SUM(l_discount), COUNT(*) "
         "FROM lineitem "
@@ -179,8 +134,8 @@ TEST_P(VectorizedTpchParityTest, Q1Parity) {
 
 // ── Q3: Shipping Priority ───────────────────────────────────────────
 
-TEST_P(VectorizedTpchParityTest, Q3Parity) {
-    RunParity("Q3",
+TEST_F(ParallelTpchSqliteTest, Q3MatchesSqlite) {
+    CheckAnswer("Q3",
         "SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)), o_orderdate, o_shippriority "
         "FROM customer c "
         "JOIN orders o ON c.c_custkey = o.o_custkey "
@@ -195,8 +150,8 @@ TEST_P(VectorizedTpchParityTest, Q3Parity) {
 
 // ── Q5: Local Supplier Volume ───────────────────────────────────────
 
-TEST_P(VectorizedTpchParityTest, Q5Parity) {
-    RunParity("Q5",
+TEST_F(ParallelTpchSqliteTest, Q5MatchesSqlite) {
+    CheckAnswer("Q5",
         "SELECT n_name, SUM(l_extendedprice * (1 - l_discount)) "
         "FROM customer c "
         "JOIN orders o ON c.c_custkey = o.o_custkey "
@@ -210,8 +165,8 @@ TEST_P(VectorizedTpchParityTest, Q5Parity) {
 
 // ── Q6: Revenue Forecast ────────────────────────────────────────────
 
-TEST_P(VectorizedTpchParityTest, Q6Parity) {
-    RunParity("Q6",
+TEST_F(ParallelTpchSqliteTest, Q6MatchesSqlite) {
+    CheckAnswer("Q6",
         "SELECT SUM(l_extendedprice * l_discount) "
         "FROM lineitem "
         "WHERE l_shipdate >= '1994-01-01' AND l_shipdate < '1995-01-01' "
@@ -220,8 +175,8 @@ TEST_P(VectorizedTpchParityTest, Q6Parity) {
 
 // ── Q10: Returned Item Reporting ────────────────────────────────────
 
-TEST_P(VectorizedTpchParityTest, Q10Parity) {
-    RunParity("Q10",
+TEST_F(ParallelTpchSqliteTest, Q10MatchesSqlite) {
+    CheckAnswer("Q10",
         "SELECT c_custkey, c_name, SUM(l_extendedprice * (1 - l_discount)), "
         "c_acctbal, n_name, c_address, c_phone, c_comment "
         "FROM customer, orders, lineitem, nation "
@@ -235,8 +190,8 @@ TEST_P(VectorizedTpchParityTest, Q10Parity) {
 
 // ── Q12: Shipping Modes and Order Priority ──────────────────────────
 
-TEST_P(VectorizedTpchParityTest, Q12Parity) {
-    RunParity("Q12",
+TEST_F(ParallelTpchSqliteTest, Q12MatchesSqlite) {
+    CheckAnswer("Q12",
         "SELECT l_shipmode, "
         "SUM(CASE WHEN o_orderpriority = '1-URGENT' OR o_orderpriority = '2-HIGH' THEN 1 ELSE 0 END), "
         "SUM(CASE WHEN o_orderpriority <> '1-URGENT' AND o_orderpriority <> '2-HIGH' THEN 1 ELSE 0 END) "
@@ -251,8 +206,8 @@ TEST_P(VectorizedTpchParityTest, Q12Parity) {
 
 // ── Q14: Promotion Effect ───────────────────────────────────────────
 
-TEST_P(VectorizedTpchParityTest, Q14Parity) {
-    RunParity("Q14",
+TEST_F(ParallelTpchSqliteTest, Q14MatchesSqlite) {
+    CheckAnswer("Q14",
         "SELECT 100.00 * SUM(CASE WHEN p_type LIKE 'PROMO%' "
         "THEN l_extendedprice * (1 - l_discount) ELSE 0 END) "
         "/ SUM(l_extendedprice * (1 - l_discount)) "
@@ -263,8 +218,8 @@ TEST_P(VectorizedTpchParityTest, Q14Parity) {
 
 // ── Q19: Discounted Revenue ─────────────────────────────────────────
 
-TEST_P(VectorizedTpchParityTest, Q19Parity) {
-    RunParity("Q19",
+TEST_F(ParallelTpchSqliteTest, Q19MatchesSqlite) {
+    CheckAnswer("Q19",
         "SELECT SUM(l_extendedprice * (1 - l_discount)) "
         "FROM lineitem, part "
         "WHERE p_partkey = l_partkey "

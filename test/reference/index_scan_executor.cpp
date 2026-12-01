@@ -19,8 +19,8 @@ void IndexScanExecutor::Init() {
     if (!table_info) {
         throw DatabaseException("IndexScanExecutor: table not found: " + scan_plan->table_name);
     }
-    if (table_info->storage != StorageKind::COLUMNAR) {
-        throw DatabaseException(RowStoreError(scan_plan->table_name));
+    if (table_info->columnar == nullptr) {
+        throw DatabaseException(NeverLoadedError(scan_plan->table_name));
     }
 
     schema_ = &table_info->schema;

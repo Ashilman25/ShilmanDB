@@ -10,7 +10,6 @@
 #include "storage/columnar/superblock.hpp"
 #include "storage/disk_manager.hpp"
 #include "storage/slotted_page.hpp"
-#include "storage/table_heap.hpp"  // also checks the row store and columnar headers build together
 #include "types/tuple.hpp"
 #include "types/value.hpp"
 #include <algorithm>

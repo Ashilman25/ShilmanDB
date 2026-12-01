@@ -30,16 +30,16 @@ std::string ColumnarNullError(const std::string& column) {
     return "column '" + column + "' holds NULLs, which queries can't read yet";
 }
 
-std::string RowStoreError(const std::string& table) {
-    return "the reference reads only columnar tables: " + table;
+std::string NeverLoadedError(const std::string& table) {
+    return "table '" + table + "' was created but never loaded";
 }
 
 // Finds the table and the columns to read, and starts at group 0.
 void ColumnarScanExecutor::Init() {
     const auto* scan_plan = static_cast<const SeqScanPlanNode*>(plan_);
     auto* table_info = ctx_->catalog->GetTable(scan_plan->table_name);
-    if (table_info != nullptr && table_info->storage != StorageKind::COLUMNAR) {
-        throw DatabaseException(RowStoreError(scan_plan->table_name));
+    if (table_info != nullptr && table_info->columnar == nullptr) {
+        throw DatabaseException(NeverLoadedError(scan_plan->table_name));
     }
     if (table_info == nullptr) {
         throw DatabaseException("ColumnarScanExecutor: columnar table not found: " + scan_plan->table_name);
