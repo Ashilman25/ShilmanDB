@@ -2,8 +2,10 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -71,6 +73,20 @@ protected:
         }
     }
 
+    // A table owns exactly its chunks' pages, no more.
+    static void ExpectOwnedCountMatchesChunks(Database& db, const std::vector<tpch::PageOwner>& owners, const std::string& table) {
+        uint64_t chunk_pages = 0;
+        if (const auto* columnar = db.GetCatalog()->GetTable(table)->columnar.get()) {
+            for (const RowGroupMeta& group : columnar->Meta().row_groups) {
+                for (const ChunkMeta& chunk : group.chunks) chunk_pages += chunk.page_count;
+            }
+        }
+        const auto owned = std::count_if(owners.begin(), owners.end(), [&](const tpch::PageOwner& o) {
+            return o.kind == tpch::OwnedKind::TABLE && o.owner == table;
+        });
+        EXPECT_EQ(static_cast<uint64_t>(owned), chunk_pages) << table;
+    }
+
     // Pages that belong to nobody hold the file header or a catalog.
     static void ExpectOthersAreHeaderOrCatalog(Database& db, const std::vector<tpch::PageOwner>& owners) {
         for (size_t id = 0; id < owners.size(); ++id) {
@@ -89,6 +105,7 @@ TEST_F(PageOwnersTest, CollectPageOwnersCoversEveryPage) {
     EXPECT_EQ(owners[0].kind, tpch::OwnedKind::OTHER);
     EXPECT_EQ(owners[1].kind, tpch::OwnedKind::OTHER);
     ExpectChunksOwnedByT(db, owners);
+    ExpectOwnedCountMatchesChunks(db, owners, "t");
     ExpectOthersAreHeaderOrCatalog(db, owners);
 
     size_t tables = 0, inner = 0, leaves = 0;
@@ -130,6 +147,8 @@ TEST_F(PageOwnersTest, TablesOnlyWithoutIndexes) {
     const auto owners = tpch::CollectPageOwners(db, {"t", "n"}, {});
     EXPECT_EQ(owners.size(), db.GetDiskManager()->GetNumPages());
     ExpectChunksOwnedByT(db, owners);
+    ExpectOwnedCountMatchesChunks(db, owners, "t");
+    ExpectOwnedCountMatchesChunks(db, owners, "n");
     ExpectOthersAreHeaderOrCatalog(db, owners);
     for (const auto& o : owners) {
         EXPECT_TRUE(o.kind == tpch::OwnedKind::TABLE || o.kind == tpch::OwnedKind::OTHER);

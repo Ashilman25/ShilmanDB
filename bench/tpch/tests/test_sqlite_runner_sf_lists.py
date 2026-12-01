@@ -1,4 +1,5 @@
-"""SF lists of run_sqlite_benchmarks.py and run_shilmandb_benchmarks.py (other runners import them)."""
+"""SF lists of run_sqlite_benchmarks.py and run_shilmandb_benchmarks.py (other runners import them),
+and the older ShilmanDB runner's execution mode."""
 from __future__ import annotations
 
 import importlib.util
@@ -50,3 +51,18 @@ def test_shilmandb_runner_sf_lists() -> None:
     assert shilmandb_runner.ALL_SCALE_FACTORS == ["0.01", "0.1", "1.0"]
     assert shilmandb_runner.KNOWN_SCALE_FACTORS == ["0.01", "0.1", "1.0", "10"]
     assert shilmandb_runner.POOL_SIZES["10"] == 8192
+
+
+def test_shilmandb_runner_runs_parallel_only(monkeypatch: pytest.MonkeyPatch,
+                                            capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(sys, "argv", ["run_shilmandb_benchmarks.py"])
+    assert shilmandb_runner.parse_args().execution_mode == "parallel"
+    cmd = shilmandb_runner.build_command("load_tpch", "0.01", "lru_heuristic", "data", "res", "db", "parallel")
+    assert cmd[cmd.index("--execution-mode") + 1] == "parallel"
+    # The old words get argparse's own error
+    for old in ("tuple", "vectorized"):
+        monkeypatch.setattr(sys, "argv", ["run_shilmandb_benchmarks.py", "--execution-mode", old])
+        with pytest.raises(SystemExit) as exc:
+            shilmandb_runner.parse_args()
+        assert exc.value.code == 2
+        assert f"invalid choice: '{old}'" in capsys.readouterr().err

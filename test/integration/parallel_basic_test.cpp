@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "buffer/buffer_pool_manager.hpp"
@@ -559,11 +560,19 @@ TEST_F(ParallelNoStorageTest, EveryReadFailsWithOneError) {
         ExpectPoolIdle();
         EXPECT_EQ(ErrorOfRun("SELECT na, nb FROM n WHERE na > 3", threads, true), kNeverLoaded);
         ExpectPoolIdle();
-        // Refused before the loaded side runs, in either join form.
-        EXPECT_EQ(ErrorOfRun("SELECT ka, nb FROM k, n WHERE ka = na", threads), kNeverLoaded);
-        ExpectPoolIdle();
-        EXPECT_EQ(ErrorOfRun("SELECT ka FROM k JOIN n ON ka = na", threads, true), kNeverLoaded);
-        ExpectPoolIdle();
+        // Refused before the loaded side runs, in either join form: no page is read.
+        const std::pair<std::string, bool> joins[] = {{"SELECT ka, nb FROM k, n WHERE ka = na", false},
+                                                      {"SELECT ka FROM k JOIN n ON ka = na", true}};
+        for (const auto& [sql, analyze] : joins) {
+            SCOPED_TRACE(sql);
+            auto* bpm = db_->GetBufferPoolManager();
+            const uint64_t hits = bpm->GetHitCount();
+            const uint64_t misses = bpm->GetMissCount();
+            EXPECT_EQ(ErrorOfRun(sql, threads, analyze), kNeverLoaded);
+            EXPECT_EQ(bpm->GetHitCount(), hits);
+            EXPECT_EQ(bpm->GetMissCount(), misses);
+            ExpectPoolIdle();
+        }
     }
     ExpectLoadedTableAnswers();
 }

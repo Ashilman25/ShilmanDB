@@ -35,8 +35,8 @@ enum class ExecutionMode {
 struct LoadOptions {
     StorageKind storage{StorageKind::COLUMNAR};
     char delimiter{'|'};
-    unsigned threads{0};                    // columnar only; 0 = one per core
-    std::optional<std::string> null_text;   // columnar only; a field equal to this is NULL
+    unsigned threads{0};                    // loader threads; 0 = one per core
+    std::optional<std::string> null_text;   // a field equal to this is NULL
 };
 
 struct QueryOptions {

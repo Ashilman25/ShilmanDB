@@ -13,6 +13,17 @@
 
 namespace shilmandb {
 
+// Runs fn and returns what it threw, or "" if it didn't throw.
+template <typename Fn>
+std::string ErrorOf(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
+}
+
 class CatalogTest : public ::testing::Test {
 protected:
     std::string test_file_;
@@ -119,6 +130,7 @@ TEST_F(CatalogTest, CreateIndexOnNonexistentTableReturnsNullptr) {
     EXPECT_EQ(idx, nullptr);
 }
 
+// t was never loaded: the column lookup comes first, so its error wins.
 TEST_F(CatalogTest, CreateIndexOnNonexistentColumnThrows) {
     auto bundle = MakeBPM();
     Catalog catalog(bundle.bpm.get());
@@ -126,8 +138,10 @@ TEST_F(CatalogTest, CreateIndexOnNonexistentColumnThrows) {
     (void)catalog.CreateTable("t", schema);
 
     EXPECT_THROW((void)catalog.CreateIndex("idx", "t", "no_column"), DatabaseException);
+    EXPECT_EQ(ErrorOf([&] { (void)catalog.CreateIndex("idx", "t", "no_column"); }), "Column not found: no_column");
 }
 
+// The key type is checked next, still before the never-loaded check.
 TEST_F(CatalogTest, CreateIndexOnVarcharColumnThrows) {
     auto bundle = MakeBPM();
     Catalog catalog(bundle.bpm.get());
@@ -135,6 +149,18 @@ TEST_F(CatalogTest, CreateIndexOnVarcharColumnThrows) {
     (void)catalog.CreateTable("t", schema);
 
     EXPECT_THROW((void)catalog.CreateIndex("idx", "t", "name"), DatabaseException);
+    EXPECT_EQ(ErrorOf([&] { (void)catalog.CreateIndex("idx", "t", "name"); }),
+              "Cannot create index on column 'name': unsupported key type");
+}
+
+// A good column on a never-loaded table gets the never-loaded error, last.
+TEST_F(CatalogTest, CreateIndexOnNeverLoadedTableThrows) {
+    auto bundle = MakeBPM();
+    Catalog catalog(bundle.bpm.get());
+    (void)catalog.CreateTable("t", MakeSimpleSchema());
+
+    EXPECT_EQ(ErrorOf([&] { (void)catalog.CreateIndex("idx", "t", "id"); }), "table 't' was created but never loaded");
+    EXPECT_EQ(catalog.GetIndex("idx"), nullptr);
 }
 
 TEST_F(CatalogTest, GetTableIndexesReturnsCorrectSubset) {

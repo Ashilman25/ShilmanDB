@@ -35,16 +35,9 @@ def _flag(cmd: List[str], name: str) -> str:
 
 # Which config a load_tpch command runs, read from its flags.
 def _config_of(cmd: List[str]) -> str:
-    mode = _flag(cmd, "--execution-mode")
-    if mode == "parallel":
-        if "--threads" not in cmd:
-            return "columnar+parallel"
-        return f"columnar+parallel_{_flag(cmd, '--threads')}thread"
-    indexes = _flag(cmd, "--create-indexes") == "true"
-    name = "+vectorized" if mode == "vectorized" else ("+index" if indexes else "baseline")
-    if "--storage" in cmd:
-        name = {"baseline": "columnar", "+index": "columnar+index", "+vectorized": "columnar+vectorized"}[name]
-    return name
+    if "--threads" not in cmd:
+        return "columnar+parallel"
+    return f"columnar+parallel_{_flag(cmd, '--threads')}thread"
 
 
 # Stands in for load_tpch: writes a run's files, and parallel_stats.csv in parallel mode.
@@ -81,15 +74,6 @@ def test_parallel_config_flags() -> None:
     assert mod.PRIMARY_CONFIGS["columnar+parallel_1thread"] == PARALLEL_FLAGS + ["--threads", "1"]
 
 
-def test_parallel_configs_are_columnar_and_outside_all() -> None:
-    for name in ("columnar+parallel", "columnar+parallel_1thread"):
-        assert name in mod.COLUMNAR_CONFIG_NAMES
-        assert name in mod.KNOWN_CONFIG_NAMES
-        assert name not in mod.ALL_CONFIG_NAMES
-    assert mod.resolve_configs("all") == ["baseline", "+index", "+learned", "+vectorized",
-                                          "sqlite_disk", "sqlite_memory"]
-
-
 def test_sweep_names_are_not_configs_on_their_own() -> None:
     with pytest.raises(SystemExit):
         mod.resolve_configs("columnar+parallel_2thread")
@@ -123,39 +107,34 @@ def test_sweep_command_flags(tmp_path: Path) -> None:
 
 
 def test_sweep_runs_after_named_configs_in_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    commands = _run_main(monkeypatch, tmp_path / "out", "columnar+parallel,columnar+vectorized",
+    commands = _run_main(monkeypatch, tmp_path / "out", "columnar+parallel,columnar+parallel_spill",
                          "--parallel-threads", "6,2,1,2")
-    assert [_config_of(c) for c in commands] == [
-        "columnar+parallel", "columnar+vectorized", "columnar+parallel_6thread",
+    assert [_label_of(c) for c in commands] == [
+        "columnar+parallel", "columnar+parallel_spill", "columnar+parallel_6thread",
         "columnar+parallel_2thread", "columnar+parallel_1thread"]
 
 
 def test_parallel_configs_share_the_indexed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    commands = _run_main(monkeypatch, tmp_path / "out",
-                         "columnar,columnar+index,columnar+parallel,columnar+parallel_1thread",
+    commands = _run_main(monkeypatch, tmp_path / "out", "columnar+parallel,columnar+parallel_1thread",
                          "--parallel-threads", "2")
     by = {_config_of(c): c for c in commands}
-    indexed = _flag(by["columnar+index"], "--db-file")
-    assert "--reuse-db" not in by["columnar+index"]
-    for name in ("columnar+parallel", "columnar+parallel_1thread", "columnar+parallel_2thread"):
+    indexed = _flag(by["columnar+parallel"], "--db-file")
+    assert indexed.endswith("tpch_sf0.01_indexed.db")
+    assert "--reuse-db" not in by["columnar+parallel"]
+    for name in ("columnar+parallel_1thread", "columnar+parallel_2thread"):
         assert _flag(by[name], "--db-file") == indexed
         assert "--reuse-db" in by[name]
-    assert _flag(by["columnar"], "--db-file") != indexed
 
 
-def test_parallel_alone_loads_the_indexed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                               capsys: pytest.CaptureFixture) -> None:
+def test_parallel_alone_loads_the_indexed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     commands = _run_main(monkeypatch, tmp_path / "out", "columnar+parallel", "--parallel-threads", "2")
     assert ["--reuse-db" in c for c in commands] == [False, True]
     assert _flag(commands[0], "--db-file").endswith("tpch_sf0.01_indexed.db")
-    # Columnar runs never check db_pages against the row store's size
-    assert "db_pages" not in capsys.readouterr().err
 
 
 def test_parallel_stats_copied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out = tmp_path / "out"
-    _run_main(monkeypatch, out, "columnar+vectorized,columnar+parallel,columnar+parallel_1thread",
-              "--parallel-threads", "2")
+    _run_main(monkeypatch, out, "columnar+parallel,columnar+parallel_1thread", "--parallel-threads", "2")
     assert sorted(p.name for p in out.glob("parallel_stats_*.csv")) == [
         "parallel_stats_columnar+parallel_1thread_sf0.01.csv",
         "parallel_stats_columnar+parallel_2thread_sf0.01.csv",
@@ -177,19 +156,6 @@ def test_sweep_rows_in_latencies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     _run_main(monkeypatch, out, "columnar+parallel", "--parallel-threads", "2")
     configs = {line.split(",")[2] for line in (out / "latencies.csv").read_text().splitlines()[1:]}
     assert configs == {"columnar+parallel", "columnar+parallel_2thread"}
-
-
-def test_non_parallel_call_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    out = tmp_path / "out"
-    commands = _run_main(monkeypatch, out, "+vectorized,columnar+index,columnar+vectorized")
-    assert all("--threads" not in c and "parallel" not in c for c in commands)
-    assert not list(out.glob("parallel_stats_*.csv"))
-    row = commands[0]
-    assert row == mod.build_command(
-        binary=mod.DEFAULT_BINARY, sf="0.01", config_name="+vectorized", data_dir=mod.DEFAULT_DATA_DIR,
-        results_dir=Path(_flag(row, "--results-dir")), db_file=Path(_flag(row, "--db-file")),
-        pool_size=mod.POOL_SIZES["0.01"], warmup_runs=1, timed_runs=5)
-    assert row[row.index("--no-verify") + 1:] == ["--create-indexes", "true", "--execution-mode", "vectorized"]
 
 
 SF100_POOL, SF100_LIMIT, SPILL_LIMIT = "2097152", "4294967296", "268435456"
@@ -284,17 +250,17 @@ def test_new_parallel_configs_are_columnar_and_outside_all() -> None:
     assert mod.PRIMARY_CONFIGS["columnar+parallel_direct"] == PARALLEL_FLAGS + ["--direct-io"]
     assert mod.PRIMARY_CONFIGS["columnar+parallel_20g"] == PARALLEL_FLAGS + ["--memory-limit", SF100_LIMIT]
     for name in ("columnar+parallel_spill", "columnar+parallel_direct", "columnar+parallel_20g"):
-        assert name in mod.COLUMNAR_CONFIG_NAMES and name in mod.KNOWN_CONFIG_NAMES
+        assert name in mod.KNOWN_CONFIG_NAMES
         assert name not in mod.ALL_CONFIG_NAMES
         assert mod.is_parallel_config(name)
     assert mod.is_parallel_config("columnar+parallel_6thread")
-    assert not any(mod.is_parallel_config(n) for n in ("baseline", "columnar+vectorized", "sqlite_disk", "duckdb"))
+    assert not any(mod.is_parallel_config(n) for n in ("sqlite_disk", "duckdb", "postgres_1worker"))
 
 
 def test_new_parallel_configs_share_the_indexed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     commands = _main_at(monkeypatch, tmp_path / "out", "0.01",
-                        "columnar+index,columnar+parallel_spill,columnar+parallel_direct,columnar+parallel_20g")
-    assert [_label_of(c) for c in commands] == ["columnar+index", "columnar+parallel_spill",
+                        "columnar+parallel,columnar+parallel_spill,columnar+parallel_direct,columnar+parallel_20g")
+    assert [_label_of(c) for c in commands] == ["columnar+parallel", "columnar+parallel_spill",
                                                 "columnar+parallel_direct", "columnar+parallel_20g"]
     assert len({_flag(c, "--db-file") for c in commands}) == 1
     assert ["--reuse-db" in c for c in commands] == [False, True, True, True]
@@ -318,16 +284,13 @@ def test_sf100_parallel_configs_get_pool_and_limit(tmp_path: Path, monkeypatch: 
 
 def test_sf100_refuses_configs_without_a_memory_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     message = _refusal(monkeypatch, tmp_path / "o1", "--sf", "100", "--configs", "all")
-    for name in ("baseline", "+index", "+learned", "+vectorized", "sqlite_disk", "sqlite_memory"):
-        assert name in message
-    assert "SF=100" in message
+    assert message == "Error: only the parallel configs run at SF=100; refused: sqlite_disk, sqlite_memory"
 
     message = _refusal(monkeypatch, tmp_path / "o2", "--sf", "10", "--sf", "100", "--configs",
-                       "columnar,columnar+index,columnar+vectorized,columnar+parallel")
-    assert "columnar, columnar+index, columnar+vectorized" in message
-    assert "columnar+parallel," not in message and not message.endswith("columnar+parallel")
+                       "columnar+parallel,sqlite_disk,columnar+parallel_1thread")
+    assert message == "Error: only the parallel configs run at SF=100; refused: sqlite_disk"
 
-    for flag in (["--pool-fractions", "0.5"], ["--v1-eviction"], ["--workloads", "single,stream"]):
+    for flag in (["--pool-fractions", "0.5"], ["--workloads", "single,stream"]):
         message = _refusal(monkeypatch, tmp_path / "o3", "--sf", "100", "--configs", "columnar+parallel", *flag)
         assert flag[0] in message
 
@@ -348,14 +311,12 @@ def test_direct_parallel_config_runs_cold(tmp_path: Path, monkeypatch: pytest.Mo
     assert (options.base, options.direct_io) == ("columnar+parallel", True)
     assert {r["direct_io"] for r in _read_dicts(out / "latencies.csv")} == {"true"}
 
-    # The global --direct-io adds --cold to parallel configs only
-    commands = _main_at(monkeypatch, tmp_path / "out2", "0.01", "+vectorized,columnar+vectorized,columnar+parallel",
+    # The global --direct-io adds --cold to every single-query run
+    commands = _main_at(monkeypatch, tmp_path / "out2", "0.01", "columnar+parallel,columnar+parallel_1thread",
                         "--direct-io", "--parallel-threads", "2")
-    by = {_label_of(c): c for c in commands}
-    assert sorted(by) == ["+vectorized_direct", "columnar+parallel_2thread_direct", "columnar+parallel_direct",
-                          "columnar+vectorized_direct"]
-    assert all(c.count("--direct-io") == 1 for c in commands)
-    assert ["--cold" in by[k] for k in sorted(by)] == [False, True, True, False]
+    assert [_label_of(c) for c in commands] == ["columnar+parallel_direct", "columnar+parallel_1thread_direct",
+                                                "columnar+parallel_2thread_direct"]
+    assert all(c.count("--direct-io") == 1 and c.count("--cold") == 1 for c in commands)
 
 
 def test_direct_config_and_flag_together_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -654,3 +615,193 @@ def test_sf100_bar_command_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     assert all(Path(_flag(c, "--output-dir")) == results for c in engines)
     configs = {r["config"] for r in _read_dicts(results / "latencies.csv")}
     assert {"columnar+parallel_direct", "columnar+parallel_12thread", "duckdb_20g", "postgres_1worker"} <= configs
+
+
+RETIRED = ["baseline", "+index", "+learned", "+vectorized", "columnar", "columnar+index", "columnar+vectorized"]
+P1 = "columnar+parallel_1thread"
+
+
+# The exact refusal for a retired config name.
+def _retired_text(name: str) -> str:
+    return (f"Error: {name} is retired: the row store and the tuple and vectorized executors are gone; "
+            "use columnar+parallel or columnar+parallel_1thread")
+
+
+def test_all_is_the_parallel_configs_and_sqlite() -> None:
+    expected = ["columnar+parallel", P1, "sqlite_disk", "sqlite_memory"]
+    assert mod.ALL_CONFIG_NAMES == expected
+    assert mod.resolve_configs("all") == expected
+    for name in ("columnar+parallel_spill", "columnar+parallel_direct", "columnar+parallel_20g"):
+        assert name in mod.KNOWN_CONFIG_NAMES and name not in mod.ALL_CONFIG_NAMES
+
+
+@pytest.mark.parametrize("name", RETIRED)
+def test_a_retired_config_is_refused(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    assert name not in mod.PRIMARY_CONFIGS and name not in mod.KNOWN_CONFIG_NAMES
+    assert _refusal(monkeypatch, out, "--sf", "0.01", "--configs", name) == _retired_text(name)
+    assert not out.exists()
+
+
+def test_the_first_retired_name_is_the_one_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    message = _refusal(monkeypatch, out, "--sf", "0.01", "--configs", "columnar+parallel,+vectorized,baseline")
+    assert message == _retired_text("+vectorized")
+    assert not out.exists()
+
+
+def test_v1_eviction_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Its own text at any scale factor, SF=100's parallel-only rule included
+    for sf in ("0.01", "100"):
+        out = tmp_path / f"out{sf}"
+        message = _refusal(monkeypatch, out, "--sf", sf, "--configs", "columnar+parallel", "--v1-eviction")
+        assert message == ("Error: --v1-eviction is retired with the +learned config; "
+                           "run load_tpch with --use-learned-eviction --eviction-model-version v1")
+        assert not out.exists()
+    assert not hasattr(mod, "run_v1_eviction_sweep")
+
+
+def test_the_v1_eviction_flag_says_retired(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    monkeypatch.setattr(sys, "argv", ["run_benchmarks.py", "--help"])
+    with pytest.raises(SystemExit):
+        mod.parse_args()
+    text = " ".join(capsys.readouterr().out.split())
+    assert "--v1-eviction Retired with the +learned config; refused" in text
+    # No help line offers a retired config
+    for word in ("baseline", "+index", "vectorized"):
+        assert word not in text
+    assert text.count("+learned") == 1
+
+
+@pytest.mark.parametrize("workload", ["single", "stream", "lookup", "mixed"])
+def test_fraction_runs_use_one_thread(workload: str) -> None:
+    assert mod.fraction_config(workload) == P1
+    runs = mod.planned_runs(["0.01"], [], [workload], [0], [0.25])
+    assert runs == [mod.RunSpec("0.01", P1, workload, 130, 0, 0.25)]
+
+
+def test_fractions_are_of_the_columnar_table_pages() -> None:
+    assert mod.COLUMNAR_TABLE_PAGES == {"0.01": 521, "0.1": 5028, "1.0": 50655, "10": 517407}
+    assert mod.columnar_pool_for_fraction("0.01", 0.25) == 130        # 130.25
+    assert mod.columnar_pool_for_fraction("1.0", 0.1) == 5066         # 5,065.5 rounds to even
+    assert mod.columnar_pool_for_fraction("10", 0.01) == 5174         # 5,174.07
+    assert mod.columnar_pool_for_fraction("0.01", 0.001) == mod.MIN_POOL_PAGES
+    with pytest.raises(ValueError, match="COLUMNAR_TABLE_PAGES has no entry for SF=100"):
+        mod.columnar_pool_for_fraction("100", 0.25)
+    # The row store's numbers stay for the eviction studies
+    assert mod.DB_PAGES == {"0.01": 1448, "0.1": 14417, "1.0": 144032, "10": 1439816}
+    assert mod.pool_for_fraction("0.01", 0.25) == 362
+    # Without a fraction in the label, the pool is a share of the table pages
+    assert mod.pool_fraction_text(P1, "0.01", 128) == "0.2457"         # 128 / 521
+    assert mod.pool_fraction_text(f"{P1}_frac0.25", "0.01", 130) == "0.2500"
+
+
+def test_fraction_runs_alone_get_the_shared_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    commands = _main_at(monkeypatch, out, "0.01", "sqlite_disk", "--pool-fractions", "0.25",
+                        "--eviction-policies", "lru,clock", "--skip-sqlite")
+    assert [_label_of(c) for c in commands] == [f"{P1}_frac0.25", f"{P1}_clock_frac0.25"]
+    assert all(c[c.index("--no-verify") + 1:][:7] == PARALLEL_FLAGS + ["--threads"] for c in commands)
+    assert all(_flag(c, "--threads") == "1" and _flag_values(c, "--pool-size") == ["130"] for c in commands)
+    assert _flag(commands[0], "--db-file").endswith("tpch_sf0.01_indexed.db")
+    assert ["--reuse-db" in c for c in commands] == [False, True]
+    rows = {r["config"]: r for r in _read_dicts(out / "hit_rates.csv")}
+    assert rows[f"{P1}_clock_frac0.25"]["pool_size"] == "130"
+    assert rows[f"{P1}_clock_frac0.25"]["pool_fraction"] == "0.2500"
+    assert rows[f"{P1}_clock_frac0.25"]["improvement_over_lru"] == "0.0000"
+    assert rows[f"{P1}_frac0.25"]["improvement_over_lru"] == ""
+
+
+def test_fraction_workload_runs_use_one_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    commands = _main_at(monkeypatch, tmp_path / "out", "0.01", "none", "--pool-fractions", "0.25",
+                        "--workloads", "stream,lookup,mixed")
+    assert [_label_of(c) for c in commands] == [
+        f"{P1}_stream_s1_frac0.25", f"{P1}_lookup_s1_frac0.25", f"{P1}_mixed_s1_frac0.25"]
+    assert all(_flag(c, "--threads") == "1" and _flag(c, "--create-indexes") == "true" for c in commands)
+    assert ["--reuse-db" in c for c in commands] == [False, True, True]
+
+
+def test_the_pool_sweep_runs_one_thread_on_the_shared_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    commands = _main_at(monkeypatch, out, "0.01", "none", "--pool-sweep")
+    labels = [f"{P1}_pool{ps}" for ps in mod.POOL_SWEEP_SIZES]
+    assert [_label_of(c) for c in commands] == labels
+    for cmd, ps in zip(commands, mod.POOL_SWEEP_SIZES):
+        assert _flag(cmd, "--sf") == mod.POOL_SWEEP_SF == "0.1"
+        assert _flag_values(cmd, "--pool-size") == [str(ps)]
+        assert cmd[cmd.index("--no-verify") + 1:][:8] == PARALLEL_FLAGS + ["--threads", "1"]
+    assert len({_flag(c, "--db-file") for c in commands}) == 1
+    assert _flag(commands[0], "--db-file").endswith("tpch_sf0.1_indexed.db")
+    assert ["--reuse-db" in c for c in commands] == [False, True, True, True, True]
+    pools = {r["config"]: r["pool_size"] for r in _read_dicts(out / "hit_rates.csv")}
+    assert pools == {label: str(ps) for label, ps in zip(labels, mod.POOL_SWEEP_SIZES)}
+
+
+def test_the_pool_sweep_shares_the_file_with_runs_at_its_scale_factor(tmp_path: Path,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    commands = _main_at(monkeypatch, tmp_path / "out", "0.1", "columnar+parallel", "--pool-sweep")
+    assert [_label_of(c) for c in commands][:2] == ["columnar+parallel", f"{P1}_pool128"]
+    assert len({_flag(c, "--db-file") for c in commands}) == 1
+    assert ["--reuse-db" in c for c in commands] == [False] + [True] * len(mod.POOL_SWEEP_SIZES)
+
+
+def test_improvement_over_lru_is_against_the_same_configs_lru_row(tmp_path: Path) -> None:
+    def stats(cfg: str, misses: int) -> "mod.QueryStats":
+        return mod.QueryStats(sf="0.01", config=cfg, query="Q1", median_latency_ms=1.0, rows=1,
+                              median_hits=100, median_misses=misses, median_visits=100)
+
+    misses = {P1: 40, f"{P1}_clock": 30, f"{P1}_frac0.25": 50, f"{P1}_arc_frac0.25": 45,
+              "columnar+parallel": 10, "columnar+parallel_lirs": 20, "columnar+parallel_spill_lirs": 5,
+              f"{P1}_pool128": 60}
+    records = {("0.01", cfg, "Q1"): stats(cfg, m) for cfg, m in misses.items()}
+    out = tmp_path / "hit_rates.csv"
+    mod.write_hit_rates_csv(out, records, {("0.01", cfg): 128 for cfg in misses})
+    got = {r["config"]: r["improvement_over_lru"] for r in _read_dicts(out)}
+    assert got == {
+        P1: "", f"{P1}_clock": "0.1000",                       # against columnar+parallel_1thread
+        f"{P1}_frac0.25": "", f"{P1}_arc_frac0.25": "0.0500",  # against its fraction's LRU row
+        "columnar+parallel": "", "columnar+parallel_lirs": "-0.1000",
+        "columnar+parallel_spill_lirs": "",                    # no LRU row for that config
+        f"{P1}_pool128": "",
+    }
+
+
+# A load_times.csv whose TOTAL row has this many pages.
+def _load_times(path: Path, pages: int) -> Path:
+    path.write_text("table,storage,threads,rows,ms,pages\n"
+                    f"region,columnar,4,5,1.000,1\nTOTAL,columnar,4,5,1.000,{pages}\n")
+    return path
+
+
+def test_table_pages_check_on_a_fresh_load(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    mod.warn_on_table_pages_mismatch(_load_times(tmp_path / "a.csv", 521), "0.01")
+    assert capsys.readouterr().err == ""
+    mod.warn_on_table_pages_mismatch(_load_times(tmp_path / "b.csv", 522), "0.01")
+    err = capsys.readouterr().err
+    assert "522 table pages" in err and "COLUMNAR_TABLE_PAGES[0.01]=521" in err
+    # A reused file writes no load_times.csv, and SF=100 has no entry
+    mod.warn_on_table_pages_mismatch(tmp_path / "missing.csv", "0.01")
+    mod.warn_on_table_pages_mismatch(_load_times(tmp_path / "c.csv", 7), "100")
+    assert capsys.readouterr().err == ""
+    assert not hasattr(mod, "warn_on_db_pages_mismatch") and not hasattr(mod, "HEADER_PAGES")
+
+
+def test_runs_check_their_table_pages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                      capsys: pytest.CaptureFixture) -> None:
+    # A loading run reports 9 table pages; a reusing run writes no load_times.csv
+    def fake(cmd, **kwargs):
+        done = _fake_loader([])(cmd, **kwargs)
+        if "--reuse-db" not in cmd:
+            _load_times(Path(_flag(list(cmd), "--results-dir")) / "load_times.csv", 9)
+        return done
+
+    monkeypatch.setattr(mod.subprocess, "run", fake)
+    monkeypatch.setattr(mod, "workload_query_rows", lambda *a, **k: [])
+    monkeypatch.setattr(sys, "argv", ["run_benchmarks.py", "--sf", "0.01", "--configs", "columnar+parallel," + P1,
+                                      "--workloads", "single,stream", "--runs", "1", "--skip-correctness",
+                                      "--output-dir", str(tmp_path / "out")])
+    assert mod.main() == 0
+    # Only the run that loaded the file is checked
+    err = capsys.readouterr().err
+    assert err.count("9 table pages") == 1
+    assert "load_times.csv has 9 table pages but COLUMNAR_TABLE_PAGES[0.01]=521" in err

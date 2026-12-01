@@ -31,6 +31,9 @@ def _load(name: str, path: Path):
 
 _rb = _load("run_benchmarks_for_v3", REPO_ROOT / "bench" / "tpch" / "run_benchmarks.py")
 pool_for_fraction = _rb.pool_for_fraction
+_bc = _rb.load_sibling("baseline_common")
+# What owns pages in the page map: the 7 tables, then the 8 indexes
+TPCH_OWNERS = (*_bc.TABLE_LOAD_ORDER, *(name for name, _, _ in _bc.INDEX_DEFS_8))
 _train = _load("train_v3_check_for_driver", HERE / "train_v3_check.py")
 TRAIN_TRACES, REPLAYS, CELLS = _train.TRAIN_TRACES, _train.REPLAYS, _train.CELLS
 ablation_cell, sample_prefix, model_path = _train.ablation_cell, _train.sample_prefix, _train.model_path
@@ -91,18 +94,19 @@ def owners_cmds(sf: str, paths: Paths) -> List[List[str]]:
     ]
 
 
-# Fail if the page map's total differs from the traces' database,
-# or if any page has no owner.
+# Fail if the page map's total differs from the traces' database, or if a table
+# or index owns no page. Header and catalog pages belong to nobody ('other').
 def check_owner_dump(csv_path: Path, expected_total: int) -> None:
     with open(csv_path, newline="") as f:
         rows = list(csv.DictReader(f))
-        
+
     if len(rows) != expected_total:
         raise ValueError(f"page map {csv_path} has {len(rows)} pages, expected {expected_total}")
-    
-    other = [r["page_id"] for r in rows if r["kind"] == "other"]
-    if other:
-        raise ValueError(f"page map {csv_path} has {len(other)} 'other' pages, first is page {other[0]}")
+
+    owned = {r["owner"] for r in rows if r["kind"] != "other"}
+    missing = [name for name in TPCH_OWNERS if name not in owned]
+    if missing:
+        raise ValueError(f"page map {csv_path}: {missing[0]} owns no page")
 
 
 def expected_total(sf: str, paths: Paths) -> int:

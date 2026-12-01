@@ -239,9 +239,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--execution-mode",
-        choices=["tuple", "vectorized"],
-        default="tuple",
-        help="Execution mode passed to load_tpch --execution-mode (default: tuple)",
+        choices=["parallel"],
+        default="parallel",
+        help="Execution mode passed to load_tpch --execution-mode; parallel is the only one (default: parallel)",
     )
     return parser.parse_args()
 

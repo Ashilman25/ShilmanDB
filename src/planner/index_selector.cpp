@@ -205,7 +205,7 @@ void CollectNames(const Expression* expr, std::unordered_set<std::string>& names
 class ScanPricer {
 public:
     ScanPricer(const TableInfo& table, const Schema& schema, const std::vector<const Expression*>& predicates, const ScanCosts& costs, const ColumnarScanCosts* columnar, const std::vector<uint32_t>* read_columns) : table_(table), schema_(schema), predicates_(predicates), costs_(costs) {
-        if (columnar == nullptr || table.storage != StorageKind::COLUMNAR || !table.columnar) return;
+        if (columnar == nullptr || !table.columnar) return;
         columnar_ = columnar;
 
         // The read columns, plus any a predicate names.
@@ -289,7 +289,7 @@ private:
 
 // The parallel executor compares columnar values exactly, so its index bounds must be exact too.
 bool ExactBoundsOnly(const TableInfo& table, const ColumnarScanCosts* columnar) {
-    return columnar != nullptr && table.storage == StorageKind::COLUMNAR && table.columnar;
+    return columnar != nullptr && table.columnar;
 }
 
 TableInfo& TableOrThrow(Catalog* catalog, const std::string& table_name) {
