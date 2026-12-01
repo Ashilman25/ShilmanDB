@@ -2,7 +2,7 @@
 
 ShilmanDB has two learned components: a join order model and an eviction policy. They were measured against strong classical answers and lost or tied, so they stay in the code as research results, off by default. This page gives those results, the classical eviction policies against the best possible one, and the check behind the AI analyst, where the database checks a model's answers.
 
-Every result here is from today's single-threaded row-store engine, before the columnar core.
+Every result here is from the single-threaded row-store engine, before the columnar core; 14d removed that engine. On the columnar core the learned components were measured once more (2026-11-30): the learned join takes 1.028× the classical plan's time at SF=1 (a tie) and V2 eviction 15.3× LRU's time at SF=0.1 (geometric means), with byte-identical answers (*measured*).
 
 Numbers are marked by how we know them: *measured* (we ran it), *from docs* (copied from project notes) or *inferred* (worked out from other numbers). How each component works inside the engine is in [architecture.md](architecture.md).
 

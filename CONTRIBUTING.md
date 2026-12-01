@@ -37,7 +37,7 @@ cd build-debug && ctest -j 12 --output-on-failure
 cd build && ctest -j 12 --output-on-failure -E NextBeforeInitAsserts
 ```
 
-The four `NextBeforeInitAsserts` tests check `assert()`, which Release compiles out, so they are excluded there.
+The `-E NextBeforeInitAsserts` filter excluded four tests that checked `assert()`, which Release compiles out. 14d removed those tests with the code they tested, so the filter matches nothing now; it stays harmless, and CI still passes it.
 
 `ctest -R <pattern>` matches gtest test names (PascalCase fixtures such as `DiskManagerTest`), not CMake target names.
 
