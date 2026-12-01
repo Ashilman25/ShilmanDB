@@ -48,7 +48,7 @@ struct ScanCounters {
 };
 
 // The columns a columnar read covers: the plan's list, or every column.
-// Throws DatabaseException for a column past the end.
+// Throws DatabaseException for a column past the end or a table never loaded.
 [[nodiscard]] std::vector<uint32_t> ColumnarReadColumns(const TableInfo& table, const std::optional<std::vector<uint32_t>>& listed);
 
 // The error for reading a column that holds NULLs.

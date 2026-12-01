@@ -26,6 +26,7 @@
 namespace shilmandb::test {
 
 // A value as a .tbl field: decimals keep every digit, so they load back exactly.
+// Exact for DOUBLE columns only: NUMERIC rounds to its scale and refuses exponents like 1e+20.
 inline std::string TblField(const Value& v) {
     if (v.type_ != TypeId::DECIMAL) return v.ToString();
     char buf[32];

@@ -39,16 +39,23 @@ protected:
         std::filesystem::remove(tbl_file_);
     }
 
-    // Loads t: 3,000 rows, one with a big value; an index on k when asked.
+    // Loads t: 3,000 rows, one with a big value; c repeats five words, so a dictionary.
+    // An index on k when asked.
     void Build(Database& db, bool with_index) {
         {
             std::ofstream f(tbl_file_, std::ios::binary);
-            for (int32_t i = 0; i < 3000; ++i) f << i << "|" << (i == 7 ? std::string(20000, 'x') : "row-" + std::to_string(i)) << "\n";
+            for (int32_t i = 0; i < 3000; ++i) {
+                f << i << "|" << (i == 7 ? std::string(20000, 'x') : "row-" + std::to_string(i)) << "|kind-" << i % 5 << "\n";
+            }
         }
         LoadOptions options;
         options.threads = 2;
-        db.LoadTable("t", Schema({Column("k", ColumnType::Integer()), Column("v", ColumnType::Text())}), tbl_file_, options);
-        ASSERT_GT(db.GetCatalog()->GetTable("t")->columnar->ChunkAt(0, 1).big_page_count, 0u);
+        const Schema schema({Column("k", ColumnType::Integer()), Column("v", ColumnType::Text()), Column("c", ColumnType::Text())});
+        db.LoadTable("t", schema, tbl_file_, options);
+        const ColumnarTable& t = *db.GetCatalog()->GetTable("t")->columnar;
+        ASSERT_GT(t.ChunkAt(0, 1).big_page_count, 0u);
+        ASSERT_EQ(t.ChunkAt(0, 2).encoding, Encoding::DICTIONARY);
+        ASSERT_GT(t.ChunkAt(0, 2).dict_page_count, 0u);
         if (with_index) ASSERT_NE(db.GetCatalog()->CreateIndex("idx_t_k", "t", "k"), nullptr);
     }
 

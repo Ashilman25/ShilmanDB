@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-// Random expression trees: compiled kernels against today's EvaluateExpression (the reference's copy).
+// Random expression trees: compiled kernels against the reference's EvaluateExpression.
 // Every draw comes from mt19937_64's raw output (fixed by the standard) through
 // the helpers below, and no expression leaves the order of its draws open,
 // so every platform and compiler checks the same trees on the same data.

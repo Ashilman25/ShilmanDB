@@ -1303,7 +1303,7 @@ void UnpackSlots(const PageView& view, uint32_t s0, uint32_t s1, Emit emit) {
 template <typename Emit>
 void UnpackRun(const PageView& view, uint32_t s0, uint32_t s1, Emit emit) {
     const uint32_t bits = view.header.bit_width;
-    if (bits == 0 || bits > 57) { 
+    if (bits == 0 || bits > 57) {
         UnpackSlots(view, s0, s1, emit);
         return;
     }
@@ -1463,7 +1463,7 @@ void ReadAllCodes(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& ty
             for (uint32_t k = k0; k < k1; ++k) out[k] = ReadCode(view, rows[k] - first, meta.dict_size);
             return;
         }
-        
+
         const uint32_t bits = view.header.bit_width;
         if (bits > 32) {  // checked one by one, so the text shows every bit
             UnpackSlots(view, k0 - first, k1 - first, [&](uint32_t slot, uint64_t code) {
@@ -1472,7 +1472,7 @@ void ReadAllCodes(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& ty
             });
             return;
         }
-        
+
         uint32_t* const page_out = out + first;
         UnpackRun(view, k0 - first, k1 - first, [page_out](uint32_t slot, uint64_t code) { page_out[slot] = static_cast<uint32_t>(code); });
         if ((uint64_t{1} << bits) > meta.dict_size) CheckCodes(out + k0, k1 - k0, meta.dict_size);

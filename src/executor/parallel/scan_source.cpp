@@ -114,13 +114,14 @@ struct ScanSource::Local : LocalState {
 
 // Every column when nothing is listed; a listed column must exist.
 std::vector<uint32_t> ColumnarReadColumns(const TableInfo& table, const std::optional<std::vector<uint32_t>>& listed) {
+    if (table.columnar == nullptr) throw DatabaseException(NeverLoadedError(table.name));
     const auto n_cols = static_cast<uint32_t>(table.columnar->Meta().columns.size());
     if (!listed) {
         std::vector<uint32_t> all(n_cols);
         std::iota(all.begin(), all.end(), 0u);
         return all;
     }
-    
+
     for (uint32_t c : *listed) {
         if (c >= n_cols || c >= table.schema.GetColumnCount()) {
             throw DatabaseException(table.name + ": no column " + std::to_string(c) + " to read");
@@ -129,6 +130,7 @@ std::vector<uint32_t> ColumnarReadColumns(const TableInfo& table, const std::opt
     return *listed;
 }
 
+// The error for reading a column that holds NULLs.
 std::string ColumnarNullError(const std::string& column) {
     return "column '" + column + "' holds NULLs, which queries can't read yet";
 }

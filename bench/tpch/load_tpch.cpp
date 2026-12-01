@@ -101,8 +101,8 @@ static void PrintUsage(const char* prog) {
   --cold                            single workload: empty the pool before every timed run;
                                     with --direct-io also drop the file from the OS file cache
   --policy-timing                   time the eviction policy in one extra run per query
-  --planner-read-us <X>             no effect on parallel plans; only the lookup plan check and
-                                    run_info.csv use it [follows the file cache, direct I/O or the penalty]
+  --planner-read-us <X>             no effect on parallel plans; only run_info.csv records it
+                                    [follows the file cache, direct I/O or the penalty]
   --workload <single|stream|lookup|mixed>  [single]
   --stream-length <N>               items per pass [the workload's default at 0.01, 0.1 and 1.0]
   --seed <S>                        seed of the workload's random items [1]
@@ -766,12 +766,14 @@ static int RunWorkload(Database& db, const Args& args, const RunInfo& info) {
 
     std::cout << "\n=== Workload: " << tpch::WorkloadName(args.workload) << " (seed " << args.seed << ", " << items.size() << " items per pass) ===\n";
 
-    // A lookup that scans instead of reading through its index would measure the wrong thing
+    // A lookup that scans instead of reading through its index would measure the wrong thing.
+    // Each is planned with the options the items run with.
+    const QueryOptions options = MakeQueryOptions(args);
     if (has_lookups && args.create_indexes) {
         std::unordered_set<std::string> checked;
         for (const auto& item : items) {
             if (item.kind != Kind::LOOKUP || !checked.insert(item.sql).second) continue;
-            if (!tpch::PlanUsesIndex(db, item.sql, item.index_name)) {
+            if (!tpch::PlanUsesIndex(db, item.sql, item.index_name, options)) {
                 std::cerr << "Error: lookup does not use " << item.index_name << ": " << item.sql << "\n";
                 return 1;
             }
@@ -788,7 +790,6 @@ static int RunWorkload(Database& db, const Args& args, const RunInfo& info) {
     const bool tracing = !args.trace_path.empty();
 
     // Gives nothing back if the item failed, after saying which one
-    const QueryOptions options = MakeQueryOptions(args);
     auto run_item = [&](size_t seq) -> std::optional<ItemRun> {
         try {
             return RunItem(db, items[seq], options);

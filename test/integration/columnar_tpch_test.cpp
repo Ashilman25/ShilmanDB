@@ -283,8 +283,8 @@ std::array<std::unique_ptr<Database>, 2> ColumnarTpchTest::dbs_;
 
 }  // namespace
 
-// The row store's layout is what it was before the money columns became NUMERIC.
-TEST_F(ColumnarTpchTest, RowStoreSchemasUnchanged) {
+// The shared TPC-H schemas' Tuple layout (results) is what it was before NUMERIC money.
+TEST_F(ColumnarTpchTest, SharedSchemasKeepTupleLayout) {
     size_t money_seen = 0;
     for (const auto& td : tpch::TableDescs()) {
         const Schema& shared = td.schema;

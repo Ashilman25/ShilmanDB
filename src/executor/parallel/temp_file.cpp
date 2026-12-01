@@ -58,7 +58,7 @@ bool MakeOneDirectory(const std::string& path, const std::string& dir) {
     if (::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return false;
     if (::mkdir(path.c_str(), 0700) == 0) return true;
     const int error_number = errno;
-    
+
     if (error_number != EEXIST) ThrowNoSpace(dir, error_number);
     if (::stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) ThrowNoSpace(dir, ENOTDIR);
     return false;

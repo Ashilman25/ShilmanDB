@@ -702,6 +702,15 @@ TEST_F(ParallelScanSourceTest, ReadColumnsChecksTheListedColumns) {
     EXPECT_EQ(ErrorOf([&] { (void)ColumnarReadColumns(info, std::vector<uint32_t>{kA, kColumns}); }), "t: no column 8 to read");
 }
 
+TEST_F(ParallelScanSourceTest, ReadColumnsRefusesATableWithNoStorage) {
+    const TableInfo* info = db_->GetCatalog()->CreateTable("empty", Schema({Column("x", ColumnType::Integer())}));
+    ASSERT_NE(info, nullptr);
+    ASSERT_EQ(info->columnar, nullptr);
+    const std::string never_loaded = "table 'empty' was created but never loaded";
+    EXPECT_EQ(ErrorOf([&] { (void)ColumnarReadColumns(*info, std::nullopt); }), never_loaded);
+    EXPECT_EQ(ErrorOf([&] { (void)ColumnarReadColumns(*info, std::vector<uint32_t>{0}); }), never_loaded);
+}
+
 TEST_F(ParallelScanSourceTest, NullInFilterColumnIsRefused) {
     const std::string tbl = TempPath("_n.tbl");
     std::ofstream(tbl, std::ios::binary) << "1|5\n|6\n3|7\n";

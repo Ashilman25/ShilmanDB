@@ -429,29 +429,32 @@ TEST_F(TpchStreamsDataTest, LookupPlansUseTheirIndex) {
     for (const auto& item : MakeLookups(1, 500)) index_of_sql.emplace(item.sql, item.index_name);
     ASSERT_GT(index_of_sql.size(), 100u);
 
-    for (const double page_us : {0.6, 50.0, 100.0}) {
-        db_->SetScanCosts(ScanCosts::ForPageRead(page_us));
-        for (const auto& [sql, index_name] : index_of_sql) {
-            EXPECT_TRUE(PlanUsesIndex(*db_, sql, index_name)) << page_us << " us: " << sql;
-        }
+    // At the default columnar costs, as the lookups run.
+    for (const auto& [sql, index_name] : index_of_sql) {
+        EXPECT_TRUE(PlanUsesIndex(*db_, sql, index_name)) << sql;
     }
-    db_->SetScanCosts(std::nullopt);
 }
 
-TEST_F(TpchStreamsDataTest, PlanUsesIndexFollowsDatabaseCosts) {
+TEST_F(TpchStreamsDataTest, PlanUsesIndexFollowsColumnarCosts) {
     const std::string sql =
         "SELECT COUNT(*) FROM lineitem WHERE l_shipdate >= '1995-01-01' AND l_shipdate < '1995-04-01'";
     EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
 
-    db_->GetDiskManager()->SetReadPenalty(std::chrono::microseconds{100});
+    // Forced to the index, then to the table scan; negative prices only force a plan.
+    db_->SetColumnarScanCosts(ColumnarScanCosts{0.0, 0.0, -1.0, 0.0});
+    EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
+    db_->SetColumnarScanCosts(ColumnarScanCosts{0.0, 0.0, 1.0, 0.0});
     EXPECT_FALSE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
-    db_->GetDiskManager()->SetReadPenalty(std::chrono::microseconds{0});
+    db_->SetColumnarScanCosts(std::nullopt);
     EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
 
-    db_->SetScanCosts(ScanCosts::ForPageRead(100));
-    EXPECT_FALSE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
-    db_->SetScanCosts(std::nullopt);
+    // The ScanCosts prices reach no loaded table, so they change nothing.
+    db_->GetDiskManager()->SetReadPenalty(std::chrono::microseconds{100});
     EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
+    db_->GetDiskManager()->SetReadPenalty(std::chrono::microseconds{0});
+    db_->SetScanCosts(ScanCosts::ForPageRead(100));
+    EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
+    db_->SetScanCosts(std::nullopt);
 }
 
 TEST_F(TpchStreamsDataTest, PlanUsesIndexIsFalseForScans) {

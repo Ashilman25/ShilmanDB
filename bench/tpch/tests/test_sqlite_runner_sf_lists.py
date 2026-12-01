@@ -1,5 +1,5 @@
 """SF lists of run_sqlite_benchmarks.py and run_shilmandb_benchmarks.py (other runners import them),
-and the older ShilmanDB runner's execution mode."""
+and the older ShilmanDB runner's execution mode and learned-eviction configs."""
 from __future__ import annotations
 
 import importlib.util
@@ -66,3 +66,14 @@ def test_shilmandb_runner_runs_parallel_only(monkeypatch: pytest.MonkeyPatch,
             shilmandb_runner.parse_args()
         assert exc.value.code == 2
         assert f"invalid choice: '{old}'" in capsys.readouterr().err
+
+
+def test_shilmandb_runner_learned_eviction_runs_v1() -> None:
+    # The V1 model file needs --eviction-model-version v1; load_tpch builds V2 otherwise
+    v1_model = "ml/eviction_policy/models/eviction_model.pt"
+    for name in ("learned_eviction_heuristic", "learned_all"):
+        config = shilmandb_runner.CONFIGS[name]
+        assert config["--eviction-model-path"] == v1_model, name
+        assert config["--eviction-model-version"] == "v1", name
+        cmd = shilmandb_runner.build_command("load_tpch", "0.01", name, "data", "res", "db", "parallel")
+        assert cmd[cmd.index("--eviction-model-version") + 1] == "v1", name

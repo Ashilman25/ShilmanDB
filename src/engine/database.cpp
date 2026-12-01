@@ -181,7 +181,7 @@ QueryResult Database::ExecuteSQL(const std::string& sql, const QueryOptions& opt
     last_parallel_stats_ = stats;
     QueryProfile profile;
     profile.join = planner.GetJoinOrderInfo();
-    
+
     if (options.analyze) FillAnalyzeProfile(planner, plan.get(), op_stats, profile);
     return QueryResult{std::move(plan->output_schema), std::move(tuples), std::move(profile)};
 }

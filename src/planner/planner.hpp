@@ -58,7 +58,8 @@ public:
     // What scans cost when choosing between a table scan and an index (default: cached reads).
     void SetScanCosts(const ScanCosts& costs) { scan_costs_ = costs; }
 
-    // For the parallel executor: columnar tables' scans get these prices. nullopt = today's prices.
+    // For the parallel executor: columnar tables' scans get these prices.
+    // nullopt = the ScanCosts formulas.
     // Negative values exist only to force a plan (tests and timing runs).
     void SetColumnarScanCosts(std::optional<ColumnarScanCosts> costs) { columnar_scan_costs_ = costs; }
 

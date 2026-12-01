@@ -277,7 +277,7 @@ TEST_F(ColumnarScanCostTest, CostsFollowTheFormula) {
     EXPECT_NEAR(price(ColumnarScanCosts{0.0, 0.0, 1.0, 0.0}).indexes[0].second, matches, 1e-9);
     EXPECT_NEAR(price(ColumnarScanCosts{0.0, 0.0, 0.0, 1.0}).indexes[0].second, 2 * matches, 1e-9);
 
-    // Every column when no list is given; row-store prices when no columnar costs are given.
+    // Every column when no list is given; the ScanCosts formulas without columnar costs.
     const ScanCostEstimate every = IndexSelector::EstimateScanCosts("cs", where.conjuncts, db.GetCatalog(), ScanCosts{}, nullptr, nullptr);
     EXPECT_NEAR(every.seq, CostModel::SeqScanCost(stats, db.GetCatalog()->GetTable("cs")->schema), 1e-9);
     const ColumnarScanCosts unit_values{0.0, 1.0, 0.0, 0.0};
@@ -334,7 +334,7 @@ TEST_F(ColumnarScanCostTest, WideLiteralsStayAsAFilter) {
     struct Case {
         std::string sql;
         std::vector<std::string> want;
-        bool today_uses_index;  // whether today's row-store prices pick the index
+        bool today_uses_index;  // whether the ScanCosts formulas pick the index
     };
     // Today's prices pick the index for a few matches,
     // and a table scan for a range that keeps nearly every row.

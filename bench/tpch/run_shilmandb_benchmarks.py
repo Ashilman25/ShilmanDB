@@ -20,12 +20,14 @@ CONFIGS: Dict[str, Dict[str, str]] = {
     "learned_eviction_heuristic": {
         "--use-learned-eviction": "",
         "--eviction-model-path": "ml/eviction_policy/models/eviction_model.pt",
+        "--eviction-model-version": "v1",
     },
     "learned_all": {
         "--use-learned-join": "",
         "--join-model-path": "ml/join_optimizer/models/join_order_model.pt",
         "--use-learned-eviction": "",
         "--eviction-model-path": "ml/eviction_policy/models/eviction_model.pt",
+        "--eviction-model-version": "v1",
     },
 }
 

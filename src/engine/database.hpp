@@ -130,8 +130,10 @@ public:
     [[nodiscard]] BufferPoolManager* GetBufferPoolManager() const;
     [[nodiscard]] DiskManager* GetDiskManager() const;
 
-    // What the planner assumes a scan costs. Read from the disk manager on every call,
-    // so it follows the read penalty and direct I/O, unless an override is set.
+    // ScanCosts prices: the database's planner prices loaded tables with the columnar costs,
+    // so these reach only a table with no storage and a bare Planner.
+    // Read from the disk manager on every call, so it follows the read penalty
+    // and direct I/O, unless an override is set.
     [[nodiscard]] ScanCosts GetScanCosts() const;
     void SetScanCosts(std::optional<ScanCosts> costs) { scan_costs_ = costs; }
 

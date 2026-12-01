@@ -201,7 +201,7 @@ void CollectNames(const Expression* expr, std::unordered_set<std::string>& names
     }
 }
 
-// Prices one table's scans: today's row-store formulas, or columnar ones when given.
+// Prices one table's scans: columnar formulas when given, else the ScanCosts ones.
 class ScanPricer {
 public:
     ScanPricer(const TableInfo& table, const Schema& schema, const std::vector<const Expression*>& predicates, const ScanCosts& costs, const ColumnarScanCosts* columnar, const std::vector<uint32_t>* read_columns) : table_(table), schema_(schema), predicates_(predicates), costs_(costs) {

@@ -1433,7 +1433,7 @@ TEST_F(BufferPoolConcurrentTest, BatchEdgeSizesWaitForLoadingPage) {
         }
         bpm.ResetStats();
         bpm.EnableTracing(trace_file_);
-        dm.SetReadPenalty(std::chrono::milliseconds(500));  // a long read, so the batch surely meets it
+        dm.SetReadPenalty(std::chrono::seconds(2));  // a long read, so the batch surely meets it
         const uint64_t reads_before = dm.GetReadStats().reads;
 
         std::vector<Page*> pages(n, nullptr);

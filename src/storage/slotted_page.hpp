@@ -7,11 +7,11 @@
 namespace shilmandb {
 
 // The first 16 bytes of every B+tree page, stored exactly as laid out here.
-// The tree reads page_id and flags; the other fields keep the layout.
+// The B+tree writes only page_id and flags and leaves the middle fields zero.
 struct PageHeader {
     page_id_t page_id;
     uint16_t num_slots;
-    uint16_t free_space_offset;  // Init sets it to the header size; unused
+    uint16_t free_space_offset;  // zero on B+tree pages; Init sets it to the header size
     page_id_t next_page_id;
     uint32_t flags;              // bit 0: is_leaf - for B-tree
 };
