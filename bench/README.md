@@ -26,7 +26,7 @@ bench/
 │   ├── analyze_join_headroom.py
 │   ├── generate_join_training_data.cpp
 │   └── tests/
-├── eviction/          eviction experiments
+├── eviction/          eviction experiments (measured on the row store; see the note below the map)
 │   ├── sim/           trace simulator (C++): eviction_sim, eviction_samples, eviction_switch
 │   ├── headroom/      classical policies vs Belady on recorded traces
 │   ├── engine/        the classical policies run inside the engine
@@ -76,6 +76,8 @@ bench/
 ```
 
 `results/` and `tpch_data/` hold local data (gitignored) and stay at the top of `bench/`.
+
+The eviction experiments' results were measured on the row store, which 14d removed. Their drivers call `load_tpch` with today's defaults (columnar storage, the parallel executor on every core), so they no longer reproduce those results. A rerun records new columnar traces, needs `--threads 1` in its `load_tpch` calls for misses that repeat run to run, and still sizes its pools from the row store's page counts. It then stops at the drivers' own checks (the headroom and engine drivers' engine-against-simulator checks, `run_v3_check`'s page-total check) rather than mixing old and new numbers.
 
 ## Conventions
 
