@@ -125,7 +125,7 @@ Three tracks, in plain words. Step labels (such as 14a) are the names the code h
 
 - **Docs** (done, release `v0.1.0`): this README, the baseline above, CI and the GitHub page.
 - **App:** a first slice of the app is built: a SQL runner and the AI analyst on the built-in data (6e-1, [below](#the-app)). Later the app on your own CSV and Postgres data (6e-2), a second measured check of the analyst (6d-2), and packaging as GitHub Releases and a Homebrew tap (6e-3).
-- **Engine:** first the columnar core, now built: the file format (14a), the parallel vectorized executor (14b), out-of-core execution (14c), and the switch-over that made it the only engine once TPC-H answers matched on it (14d). Next NULLs and a real `LEFT JOIN` (8b), Postgres's SQL and all 22 TPC-H queries (step 12), writes and keys (8c), importing from Postgres and CSV (10a), the Postgres wire server (9a-9d), crash safety and many users (8d, 13a-13b), and Linux, Docker and SF=1000 (10d).
+- **Engine:** first the columnar core, now built: the file format (14a), the parallel vectorized executor (14b), out-of-core execution (14c), and the switch-over that made it the only engine once TPC-H answers matched on it (14d). Next NULLs and a real `LEFT JOIN` (8b), Postgres's SQL and all 22 TPC-H queries (step 12), a speed pass on all 22 against DuckDB (14e), writes and keys (8c), importing from Postgres and CSV (10a), the Postgres wire server (9a-9d), crash safety and many users (8d, 13a-13b), and Linux, Docker and SF=1000 (10d).
 
 Every engine step keeps TPC-H answers matching the reference and measures its speed changes. From 14b on, each one also reports its ratios to DuckDB and Postgres.
 
