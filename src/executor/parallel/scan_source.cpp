@@ -1,7 +1,6 @@
 #include "executor/parallel/scan_source.hpp"
 #include "catalog/catalog.hpp"
 #include "common/exception.hpp"
-#include "executor/columnar_scan_executor.hpp"
 #include "index/btree_index.hpp"
 #include "planner/cost_model.hpp"
 #include "storage/columnar/field_parser.hpp"
@@ -113,7 +112,30 @@ struct ScanSource::Local : LocalState {
     bool capped{false};                 // batches count string bytes against the cap
 };
 
-// Slot types come from the stored column types, as today's scan reads them.
+// Every column when nothing is listed; a listed column must exist.
+std::vector<uint32_t> ColumnarReadColumns(const TableInfo& table, const std::optional<std::vector<uint32_t>>& listed) {
+    if (table.columnar == nullptr) throw DatabaseException(NeverLoadedError(table.name));
+    const auto n_cols = static_cast<uint32_t>(table.columnar->Meta().columns.size());
+    if (!listed) {
+        std::vector<uint32_t> all(n_cols);
+        std::iota(all.begin(), all.end(), 0u);
+        return all;
+    }
+
+    for (uint32_t c : *listed) {
+        if (c >= n_cols || c >= table.schema.GetColumnCount()) {
+            throw DatabaseException(table.name + ": no column " + std::to_string(c) + " to read");
+        }
+    }
+    return *listed;
+}
+
+// The error for reading a column that holds NULLs.
+std::string ColumnarNullError(const std::string& column) {
+    return "column '" + column + "' holds NULLs, which queries can't read yet";
+}
+
+// Slot types come from the stored column types.
 InputLayout ScanLayout(const ColumnarTable& table, const std::vector<uint32_t>& columns) {
     const auto& meta = table.Meta().columns;
     InputLayout layout;
@@ -161,7 +183,7 @@ ScanSource::ScanSource(ScanSpec spec, IndexBounds bounds) : ScanSource(std::move
 void ScanSource::Prepare(QueryContext& ctx) {
     const TableInfo* info = ctx.catalog->GetTable(spec_.table);
     if (info == nullptr) throw DatabaseException("Table not found: " + spec_.table);
-    if (info->columnar == nullptr) throw DatabaseException("the parallel executor reads only columnar tables: " + spec_.table);
+    if (info->columnar == nullptr) throw DatabaseException(NeverLoadedError(spec_.table));
     table_ = info->columnar.get();
 
     const auto& meta = table_->Meta().columns;
@@ -197,7 +219,7 @@ void ScanSource::Prepare(QueryContext& ctx) {
     }
     byte_cap_ = test_batch_bytes != 0 ? test_batch_bytes : kMaxBatchStringBytes;
 
-    // The listed columns first, so the error names the column today's scan names.
+    // The plan's listed columns first, so the error names the first listed column holding NULLs.
     refused_ = spec_.refuse_nulls;
     for (uint32_t c : refused_) {
         if (c >= n) throw DatabaseException(spec_.table + ": no column " + std::to_string(c) + " to read");
@@ -224,7 +246,7 @@ void ScanSource::Prepare(QueryContext& ctx) {
     for (size_t c = 0; c < n; ++c) rows_decoded_[c].store(0, std::memory_order_relaxed);
 }
 
-// Walks the range like today's index scan; with 2+ threads and 4+ frames, in pieces.
+// Walks the range in key order; with 2+ threads and 4+ frames, in pieces.
 // Positions sort as (group, offset), so each group's pages are read in file order.
 void ScanSource::FindMatches(QueryContext& ctx) {
     const IndexInfo* index = ctx.catalog->GetIndex(bounds_->index);
@@ -310,7 +332,7 @@ void ScanSource::StartMorsel(size_t morsel, LocalState& local) const {
     auto& l = static_cast<Local&>(local);
     const size_t group = groups_[morsel];
 
-    // Refused before any read, with today's message, whether or not c is decoded.
+    // Refused before any read, whether or not c is decoded.
     for (uint32_t c : refused_) {
         if (table_->ChunkAt(group, c).null_count > 0) throw DatabaseException(ColumnarNullError(table_->Meta().columns[c].name));
     }
@@ -398,7 +420,7 @@ void ScanSource::Decode(Local& l, uint32_t column) const {
     switch (PhysicalKindOf(type)) {
         case PhysicalKind::INT64:
             if (type.id == ColumnTypeId::TIMESTAMP) {
-                // Formatted as today's scan shows it, for the survivors only.
+                // Formatted as text (see FormatTimestamp), for the survivors only.
                 table_->ReadRows(l.group, column, rows, count, Room(l.micros, count));
                 StringRef* text = Room(col.str, n);
                 for (uint32_t i = 0; i < n; ++i) text[i] = l.arena.Copy(FormatTimestamp(l.micros[gather ? l.rows[i] : i]));
@@ -504,7 +526,7 @@ ScanCounters ScanSource::Counters() const {
 }
 
 // Counted at each morsel's start, before any conjunct narrows it.
-// A LIMIT that stops early still counts every morsel started, unlike tuple mode.
+// A LIMIT that stops early still counts every morsel started.
 std::optional<uint64_t> ScanSource::RowsRead() const {
     return rows_considered_.load(std::memory_order_relaxed);
 }

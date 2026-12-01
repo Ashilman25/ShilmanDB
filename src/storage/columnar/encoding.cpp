@@ -1298,6 +1298,46 @@ void UnpackSlots(const PageView& view, uint32_t s0, uint32_t s1, Emit emit) {
     for (uint32_t s = fast_end; s < s1; ++s) emit(s, ReadPacked(view.page, base + static_cast<size_t>(s) * bits, bits));
 }
 
+// UnpackSlots, eight slots per step. Each step starts on a byte,
+// so a slot's byte and shift within it repeat; steps stop before the page's end.
+template <typename Emit>
+void UnpackRun(const PageView& view, uint32_t s0, uint32_t s1, Emit emit) {
+    const uint32_t bits = view.header.bit_width;
+    if (bits == 0 || bits > 57) {
+        UnpackSlots(view, s0, s1, emit);
+        return;
+    }
+
+    const size_t base = view.DataBit();
+    const uint64_t mask = (uint64_t{1} << bits) - 1;
+    uint32_t at[8], shift[8];
+    for (uint32_t j = 0; j < 8; ++j) {
+        at[j] = j * bits / 8;
+        shift[j] = j * bits % 8;
+    }
+
+    // A step's last load must end inside the page.
+    const size_t base_byte = base / 8;
+    const size_t last_start = PAGE_SIZE - sizeof(uint64_t) - at[7];
+    const size_t steps = base_byte > last_start ? 0 : (last_start - base_byte) / bits + 1;
+    const auto steps_end = static_cast<uint32_t>(std::min<size_t>(s1 / 8, steps) * 8);
+
+    // Slots before the first step and after the last are read one at a time.
+    uint32_t s = s0;
+    const uint32_t first_step = std::min(s1, (s0 + 7) / 8 * 8);
+    for (; s < first_step; ++s) emit(s, ReadPacked(view.page, base + static_cast<size_t>(s) * bits, bits));
+    for (; s + 8 <= steps_end; s += 8) {
+        const char* p = view.page + base_byte + static_cast<size_t>(s / 8) * bits;
+        assert(p + at[7] + sizeof(uint64_t) <= view.page + PAGE_SIZE && "a step reads inside the page");
+        for (uint32_t j = 0; j < 8; ++j) {
+            uint64_t word;
+            std::memcpy(&word, p + at[j], sizeof(word));
+            emit(s + j, (word >> shift[j]) & mask);
+        }
+    }
+    for (; s < s1; ++s) emit(s, ReadPacked(view.page, base + static_cast<size_t>(s) * bits, bits));
+}
+
 // PLAIN slots stored as Stored, widened into out[k].
 template <typename Stored, typename T>
 void ReadFixedSlots(const PageView& view, const uint32_t* rows, uint32_t first, uint32_t k0, uint32_t k1, T* out) {
@@ -1395,13 +1435,24 @@ void ReadPackedSlots(const PageView& view, const uint32_t* rows, uint32_t first,
     T frame;
     std::memcpy(&frame, view.header.fields, sizeof(frame));
     if (rows == nullptr) {
-        UnpackSlots(view, k0 - first, k1 - first, [&](uint32_t slot, uint64_t offset) { out[first + slot] = AddOffset(frame, offset); });
+        T* const page_out = out + first;
+        UnpackRun(view, k0 - first, k1 - first, [page_out, frame](uint32_t slot, uint64_t offset) { page_out[slot] = AddOffset(frame, offset); });
         return;
     }
     const uint32_t bits = view.header.bit_width;
     for (uint32_t k = k0; k < k1; ++k) {
         const size_t bit = view.DataBit() + static_cast<size_t>(rows[k] - first) * bits;
         out[k] = AddOffset(frame, ReadPacked(view.page, bit, bits));
+    }
+}
+
+// Throws for the first of n codes at or past the dictionary's size.
+void CheckCodes(const uint32_t* codes, uint32_t n, uint32_t dict_size) {
+    uint32_t most = 0;
+    for (uint32_t i = 0; i < n; ++i) most = std::max(most, codes[i]);
+    if (most < dict_size) return;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (codes[i] >= dict_size) ThrowDamaged("dictionary code " + std::to_string(codes[i]) + " past the dictionary");
     }
 }
 
@@ -1412,10 +1463,19 @@ void ReadAllCodes(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& ty
             for (uint32_t k = k0; k < k1; ++k) out[k] = ReadCode(view, rows[k] - first, meta.dict_size);
             return;
         }
-        UnpackSlots(view, k0 - first, k1 - first, [&](uint32_t slot, uint64_t code) {
-            if (code >= meta.dict_size) ThrowDamaged("dictionary code " + std::to_string(code) + " past the dictionary");
-            out[first + slot] = static_cast<uint32_t>(code);
-        });
+
+        const uint32_t bits = view.header.bit_width;
+        if (bits > 32) {  // checked one by one, so the text shows every bit
+            UnpackSlots(view, k0 - first, k1 - first, [&](uint32_t slot, uint64_t code) {
+                if (code >= meta.dict_size) ThrowDamaged("dictionary code " + std::to_string(code) + " past the dictionary");
+                out[first + slot] = static_cast<uint32_t>(code);
+            });
+            return;
+        }
+
+        uint32_t* const page_out = out + first;
+        UnpackRun(view, k0 - first, k1 - first, [page_out](uint32_t slot, uint64_t code) { page_out[slot] = static_cast<uint32_t>(code); });
+        if ((uint64_t{1} << bits) > meta.dict_size) CheckCodes(out + k0, k1 - k0, meta.dict_size);
     });
 }
 

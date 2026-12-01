@@ -529,14 +529,13 @@ namespace detail {
 
 }  // namespace detail
 
-// Whether the query's plan reads through this index. It only parses and plans, which uses the
-// catalog's statistics and never the buffer pool.
-[[nodiscard]] inline bool PlanUsesIndex(const Database& db, const std::string& sql, const std::string& index_name) {
+// Whether the query's plan reads through this index, planned as ExecuteSQL plans it
+// with these options. It only parses and plans, so it never touches the buffer pool.
+[[nodiscard]] inline bool PlanUsesIndex(const Database& db, const std::string& sql, const std::string& index_name, const QueryOptions& options = {}) {
     Parser parser(sql);
     auto stmt = parser.Parse();
 
-    Planner planner(db.GetCatalog());
-    planner.SetScanCosts(db.GetScanCosts());
+    auto planner = db.MakePlanner(options);
     const auto plan = planner.Plan(std::move(*stmt));
     return detail::HasIndexScan(*plan, index_name);
 }

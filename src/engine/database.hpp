@@ -7,7 +7,6 @@
 #include "catalog/catalog.hpp"
 #include "types/tuple.hpp"
 #include "catalog/schema.hpp"
-#include "executor/executor.hpp"
 #include "planner/planner.hpp"
 
 #include <chrono>
@@ -28,21 +27,26 @@ namespace parallel {
 class WorkerPool;
 }
 
+// How a query runs: the parallel executor, the only mode.
+enum class ExecutionMode {
+    PARALLEL  // the push-based executor for columnar tables
+};
+
 struct LoadOptions {
-    StorageKind storage{StorageKind::ROW};
+    StorageKind storage{StorageKind::COLUMNAR};
     char delimiter{'|'};
-    unsigned threads{0};                    // columnar only; 0 = one per core
-    std::optional<std::string> null_text;   // columnar only; a field equal to this is NULL
+    unsigned threads{0};                    // loader threads; 0 = one per core
+    std::optional<std::string> null_text;   // a field equal to this is NULL
 };
 
 struct QueryOptions {
-    ExecutionMode mode{ExecutionMode::TUPLE};
+    ExecutionMode mode{ExecutionMode::PARALLEL};
     std::optional<std::vector<int>> forced_join_order;  // plan the joins in exactly this order
-    bool analyze{false};                                // count rows and time every operator (tuple and parallel modes)
+    bool analyze{false};                                // count rows and time every operator
     bool use_learned_join{true};                        // use the learned join model if one is loaded
-    unsigned threads{0};                                // PARALLEL only: 0 = one per core, capped at 256
-    std::optional<size_t> memory_limit;                 // PARALLEL only: breakers' memory; unset = the database's default
-    bool spill_everything{false};                       // PARALLEL only, for tests: every breaker spills everything it holds
+    unsigned threads{0};                                // 0 = one per core, capped at 256
+    std::optional<size_t> memory_limit;                 // breakers' memory; unset = the database's default
+    bool spill_everything{false};                       // for tests: every breaker spills everything it holds
 };
 
 struct OperatorProfile {
@@ -107,7 +111,7 @@ public:
     Database& operator=(Database&&) = delete;
 
     // Same as ExecuteSQL(sql, QueryOptions{mode}).
-    [[nodiscard]] QueryResult ExecuteSQL(const std::string& sql, ExecutionMode mode = ExecutionMode::TUPLE);
+    [[nodiscard]] QueryResult ExecuteSQL(const std::string& sql, ExecutionMode mode = ExecutionMode::PARALLEL);
     [[nodiscard]] QueryResult ExecuteSQL(const std::string& sql, const QueryOptions& options);
 
     // Parses and plans the query without running it, and returns how its joins were ordered.
@@ -116,17 +120,20 @@ public:
     // Builds the planner ExecuteSQL and ExplainJoinOrder use for these options.
     [[nodiscard]] Planner MakePlanner(const QueryOptions& options) const;
 
+    // Same as LoadTable with LoadOptions{} and this delimiter: a columnar table, committed.
     void LoadTable(const std::string& table_name, const Schema& schema, const std::string& tbl_file_path, char delimiter = '|');
 
-    // Loads into the row store or, committed to the file, as a columnar table.
+    // Loads a columnar table and commits it to the file.
     void LoadTable(const std::string& table_name, const Schema& schema, const std::string& tbl_file_path, const LoadOptions& options);
 
     [[nodiscard]] Catalog* GetCatalog() const;
     [[nodiscard]] BufferPoolManager* GetBufferPoolManager() const;
     [[nodiscard]] DiskManager* GetDiskManager() const;
 
-    // What the planner assumes a scan costs. Read from the disk manager on every call,
-    // so it follows the read penalty and direct I/O, unless an override is set.
+    // ScanCosts prices: the database's planner prices loaded tables with the columnar costs,
+    // so these reach only a table with no storage and a bare Planner.
+    // Read from the disk manager on every call, so it follows the read penalty
+    // and direct I/O, unless an override is set.
     [[nodiscard]] ScanCosts GetScanCosts() const;
     void SetScanCosts(std::optional<ScanCosts> costs) { scan_costs_ = costs; }
 

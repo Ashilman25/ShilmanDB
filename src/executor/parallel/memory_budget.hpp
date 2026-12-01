@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -29,10 +31,13 @@ inline constexpr size_t kKeptFloorBytes = kWorkerMinimumBytes / 2;
 
 static_assert(kKeptFloorBytes % kFloorStepBytes == 0, "kept state is whole steps");
 
-// Spill totals for a query, added to by every worker.
+// Spill totals for a query, added to by every worker,
+// and the temp directories its spills made.
 struct SpillCounters {
     std::atomic<uint64_t> bytes_written{0}, bytes_read{0}, files{0}, partitions{0};
     std::atomic<int64_t> nanos{0};  // time writing and reading, summed over workers
+    std::mutex dirs_mutex;
+    std::vector<std::string> made_dirs;  // guarded by dirs_mutex
 };
 
 // One query's operator memory: a ceiling, a minimum held back per worker, grants beyond it.

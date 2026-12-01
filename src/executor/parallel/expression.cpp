@@ -234,7 +234,7 @@ void MergeInto(const Selection& a, const Selection& b, Selection& sel) {
 
 // Small helpers
 
-// Only an INTEGER whose result is INTEGER can be true, as IsTruthy says.
+// Only an INTEGER whose result is INTEGER can be true; nonzero means true.
 bool CanBeTrue(const VType& t) {
     return t.kind == Kind::INTEGER && t.result == TypeId::INTEGER;
 }
@@ -318,7 +318,7 @@ int CompareBytes(StringRef a, StringRef b) {
     return View(a).compare(View(b));
 }
 
-// MatchLike over views: `_` is one byte, `%` any run, no escape.
+// SQL LIKE over views: `_` is one byte, `%` any run, no escape.
 bool MatchLikeView(std::string_view str, std::string_view pattern) {
     size_t si = 0;
     size_t pi = 0;
@@ -910,7 +910,7 @@ private:
         }
     }
 
-    // Doubles as today; any zero divisor gives +infinity.
+    // Plain doubles; any zero divisor gives +infinity.
     template <typename A, typename B>
     void RunF64(const Selection& rows, const A& a, const B& b, double* o) const {
         switch (op_) {
@@ -1250,8 +1250,8 @@ public:
     }
 
 private:
-    // Fast paths give MatchLike's answers only when the text has no '%', since
-    // MatchLike lets a pattern '%' match a text '%' literally first.
+    // Fast paths give MatchLikeView's answers only when the text has no '%', since
+    // MatchLikeView lets a pattern '%' match a text '%' literally first.
     bool Matches(std::string_view x) const {
         if (shape_ == LikeShape::GENERAL || x.find('%') != std::string_view::npos) return MatchLikeView(x, text_);
         const size_t n = needle_.size();
@@ -1313,7 +1313,7 @@ public:
     }
 
 private:
-    // No ELSE: zero of the CASE's type (today gives an INTEGER 0).
+    // No ELSE: zero of the CASE's type.
     void FillZero(const Selection& rows, Vector& out) const {
         switch (StorageOf(Type())) {
             case kI64: {
@@ -1455,7 +1455,7 @@ NodePtr MakeArithmetic(BinaryOp::Op op, NodePtr l, NodePtr r) {
     if (op == BinaryOp::Op::MUL) {
         const int scale = a.scale + b.scale;
         if (scale > kMaxDecimalDigits) {
-            // Too many decimals to hold exactly: doubles, as today computes it.
+            // Too many decimals to hold exactly: computed in doubles.
             return Fold(std::make_unique<ArithmeticNode>(op, Domain::F64, ToDouble(std::move(l)), ToDouble(std::move(r)), kDoubleType, 0));
         }
         const int bound = a.precision + b.precision;
@@ -1472,13 +1472,13 @@ NodePtr MakeArithmetic(BinaryOp::Op op, NodePtr l, NodePtr r) {
     return Fold(std::make_unique<ArithmeticNode>(op, wide ? Domain::WIDE : Domain::I64, std::move(lw), std::move(rw), MakeType(Kind::DECIMAL, TypeId::DECIMAL, static_cast<uint8_t>(scale), wide), p, bound > kMaxDecimalDigits));
 }
 
-// A string constant read as a DATE by today's cast; its exceptions are today's.
+// A string constant read as a DATE by Value::FromString, whose exceptions pass through.
 NodePtr ParseDate(const Node& n) {
     const Value v = Value::FromString(TypeId::DATE, std::string(View(AsConstant(n).Str())));
     return MakeDate(v.date_);
 }
 
-// A string constant facing a DATE becomes a DATE, as today's cast reads it.
+// A string constant facing a DATE becomes a DATE, as Value::FromString reads it.
 NodePtr DateFromString(NodePtr n, const VType& other) {
     if (n->Type().kind != Kind::STRING || other.kind != Kind::DATE) return n;
     if (!n->IsConstant()) throw DatabaseException("a DATE can only be compared with a constant string");
@@ -1679,7 +1679,7 @@ private:
         for (const InLeaf& leaf : leaves) {
             NodePtr col = Column(*leaf.column);
             const Node* raw = col.get();
-            Prepared p = PrepareCompare(std::move(col), Constant(*leaf.literal));  // today's type errors
+            Prepared p = PrepareCompare(std::move(col), Constant(*leaf.literal));  // PrepareCompare's type errors
             if (p.domain == Domain::WIDE || !p.r->IsConstant()) return nullptr;
             if (p.l.get() != raw) {
                 // An exact literal with more decimals than the column can never match.
@@ -1720,7 +1720,7 @@ private:
         return Fold(std::make_unique<LikeNode>(std::move(str), std::move(pattern), std::string()));
     }
 
-    // NOT any value; NEGATE numbers only, as today.
+    // NOT any value; NEGATE numbers only.
     NodePtr Unary(const UnaryOp& u) {
         NodePtr child = Build(*u.operand);
         if (u.op == UnaryOp::Op::NOT) return Fold(std::make_unique<NotNode>(std::move(child)));

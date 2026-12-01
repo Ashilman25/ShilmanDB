@@ -1,6 +1,5 @@
-// Golden plans for the 8 TPC-H queries at SF=0.01, row and columnar storage,
-// each with and without the 8 indexes, for tuple and vectorized execution.
-// Any change to such a plan fails PlansMatchGolden.
+// Golden parallel plans for the 8 TPC-H queries at SF=0.01 on columnar tables,
+// each with and without the 8 indexes. Any change to such a plan fails PlansMatchGolden.
 // After a plan change I mean to make, rewrite the golden with
 //   SHILMANDB_WRITE_GOLDEN=1 ./build-debug/test/plan_dump_test --gtest_filter=PlanDumpTest.PlansMatchGolden
 // and review its diff before keeping it. That run fails on purpose;
@@ -14,6 +13,7 @@
 #include "planner/plan_node.hpp"
 #include "planner/planner.hpp"
 #include "planner/plan_dump.hpp"
+#include "reference/reference.hpp"
 #include "tpch/tpch_workload.hpp"
 
 #include <algorithm>
@@ -82,17 +82,10 @@ PlannedQuery PlanThroughDatabase(const Database& db, const std::string& sql, con
     return out;
 }
 
-// Every field of two join decisions, doubles compared exactly.
-::testing::AssertionResult SameJoinInfo(const JoinOrderInfo& a, const JoinOrderInfo& b) {
-    if (a.tables != b.tables) return ::testing::AssertionFailure() << "tables differ";
-    if (a.est_scan_rows != b.est_scan_rows) return ::testing::AssertionFailure() << "est_scan_rows differ";
-    if (a.edges != b.edges) return ::testing::AssertionFailure() << "edges differ";
-    if (a.order != b.order) return ::testing::AssertionFailure() << "order differs";
-    if (a.source != b.source) return ::testing::AssertionFailure() << "source differs";
-    if (a.model_order != b.model_order) return ::testing::AssertionFailure() << "model_order differs";
-    if (a.est_step_rows != b.est_step_rows) return ::testing::AssertionFailure() << "est_step_rows differ";
-    if (a.est_cost != b.est_cost) return ::testing::AssertionFailure() << "est_cost differs";
-    return ::testing::AssertionSuccess();
+// Plans sql as tuple mode did, through the reference's planner.
+PlannedQuery PlanAsReference(const Database& db, const std::string& sql) {
+    reference::PlannedQuery planned = reference::Plan(db, sql);
+    return PlannedQuery{std::move(planned.plan), std::move(planned.join), std::move(planned.steps)};
 }
 
 // Nodes of this type anywhere in the plan.
@@ -198,18 +191,17 @@ protected:
         for (const auto& file : files_) std::filesystem::remove(file);
     }
 
-    // A fresh pid-named database with the 7 tables loaded, no indexes yet.
-    std::unique_ptr<Database> Load(StorageKind storage) {
-        const std::string what = storage == StorageKind::COLUMNAR ? "col" : "row";
+    // A fresh pid-named database with the 7 tables loaded as columnar, no indexes yet.
+    std::unique_ptr<Database> Load() {
         const std::string file = (std::filesystem::temp_directory_path() /
-                                  ("shilmandb_plan_dump_test_" + what + "_" + std::to_string(::getpid()) + ".db"))
+                                  ("shilmandb_plan_dump_test_col_" + std::to_string(::getpid()) + ".db"))
                                      .string();
         std::filesystem::remove(file);
         files_.push_back(file);
 
         auto db = std::make_unique<Database>(file, kPoolSize);
         LoadOptions options;
-        options.storage = storage;
+        options.storage = StorageKind::COLUMNAR;
         tpch::LoadTables(*db, data_dir_, options);
         return db;
     }
@@ -225,41 +217,24 @@ protected:
 
 }  // namespace
 
-// Today's tuple and vectorized plans, dumped, must equal the golden file block for block.
+// Today's parallel plans, dumped, must equal the golden file block for block.
 TEST_F(PlanDumpTest, PlansMatchGolden) {
     std::string text;
     size_t dumps = 0;
 
-    for (const StorageKind storage : {StorageKind::ROW, StorageKind::COLUMNAR}) {
-        auto db = Load(storage);
-        // Indexes come second: building them changes no table's stats.
-        for (const bool indexes : {false, true}) {
-            if (indexes) CreateIndexes(*db);
-            for (const auto& q : tpch::Queries()) {
-                const std::string header = std::string("=== ") + (storage == StorageKind::COLUMNAR ? "columnar" : "row") +
-                                           (indexes ? " indexes " : " no-indexes ") + q.tag + " ===";
-
-                std::string block;
-                JoinOrderInfo tuple_join;
-                for (const ExecutionMode mode : {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED}) {
-                    const PlannedQuery planned = PlanThroughDatabase(*db, q.sql, QueryOptions{mode});
-                    const std::string dump = test::DumpPlan(*planned.plan);
-                    ++dumps;
-
-                    if (mode == ExecutionMode::TUPLE) {
-                        block = dump;
-                        tuple_join = planned.join;
-                    } else {
-                        EXPECT_EQ(block, dump) << header << ": vectorized plan differs from tuple";
-                        // The dump leaves out estimates, so compare the join decisions too.
-                        EXPECT_TRUE(SameJoinInfo(tuple_join, planned.join)) << header;
-                    }
-                }
-                text += header + "\n" + block + "\n";
-            }
+    auto db = Load();
+    // Indexes come second: building them changes no table's stats.
+    for (const bool indexes : {false, true}) {
+        if (indexes) CreateIndexes(*db);
+        for (const auto& q : tpch::Queries()) {
+            const std::string header =
+                std::string("=== columnar") + (indexes ? " indexes " : " no-indexes ") + q.tag + " ===";
+            const PlannedQuery planned = PlanThroughDatabase(*db, q.sql, QueryOptions{ExecutionMode::PARALLEL});
+            text += header + "\n" + test::DumpPlan(*planned.plan) + "\n";
+            ++dumps;
         }
     }
-    EXPECT_EQ(dumps, 64u);
+    EXPECT_EQ(dumps, 16u);
 
     const std::string path = PLAN_DUMP_GOLDEN_PATH;
     if (WritingGolden()) {
@@ -276,7 +251,7 @@ TEST_F(PlanDumpTest, PlansMatchGolden) {
     const std::string golden = ReadFile(path);
     const auto want = SplitBlocks(golden);
     const auto got = SplitBlocks(text);
-    EXPECT_EQ(got.size(), 32u);
+    EXPECT_EQ(got.size(), 16u);
     ASSERT_EQ(want.size(), got.size()) << "golden has " << want.size() << " blocks, now " << got.size();
     for (size_t i = 0; i < want.size(); ++i) {
         ASSERT_EQ(want[i].first, got[i].first) << "block " << i;
@@ -295,15 +270,19 @@ TEST_F(PlanDumpTest, JoinNodesDefaultToUnknownEstimates) {
     EXPECT_EQ(loop.est_right_rows, -1.0);
 }
 
-// Q5's join nodes carry the join decision's estimates in every mode; so do other joins.
+// Q5's join nodes carry the join decision's estimates, with parallel planning
+// off and on; so do other joins.
 TEST_F(PlanDumpTest, JoinNodesCarryEstimates) {
-    auto db = Load(StorageKind::COLUMNAR);
+    auto db = Load();
     const auto q5 = tpch::FindQuery("Q5");
     ASSERT_TRUE(q5.has_value());
 
-    for (const ExecutionMode mode : {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED, ExecutionMode::PARALLEL}) {
-        const std::string what = "Q5 mode " + std::to_string(static_cast<int>(mode));
-        const PlannedQuery planned = PlanThroughDatabase(*db, q5->sql, QueryOptions{mode});
+    // Parallel planning off (the reference's planner) and on.
+    std::vector<std::pair<std::string, PlannedQuery>> q5_plans;
+    q5_plans.emplace_back("reference", PlanAsReference(*db, q5->sql));
+    q5_plans.emplace_back("parallel", PlanThroughDatabase(*db, q5->sql, QueryOptions{ExecutionMode::PARALLEL}));
+    for (const auto& [name, planned] : q5_plans) {
+        const std::string what = "Q5 " + name;
         ASSERT_EQ(planned.join.order.size(), 5u) << what;
         ExpectJoinEstimates(planned, what);
     }
@@ -314,10 +293,11 @@ TEST_F(PlanDumpTest, JoinNodesCarryEstimates) {
     queries.emplace_back("nested loop", "SELECT n_name, r_name FROM nation, region WHERE n_regionkey < r_regionkey");
     size_t nested_loops = 0;
     for (const auto& [tag, sql] : queries) {
-        for (const ExecutionMode mode : {ExecutionMode::TUPLE, ExecutionMode::PARALLEL}) {
-            const PlannedQuery planned = PlanThroughDatabase(*db, sql, QueryOptions{mode});
+        for (const bool parallel : {false, true}) {
+            const PlannedQuery planned =
+                parallel ? PlanThroughDatabase(*db, sql, QueryOptions{ExecutionMode::PARALLEL}) : PlanAsReference(*db, sql);
             if (planned.join.order.size() < 2) continue;
-            ExpectJoinEstimates(planned, tag + " mode " + std::to_string(static_cast<int>(mode)));
+            ExpectJoinEstimates(planned, tag + (parallel ? " parallel" : " reference"));
             nested_loops += CountNodes(*planned.plan, PlanNodeType::NESTED_LOOP_JOIN);
         }
     }
@@ -326,7 +306,7 @@ TEST_F(PlanDumpTest, JoinNodesCarryEstimates) {
 
 // Q10's WHERE joins: off, today's decision exactly; on, every step estimate within 10x of measured.
 TEST_F(PlanDumpTest, WhereJoinsCountInParallelPlanning) {
-    // Today's Q10 decision at SF=0.01, recorded before parallel planning existed (row and columnar agree).
+    // Today's Q10 decision at SF=0.01, recorded before parallel planning existed.
     const std::vector<int> today_order = {3, 0, 1, 2};
     const std::vector<TableEdge> today_edges = {{0, 1}, {0, 3}, {1, 2}};
     const std::vector<double> today_scan_rows = {1500, 574, 20058, 25};
@@ -335,77 +315,70 @@ TEST_F(PlanDumpTest, WhereJoinsCountInParallelPlanning) {
 
     const auto q10 = tpch::FindQuery("Q10");
     ASSERT_TRUE(q10.has_value());
+    auto db = Load();
 
-    for (const StorageKind storage : {StorageKind::ROW, StorageKind::COLUMNAR}) {
-        const std::string name = storage == StorageKind::COLUMNAR ? "columnar" : "row";
-        auto db = Load(storage);
+    // Off: exactly today's order and estimates, through the reference's planner.
+    const JoinOrderInfo off = reference::Plan(*db, q10->sql).join;
+    EXPECT_EQ(off.source, JoinOrderSource::CLASSICAL);
+    EXPECT_EQ(off.order, today_order);
+    EXPECT_EQ(off.edges, today_edges);
+    EXPECT_EQ(off.est_scan_rows, today_scan_rows);
+    EXPECT_EQ(off.est_step_rows, today_step_rows);
+    EXPECT_EQ(off.est_cost, today_cost);
 
-        // Off: exactly today's order and estimates.
-        for (const ExecutionMode mode : {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED}) {
-            const std::string what = name + " mode " + std::to_string(static_cast<int>(mode));
-            const JoinOrderInfo off = db->ExplainJoinOrder(q10->sql, QueryOptions{mode});
-            EXPECT_EQ(off.source, JoinOrderSource::CLASSICAL) << what;
-            EXPECT_EQ(off.order, today_order) << what;
-            EXPECT_EQ(off.edges, today_edges) << what;
-            EXPECT_EQ(off.est_scan_rows, today_scan_rows) << what;
-            EXPECT_EQ(off.est_step_rows, today_step_rows) << what;
-            EXPECT_EQ(off.est_cost, today_cost) << what;
-        }
+    // On: WHERE joins price the orders; tables, edges and scan estimates are unchanged.
+    const JoinOrderInfo on = db->ExplainJoinOrder(q10->sql, QueryOptions{ExecutionMode::PARALLEL});
+    EXPECT_EQ(on.source, JoinOrderSource::CLASSICAL);
+    EXPECT_EQ(on.edges, today_edges);
+    EXPECT_EQ(on.est_scan_rows, today_scan_rows);
+    ASSERT_EQ(on.est_step_rows.size(), 4u);
 
-        // On: WHERE joins price the orders; tables, edges and scan estimates are unchanged.
-        const JoinOrderInfo on = db->ExplainJoinOrder(q10->sql, QueryOptions{ExecutionMode::PARALLEL});
-        EXPECT_EQ(on.source, JoinOrderSource::CLASSICAL) << name;
-        EXPECT_EQ(on.edges, today_edges) << name;
-        EXPECT_EQ(on.est_scan_rows, today_scan_rows) << name;
-        ASSERT_EQ(on.est_step_rows.size(), 4u) << name;
+    // The order may differ from today's, so measure that order's steps through the reference.
+    reference::Options forced;
+    forced.analyze = true;
+    forced.forced_join_order = on.order;
+    const QueryResult run = reference::RunQuery(*db, q10->sql, forced);
+    ASSERT_EQ(run.profile.step_rows.size(), 4u);
 
-        // The order may differ from today's, so measure that order's steps in tuple mode.
-        QueryOptions forced;
-        forced.analyze = true;
-        forced.forced_join_order = on.order;
-        const QueryResult run = db->ExecuteSQL(q10->sql, forced);
-        ASSERT_EQ(run.profile.step_rows.size(), 4u) << name;
+    std::string order_text;
+    for (int slot : on.order) order_text += " " + std::to_string(slot);
+    bool today_far_off = false;
+    for (size_t k = 0; k < 4; ++k) {
+        const double measured = static_cast<double>(run.profile.step_rows[k]);
+        const double estimated = on.est_step_rows[k];
+        const double estimated_off = run.profile.join.est_step_rows[k];
+        const std::string what = "order" + order_text + " step " + std::to_string(k);
+        ASSERT_GT(measured, 0.0) << what;
+        EXPECT_LE(Ratio(estimated, measured), 10.0) << what << ": estimated " << estimated << " (switch off "
+                                                    << estimated_off << "), measured " << measured;
+        if (Ratio(estimated_off, measured) > 10.0) today_far_off = true;
+    }
+    // Without the WHERE joins the same order prices as cross products, past the bound.
+    EXPECT_TRUE(today_far_off);
 
-        std::string order_text;
-        for (int slot : on.order) order_text += " " + std::to_string(slot);
-        bool today_far_off = false;
-        for (size_t k = 0; k < 4; ++k) {
-            const double measured = static_cast<double>(run.profile.step_rows[k]);
-            const double estimated = on.est_step_rows[k];
-            const double estimated_off = run.profile.join.est_step_rows[k];
-            const std::string what = name + " order" + order_text + " step " + std::to_string(k);
-            ASSERT_GT(measured, 0.0) << what;
-            EXPECT_LE(Ratio(estimated, measured), 10.0) << what << ": estimated " << estimated << " (switch off "
-                                                        << estimated_off << "), measured " << measured;
-            if (Ratio(estimated_off, measured) > 10.0) today_far_off = true;
-        }
-        // Without the WHERE joins the same order prices as cross products, past the bound.
-        EXPECT_TRUE(today_far_off) << name;
+    // Parallel planning picks the order and types COUNT columns BIGINT: the reference,
+    // forced to that order, plans the same tree once its COUNT columns are retyped.
+    // Q19's OR is factored in parallel planning; OrFactoringTest.Q19NewModePlan checks it.
+    for (const auto& q : tpch::Queries()) {
+        if (q.tag == "Q19") continue;
+        const PlannedQuery parallel = PlanThroughDatabase(*db, q.sql, QueryOptions{ExecutionMode::PARALLEL});
+        reference::Options same_order;
+        same_order.forced_join_order = parallel.join.order;
+        reference::PlannedQuery tuple = reference::Plan(*db, q.sql, same_order);
+        const std::string tuple_dump = test::DumpPlan(*tuple.plan);
+        const std::string parallel_dump = test::DumpPlan(*parallel.plan);
+        const size_t retyped = test::RetypeCountColumns(*tuple.plan);
+        EXPECT_EQ(test::DumpPlan(*tuple.plan), parallel_dump) << q.tag;
 
-        // Parallel planning picks the order and types COUNT columns BIGINT: tuple mode forced
-        // to that order plans the same tree once its COUNT columns are retyped.
-        // Q19's OR is factored in parallel planning; OrFactoringTest.Q19NewModePlan checks it.
-        for (const auto& q : tpch::Queries()) {
-            if (q.tag == "Q19") continue;
-            const PlannedQuery parallel = PlanThroughDatabase(*db, q.sql, QueryOptions{ExecutionMode::PARALLEL});
-            QueryOptions same_order;
-            same_order.forced_join_order = parallel.join.order;
-            PlannedQuery tuple = PlanThroughDatabase(*db, q.sql, same_order);
-            const std::string tuple_dump = test::DumpPlan(*tuple.plan);
-            const std::string parallel_dump = test::DumpPlan(*parallel.plan);
-            const size_t retyped = test::RetypeCountColumns(*tuple.plan);
-            EXPECT_EQ(test::DumpPlan(*tuple.plan), parallel_dump) << name << " " << q.tag;
-
-            // Only Q1 counts: its aggregate, projection and sort each carry count_star.
-            if (q.tag == "Q1") {
-                EXPECT_EQ(retyped, 3u) << name;
-                EXPECT_NE(tuple_dump.find("count_star INTEGER"), std::string::npos) << name;
-                EXPECT_NE(parallel_dump.find("count_star BIGINT"), std::string::npos) << name;
-                EXPECT_NE(tuple_dump, parallel_dump) << name;
-            } else {
-                EXPECT_EQ(retyped, 0u) << name << " " << q.tag;
-                EXPECT_EQ(tuple_dump, parallel_dump) << name << " " << q.tag;
-            }
+        // Only Q1 counts: its aggregate, projection and sort each carry count_star.
+        if (q.tag == "Q1") {
+            EXPECT_EQ(retyped, 3u);
+            EXPECT_NE(tuple_dump.find("count_star INTEGER"), std::string::npos);
+            EXPECT_NE(parallel_dump.find("count_star BIGINT"), std::string::npos);
+            EXPECT_NE(tuple_dump, parallel_dump);
+        } else {
+            EXPECT_EQ(retyped, 0u) << q.tag;
+            EXPECT_EQ(tuple_dump, parallel_dump) << q.tag;
         }
     }
 }

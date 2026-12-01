@@ -6,6 +6,7 @@
 #include "planner/join_graph.hpp"
 #include "planner/plan_node.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 #include "tpch/tpch_workload.hpp"
 
 #include <algorithm>
@@ -21,6 +22,9 @@
 namespace shilmandb {
 
 namespace {
+
+// The parallel executor, its plans and its runs.
+const QueryOptions kParallel{ExecutionMode::PARALLEL};
 
 // "[2,1,0]", for failure messages.
 std::string OrderString(const std::vector<int>& order) {
@@ -174,8 +178,10 @@ protected:
         constexpr size_t kPoolSize = 4096;
         db_ = std::make_unique<Database>(test_file_, kPoolSize);
 
+        LoadOptions columnar;
+        columnar.storage = StorageKind::COLUMNAR;
         for (const auto& td : tpch::TableDescs()) {
-            db_->LoadTable(td.name, td.schema, data_dir + td.tbl_file);
+            db_->LoadTable(td.name, td.schema, data_dir + td.tbl_file, columnar);
         }
     }
 
@@ -189,17 +195,17 @@ protected:
         const auto query = tpch::FindQuery(tag);
         ASSERT_TRUE(query.has_value()) << tag;
 
-        const auto info = db_->ExplainJoinOrder(query->sql);
+        const auto info = db_->ExplainJoinOrder(query->sql, kParallel);
         const auto orders = ConnectedOrders(static_cast<int>(info.tables.size()), info.edges);
         ASSERT_EQ(orders.size(), expected_count) << tag << ": wrong number of connected orders";
         EXPECT_EQ(std::set<std::vector<int>>(orders.begin(), orders.end()).size(), orders.size())
             << tag << ": an order is listed twice";
 
-        const auto ref = db_->ExecuteSQL(query->sql);
+        const auto ref = db_->ExecuteSQL(query->sql, kParallel);
         ASSERT_GT(ref.tuples.size(), 0u) << tag << ": default plan returned no rows";
 
         for (const auto& order : orders) {
-            QueryOptions options;
+            QueryOptions options{ExecutionMode::PARALLEL};
             options.forced_join_order = order;
             const auto result = db_->ExecuteSQL(query->sql, options);
 
@@ -221,28 +227,34 @@ TEST_F(JoinOrderParityTest, Q19AllOrders) { CheckAllOrders("Q19", 2); }
 
 // The classical planner's picks, as slots into info.tables. Pinned so a planner change
 // can't move them without anyone noticing: the answer would stay right, the time wouldn't.
-// The orders follow each table's filtered row count.
+// The orders follow each table's filtered row count. Parallel planning also counts
+// WHERE joins as edges, so its Q10 starts from the orders range.
 TEST_F(JoinOrderParityTest, DefaultOrdersUnchanged) {
     struct Expected {
         std::string tag;
-        std::vector<int> order;
+        std::vector<int> order;           // parallel planning off, as the reference plans
+        std::vector<int> parallel_order;  // the parallel executor's plan
     };
     const std::vector<Expected> expected = {
-        {"Q3", {0, 1, 2}},        // customer, orders, lineitem
-        {"Q5", {0, 1, 2, 3, 4}},  // customer, orders, lineitem, supplier, nation
-        {"Q10", {3, 0, 1, 2}},    // nation, customer, orders, lineitem
-        {"Q12", {1, 0}},          // lineitem, orders
-        {"Q14", {0, 1}},          // lineitem, part
-        {"Q19", {1, 0}},          // part, lineitem
+        {"Q3", {0, 1, 2}, {0, 1, 2}},              // customer, orders, lineitem
+        {"Q5", {0, 1, 2, 3, 4}, {0, 1, 2, 3, 4}},  // customer, orders, lineitem, supplier, nation
+        {"Q10", {3, 0, 1, 2}, {1, 0, 3, 2}},       // nation, customer, orders, lineitem; then orders, customer, nation, lineitem
+        {"Q12", {1, 0}, {1, 0}},                   // lineitem, orders
+        {"Q14", {0, 1}, {0, 1}},                   // lineitem, part
+        {"Q19", {1, 0}, {1, 0}},                   // part, lineitem
     };
 
-    for (const auto& [tag, order] : expected) {
+    for (const auto& [tag, order, parallel_order] : expected) {
         const auto query = tpch::FindQuery(tag);
         ASSERT_TRUE(query.has_value()) << tag;
 
-        const auto info = db_->ExplainJoinOrder(query->sql);
+        const auto info = reference::Plan(*db_, query->sql).join;
         EXPECT_EQ(info.source, JoinOrderSource::CLASSICAL) << tag;
         EXPECT_EQ(info.order, order) << tag << ": got " << OrderString(info.order);
+
+        const auto parallel = db_->ExplainJoinOrder(query->sql, kParallel);
+        EXPECT_EQ(parallel.source, JoinOrderSource::CLASSICAL) << tag << " parallel";
+        EXPECT_EQ(parallel.order, parallel_order) << tag << " parallel: got " << OrderString(parallel.order);
     }
 }
 
@@ -272,7 +284,7 @@ TEST_F(JoinOrderParityTest, PlansAreFullyBound) {
     for (const std::string tag : {"Q3", "Q5", "Q10", "Q12", "Q14", "Q19"}) {
         const auto query = tpch::FindQuery(tag);
         ASSERT_TRUE(query.has_value()) << tag;
-        const auto info = db_->ExplainJoinOrder(query->sql);
+        const auto info = db_->ExplainJoinOrder(query->sql, kParallel);
         for (const auto& order : ConnectedOrders(static_cast<int>(info.tables.size()), info.edges)) {
             check_plan(query->sql, tag + " order " + OrderString(order), order);
         }
@@ -288,7 +300,7 @@ TEST_F(JoinOrderParityTest, Q5AnalyzeSanity) {
     const auto query = tpch::FindQuery("Q5");
     ASSERT_TRUE(query.has_value());
 
-    QueryOptions options;
+    QueryOptions options{ExecutionMode::PARALLEL};
     options.analyze = true;
     const auto result = db_->ExecuteSQL(query->sql, options);
     const auto& profile = result.profile;

@@ -408,8 +408,10 @@ protected:
         constexpr size_t kPoolSize = 4096;
         db_ = std::make_unique<Database>(test_file_, kPoolSize);
 
+        LoadOptions columnar;
+        columnar.storage = StorageKind::COLUMNAR;
         for (const auto& td : TableDescs()) {
-            db_->LoadTable(td.name, td.schema, data_dir + td.tbl_file);
+            db_->LoadTable(td.name, td.schema, data_dir + td.tbl_file, columnar);
         }
         for (const auto& idx : IndexDescs()) {
             (void)db_->GetCatalog()->CreateIndex(idx.index_name, idx.table_name, idx.column_name);
@@ -427,54 +429,32 @@ TEST_F(TpchStreamsDataTest, LookupPlansUseTheirIndex) {
     for (const auto& item : MakeLookups(1, 500)) index_of_sql.emplace(item.sql, item.index_name);
     ASSERT_GT(index_of_sql.size(), 100u);
 
-    for (const double page_us : {0.6, 50.0, 100.0}) {
-        db_->SetScanCosts(ScanCosts::ForPageRead(page_us));
-        for (const auto& [sql, index_name] : index_of_sql) {
-            EXPECT_TRUE(PlanUsesIndex(*db_, sql, index_name)) << page_us << " us: " << sql;
-        }
+    // At the default columnar costs, as the lookups run.
+    for (const auto& [sql, index_name] : index_of_sql) {
+        EXPECT_TRUE(PlanUsesIndex(*db_, sql, index_name)) << sql;
     }
-    db_->SetScanCosts(std::nullopt);
 }
 
-TEST_F(TpchStreamsDataTest, PlanUsesIndexFollowsDatabaseCosts) {
+TEST_F(TpchStreamsDataTest, PlanUsesIndexFollowsColumnarCosts) {
     const std::string sql =
         "SELECT COUNT(*) FROM lineitem WHERE l_shipdate >= '1995-01-01' AND l_shipdate < '1995-04-01'";
     EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
 
+    // Forced to the index, then to the table scan; negative prices only force a plan.
+    db_->SetColumnarScanCosts(ColumnarScanCosts{0.0, 0.0, -1.0, 0.0});
+    EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
+    db_->SetColumnarScanCosts(ColumnarScanCosts{0.0, 0.0, 1.0, 0.0});
+    EXPECT_FALSE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
+    db_->SetColumnarScanCosts(std::nullopt);
+    EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
+
+    // The ScanCosts prices reach no loaded table, so they change nothing.
     db_->GetDiskManager()->SetReadPenalty(std::chrono::microseconds{100});
-    EXPECT_FALSE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
+    EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
     db_->GetDiskManager()->SetReadPenalty(std::chrono::microseconds{0});
-    EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
-
     db_->SetScanCosts(ScanCosts::ForPageRead(100));
-    EXPECT_FALSE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
-    db_->SetScanCosts(std::nullopt);
     EXPECT_TRUE(PlanUsesIndex(*db_, sql, "idx_lineitem_shipdate"));
-}
-
-TEST_F(TpchStreamsDataTest, ExecuteSqlFollowsDatabaseCosts) {
-    const std::string sql =
-        "SELECT COUNT(*) FROM lineitem WHERE l_shipdate >= '1995-01-01' AND l_shipdate < '1995-04-01'";
-    QueryOptions options;
-    options.analyze = true;
-
-    const auto has_op = [](const QueryResult& r, const std::string& prefix) {
-        return std::any_of(r.profile.operators.begin(), r.profile.operators.end(),
-                           [&](const auto& op) { return op.name.rfind(prefix, 0) == 0; });
-    };
-
-    const auto cheap = db_->ExecuteSQL(sql, options);
-    EXPECT_TRUE(has_op(cheap, "IndexScan lineitem"));
-
-    db_->SetScanCosts(ScanCosts::ForPageRead(100));
-    const auto slow = db_->ExecuteSQL(sql, options);
-    EXPECT_TRUE(has_op(slow, "SeqScan lineitem"));
-    EXPECT_FALSE(has_op(slow, "IndexScan"));
     db_->SetScanCosts(std::nullopt);
-
-    ASSERT_EQ(cheap.tuples.size(), 1u);
-    ASSERT_EQ(slow.tuples.size(), 1u);
-    EXPECT_EQ(cheap.tuples[0].GetValue(cheap.schema, 0).integer_, slow.tuples[0].GetValue(slow.schema, 0).integer_);
 }
 
 TEST_F(TpchStreamsDataTest, PlanUsesIndexIsFalseForScans) {
@@ -505,12 +485,12 @@ TEST_F(TpchStreamsDataTest, PlanCheckLeavesPoolAlone) {
 
 TEST_F(TpchStreamsDataTest, WorkloadItemsRun) {
     for (const auto& item : MakeWorkload(Workload::STREAM, 1, 16)) {
-        EXPECT_NO_THROW((void)db_->ExecuteSQL(item.sql)) << item.tag;
+        EXPECT_NO_THROW((void)db_->ExecuteSQL(item.sql, ExecutionMode::PARALLEL)) << item.tag;
     }
 
     // A lookup is one COUNT and SUM, so it always comes back as one row.
     for (const auto& item : MakeLookups(1, 50)) {
-        const auto result = db_->ExecuteSQL(item.sql);
+        const auto result = db_->ExecuteSQL(item.sql, ExecutionMode::PARALLEL);
         EXPECT_EQ(result.tuples.size(), 1u) << item.sql;
     }
 }

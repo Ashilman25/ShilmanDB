@@ -22,9 +22,11 @@
 #include "executor/parallel/scan_source.hpp"
 #include "executor/parallel/worker_pool.hpp"
 #include "index/btree_index.hpp"
+#include "integration/tpch_sqlite_answers.hpp"
 #include "parser/parser.hpp"
 #include "planner/plan_node.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 #include "storage/columnar/columnar_table.hpp"
 #include "tpch/tpch_workload.hpp"
 
@@ -209,6 +211,9 @@ protected:
         return db.ExecuteSQL(sql, options);
     }
 
+    // Runs sql through the reference on db.
+    static QueryResult Reference(Database& db, const std::string& sql) { return reference::RunQuery(db, sql); }
+
     // The plan the parallel executor gets for sql.
     static std::unique_ptr<PlanNode> ParallelPlan(Database& db, const std::string& sql) {
         QueryOptions options;
@@ -346,7 +351,7 @@ TEST_F(ParallelIndexScanSourceTest, IndexScanEqualsSeqScan) {
 
     // An aggregate over an index scan, against today's index scan, which sums doubles.
     const std::string count = "SELECT COUNT(*), SUM(amt) FROM ix WHERE p >= 1000 AND p <= 41000 AND tag = 'gold'";
-    EXPECT_TRUE(tpch::SameResult(Run(db, count, ExecutionMode::PARALLEL, 8), Run(db, count, ExecutionMode::VECTORIZED)));
+    EXPECT_TRUE(tpch::SameResult(Run(db, count, ExecutionMode::PARALLEL, 8), Reference(db, count)));
 }
 
 TEST_F(ParallelIndexScanSourceTest, MorselsStartFromTheirMatchesInPositionOrder) {
@@ -470,11 +475,11 @@ TEST_F(ParallelIndexScanSourceTest, NullsRefusedOnlyInGroupsWithMatches) {
     // nul's one NULL sits in group 15; the clean range reads only group 1.
     Database& db = Db();
     const std::string clean = "SELECT k, nul FROM ix WHERE k >= 70000 AND k <= 70500";
-    const QueryResult want = Run(db, clean, ExecutionMode::VECTORIZED);
+    const QueryResult want = Reference(db, clean);
     EXPECT_EQ(want.tuples.size(), 501u);
     const std::string today = "column 'nul' holds NULLs, which queries can't read yet";
     const std::string hit = "SELECT k, nul FROM ix WHERE k >= 983100 AND k <= 983200";
-    EXPECT_EQ(ErrorOf([&] { (void)Run(db, hit, ExecutionMode::VECTORIZED); }), today);
+    EXPECT_EQ(ErrorOf([&] { (void)Reference(db, hit); }), today);
     for (unsigned threads : kThreads) {
         SCOPED_TRACE(threads);
         EXPECT_EQ(Difference(Run(db, clean, ExecutionMode::PARALLEL, threads), want), "");
@@ -500,9 +505,10 @@ TEST_F(ParallelIndexScanSourceTest, Q14AndQ10WithIndexes) {
         SCOPED_TRACE(tag);
         const std::string sql = tpch::FindQuery(tag)->sql;
         ASSERT_NE(FindNode(*ParallelPlan(*tpch, sql), PlanNodeType::INDEX_SCAN), nullptr) << "no index scan planned";
-        const QueryResult want = Run(*tpch, sql, ExecutionMode::VECTORIZED);
-        ASSERT_GT(want.tuples.size(), 0u);
-        for (unsigned threads : kThreads) EXPECT_TRUE(tpch::SameResult(Run(*tpch, sql, ExecutionMode::PARALLEL, threads), want)) << threads << " threads";
+        test::CsvTable want;
+        ASSERT_EQ(test::ReadSqliteAnswer(tag, &want), "");
+        ASSERT_GT(want.rows.size(), 0u);
+        for (unsigned threads : kThreads) EXPECT_EQ(test::SqliteAnswerDifference(tag, Run(*tpch, sql, ExecutionMode::PARALLEL, threads)), "") << threads << " threads";
     }
 }
 

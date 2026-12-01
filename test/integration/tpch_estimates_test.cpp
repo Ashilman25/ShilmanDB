@@ -71,8 +71,10 @@ protected:
         constexpr size_t kPoolSize = 4096;
         db_ = std::make_unique<Database>(test_file_, kPoolSize);
 
+        LoadOptions columnar;
+        columnar.storage = StorageKind::COLUMNAR;
         for (const auto& td : tpch::TableDescs()) {
-            db_->LoadTable(td.name, td.schema, data_dir + td.tbl_file);
+            db_->LoadTable(td.name, td.schema, data_dir + td.tbl_file, columnar);
         }
         for (const auto& idx : tpch::IndexDescs()) {
             (void)db_->GetCatalog()->CreateIndex(idx.index_name, idx.table_name, idx.column_name);
@@ -102,41 +104,65 @@ protected:
         return leaves.empty() ? nullptr : leaves[0];
     }
 
-    int32_t CountStar(const std::string& sql) {
-        const auto result = db_->ExecuteSQL(sql);
+    // COUNT(*) in the parallel executor, where COUNT is a BIGINT.
+    int64_t CountStar(const std::string& sql) {
+        const auto result = db_->ExecuteSQL(sql, kParallel);
         EXPECT_EQ(result.tuples.size(), 1u) << sql;
-        return result.tuples.empty() ? -1 : result.tuples[0].GetValue(result.schema, 0).integer_;
+        return result.tuples.empty() ? -1 : result.tuples[0].GetValue(result.schema, 0).bigint_;
     }
+
+    static constexpr ExecutionMode kParallel = ExecutionMode::PARALLEL;
 };
 
-// Which tables the 8 queries read through an index depends on what a page read costs:
-// with cached reads only Q10's orders range and Q14's lineitem range, with slow reads only Q14.
+// Which of the 8 queries use an index depends on what a page read costs.
+// Cached reads pick Q10's orders range and Q14's lineitem range.
+// From 50 us a page, none: columnar lineitem is a few hundred pages.
+// The parallel planner prices columnar scans by its own fitted costs,
+// so page read costs don't move its two picks.
 TEST_F(TpchEstimatesTest, TpchScanChoices) {
     using Choice = std::tuple<std::string, std::string, std::string>;
-    const std::vector<std::pair<ScanCosts, std::set<Choice>>> cases = {
-        {ScanCosts{}, {{"Q10", "orders", "idx_orders_orderdate"}, {"Q14", "lineitem", "idx_lineitem_shipdate"}}},
-        {ScanCosts::ForPageRead(50), {{"Q14", "lineitem", "idx_lineitem_shipdate"}}},
-        {ScanCosts::ForPageRead(100), {{"Q14", "lineitem", "idx_lineitem_shipdate"}}},
+    const std::set<Choice> both = {{"Q10", "orders", "idx_orders_orderdate"}, {"Q14", "lineitem", "idx_lineitem_shipdate"}};
+    struct Case {
+        ScanCosts costs;
+        std::set<Choice> bare;      // a bare planner with these costs
+        std::set<Choice> parallel;  // the parallel executor's planner
+    };
+    const std::vector<Case> cases = {
+        {ScanCosts{}, both, both},
+        {ScanCosts::ForPageRead(50), {}, both},
+        {ScanCosts::ForPageRead(100), {}, both},
     };
 
-    for (const auto& [costs, expected] : cases) {
-        std::set<Choice> chosen;
+    // Adds a plan's index scans to chosen; every other leaf must be a seq scan.
+    const auto collect = [](const std::string& tag, const std::vector<const PlanNode*>& leaves, std::set<Choice>& chosen) {
+        EXPECT_FALSE(leaves.empty()) << tag;
+        for (const auto* leaf : leaves) {
+            if (leaf->type == PlanNodeType::INDEX_SCAN) {
+                const auto* scan = static_cast<const IndexScanPlanNode*>(leaf);
+                chosen.insert({tag, scan->table_name, scan->index_name});
+            } else {
+                EXPECT_EQ(leaf->type, PlanNodeType::SEQ_SCAN) << tag;
+            }
+        }
+    };
+
+    for (const auto& c : cases) {
+        std::set<Choice> bare;
+        std::set<Choice> parallel;
+        db_->SetScanCosts(c.costs);
         for (const auto& query : tpch::Queries()) {
             std::unique_ptr<PlanNode> plan;
             Planner planner(db_->GetCatalog());
-            planner.SetScanCosts(costs);
-            const auto leaves = LeafScans(query.sql, &plan, &planner);
-            EXPECT_FALSE(leaves.empty()) << query.tag;
-            for (const auto* leaf : leaves) {
-                if (leaf->type == PlanNodeType::INDEX_SCAN) {
-                    const auto* scan = static_cast<const IndexScanPlanNode*>(leaf);
-                    chosen.insert({query.tag, scan->table_name, scan->index_name});
-                } else {
-                    EXPECT_EQ(leaf->type, PlanNodeType::SEQ_SCAN) << query.tag;
-                }
-            }
+            planner.SetScanCosts(c.costs);
+            collect(query.tag, LeafScans(query.sql, &plan, &planner), bare);
+
+            std::unique_ptr<PlanNode> parallel_plan;
+            Planner parallel_planner = db_->MakePlanner(QueryOptions{kParallel});
+            collect(query.tag, LeafScans(query.sql, &parallel_plan, &parallel_planner), parallel);
         }
-        EXPECT_EQ(chosen, expected) << "page read " << costs.seq_page_us << " us";
+        db_->SetScanCosts(std::nullopt);
+        EXPECT_EQ(bare, c.bare) << "page read " << c.costs.seq_page_us << " us";
+        EXPECT_EQ(parallel, c.parallel) << "parallel, page read " << c.costs.seq_page_us << " us";
     }
 }
 
@@ -145,7 +171,7 @@ TEST_F(TpchEstimatesTest, Q6YearIsAboutFifteenPercentAndScans) {
     const std::string sql =
         "SELECT COUNT(*) FROM lineitem WHERE l_shipdate >= '1994-01-01' AND l_shipdate < '1995-01-01'";
 
-    const auto info = db_->ExplainJoinOrder(sql);
+    const auto info = db_->ExplainJoinOrder(sql, QueryOptions{kParallel});
     ASSERT_EQ(info.est_scan_rows.size(), 1u);
     const auto* table = db_->GetCatalog()->GetTable("lineitem");
     ASSERT_NE(table, nullptr);
@@ -173,9 +199,9 @@ TEST_F(TpchEstimatesTest, Q6YearIsAboutFifteenPercentAndScans) {
 // (half-open, BETWEEN, strict on both sides) must all pick it and count the same rows.
 TEST_F(TpchEstimatesTest, OneDayShipdateRangePicksIndex) {
     // The true count comes from a plain scan (no WHERE), not the index it is checking.
-    const auto all = db_->ExecuteSQL("SELECT l_shipdate FROM lineitem");
+    const auto all = db_->ExecuteSQL("SELECT l_shipdate FROM lineitem", kParallel);
     const Value day = Value::FromString(TypeId::DATE, "1995-06-17");
-    int32_t expected = 0;
+    int64_t expected = 0;
     for (const auto& tuple : all.tuples) {
         if (tuple.GetValue(all.schema, 0) == day) ++expected;
     }
@@ -220,7 +246,7 @@ TEST_F(TpchEstimatesTest, NearUniqueKeyEqualityPicksIndex) {
         ASSERT_EQ(leaf->type, PlanNodeType::INDEX_SCAN) << sql;
         EXPECT_EQ(static_cast<const IndexScanPlanNode*>(leaf)->index_name, index_name) << sql;
 
-        EXPECT_EQ(db_->ExecuteSQL(sql).tuples.size(), 1u) << sql;
+        EXPECT_EQ(db_->ExecuteSQL(sql, kParallel).tuples.size(), 1u) << sql;
     }
 }
 
@@ -229,7 +255,7 @@ TEST_F(TpchEstimatesTest, ScanEstimatesWithinTwoXOfActual) {
     constexpr double kMaxQError = 2.0;
 
     for (const auto& query : tpch::Queries()) {
-        QueryOptions options;
+        QueryOptions options{kParallel};
         options.analyze = true;
         const auto result = db_->ExecuteSQL(query.sql, options);
         const auto& info = result.profile.join;
@@ -266,8 +292,8 @@ TEST_F(TpchEstimatesTest, EveryOneDayRangeMatchesScan) {
 
     for (const auto& [table, column, first_day, last_day] : columns) {
         // A scan with no WHERE never uses the index. Count the rows on each day.
-        const auto scan = db_->ExecuteSQL("SELECT " + column + " FROM " + table);
-        std::map<int32_t, int32_t> rows_per_day;
+        const auto scan = db_->ExecuteSQL("SELECT " + column + " FROM " + table, kParallel);
+        std::map<int32_t, int64_t> rows_per_day;
         for (const auto& tuple : scan.tuples) ++rows_per_day[tuple.GetValue(scan.schema, 0).date_];
 
         const int32_t first = Value::FromString(TypeId::DATE, first_day).date_;
@@ -275,12 +301,12 @@ TEST_F(TpchEstimatesTest, EveryOneDayRangeMatchesScan) {
         int32_t wrong_days = 0;
         for (int32_t day = first; day <= last; ++day) {
             const auto found = rows_per_day.find(day);
-            const int32_t expected = found == rows_per_day.end() ? 0 : found->second;
+            const int64_t expected = found == rows_per_day.end() ? 0 : found->second;
 
             const std::string sql = "SELECT COUNT(*) FROM " + table + " WHERE " + column + " >= '" +
                                     Value::MakeDate(day).ToString() + "' AND " + column + " < '" +
                                     Value::MakeDate(day + 1).ToString() + "'";
-            const int32_t actual = CountStar(sql);
+            const int64_t actual = CountStar(sql);
             if (actual != expected) {
                 ++wrong_days;
                 ADD_FAILURE() << column << " on " << Value::MakeDate(day).ToString() << ": the index range counts "

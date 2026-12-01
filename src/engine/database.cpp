@@ -2,7 +2,6 @@
 
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
-#include "executor/executor_factory.hpp"
 #include "executor/executor_context.hpp"
 #include "executor/parallel/memory_budget.hpp"
 #include "executor/parallel/parallel_executor.hpp"
@@ -12,8 +11,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <fstream>
-#include <sstream>
 #include <system_error>
 #include <utility>
 
@@ -151,72 +148,41 @@ QueryResult Database::ExecuteSQL(const std::string& sql, const QueryOptions& opt
     auto planner = MakePlanner(options);
     auto plan = planner.Plan(std::move(*stmt));
 
-    // The parallel executor runs columnar plans itself. Its analyze times are
-    // thread time summed over workers, so they may pass the query's wall time.
-    if (options.mode == ExecutionMode::PARALLEL) {
-        const unsigned threads = parallel::ResolveThreads(options.threads);
-        // Refuses a limit too small for the threads before anything starts.
-        parallel::MemoryBudget budget(options.memory_limit.value_or(default_memory_limit_), threads);
-        parallel::SpillCounters spill;
-        if (threads > 1 && (!worker_pool_ || worker_pool_->Size() < threads)) {
-            worker_pool_.reset();  // the old threads end before the new ones start
-            try {
-                worker_pool_ = std::make_unique<parallel::WorkerPool>(threads);
-            } catch (const std::system_error& e) {
-                throw DatabaseException("couldn't start " + std::to_string(threads - 1) + " worker threads: " + e.what());
-            }
+    const unsigned threads = parallel::ResolveThreads(options.threads);
+    parallel::MemoryBudget budget(options.memory_limit.value_or(default_memory_limit_), threads);
+    parallel::SpillCounters spill;
+    if (threads > 1 && (!worker_pool_ || worker_pool_->Size() < threads)) {
+        worker_pool_.reset();  // the old threads end before the new ones start
+        try {
+            worker_pool_ = std::make_unique<parallel::WorkerPool>(threads);
+        } catch (const std::system_error& e) {
+            throw DatabaseException("couldn't start " + std::to_string(threads - 1) + " worker threads: " + e.what());
         }
-        OperatorStatsMap op_stats;
-        parallel::QueryContext ctx{bpm_.get(), catalog_.get(), threads, threads > 1 ? worker_pool_.get() : nullptr, options.analyze ? &op_stats : nullptr};
-        ctx.budget = &budget;
-        ctx.spill = &spill;
-        ctx.temp_dir = &temp_dir_;
-        ctx.spill_everything = options.spill_everything;
-        const auto latch_before = bpm_->GetLatchWaitTime();
-        std::vector<Tuple> tuples = parallel::RunParallelQuery(*plan, ctx);
-        ParallelQueryStats stats{threads, ctx.morsels, std::max(std::chrono::nanoseconds{0}, bpm_->GetLatchWaitTime() - latch_before)};
-
-        stats.memory_limit = budget.Limit();
-        stats.peak_tracked_bytes = budget.PeakBytes();
-        stats.spill_bytes_written = spill.bytes_written.load();
-        stats.spill_bytes_read = spill.bytes_read.load();
-        stats.spill_files = spill.files.load();
-        stats.spill_partitions = spill.partitions.load();
-        stats.spill_time = std::chrono::nanoseconds{spill.nanos.load()};
-        
-        last_parallel_stats_ = stats;
-        QueryProfile profile;
-        profile.join = planner.GetJoinOrderInfo();
-        if (options.analyze) FillAnalyzeProfile(planner, plan.get(), op_stats, profile);
-        return QueryResult{std::move(plan->output_schema), std::move(tuples), std::move(profile)};
     }
 
-    // Declared before the executor so the profilers' pointers into it outlive them.
     OperatorStatsMap op_stats;
-    ExecutorContext ctx{bpm_.get(), catalog_.get(), options.analyze ? &op_stats : nullptr};
-    auto executor = ExecutorFactory::CreateExecutor(plan.get(), &ctx, options.mode);
+    parallel::QueryContext ctx{bpm_.get(), catalog_.get(), threads, threads > 1 ? worker_pool_.get() : nullptr, options.analyze ? &op_stats : nullptr};
+    ctx.budget = &budget;
+    ctx.spill = &spill;
+    ctx.temp_dir = &temp_dir_;
+    ctx.spill_everything = options.spill_everything;
+    const auto latch_before = bpm_->GetLatchWaitTime();
+    std::vector<Tuple> tuples = parallel::RunParallelQuery(*plan, ctx);
+    ParallelQueryStats stats{threads, ctx.morsels, std::max(std::chrono::nanoseconds{0}, bpm_->GetLatchWaitTime() - latch_before)};
 
-    executor->Init();
-    std::vector<Tuple> tuples;
-    Tuple tuple;
-    try {
-        while (executor->Next(&tuple)) {
-            tuples.push_back(std::move(tuple));
-        }
-    } catch (...) {
-        executor->Close();
-        throw;
-    }
-    executor->Close();
+    stats.memory_limit = budget.Limit();
+    stats.peak_tracked_bytes = budget.PeakBytes();
+    stats.spill_bytes_written = spill.bytes_written.load();
+    stats.spill_bytes_read = spill.bytes_read.load();
+    stats.spill_files = spill.files.load();
+    stats.spill_partitions = spill.partitions.load();
+    stats.spill_time = std::chrono::nanoseconds{spill.nanos.load()};
 
-    // Stats are final after Close,
-    // and the planner's node pointers are good while the plan lives.
+    last_parallel_stats_ = stats;
     QueryProfile profile;
     profile.join = planner.GetJoinOrderInfo();
-    if (options.analyze) {
-        FillAnalyzeProfile(planner, plan.get(), op_stats, profile);
-    }
 
+    if (options.analyze) FillAnalyzeProfile(planner, plan.get(), op_stats, profile);
     return QueryResult{std::move(plan->output_schema), std::move(tuples), std::move(profile)};
 }
 
@@ -239,8 +205,8 @@ Planner Database::MakePlanner(const QueryOptions& options) const {
         planner.SetForcedJoinOrder(*options.forced_join_order);
     }
     planner.SetScanCosts(GetScanCosts());
-    planner.SetParallelPlanning(options.mode == ExecutionMode::PARALLEL);
-    if (options.mode == ExecutionMode::PARALLEL) planner.SetColumnarScanCosts(GetColumnarScanCosts());
+    planner.SetParallelPlanning(true);
+    planner.SetColumnarScanCosts(GetColumnarScanCosts());
     return planner;
 }
 
@@ -254,50 +220,12 @@ ScanCosts Database::GetScanCosts() const {
 }
 
 void Database::LoadTable(const std::string& table_name, const Schema& schema, const std::string& tbl_file_path, char delimiter) {
-    auto* table_info = catalog_->CreateTable(table_name, schema);
-    if (!table_info) {
-        throw DatabaseException("Failed to create table: " + table_name);
-    }
-
-    std::ifstream file(tbl_file_path);
-    if (!file.is_open()) {
-        throw DatabaseException("Cannot open file: " + tbl_file_path);
-    }
-
-    std::string line;
-    while (std::getline(file, line)) {
-        if (line.empty()) continue;
-
-        std::vector<Value> values;
-        values.reserve(schema.GetColumnCount());
-        std::istringstream ss(line);
-        std::string field;
-        uint32_t col_idx = 0;
-
-        while (std::getline(ss, field, delimiter)) {
-            if (col_idx >= schema.GetColumnCount()) break;
-            values.push_back(Value::FromString(schema.GetColumn(col_idx).type, field));
-            ++col_idx;
-        }
-
-        if (col_idx == schema.GetColumnCount()) {
-            (void)table_info->table->InsertTuple(Tuple(std::move(values), schema));
-        }
-    }
-
-    catalog_->UpdateTableStats(table_name);
+    LoadOptions options;
+    options.delimiter = delimiter;
+    LoadTable(table_name, schema, tbl_file_path, options);
 }
 
 void Database::LoadTable(const std::string& table_name, const Schema& schema, const std::string& tbl_file_path, const LoadOptions& options) {
-    if (options.storage == StorageKind::ROW) {
-        // The row store has no NULLs, so the marker would load as data
-        if (options.null_text) {
-            throw DatabaseException("null_text needs columnar storage");
-        }
-        LoadTable(table_name, schema, tbl_file_path, options.delimiter);
-        return;
-    }
-
     BulkLoadOptions bulk;
     bulk.delimiter = options.delimiter;
     bulk.threads = options.threads;

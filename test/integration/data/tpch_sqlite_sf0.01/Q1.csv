@@ -1,0 +1,5 @@
+l_returnflag,l_linestatus,sum_quantity,sum_extendedprice,sum_discount,count_star
+A,F,380456.0,532348211.65,745.01,14876
+N,F,8971.0,12384801.37,16.62,348
+N,O,742802.0,1041502841.45,1457.04,29181
+R,F,381449.0,534594445.35,742.53,14902

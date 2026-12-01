@@ -1,6 +1,5 @@
 #include "engine/database.hpp"
 #include "buffer/eviction_policy_factory.hpp"
-#include "executor/executor.hpp"
 #include "executor/parallel/parallel_executor.hpp"
 #include "common/exception.hpp"
 #include "storage/columnar/bulk_loader.hpp"
@@ -53,10 +52,10 @@ struct Args {
     bool create_indexes{true};
     int warmup_runs{1};
     int timed_runs{5};
-    ExecutionMode exec_mode{ExecutionMode::TUPLE};
-    unsigned threads{0};  // parallel mode only; 0 = one per core
-    std::optional<size_t> memory_limit;  // parallel mode only; unset = the database's default
-    std::string temp_dir;                // parallel mode only; not given = the database's default
+    ExecutionMode exec_mode{ExecutionMode::PARALLEL};
+    unsigned threads{0};                 // 0 = one per core
+    std::optional<size_t> memory_limit;  // unset = the database's default
+    std::string temp_dir;                // not given = the database's default
     int64_t miss_penalty_us{0};
     bool direct_io{false};
     bool policy_timing{false};
@@ -70,31 +69,58 @@ struct Args {
     std::string dump_page_owners;  // write the page-owner map to this path, then exit
     bool keep_load_pool{false};  // a workload starts with the pool the load left, not an empty one
     bool cold{false};            // single only: empty the pool before every timed run
-    StorageKind storage{StorageKind::ROW};
-    unsigned load_threads{1};    // columnar loader threads; one per core unless --load-threads
-    bool reuse_db{false};        // open the columnar file a run left instead of loading
+    StorageKind storage{StorageKind::COLUMNAR};
+    unsigned load_threads{1};    // loader threads; one per core unless --load-threads
+    bool reuse_db{false};        // open the file a run left instead of loading
 #ifdef SHILMANDB_HAS_LIBTORCH
     bool use_learned_join{false};
     std::string join_model_path;
 #endif
 };
 
+// Every flag, with its default in brackets.
 static void PrintUsage(const char* prog) {
-    std::cerr << "Usage: " << prog << " --sf <scale_factor> --db-file <path> --data-dir <path> [--no-verify]"
-              << " [--enable-tracing <path> [--trace-collapse]] [--pool-size <N>] [--create-indexes <true|false>]"
-              << " [--warmup <N>] [--runs <N>]"
-              << " [--results-dir <path>]"
-              << " [--execution-mode <tuple|vectorized|parallel> [--threads <N>] [--memory-limit <bytes>[K|M|G]] [--temp-dir <path>]]"
-              << " [--miss-penalty-us <N>] [--direct-io] [--policy-timing] [--planner-read-us <X>]"
-              << " [--workload <single|stream|lookup|mixed>] [--stream-length <N>] [--seed <S>] [--keep-load-pool] [--cold]"
-              << " [--dump-page-owners <path>]"
-              << " [--storage <row|columnar>] [--load-threads <N>] [--reuse-db]"
-              << " [--eviction-policy <lru|clock|lru2|arc|lirs|learned-v2|learned-v1>] [--eviction-model-path <path>]"
+    std::cerr << "Usage: " << prog << " --sf <scale_factor> --db-file <path> --data-dir <path> [options]\n"
+              << R"(Every table is columnar and every query runs on the parallel executor.
+  --pool-size <N>                   buffer pool pages [4096]
+  --create-indexes <true|false>     build the 8 TPC-H indexes [true]
+  --no-verify                       skip the row counts and the 8 queries, unless a workload,
+                                    --enable-tracing or --results-dir needs them
+  --warmup <N>                      warmup runs per query [1]
+  --runs <N>                        timed runs per query [5]
+  --results-dir <path>              write the CSVs here [none]
+  --threads <N>                     threads per query, 0 = one per core [0]
+  --memory-limit <bytes>[K|M|G]     each query's memory limit [a quarter of memory]
+  --temp-dir <path>                 where queries spill [<db file>.tmp]
+  --load-threads <N>                loader threads [one per core]
+  --reuse-db                        open the file a run left instead of loading
+  --storage columnar                the only storage [columnar]
+  --execution-mode parallel         the only mode [parallel]
+  --miss-penalty-us <N>             every page read lasts at least N us [0]
+  --direct-io                       read pages past the OS file cache (macOS)
+  --cold                            single workload: empty the pool before every timed run;
+                                    with --direct-io also drop the file from the OS file cache
+  --policy-timing                   time the eviction policy in one extra run per query
+  --planner-read-us <X>             no effect on parallel plans; only run_info.csv records it
+                                    [follows the file cache, direct I/O or the penalty]
+  --workload <single|stream|lookup|mixed>  [single]
+  --stream-length <N>               items per pass [the workload's default at 0.01, 0.1 and 1.0]
+  --seed <S>                        seed of the workload's random items [1]
+  --keep-load-pool                  a workload starts with the pool the load left [an empty pool]
+  --enable-tracing <path>           write every page fetch to a CSV
+  --trace-collapse                  leave out a fetch of the page fetched just before
+  --dump-page-owners <path>         write the page-owner map after the load and exit
+  --eviction-policy <lru|clock|lru2|arc|lirs|learned-v2|learned-v1>  [lru]
+  --eviction-model-path <path>      the learned policy's model
+)";
 #ifdef SHILMANDB_HAS_LIBTORCH
-              << " [--use-learned-join --join-model-path <path>]"
-              << " [--use-learned-eviction (same as --eviction-policy learned-v2)] [--eviction-model-version <v1|v2>]"
+    std::cerr << R"(  --use-learned-join                use the learned join model [off]
+  --join-model-path <path>          the learned join model
+  --use-learned-eviction            same as --eviction-policy learned-v2
+                                    (learned-v1 with --eviction-model-version v1)
+  --eviction-model-version <v1|v2>  [v2]
+)";
 #endif
-              << "\n";
 }
 
 [[noreturn]] static void ExitWithError(const std::string& message) {
@@ -150,7 +176,6 @@ static Args ParseArgs(int argc, char* argv[]) {
     std::string eviction_version{"v2"};
     bool version_given = false;
     bool load_threads_given = false;
-    bool threads_given = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -194,10 +219,8 @@ static Args ParseArgs(int argc, char* argv[]) {
             args.results_dir = argv[++i];
         } else if (arg == "--execution-mode" && i + 1 < argc) {
             std::string mode_str = argv[++i];
-            if (mode_str == "vectorized") {
-                args.exec_mode = ExecutionMode::VECTORIZED;
-            } else if (mode_str == "tuple") {
-                args.exec_mode = ExecutionMode::TUPLE;
+            if (mode_str == "tuple" || mode_str == "vectorized") {
+                ExitWithError("--execution-mode " + mode_str + " is no longer supported; use --execution-mode parallel");
             } else if (mode_str == "parallel") {
                 args.exec_mode = ExecutionMode::PARALLEL;
             } else {
@@ -211,7 +234,6 @@ static Args ParseArgs(int argc, char* argv[]) {
                 ExitWithError("--threads expects a whole number from 0 to " + std::to_string(parallel::kMaxThreads) + ", got '" + val + "'");
             }
             args.threads = static_cast<unsigned>(*threads);
-            threads_given = true;
         } else if (arg == "--memory-limit" && i + 1 < argc) {
             const std::string val = argv[++i];
             args.memory_limit = ParseBytes(val);
@@ -273,7 +295,7 @@ static Args ParseArgs(int argc, char* argv[]) {
         } else if (arg == "--storage" && i + 1 < argc) {
             const std::string val = argv[++i];
             if (val == "row") {
-                args.storage = StorageKind::ROW;
+                ExitWithError("--storage row is no longer supported; use --storage columnar");
             } else if (val == "columnar") {
                 args.storage = StorageKind::COLUMNAR;
             } else {
@@ -354,19 +376,8 @@ static Args ParseArgs(int argc, char* argv[]) {
     if (single && args.keep_load_pool) ExitWithError("--keep-load-pool needs --workload stream, lookup or mixed");
     if (!single && args.cold) ExitWithError("--cold needs --workload single (the other workloads start from an empty pool already)");
     if (args.trace_collapse && args.trace_path.empty()) ExitWithError("--trace-collapse needs --enable-tracing <path>");
-    const bool columnar = args.storage == StorageKind::COLUMNAR;
-    if (load_threads_given && !columnar) ExitWithError("--load-threads needs --storage columnar");
-    if (args.reuse_db && !columnar) ExitWithError("--reuse-db needs --storage columnar");
-    const bool parallel_mode = args.exec_mode == ExecutionMode::PARALLEL;
-    if (threads_given && !parallel_mode) ExitWithError("--threads needs --execution-mode parallel");
-    if (args.memory_limit && !parallel_mode) ExitWithError("--memory-limit needs --execution-mode parallel");
-    if (!args.temp_dir.empty() && !parallel_mode) ExitWithError("--temp-dir needs --execution-mode parallel");
-    // The parallel executor reads only columnar tables, so every query would fail
-    if (parallel_mode && !columnar) ExitWithError("--execution-mode parallel needs --storage columnar");
-    // Page owners walk heap pages, which a columnar table doesn't have
-    if (!args.dump_page_owners.empty() && columnar) ExitWithError("--dump-page-owners needs --storage row");
     // The loader runs at most kMaxLoadThreads workers, so the count printed is the real one
-    if (columnar && !load_threads_given) args.load_threads = std::clamp(std::thread::hardware_concurrency(), 1U, kMaxLoadThreads);
+    if (!load_threads_given) args.load_threads = std::clamp(std::thread::hardware_concurrency(), 1U, kMaxLoadThreads);
     if (!single && !args.stream_length) {
         args.stream_length = tpch::DefaultStreamLength(args.workload, args.sf);
         if (!args.stream_length) {
@@ -409,11 +420,8 @@ static double ToMs(std::chrono::nanoseconds t) {
 
 static const char* BoolText(bool b) { return b ? "true" : "false"; }
 
-// "tuple", "vectorized" or "parallel", as run_info.csv records it.
-static const char* ModeName(ExecutionMode mode) {
-    if (mode == ExecutionMode::PARALLEL) return "parallel";
-    return mode == ExecutionMode::VECTORIZED ? "vectorized" : "tuple";
-}
+// The mode as run_info.csv records it; parallel is the only one.
+static const char* ModeName() { return "parallel"; }
 
 // The mode, thread count and memory limit every query of this run gets.
 static QueryOptions MakeQueryOptions(const Args& args) {
@@ -504,7 +512,7 @@ struct RunInfo {
     page_id_t db_pages_total;  // after the indexes
     std::string eviction;
     double planner_read_us;  // the page read cost the planner priced scans with
-    size_t memory_limit;     // the limit parallel queries run with; 0 in the other modes
+    size_t memory_limit;     // the limit every query runs with
     double index_build_ms;   // summed build time of the indexes this run created
 };
 
@@ -517,10 +525,10 @@ static void WriteRunInfo(std::ostream& ofs, const Args& args, const RunInfo& inf
         << "miss_penalty_us," << args.miss_penalty_us << "\n"
         << "direct_io," << BoolText(args.direct_io) << "\n"
         << "eviction," << info.eviction << "\n"
-        << "execution_mode," << ModeName(args.exec_mode) << "\n";
-    // The resolved count, as the database works it out for every query
-    if (args.exec_mode == ExecutionMode::PARALLEL) ofs << "threads," << parallel::ResolveThreads(args.threads) << "\n";
-    ofs << "policy_timing," << BoolText(args.policy_timing) << "\n"
+        << "execution_mode," << ModeName() << "\n"
+        // The resolved count, as the database works it out for every query
+        << "threads," << parallel::ResolveThreads(args.threads) << "\n"
+        << "policy_timing," << BoolText(args.policy_timing) << "\n"
         << "us_per_read,";
     if (reads.reads > 0) {
         const double read_us = std::chrono::duration<double, std::micro>(reads.time).count();
@@ -530,14 +538,12 @@ static void WriteRunInfo(std::ostream& ofs, const Args& args, const RunInfo& inf
         << "planner_read_us," << Fixed(info.planner_read_us, 2) << "\n";
 }
 
-// "row" or "columnar", as the output and the CSVs name it.
-static const char* StorageName(StorageKind storage) {
-    return storage == StorageKind::COLUMNAR ? "columnar" : "row";
-}
+// The storage as the output and the CSVs name it; columnar is the only one.
+static const char* StorageName() { return "columnar"; }
 
 // The keys every run_info.csv ends with: how the tables are stored.
 static void WriteStorageInfo(std::ostream& ofs, const Args& args) {
-    ofs << "storage," << StorageName(args.storage) << "\n"
+    ofs << "storage," << StorageName() << "\n"
         << "reuse_db," << BoolText(args.reuse_db) << "\n";
 }
 
@@ -597,7 +603,7 @@ static void DropFromFileCache(const std::string& path) {
 // Writes load_times.csv: one row per table, then a TOTAL row.
 [[nodiscard]] static bool WriteLoadTimes(const Args& args, const std::vector<tpch::TableLoad>& loads, double total_ms) {
     if (!MakeResultsDir(args.results_dir)) return false;
-    const std::string prefix = std::string(",") + StorageName(args.storage) + "," + std::to_string(args.load_threads) + ",";
+    const std::string prefix = std::string(",") + StorageName() + "," + std::to_string(args.load_threads) + ",";
     return WriteCsv(fs::path(args.results_dir) / "load_times.csv", "table,storage,threads,rows,ms,pages", [&](std::ostream& ofs) {
         uint64_t rows = 0;
         uint64_t pages = 0;
@@ -625,7 +631,7 @@ static void DropFromFileCache(const std::string& path) {
 [[nodiscard]] static bool LoadAllTables(Database& db, const Args& args) {
     LoadOptions options;
     options.storage = args.storage;
-    if (args.storage == StorageKind::COLUMNAR) options.threads = args.load_threads;
+    options.threads = args.load_threads;
 
     const auto start = std::chrono::steady_clock::now();
     std::vector<tpch::TableLoad> loads;
@@ -641,7 +647,7 @@ static void DropFromFileCache(const std::string& path) {
     const page_id_t pages = db.GetDiskManager()->GetNumPages();
     const double mib = static_cast<double>(pages) * static_cast<double>(PAGE_SIZE) / (1024.0 * 1024.0);
     std::cout << "Loaded " << loads.size() << " tables in " << static_cast<int64_t>(total_ms) << " ms ("
-              << StorageName(args.storage) << ", " << args.load_threads << (args.load_threads == 1 ? " thread)\n" : " threads)\n")
+              << StorageName() << ", " << args.load_threads << (args.load_threads == 1 ? " thread)\n" : " threads)\n")
               << "Database file: " << pages << " pages (" << Fixed(mib, 1) << " MiB)\n";
 
     return args.results_dir.empty() || WriteLoadTimes(args, loads, total_ms);
@@ -760,12 +766,14 @@ static int RunWorkload(Database& db, const Args& args, const RunInfo& info) {
 
     std::cout << "\n=== Workload: " << tpch::WorkloadName(args.workload) << " (seed " << args.seed << ", " << items.size() << " items per pass) ===\n";
 
-    // A lookup that scans instead of reading through its index would measure the wrong thing
+    // A lookup that scans instead of reading through its index would measure the wrong thing.
+    // Each is planned with the options the items run with.
+    const QueryOptions options = MakeQueryOptions(args);
     if (has_lookups && args.create_indexes) {
         std::unordered_set<std::string> checked;
         for (const auto& item : items) {
             if (item.kind != Kind::LOOKUP || !checked.insert(item.sql).second) continue;
-            if (!tpch::PlanUsesIndex(db, item.sql, item.index_name)) {
+            if (!tpch::PlanUsesIndex(db, item.sql, item.index_name, options)) {
                 std::cerr << "Error: lookup does not use " << item.index_name << ": " << item.sql << "\n";
                 return 1;
             }
@@ -782,7 +790,6 @@ static int RunWorkload(Database& db, const Args& args, const RunInfo& info) {
     const bool tracing = !args.trace_path.empty();
 
     // Gives nothing back if the item failed, after saying which one
-    const QueryOptions options = MakeQueryOptions(args);
     auto run_item = [&](size_t seq) -> std::optional<ItemRun> {
         try {
             return RunItem(db, items[seq], options);
@@ -952,10 +959,10 @@ int main(int argc, char* argv[]) {
     auto args = ParseArgs(argc, argv);
 
     std::cout << "=== ShilmanDB TPC-H Loader (SF=" << args.sf << ") ===\n";
-    std::string mode_name = ModeName(args.exec_mode);
+    std::string mode_name = ModeName();
     std::transform(mode_name.begin(), mode_name.end(), mode_name.begin(), [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
-    std::cout << "Execution mode: " << mode_name << "\n";
-    if (args.exec_mode == ExecutionMode::PARALLEL) std::cout << "Threads: " << parallel::ResolveThreads(args.threads) << "\n";
+    std::cout << "Execution mode: " << mode_name << "\n"
+              << "Threads: " << parallel::ResolveThreads(args.threads) << "\n";
     std::cout << "Eviction policy: " << EvictionPolicyKindName(args.eviction) << "\n";
     const std::string eviction_name = RunInfoEvictionName(args.eviction);
 
@@ -1076,7 +1083,7 @@ int main(int argc, char* argv[]) {
     const bool penalty_leads = static_cast<double>(args.miss_penalty_us) > ScanCosts::kCachedPageReadUs && (!args.direct_io || static_cast<double>(args.miss_penalty_us) >= ScanCosts::kDirectPageReadUs);
     const char* planner_why = args.planner_read_us ? "set by --planner-read-us" : penalty_leads ? "follows the read penalty" : args.direct_io ? "follows direct I/O" : "file cache";
     std::cout << "Planner page read cost: " << Fixed(planner_read_us, 2) << " us (" << planner_why << ")\n";
-    const size_t memory_limit = args.exec_mode == ExecutionMode::PARALLEL ? args.memory_limit.value_or(db.GetDefaultMemoryLimit()) : 0;
+    const size_t memory_limit = args.memory_limit.value_or(db.GetDefaultMemoryLimit());
     const RunInfo run_info{db_pages, db_pages_total, eviction_name, planner_read_us, memory_limit, index_build_ms};
 
     const bool single = args.workload == tpch::Workload::SINGLE;
@@ -1106,10 +1113,11 @@ int main(int argc, char* argv[]) {
         std::vector<std::string> verify_tables = {
             "region", "nation", "part", "supplier", "customer", "orders", "lineitem"
         };
+        const QueryOptions count_options = MakeQueryOptions(args);
         for (const auto& name : verify_tables) {
             std::string sql = "SELECT COUNT(*) FROM " + name;
             try {
-                auto result = db.ExecuteSQL(sql);
+                auto result = db.ExecuteSQL(sql, count_options);
                 if (!result.tuples.empty()) {
                     std::cout << "  " << name << ": " << result.tuples[0].GetValue(result.schema, 0).ToString() << " rows\n";
                 }
@@ -1151,7 +1159,7 @@ int main(int argc, char* argv[]) {
         };
         std::vector<LatencyRecord> latencies;
 
-        // parallel_stats.csv rows, one per successful timed run in parallel mode
+        // parallel_stats.csv rows, one per successful timed run
         struct ParallelRecord {
             std::string tag;
             int run;
@@ -1159,7 +1167,6 @@ int main(int argc, char* argv[]) {
         };
         std::vector<ParallelRecord> parallel_records;
         const QueryOptions options = MakeQueryOptions(args);
-        const bool parallel_mode = args.exec_mode == ExecutionMode::PARALLEL;
 
         // One extra run per query with the policy timer on
         std::vector<PolicyRecord> policy_records;
@@ -1258,7 +1265,7 @@ int main(int argc, char* argv[]) {
 
                     latencies.push_back({q.tag, run, rows, ms, hits, misses, visits,
                                          read_stats.reads, read_ms});
-                    if (parallel_mode) parallel_records.push_back({q.tag, run, parallel_stats});
+                    parallel_records.push_back({q.tag, run, parallel_stats});
                 } catch (const std::exception& e) {
                     auto elapsed = std::chrono::steady_clock::now() - start;
                     double ms = std::chrono::duration<double, std::milli>(elapsed).count();
@@ -1315,7 +1322,7 @@ int main(int argc, char* argv[]) {
         }
 
         // Threads, morsels, latch wait, memory and spilling per timed run, beside latencies.csv
-        if (export_csv && parallel_mode && !parallel_records.empty()) {
+        if (export_csv && !parallel_records.empty()) {
             const auto stats_path = fs::path(args.results_dir) / "parallel_stats.csv";
             const std::string header =
                 "query,run,threads,morsels,latch_wait_ms,memory_limit,peak_tracked_bytes,spill_bytes_written,spill_bytes_read,spill_files,spill_partitions,spill_ms";

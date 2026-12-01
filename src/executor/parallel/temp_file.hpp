@@ -29,7 +29,8 @@ class TempFile {
 public:
     static constexpr size_t kWriteBufferBytes = 64 * 1024;
 
-    // Creates dir if it's missing; throws the out-of-temp-space error if it can't.
+    // Creates dir and its missing parents, noting them in counters; throws the
+    // out-of-temp-space error if it can't.
     TempFile(const std::string& dir, SpillCounters* counters);
     ~TempFile() = default;
 
@@ -120,5 +121,9 @@ private:
 // The query's temp directory for a spill; spilling without one is a bug
 // (a Debug assert, else DatabaseException).
 [[nodiscard]] const std::string& SpillDirectory(const std::string* dir);
+
+// Removes the directories this query's spills made, deepest first, each only if empty.
+// Call once no worker can still open a spill file; errors are ignored.
+void RemoveMadeDirectories(SpillCounters& counters);
 
 }  // namespace shilmandb::parallel

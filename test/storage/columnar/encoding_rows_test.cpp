@@ -13,6 +13,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <set>
 #include <string>
@@ -557,6 +558,130 @@ std::vector<uint32_t> TracedPages(const std::string& path, page_id_t first_page)
         }
     }
     return ::testing::AssertionSuccess();
+}
+
+// Writes value into page's `bits` bits at bit position bit, one at a time.
+void PutBits(char* page, size_t bit, uint32_t bits, uint64_t value) {
+    for (uint32_t i = 0; i < bits; ++i) {
+        const size_t b = bit + i;
+        const auto one = static_cast<char>(1 << (b % 8));
+        page[b / 8] = ((value >> i) & 1) != 0 ? static_cast<char>(page[b / 8] | one) : static_cast<char>(page[b / 8] & ~one);
+    }
+}
+
+// The bit where data page p's packed values start, past its header and NULL bits.
+size_t PackedBase(const EncodedChunk& chunk, uint32_t p) {
+    const ColumnarPageHeader h = HeaderOf(chunk, chunk.meta.dict_page_count + p);
+    const size_t null_bytes = (h.flags & kPageHasNulls) != 0 ? (h.value_count + 7) / 8 : 0;
+    return (kPageHeaderSize + null_bytes) * 8;
+}
+
+// Overwrites the code at row with code, at its page's bit width.
+void SetCode(EncodedChunk& chunk, uint32_t row, uint64_t code) {
+    const auto& firsts = chunk.meta.page_first_rows;
+    const auto p = static_cast<uint32_t>(std::upper_bound(firsts.begin(), firsts.end(), row) - firsts.begin() - 1);
+    const uint32_t index = chunk.meta.dict_page_count + p;
+    const uint32_t bits = HeaderOf(chunk, index).bit_width;
+    char* page = chunk.pages.data() + static_cast<size_t>(index) * PAGE_SIZE;
+    PutBits(page, PackedBase(chunk, p) + static_cast<size_t>(row - firsts[p]) * bits, bits, code);
+}
+
+// Rewrites a one-page DICTIONARY chunk's codes at `bits` bits each.
+void RepackCodes(EncodedChunk& chunk, uint32_t bits, const std::vector<uint32_t>& codes) {
+    ASSERT_EQ(chunk.meta.page_first_rows.size(), 1u);
+    const uint32_t index = chunk.meta.dict_page_count;
+    char* page = chunk.pages.data() + static_cast<size_t>(index) * PAGE_SIZE;
+    ColumnarPageHeader h = HeaderOf(chunk, index);
+    h.bit_width = static_cast<uint8_t>(bits);
+    std::memcpy(page, &h, sizeof(h));
+    const size_t base = PackedBase(chunk, 0);
+    std::memset(page + base / 8, 0, PAGE_SIZE - base / 8);
+    for (size_t i = 0; i < codes.size(); ++i) PutBits(page, base + i * bits, bits, codes[i]);
+}
+
+// The codes of rows 0..n-1, asked for by row.
+std::vector<uint32_t> CodesByRow(const EncodedChunk& chunk, uint32_t n) {
+    std::vector<uint32_t> rows(n);
+    std::iota(rows.begin(), rows.end(), 0u);
+    std::vector<uint32_t> out(n);
+    CountingPages pages(chunk, true);
+    DecodeCodes(chunk.meta, pages, rows.data(), n, out.data());
+    return out;
+}
+
+// The codes of rows 0..n-1, read as one run.
+std::vector<uint32_t> CodesAsRun(const EncodedChunk& chunk, uint32_t n) {
+    std::vector<uint32_t> out(n);
+    CountingPages pages(chunk, true);
+    DecodeCodes(chunk.meta, pages, nullptr, n, out.data());
+    return out;
+}
+
+// Run lengths up to usable: the first eight-row steps, around each page start,
+// and each of the last 17 rows of the first page and of the run.
+std::vector<uint32_t> RunEnds(const ChunkMeta& meta, uint32_t usable) {
+    std::set<uint32_t> ends = {1, 7, 8, 9, 15, 16, 17, 63, 64, 65};
+    for (size_t p = 1; p < meta.page_first_rows.size(); ++p) {
+        for (uint32_t r : {meta.page_first_rows[p] - 1, meta.page_first_rows[p], meta.page_first_rows[p] + 1}) ends.insert(r);
+    }
+    const uint32_t first_end = meta.page_first_rows.size() > 1 ? meta.page_first_rows[1] : meta.value_count;
+    for (uint32_t back = 0; back <= 16; ++back) {
+        if (first_end > back) ends.insert(first_end - back);
+        if (usable > back) ends.insert(usable - back);
+    }
+    std::vector<uint32_t> out;
+    for (uint32_t n : ends) {
+        if (n >= 1 && n <= usable) out.push_back(n);
+    }
+    return out;
+}
+
+// The thrown text for a code past the dictionary.
+std::string PastText(uint64_t code) {
+    return "damaged column page: dictionary code " + std::to_string(code) + " past the dictionary";
+}
+
+// bad lists (row, code) pairs, ascending by row, forged over clean codes.
+// A run reports the first, a row its own; the rest read clean.
+void ExpectCodesPast(const EncodedChunk& chunk, const std::vector<uint32_t>& clean, const std::vector<std::pair<uint32_t, uint64_t>>& bad) {
+    const auto n = static_cast<uint32_t>(clean.size());
+    std::vector<uint32_t> out(n);
+    {
+        CountingPages pages(chunk, true);
+        EXPECT_EQ(ThrownText([&] { DecodeCodes(chunk.meta, pages, nullptr, n, out.data()); }), PastText(bad[0].second)) << "codes as a run";
+        EXPECT_EQ(ThrownText([&] { DecodeRowsDiscard(chunk.meta, pages, ColumnType::BigInt(), nullptr, n); }), PastText(bad[0].second)) << "values as a run";
+    }
+    for (const auto& b : bad) {
+        CountingPages pages(chunk, true);
+        EXPECT_EQ(ThrownText([&] { DecodeCodes(chunk.meta, pages, &b.first, 1, out.data()); }), PastText(b.second)) << "row " << b.first;
+    }
+
+    // A run that stops just before the first one, and every other row, read clean.
+    const uint32_t before = bad[0].first;
+    EXPECT_EQ(CodesAsRun(chunk, before), std::vector<uint32_t>(clean.begin(), clean.begin() + before)) << "run of " << before;
+    std::vector<uint32_t> others;
+    for (uint32_t r = 0; r < n; ++r) {
+        if (std::none_of(bad.begin(), bad.end(), [&](const auto& b) { return b.first == r; })) others.push_back(r);
+    }
+    std::vector<uint32_t> got(others.size());
+    CountingPages pages(chunk, true);
+    DecodeCodes(chunk.meta, pages, others.data(), static_cast<uint32_t>(others.size()), got.data());
+    for (size_t k = 0; k < others.size(); ++k) ASSERT_EQ(got[k], clean[others[k]]) << "row " << others[k];
+}
+
+// n BIGINT rows over d distinct values, each one used, the rest random.
+// With null_last, the last row is NULL.
+ColumnVector CodedInts(uint32_t n, uint32_t d, bool null_last, std::mt19937_64& rng) {
+    ColumnVector v(ColumnType::BigInt());
+    for (uint32_t r = 0; r < n; ++r) {
+        if (null_last && r + 1 == n) {
+            v.AppendNull();
+            break;
+        }
+        const uint32_t k = r < d ? r : static_cast<uint32_t>(rng() % d);
+        v.AppendInt(static_cast<int64_t>(k) * 1000003);
+    }
+    return v;
 }
 
 }  // namespace
@@ -1276,6 +1401,168 @@ TEST(EncodingRowsTest, DamagedCodeThrows) {
         const std::vector<uint32_t> around = {0, kRow - 1, kRow + 1, 2999};
         StringArena arena;
         EXPECT_TRUE(SameValues(DecodeRowsToVector(chunk, v->Type(), around.data(), 4, pages, arena), DecodeEach(chunk, v->Type(), around)));
+    }
+}
+
+// Codes read as a run equal codes read by row at every width,
+// for runs ending anywhere on a page, with and without NULL bits moving them.
+TEST(EncodingRowsTest, CodeRunsMatchRowsEveryWidth) {
+    std::mt19937_64 rng(16);
+
+    // The writer's widths: none for one entry, then 1 to 16 bits.
+    for (uint32_t bits = 0; bits <= 16; ++bits) {
+        std::set<uint32_t> sizes = {bits == 0 ? 1u : (1u << (bits - 1)) + 1, 1u << bits};
+        for (uint32_t d : sizes) {
+            for (bool null_last : {false, true}) {
+                SCOPED_TRACE("width " + std::to_string(bits) + ", " + std::to_string(d) + " entries" + (null_last ? ", a NULL last" : ""));
+                const uint32_t n = std::min<uint32_t>(65536, std::max<uint32_t>(4 * d, 5000));
+                const ColumnVector v = CodedInts(n, d, null_last, rng);
+                const EncodedChunk chunk = *TryEncodeChunk(v, Encoding::DICTIONARY);
+                ASSERT_EQ(HeaderOf(chunk, chunk.meta.dict_page_count).bit_width, bits);
+
+                const uint32_t usable = null_last ? n - 1 : n;
+                const std::vector<uint32_t> by_row = CodesByRow(chunk, usable);
+                for (uint32_t end : RunEnds(chunk.meta, usable)) {
+                    ASSERT_EQ(CodesAsRun(chunk, end), std::vector<uint32_t>(by_row.begin(), by_row.begin() + end)) << "run of " << end;
+                }
+
+                // Values through the codes are DecodeChunk's.
+                const ColumnVector whole = DecodeWhole(chunk, v.Type());
+                ColumnVector head(v.Type());
+                for (uint32_t r = 0; r < usable; ++r) AppendRow(whole, r, head);
+                StringArena arena;
+                CountingPages pages(chunk, true);
+                EXPECT_TRUE(SameValues(DecodeRowsToVector(chunk, v.Type(), nullptr, usable, pages, arena), head));
+            }
+        }
+    }
+
+    // Wider codes than the writer makes, forged on one page, still match.
+    const EncodedChunk base = *TryEncodeChunk(CodedInts(1000, 5, false, rng), Encoding::DICTIONARY);
+    const std::vector<uint32_t> codes = CodesByRow(base, 1000);
+    for (uint32_t bits = 3; bits <= 64; ++bits) {
+        SCOPED_TRACE("forged width " + std::to_string(bits));
+        EncodedChunk chunk = base;
+        RepackCodes(chunk, bits, codes);
+        ASSERT_EQ(CodesByRow(chunk, 1000), codes);
+        for (uint32_t end : RunEnds(chunk.meta, 1000)) {
+            ASSERT_EQ(CodesAsRun(chunk, end), std::vector<uint32_t>(codes.begin(), codes.begin() + end)) << "run of " << end;
+        }
+    }
+}
+
+// BITPACK values read as a run equal those read by row and DecodeChunk's,
+// at every width, for runs ending anywhere, with and without NULL bits.
+TEST(EncodingRowsTest, PackedRunsMatchRowsEveryWidth) {
+    std::mt19937_64 rng(18);
+    for (uint32_t w = 0; w <= 64; ++w) {
+        const uint64_t mask = w == 64 ? ~uint64_t{0} : (uint64_t{1} << w) - 1;
+        for (bool wide : {false, true}) {
+            for (bool null_last : {false, true}) {
+                SCOPED_TRACE("width " + std::to_string(w) + (wide ? ", wide" : "") + (null_last ? ", a NULL last" : ""));
+                const ColumnType type = wide ? ColumnType::Numeric(38, 0) : ColumnType::BigInt();
+                const uint32_t n = wide ? 1500 : 3000;
+
+                // The frame sits low for 64-bit values and far from zero for wide ones.
+                const int64_t lo = w == 0 ? 42 : (w == 64 ? INT64_MIN : -static_cast<int64_t>(mask / 2) - 1);
+                const __int128 wide_lo = -Pow10(30);
+                ColumnVector v(type);
+                for (uint32_t r = 0; r < n; ++r) {
+                    if (null_last && r + 1 == n) {
+                        v.AppendNull();
+                        break;
+                    }
+                    const uint64_t offset = r == 0 ? 0 : (r == 1 ? mask : (mask == 0 ? 0 : rng() % mask));
+                    if (wide) {
+                        v.AppendWide(wide_lo + static_cast<__int128>(offset));
+                    } else {
+                        v.AppendInt(static_cast<int64_t>(static_cast<uint64_t>(lo) + offset));
+                    }
+                }
+                const EncodedChunk chunk = *TryEncodeChunk(v, Encoding::BITPACK);
+                ASSERT_EQ(HeaderOf(chunk, 0).bit_width, w);
+
+                const uint32_t usable = null_last ? n - 1 : n;
+                const ColumnVector whole = DecodeWhole(chunk, type);
+                std::vector<uint32_t> rows(usable);
+                std::iota(rows.begin(), rows.end(), 0u);
+                StringArena arena;
+                CountingPages pages(chunk, true);
+                const ColumnVector by_row = DecodeRowsToVector(chunk, type, rows.data(), usable, pages, arena);
+                for (uint32_t r = 0; r < usable; ++r) {
+                    ASSERT_TRUE(wide ? by_row.GetWide(r) == whole.GetWide(r) : by_row.GetInt(r) == whole.GetInt(r)) << "row " << r;
+                }
+                for (uint32_t end : RunEnds(chunk.meta, usable)) {
+                    if (wide) {
+                        std::vector<__int128> got(end);
+                        DecodeRows(chunk.meta, pages, type, nullptr, end, got.data());
+                        for (uint32_t r = 0; r < end; ++r) ASSERT_TRUE(got[r] == whole.GetWide(r)) << "run of " << end << ", row " << r;
+                    } else {
+                        std::vector<int64_t> got(end);
+                        DecodeRows(chunk.meta, pages, type, nullptr, end, got.data());
+                        for (uint32_t r = 0; r < end; ++r) ASSERT_EQ(got[r], whole.GetInt(r)) << "run of " << end << ", row " << r;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A code past the dictionary throws its exact text, as a run or by row,
+// at every width, early on a page, at its end, or on a later page.
+TEST(EncodingRowsTest, CodePastTheDictionaryEveryWidth) {
+    std::mt19937_64 rng(17);
+
+    // The writer's widths, one entry past a power of two: top codes are past it.
+    for (uint32_t bits = 2; bits <= 16; ++bits) {
+        const uint32_t d = (1u << (bits - 1)) + 1;
+        const uint32_t n = std::min<uint32_t>(65536, std::max<uint32_t>(4 * d, 5000));
+        const EncodedChunk clean = *TryEncodeChunk(CodedInts(n, d, false, rng), Encoding::DICTIONARY);
+        ASSERT_EQ(clean.meta.dict_size, d);
+        const std::vector<uint32_t> codes = CodesByRow(clean, n);
+        const uint64_t top = (uint64_t{1} << bits) - 1;
+        const auto& firsts = clean.meta.page_first_rows;
+        const uint32_t first_end = firsts.size() > 1 ? firsts[1] : n;
+
+        std::vector<std::vector<std::pair<uint32_t, uint64_t>>> cases = {
+            {{100, d}, {200, top}},  // the first one is reported, not the largest
+            {{first_end - 1, top}},  // the first page's last code
+            {{n - 1, d}},            // the chunk's last code
+        };
+        if (firsts.size() > 1) cases.push_back({{firsts[1], top}});
+        for (const auto& bad : cases) {
+            SCOPED_TRACE("width " + std::to_string(bits) + ", row " + std::to_string(bad[0].first));
+            EncodedChunk chunk = clean;
+            for (const auto& [row, code] : bad) SetCode(chunk, row, code);
+            ExpectCodesPast(chunk, codes, bad);
+        }
+    }
+
+    // One bit for one entry: the chunk claims fewer entries than its codes use.
+    ColumnVector two(ColumnType::BigInt());
+    for (int r = 0; r < 3000; ++r) two.AppendInt(r == 300 || r == 700 ? 9 : 4);
+    EncodedChunk one_bit = *TryEncodeChunk(two, Encoding::DICTIONARY);
+    ASSERT_EQ(HeaderOf(one_bit, one_bit.meta.dict_page_count).bit_width, 1);
+    const std::vector<uint32_t> two_codes = CodesByRow(one_bit, 3000);
+    one_bit.meta.dict_size = 1;
+    {
+        SCOPED_TRACE("width 1");
+        ExpectCodesPast(one_bit, two_codes, {{300, 1}, {700, 1}});
+    }
+
+    // Wider codes than the writer makes, forged on one page.
+    const EncodedChunk base = *TryEncodeChunk(CodedInts(1000, 5, false, rng), Encoding::DICTIONARY);
+    const std::vector<uint32_t> codes = CodesByRow(base, 1000);
+    for (uint32_t bits = 17; bits <= 32; ++bits) {
+        const uint64_t top = (uint64_t{1} << bits) - 1;
+        for (const std::vector<std::pair<uint32_t, uint64_t>>& bad :
+             {std::vector<std::pair<uint32_t, uint64_t>>{{100, 5}, {200, top}}, std::vector<std::pair<uint32_t, uint64_t>>{{999, top}}}) {
+            SCOPED_TRACE("forged width " + std::to_string(bits) + ", row " + std::to_string(bad[0].first));
+            EncodedChunk chunk = base;
+            RepackCodes(chunk, bits, codes);
+            for (const auto& [row, code] : bad) SetCode(chunk, row, code);
+            ExpectCodesPast(chunk, codes, bad);
+        }
     }
 }
 

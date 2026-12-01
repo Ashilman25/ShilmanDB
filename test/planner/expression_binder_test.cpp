@@ -7,9 +7,8 @@
 #include <unistd.h>
 #include <vector>
 
-#include "common/exception.hpp"
 #include "engine/database.hpp"
-#include "executor/expression_evaluator.hpp"
+#include "integration/columnar_rows.hpp"
 #include "parser/parser.hpp"
 #include "planner/expression_binder.hpp"
 #include "planner/planner.hpp"
@@ -35,11 +34,7 @@ protected:
 
     void MakeTable(const std::string& name, const Schema& schema,
                    const std::vector<std::vector<Value>>& rows) {
-        auto* info = db_->GetCatalog()->CreateTable(name, schema);
-        for (const auto& row : rows) {
-            (void)info->table->InsertTuple(Tuple(row, schema));
-        }
-        db_->GetCatalog()->UpdateTableStats(name);
+        test::LoadColumnarRows(*db_, name, schema, rows);
     }
 
     std::unique_ptr<PlanNode> PlanSql(const std::string& sql,
@@ -192,17 +187,6 @@ TEST_F(ExpressionBinderTest, RebindWithoutNameClearsIndex) {
     EXPECT_FALSE(AsRef(ref.get())->bound_index.has_value());
 }
 
-TEST_F(ExpressionBinderTest, UnknownColumnStillFailsOnlyAtRunTime) {
-    Schema schema({Column("a", TypeId::INTEGER)});
-    MakeTable("t", schema, {});
-    EXPECT_EQ(db_->ExecuteSQL("SELECT a FROM t ORDER BY zzz").tuples.size(), 0u);
-
-    auto* info = db_->GetCatalog()->GetTable("t");
-    (void)info->table->InsertTuple(Tuple({Value(1)}, schema));
-    (void)info->table->InsertTuple(Tuple({Value(2)}, schema));
-    EXPECT_THROW((void)db_->ExecuteSQL("SELECT a FROM t ORDER BY zzz"), DatabaseException);
-}
-
 TEST_F(ExpressionBinderTest, CloneIsUnbound) {
     ColumnRef ref;
     ref.column_name = "k";
@@ -211,18 +195,6 @@ TEST_F(ExpressionBinderTest, CloneIsUnbound) {
     const auto* c = AsRef(clone.get());
     EXPECT_FALSE(c->bound_index.has_value());
     EXPECT_EQ(c->column_name, "k");
-}
-
-TEST_F(ExpressionBinderTest, EvaluateUsesBoundIndex) {
-    Schema schema({Column("a", TypeId::INTEGER), Column("b", TypeId::INTEGER)});
-    Tuple tuple({Value(1), Value(2)}, schema);
-    ColumnRef bound;
-    bound.column_name = "b";
-    bound.bound_index = 1;
-    EXPECT_EQ(EvaluateExpression(&bound, tuple, schema).integer_, 2);
-    ColumnRef unbound;
-    unbound.column_name = "b";
-    EXPECT_EQ(EvaluateExpression(&unbound, tuple, schema).integer_, 2);
 }
 
 // A one-column schema (named after the column, or `schema_col` if given), and a comparison against a literal.
@@ -362,16 +334,6 @@ TEST_F(ExpressionBinderTest, BetweenDatesConvertBothEnds) {
     EXPECT_EQ(literals, 2);
 }
 
-TEST_F(ExpressionBinderTest, BadDateFailsOnlyAtRunTime) {
-    Schema schema({Column("a", TypeId::INTEGER), Column("d", TypeId::DATE)});
-    MakeTable("t", schema, {});
-    QueryResult empty;
-    EXPECT_NO_THROW(empty = db_->ExecuteSQL("SELECT a FROM t WHERE d = 'not-a-date'"));
-    EXPECT_EQ(empty.tuples.size(), 0u);
-    (void)db_->GetCatalog()->GetTable("t")->table->InsertTuple(Tuple({Value(1), Value::MakeDate(0)}, schema));
-    EXPECT_ANY_THROW((void)db_->ExecuteSQL("SELECT a FROM t WHERE d = 'not-a-date'"));
-}
-
 TEST_F(ExpressionBinderTest, ConvertedDatesGiveSameAnswer) {
     Schema schema({Column("a", TypeId::INTEGER), Column("d", TypeId::DATE)});
     MakeTable("t", schema, {
@@ -380,13 +342,11 @@ TEST_F(ExpressionBinderTest, ConvertedDatesGiveSameAnswer) {
         {Value(3), Value::FromString(TypeId::DATE, "1994-06-15")},
         {Value(4), Value::FromString(TypeId::DATE, "1995-01-01")},
     });
-    for (auto mode : {ExecutionMode::TUPLE, ExecutionMode::VECTORIZED}) {
-        auto result = db_->ExecuteSQL("SELECT a FROM t WHERE d >= '1994-01-01' AND d < '1995-01-01'", mode);
-        std::vector<int32_t> got;
-        for (const auto& t : result.tuples) got.push_back(t.GetValue(result.schema, 0).integer_);
-        std::sort(got.begin(), got.end());
-        EXPECT_EQ(got, (std::vector<int32_t>{2, 3}));
-    }
+    auto result = db_->ExecuteSQL("SELECT a FROM t WHERE d >= '1994-01-01' AND d < '1995-01-01'", ExecutionMode::PARALLEL);
+    std::vector<int32_t> got;
+    for (const auto& t : result.tuples) got.push_back(t.GetValue(result.schema, 0).integer_);
+    std::sort(got.begin(), got.end());
+    EXPECT_EQ(got, (std::vector<int32_t>{2, 3}));
 }
 
 }  // namespace shilmandb

@@ -4,11 +4,13 @@
 #include <unistd.h>
 
 #include "engine/database.hpp"
+#include "integration/tpch_sqlite_answers.hpp"
 #include "parser/parser.hpp"
 #include "planner/or_factoring.hpp"
 #include "planner/plan_dump.hpp"
 #include "planner/plan_node.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 #include "tpch/tpch_workload.hpp"
 
 #include <filesystem>
@@ -197,16 +199,14 @@ protected:
         return path;
     }
 
-    // A fresh database with the 7 tables loaded into this storage.
-    std::unique_ptr<Database> Load(StorageKind storage) {
-        auto db = std::make_unique<Database>(TempPath(storage == StorageKind::COLUMNAR ? "col.db" : "row.db"), 4096);
+    // A fresh database with the 7 tables loaded.
+    std::unique_ptr<Database> LoadColumnar() {
+        auto db = std::make_unique<Database>(TempPath("col.db"), 4096);
         LoadOptions options;
-        options.storage = storage;
+        options.storage = StorageKind::COLUMNAR;
         tpch::LoadTables(*db, data_dir_, options);
         return db;
     }
-
-    std::unique_ptr<Database> LoadColumnar() { return Load(StorageKind::COLUMNAR); }
 
     // t1(a_k, x, a_y) and t2(b_k, x, b_y), columnar, from these rows: both have an x.
     std::unique_ptr<Database> LoadSharedX(const std::string& what, const std::string& t1_rows, const std::string& t2_rows) {
@@ -223,14 +223,14 @@ protected:
         return db;
     }
 
-    // PARALLEL on one thread must answer as VECTORIZED does, both joining t1 then t2.
-    static void ExpectSameAsVectorized(Database& db, const std::string& sql, size_t want_rows) {
-        QueryOptions vectorized{ExecutionMode::VECTORIZED};
-        vectorized.forced_join_order = std::vector<int>{0, 1};
-        QueryOptions parallel = vectorized;
-        parallel.mode = ExecutionMode::PARALLEL;
+    // PARALLEL on one thread must answer as the reference does, both joining t1 then t2.
+    static void ExpectSameAsReference(Database& db, const std::string& sql, size_t want_rows) {
+        reference::Options in_order;
+        in_order.forced_join_order = std::vector<int>{0, 1};
+        QueryOptions parallel{ExecutionMode::PARALLEL};
+        parallel.forced_join_order = in_order.forced_join_order;
         parallel.threads = 1;
-        const QueryResult want = db.ExecuteSQL(sql, vectorized);
+        const QueryResult want = reference::RunQuery(db, sql, in_order);
         ASSERT_EQ(want.tuples.size(), want_rows);
         const QueryResult got = db.ExecuteSQL(sql, parallel);
         EXPECT_TRUE(tpch::SameResult(got, want)) << got.tuples.size() << " rows";
@@ -456,14 +456,14 @@ TEST_F(OrFactoringTest, AmbiguousColumnsAreNeverFactored) {
          "1|20|10\n2|40|30\n");
 
     const std::string sql = "SELECT a_y, b_y FROM t1, t2 WHERE a_k = b_k AND ((b_y = x AND a_y = 1) OR (b_y = x AND a_y = 2))";
-    QueryOptions vectorized{ExecutionMode::VECTORIZED};
-    vectorized.forced_join_order = std::vector<int>{0, 1};
-    QueryOptions parallel = vectorized;
-    parallel.mode = ExecutionMode::PARALLEL;
+    reference::Options in_order;
+    in_order.forced_join_order = std::vector<int>{0, 1};
+    QueryOptions parallel{ExecutionMode::PARALLEL};
+    parallel.forced_join_order = in_order.forced_join_order;
     parallel.threads = 1;
 
     // Above the join x reads t1's column, so both rows match.
-    const QueryResult want = db->ExecuteSQL(sql, vectorized);
+    const QueryResult want = reference::RunQuery(*db, sql, in_order);
     ASSERT_EQ(want.tuples.size(), 2u);
     const QueryResult got = db->ExecuteSQL(sql, parallel);
     EXPECT_TRUE(tpch::SameResult(got, want)) << got.tuples.size() << " rows";
@@ -487,7 +487,7 @@ TEST_F(OrFactoringTest, AmbiguousColumnsAreNeverFactored) {
 TEST_F(OrFactoringTest, QualifiedSharedColumnsAreNeverFactored) {
     auto db = LoadSharedX("qualified", "1|20|1\n2|30|2\n", "1|99|10\n2|40|30\n");
     const std::string sql = "SELECT a_k, b_k FROM t1, t2 WHERE a_k = b_k AND ((t2.x = 20 AND a_y = 1) OR (t2.x = 40 AND a_y = 2))";
-    ExpectSameAsVectorized(*db, sql, 1);
+    ExpectSameAsReference(*db, sql, 1);
     EXPECT_EQ(ScanFilter(*db, sql, "t2"), "");
     EXPECT_EQ(ScanFilter(*db, sql, "t1"), Text(*ParseWhere("a_y = 1 OR a_y = 2")));
 }
@@ -497,7 +497,7 @@ TEST_F(OrFactoringTest, QualifierNamingAnotherTableIsNeverFactored) {
     auto db = LoadSharedX("other_table", "1|20|1\n2|30|2\n", "1|99|10\n2|40|30\n");
     const std::string sql =
         "SELECT a_k, b_k FROM t1, t2 WHERE a_k = b_k AND ((t1.b_y = 10 AND a_y = 1 AND b_k = 1) OR (t1.b_y = 30 AND a_y = 2 AND b_k = 2))";
-    ExpectSameAsVectorized(*db, sql, 2);
+    ExpectSameAsReference(*db, sql, 2);
     EXPECT_EQ(ScanFilter(*db, sql, "t1"), Text(*ParseWhere("a_y = 1 OR a_y = 2")));
     EXPECT_EQ(ScanFilter(*db, sql, "t2"), Text(*ParseWhere("b_k = 1 OR b_k = 2")));
 }
@@ -508,112 +508,98 @@ TEST_F(OrFactoringTest, Q19NewModePlan) {
     const auto q19 = tpch::FindQuery("Q19");
     ASSERT_TRUE(q19.has_value());
 
-    for (const StorageKind storage : {StorageKind::COLUMNAR, StorageKind::ROW}) {
-        auto db = Load(storage);
-        for (const bool indexes : {false, true}) {
-            const std::string what = std::string(storage == StorageKind::COLUMNAR ? "columnar" : "row") +
-                                     (indexes ? " indexes" : " no indexes");
-            if (indexes) {
-                for (const auto& idx : tpch::IndexDescs()) {
-                    ASSERT_NE(db->GetCatalog()->CreateIndex(idx.index_name, idx.table_name, idx.column_name), nullptr);
-                }
+    auto db = LoadColumnar();
+    for (const bool indexes : {false, true}) {
+        const std::string what = indexes ? "indexes" : "no indexes";
+        if (indexes) {
+            for (const auto& idx : tpch::IndexDescs()) {
+                ASSERT_NE(db->GetCatalog()->CreateIndex(idx.index_name, idx.table_name, idx.column_name), nullptr);
             }
-            const auto [tuple_plan, tuple_join] = PlanQuery(*db, q19->sql, ExecutionMode::TUPLE);
-            const auto [plan, join] = PlanQuery(*db, q19->sql, ExecutionMode::PARALLEL);
-
-            // The join order recorded when this was written: part (slot 1), then lineitem.
-            EXPECT_EQ(join.order, (std::vector<int>{1, 0})) << what;
-            EXPECT_EQ(join.order, tuple_join.order) << what;
-
-            // part: the shared size bound and its implied OR, below the join.
-            const PlanNode* part = ParentOfScan(*plan, "part");
-            ASSERT_NE(part, nullptr) << what;
-            ASSERT_EQ(part->type, PlanNodeType::FILTER) << what;
-            EXPECT_EQ(Text(*static_cast<const FilterPlanNode*>(part)->predicate),
-                      Text(*ParseWhere("p_size >= 1 AND (" + kQ19PartOr + ")")))
-                << what;
-
-            // lineitem: the two shared filters, then its implied OR.
-            const PlanNode* lineitem = ParentOfScan(*plan, "lineitem");
-            ASSERT_NE(lineitem, nullptr) << what;
-            ASSERT_EQ(lineitem->type, PlanNodeType::FILTER) << what;
-            EXPECT_EQ(Text(*static_cast<const FilterPlanNode*>(lineitem)->predicate),
-                      Text(*ParseWhere("l_shipmode IN ('AIR', 'AIR REG') AND (l_shipinstruct = 'DELIVER IN PERSON' AND (" +
-                                       kQ19LineitemOrPlanned + "))")))
-                << what;
-
-            // Both scans get the same filters as skip hints, unbound copies taken before binding.
-            const auto skip_text = [](const PlanNode& scan) {
-                std::string out;
-                for (const auto& conj : static_cast<const SeqScanPlanNode&>(scan).skip_conjuncts) out += Text(*conj) + "; ";
-                return out;
-            };
-            const auto parsed_text = [](const std::vector<std::string>& conjuncts) {
-                std::string out;
-                for (const auto& conj : conjuncts) out += Text(*ParseWhere(conj)) + "; ";
-                return out;
-            };
-            EXPECT_EQ(skip_text(*part->children[0]), parsed_text({"p_size >= 1", kQ19PartOr})) << what;
-            EXPECT_EQ(skip_text(*lineitem->children[0]),
-                      parsed_text({"l_shipmode IN ('AIR', 'AIR REG')", "l_shipinstruct = 'DELIVER IN PERSON'", kQ19LineitemOr}))
-                << what;
-
-            // The original OR still runs above the join, as in tuple mode.
-            const PlanNode* above = ParentOfJoin(*plan);
-            const PlanNode* tuple_above = ParentOfJoin(*tuple_plan);
-            ASSERT_NE(above, nullptr) << what;
-            ASSERT_NE(tuple_above, nullptr) << what;
-            ASSERT_EQ(above->type, PlanNodeType::FILTER) << what;
-            ASSERT_EQ(tuple_above->type, PlanNodeType::FILTER) << what;
-            const auto* filter = static_cast<const FilterPlanNode*>(above);
-            EXPECT_EQ(test::ExprText(filter->predicate.get()),
-                      test::ExprText(static_cast<const FilterPlanNode*>(tuple_above)->predicate.get()))
-                << what;
-
-            // Tuple mode filters neither table; the estimates see the new filters.
-            EXPECT_EQ(ParentOfScan(*tuple_plan, "part")->type, PlanNodeType::HASH_JOIN) << what;
-            EXPECT_EQ(ParentOfScan(*tuple_plan, "lineitem")->type, PlanNodeType::HASH_JOIN) << what;
-            ASSERT_EQ(join.est_scan_rows.size(), 2u) << what;
-            EXPECT_LT(join.est_scan_rows[0], tuple_join.est_scan_rows[0]) << what;
-            EXPECT_LT(join.est_scan_rows[1], tuple_join.est_scan_rows[1]) << what;
         }
+        // The reference plans as tuple mode did.
+        const reference::PlannedQuery tuple = reference::Plan(*db, q19->sql);
+        const auto& tuple_plan = tuple.plan;
+        const auto& tuple_join = tuple.join;
+        const auto [plan, join] = PlanQuery(*db, q19->sql, ExecutionMode::PARALLEL);
+
+        // The join order recorded when this was written: part (slot 1), then lineitem.
+        EXPECT_EQ(join.order, (std::vector<int>{1, 0})) << what;
+        EXPECT_EQ(join.order, tuple_join.order) << what;
+
+        // part: the shared size bound and its implied OR, below the join.
+        const PlanNode* part = ParentOfScan(*plan, "part");
+        ASSERT_NE(part, nullptr) << what;
+        ASSERT_EQ(part->type, PlanNodeType::FILTER) << what;
+        EXPECT_EQ(Text(*static_cast<const FilterPlanNode*>(part)->predicate),
+                  Text(*ParseWhere("p_size >= 1 AND (" + kQ19PartOr + ")")))
+            << what;
+
+        // lineitem: the two shared filters, then its implied OR.
+        const PlanNode* lineitem = ParentOfScan(*plan, "lineitem");
+        ASSERT_NE(lineitem, nullptr) << what;
+        ASSERT_EQ(lineitem->type, PlanNodeType::FILTER) << what;
+        EXPECT_EQ(Text(*static_cast<const FilterPlanNode*>(lineitem)->predicate),
+                  Text(*ParseWhere("l_shipmode IN ('AIR', 'AIR REG') AND (l_shipinstruct = 'DELIVER IN PERSON' AND (" +
+                                   kQ19LineitemOrPlanned + "))")))
+            << what;
+
+        // Both scans get the same filters as skip hints, unbound copies taken before binding.
+        const auto skip_text = [](const PlanNode& scan) {
+            std::string out;
+            for (const auto& conj : static_cast<const SeqScanPlanNode&>(scan).skip_conjuncts) out += Text(*conj) + "; ";
+            return out;
+        };
+        const auto parsed_text = [](const std::vector<std::string>& conjuncts) {
+            std::string out;
+            for (const auto& conj : conjuncts) out += Text(*ParseWhere(conj)) + "; ";
+            return out;
+        };
+        EXPECT_EQ(skip_text(*part->children[0]), parsed_text({"p_size >= 1", kQ19PartOr})) << what;
+        EXPECT_EQ(skip_text(*lineitem->children[0]),
+                  parsed_text({"l_shipmode IN ('AIR', 'AIR REG')", "l_shipinstruct = 'DELIVER IN PERSON'", kQ19LineitemOr}))
+            << what;
+
+        // The original OR still runs above the join, as in tuple mode.
+        const PlanNode* above = ParentOfJoin(*plan);
+        const PlanNode* tuple_above = ParentOfJoin(*tuple_plan);
+        ASSERT_NE(above, nullptr) << what;
+        ASSERT_NE(tuple_above, nullptr) << what;
+        ASSERT_EQ(above->type, PlanNodeType::FILTER) << what;
+        ASSERT_EQ(tuple_above->type, PlanNodeType::FILTER) << what;
+        const auto* filter = static_cast<const FilterPlanNode*>(above);
+        EXPECT_EQ(test::ExprText(filter->predicate.get()),
+                  test::ExprText(static_cast<const FilterPlanNode*>(tuple_above)->predicate.get()))
+            << what;
+
+        // Tuple mode filters neither table; the estimates see the new filters.
+        EXPECT_EQ(ParentOfScan(*tuple_plan, "part")->type, PlanNodeType::HASH_JOIN) << what;
+        EXPECT_EQ(ParentOfScan(*tuple_plan, "lineitem")->type, PlanNodeType::HASH_JOIN) << what;
+        ASSERT_EQ(join.est_scan_rows.size(), 2u) << what;
+        EXPECT_LT(join.est_scan_rows[0], tuple_join.est_scan_rows[0]) << what;
+        EXPECT_LT(join.est_scan_rows[1], tuple_join.est_scan_rows[1]) << what;
     }
 }
 
-// Q19 in the parallel executor still matches vectorized execution.
+// Q19 in the parallel executor still matches SQLite's answer.
 TEST_F(OrFactoringTest, Q19AnswerUnchanged) {
     if (data_dir_.empty()) GTEST_SKIP() << "TPC-H SF=0.01 data not found. Run bench/tpch/generate_tpch_data.sh first.";
     auto db = LoadColumnar();
     const auto q19 = tpch::FindQuery("Q19");
     ASSERT_TRUE(q19.has_value());
 
-    const QueryResult vectorized = db->ExecuteSQL(q19->sql, QueryOptions{ExecutionMode::VECTORIZED});
+    test::CsvTable want;
+    ASSERT_EQ(test::ReadSqliteAnswer("Q19", &want), "");
     for (const unsigned threads : {1u, 4u}) {
         QueryOptions options{ExecutionMode::PARALLEL};
         options.threads = threads;
         const QueryResult parallel = db->ExecuteSQL(q19->sql, options);
         ASSERT_EQ(parallel.tuples.size(), 1u) << threads;
-        EXPECT_TRUE(tpch::SameResult(parallel, vectorized)) << threads << " threads";
+        EXPECT_EQ(test::SqliteAnswerDifference("Q19", parallel), "") << threads << " threads";
     }
-    ASSERT_EQ(vectorized.tuples.size(), 1u);
-    EXPECT_GT(vectorized.tuples[0].GetValue(vectorized.schema, 0).decimal_, 0.0);
-}
-
-// Tuple and vectorized Q19 plans stay as they were: no implied filters, the same tree.
-TEST_F(OrFactoringTest, OtherModesUnchanged) {
-    if (data_dir_.empty()) GTEST_SKIP() << "TPC-H SF=0.01 data not found. Run bench/tpch/generate_tpch_data.sh first.";
-    auto db = LoadColumnar();
-    const auto q19 = tpch::FindQuery("Q19");
-    ASSERT_TRUE(q19.has_value());
-
-    const auto [tuple_plan, tuple_join] = PlanQuery(*db, q19->sql, ExecutionMode::TUPLE);
-    const auto [vector_plan, vector_join] = PlanQuery(*db, q19->sql, ExecutionMode::VECTORIZED);
-    EXPECT_EQ(test::DumpPlan(*tuple_plan), test::DumpPlan(*vector_plan));
-    EXPECT_EQ(tuple_join.est_scan_rows, vector_join.est_scan_rows);
-    for (const PlanNode* plan : {tuple_plan.get(), vector_plan.get()}) {
-        EXPECT_EQ(ParentOfScan(*plan, "part")->type, PlanNodeType::HASH_JOIN);
-        EXPECT_EQ(ParentOfScan(*plan, "lineitem")->type, PlanNodeType::HASH_JOIN);
-    }
+    ASSERT_EQ(want.rows.size(), 1u);
+    double revenue = 0.0;
+    ASSERT_TRUE(test::ParseAnswerNumber(want.rows[0][0], &revenue)) << want.rows[0][0];
+    EXPECT_GT(revenue, 0.0);
 }
 
 }  // namespace shilmandb

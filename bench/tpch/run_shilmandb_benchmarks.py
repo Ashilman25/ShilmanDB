@@ -20,12 +20,14 @@ CONFIGS: Dict[str, Dict[str, str]] = {
     "learned_eviction_heuristic": {
         "--use-learned-eviction": "",
         "--eviction-model-path": "ml/eviction_policy/models/eviction_model.pt",
+        "--eviction-model-version": "v1",
     },
     "learned_all": {
         "--use-learned-join": "",
         "--join-model-path": "ml/join_optimizer/models/join_order_model.pt",
         "--use-learned-eviction": "",
         "--eviction-model-path": "ml/eviction_policy/models/eviction_model.pt",
+        "--eviction-model-version": "v1",
     },
 }
 
@@ -239,9 +241,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--execution-mode",
-        choices=["tuple", "vectorized"],
-        default="tuple",
-        help="Execution mode passed to load_tpch --execution-mode (default: tuple)",
+        choices=["parallel"],
+        default="parallel",
+        help="Execution mode passed to load_tpch --execution-mode; parallel is the only one (default: parallel)",
     )
     return parser.parse_args()
 

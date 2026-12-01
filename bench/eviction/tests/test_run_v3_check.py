@@ -44,24 +44,38 @@ def test_owners_cmd_uses_fresh_db_and_indexes():
     assert flag(cmds[1], "--dump-page-owners") == "O/sf0.1/page_owners.csv"
 
 
-def write_owners(path: Path, n: int, kind_last: str = "leaf") -> None:
-    lines = ["page_id,kind,object,owner"] + [f"{i},table,t,0" for i in range(n - 1)]
-    lines.append(f"{n - 1},{kind_last},x,1")
+# A page map like load_tpch's: header and catalog pages, then 3 per owner.
+def write_owners(path: Path, other: int = 10, skip: str = "") -> int:
+    rows = [("other", -1, "") for _ in range(other)]
+    for i, name in enumerate(mod.TPCH_OWNERS):
+        if name != skip:
+            kind = "table" if i < 7 else "leaf"
+            rows += [(kind, i, name)] * 3
+    lines = ["page_id,kind,object,owner"] + [f"{p},{k},{o},{n}" for p, (k, o, n) in enumerate(rows)]
     path.write_text("\n".join(lines) + "\n")
+    return len(rows)
+
+
+def test_tpch_owners_are_the_tables_then_the_indexes():
+    assert mod.TPCH_OWNERS[:7] == ("region", "nation", "part", "supplier", "customer", "orders", "lineitem")
+    assert len(mod.TPCH_OWNERS) == 15 and mod.TPCH_OWNERS[-1] == "idx_part_partkey"
 
 
 def test_check_owner_dump_rejects_mismatch(tmp_path):
     f = tmp_path / "owners.csv"
-    write_owners(f, 18286)
-    mod.check_owner_dump(f, 18286)
-    with pytest.raises(ValueError):
-        mod.check_owner_dump(f, 18285 + 2)
-    write_owners(f, 18285)
-    with pytest.raises(ValueError):
-        mod.check_owner_dump(f, 18286)
-    write_owners(f, 18286, kind_last="other")
-    with pytest.raises(ValueError):
-        mod.check_owner_dump(f, 18286)
+    total = write_owners(f)
+    # A columnar file's superblocks and catalog pages belong to nobody
+    mod.check_owner_dump(f, total)
+    with pytest.raises(ValueError, match="has 55 pages, expected 56"):
+        mod.check_owner_dump(f, total + 1)
+
+
+@pytest.mark.parametrize("skip", ["lineitem", "idx_orders_orderdate"])
+def test_check_owner_dump_rejects_an_owner_with_no_page(tmp_path, skip):
+    f = tmp_path / "owners.csv"
+    total = write_owners(f, skip=skip)
+    with pytest.raises(ValueError, match=f"{skip} owns no page"):
+        mod.check_owner_dump(f, total)
 
 
 def test_samples_cmds_only_training_traces():

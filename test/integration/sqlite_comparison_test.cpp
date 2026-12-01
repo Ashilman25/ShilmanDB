@@ -2,6 +2,7 @@
 #include <unistd.h>
 
 #include "engine/database.hpp"
+#include "integration/tpch_sqlite_answers.hpp"
 #include "tpch/tpch_workload.hpp"
 
 #include <filesystem>
@@ -30,7 +31,7 @@ static std::vector<IndexDesc> BuildIndexDescs() {
     };
 }
 
-// ── Fixture: one database per storage, loaded once for the suite ────
+// ── Fixture: one columnar database, loaded once for the suite ───────
 
 // A storage and the mode every query of the test runs in.
 struct StorageMode {
@@ -57,14 +58,12 @@ public:
 
 private:
     Database* db_{nullptr};
-    ExecutionMode mode_{ExecutionMode::TUPLE};
+    ExecutionMode mode_{ExecutionMode::PARALLEL};
 };
 
 class SqliteComparisonTest : public ::testing::TestWithParam<StorageMode> {
 protected:
-    static std::unique_ptr<Database> row_db_;
     static std::unique_ptr<Database> columnar_db_;
-    static std::string row_file_;
     static std::string columnar_file_;
     static std::string data_dir_;
     ModeDatabase db_;
@@ -113,53 +112,61 @@ protected:
     static void SetUpTestSuite() {
         const auto temp = std::filesystem::temp_directory_path();
         const std::string pid = std::to_string(::getpid());
-        row_file_ = (temp / ("shilmandb_sqlite_cmp_test_row_" + pid + ".db")).string();
         columnar_file_ = (temp / ("shilmandb_sqlite_cmp_test_col_" + pid + ".db")).string();
         data_dir_ = FindDataDir();
     }
 
     static void TearDownTestSuite() {
-        row_db_.reset();
         columnar_db_.reset();
-        std::filesystem::remove(row_file_);
         std::filesystem::remove(columnar_file_);
     }
 
-    // Loads only this test's storage, the first time a test asks for it.
+    // Loads the database the first time a test asks for it.
     void SetUp() override {
         if (data_dir_.empty()) {
             GTEST_SKIP() << "TPC-H SF=0.01 data not found. "
                             "Run bench/tpch/generate_tpch_data.sh first.";
         }
-        const bool row = GetParam().storage == StorageKind::ROW;
-        auto& slot = row ? row_db_ : columnar_db_;
-        if (!slot) slot = Load(row ? row_file_ : columnar_file_, data_dir_, GetParam().storage);
-        db_ = ModeDatabase(slot.get(), GetParam().mode);
+        if (!columnar_db_) columnar_db_ = Load(columnar_file_, data_dir_, GetParam().storage);
+        db_ = ModeDatabase(columnar_db_.get(), GetParam().mode);
     }
 };
 
-std::unique_ptr<Database> SqliteComparisonTest::row_db_;
 std::unique_ptr<Database> SqliteComparisonTest::columnar_db_;
-std::string SqliteComparisonTest::row_file_;
 std::string SqliteComparisonTest::columnar_file_;
 std::string SqliteComparisonTest::data_dir_;
 
-// Row, Columnar or Columnar_Parallel; the row store never runs in parallel mode.
-static std::string NameOf(const StorageMode& p) {
-    const std::string storage = p.storage == StorageKind::ROW ? "Row" : "Columnar";
-    return p.mode == ExecutionMode::PARALLEL ? storage + "_Parallel" : storage;
+// Columnar_Parallel, the one storage and mode these tests run.
+static std::string NameOf(const StorageMode& /*p*/) {
+    return "Columnar_Parallel";
 }
 
-// Names the pair in test output, so ctest shows /Row, /Columnar and /Columnar_Parallel.
+// Names the pair in test output, so ctest shows /Columnar_Parallel.
 static void PrintTo(const StorageMode& p, std::ostream* os) {
     *os << NameOf(p);
 }
 
 INSTANTIATE_TEST_SUITE_P(Storage, SqliteComparisonTest,
-                         ::testing::Values(StorageMode{StorageKind::ROW, ExecutionMode::TUPLE},
-                                           StorageMode{StorageKind::COLUMNAR, ExecutionMode::TUPLE},
-                                           StorageMode{StorageKind::COLUMNAR, ExecutionMode::PARALLEL}),
+                         ::testing::Values(StorageMode{StorageKind::COLUMNAR, ExecutionMode::PARALLEL}),
                          [](const ::testing::TestParamInfo<StorageMode>& info) { return NameOf(info.param); });
+
+// ── The 8 queries against SQLite's committed answers, parallel only ─
+
+// This suite's columnar database with its 6 indexes, run by the parallel executor.
+class ParallelSqliteAnswersTest : public SqliteComparisonTest {};
+
+INSTANTIATE_TEST_SUITE_P(Storage, ParallelSqliteAnswersTest,
+                         ::testing::Values(StorageMode{StorageKind::COLUMNAR, ExecutionMode::PARALLEL}),
+                         [](const ::testing::TestParamInfo<StorageMode>& info) { return NameOf(info.param); });
+
+TEST_P(ParallelSqliteAnswersTest, AllQueriesMatchSqlite) {
+    for (const auto& q : tpch::Queries()) {
+        SCOPED_TRACE(q.tag);
+        const QueryResult result = db_->ExecuteSQL(q.sql);
+        ASSERT_FALSE(result.tuples.empty());
+        EXPECT_EQ(test::SqliteAnswerDifference(q.tag, result), "");
+    }
+}
 
 // ── Q1: Pricing Summary ─────────────────────────────────────────────
 

@@ -9,6 +9,8 @@
 #include "storage/disk_manager.hpp"
 #include "common/exception.hpp"
 #include "engine/database.hpp"
+#include "integration/columnar_rows.hpp"
+#include "reference/reference.hpp"
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -528,14 +530,15 @@ TEST_F(PlannerTest, EmptyFromClauseThrows) {
 }
 
 TEST_F(PlannerTest, IndexScanWhenSelective) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
+    // An index needs a table with storage: an empty columnar one, stats set by hand.
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
 
-    auto* ti = catalog.CreateTable("t", Schema({Column("id", TypeId::INTEGER)}));
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({Column("id", TypeId::INTEGER)}));
     ASSERT_NE(ti, nullptr);
+    ASSERT_NE(catalog.CreateIndex("idx_t_id", "t", "id"), nullptr);
     ti->stats.row_count = 1'000'000;
     ti->stats.distinct_counts["id"] = 10'000;
-    (void)catalog.CreateIndex("idx_t_id", "t", "id");
 
     Parser parser("SELECT * FROM t WHERE id = 42");
     auto stmt = parser.Parse();
@@ -558,18 +561,18 @@ TEST_F(PlannerTest, IndexScanWhenSelective) {
 }
 
 TEST_F(PlannerTest, IndexScanWithResidualFilter) {
-    auto bundle = MakeBPM(test_file_);
-    Catalog catalog(bundle.bpm.get());
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
 
-    auto* ti = catalog.CreateTable("t", Schema({
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({
         Column("id",    TypeId::INTEGER),
         Column("other", TypeId::INTEGER)
     }));
     ASSERT_NE(ti, nullptr);
+    ASSERT_NE(catalog.CreateIndex("idx_t_id", "t", "id"), nullptr);
     ti->stats.row_count = 1'000'000;
     ti->stats.distinct_counts["id"]    = 10'000;
     ti->stats.distinct_counts["other"] = 100;
-    (void)catalog.CreateIndex("idx_t_id", "t", "id");
 
     Parser parser("SELECT * FROM t WHERE id = 5 AND other > 7");
     auto stmt = parser.Parse();
@@ -861,17 +864,22 @@ protected:
 TEST_F(ParallelPlanningTest, CountIsBigintOnlyWhenParallel) {
     const std::string sql = "SELECT l_returnflag, COUNT(*) FROM lineitem GROUP BY l_returnflag";
     EXPECT_EQ(PlanFor(sql, ExecutionMode::PARALLEL)->output_schema.GetColumn(1).type, TypeId::BIGINT);
-    EXPECT_EQ(PlanFor(sql, ExecutionMode::TUPLE)->output_schema.GetColumn(1).type, TypeId::INTEGER);
-    EXPECT_EQ(PlanFor(sql, ExecutionMode::VECTORIZED)->output_schema.GetColumn(1).type, TypeId::INTEGER);
+    EXPECT_EQ(reference::Plan(*db_, sql).plan->output_schema.GetColumn(1).type, TypeId::INTEGER);
 
     // The aggregate's own columns, an alias, an expression above one and a sort follow.
     const std::string more = "SELECT COUNT(l_quantity) AS n, COUNT(*) + 1, SUM(l_quantity), MIN(l_quantity) "
                              "FROM lineitem ORDER BY n";
-    for (const ExecutionMode mode : {ExecutionMode::PARALLEL, ExecutionMode::TUPLE, ExecutionMode::VECTORIZED}) {
-        const std::string what = "mode " + std::to_string(static_cast<int>(mode));
-        const TypeId count = mode == ExecutionMode::PARALLEL ? TypeId::BIGINT : TypeId::INTEGER;
+    // The parallel planner and the reference's (parallel planning off).
+    struct Planned {
+        std::string what;
+        TypeId count;
+        std::unique_ptr<PlanNode> plan;
+    };
+    std::vector<Planned> plans;
+    plans.push_back({"parallel", TypeId::BIGINT, PlanFor(more, ExecutionMode::PARALLEL)});
+    plans.push_back({"reference", TypeId::INTEGER, reference::Plan(*db_, more).plan});
+    for (const auto& [what, count, plan] : plans) {
         const std::vector<TypeId> want = {count, count, TypeId::DECIMAL, TypeId::INTEGER};
-        const auto plan = PlanFor(more, mode);
         ASSERT_EQ(plan->type, PlanNodeType::SORT) << what;
         ASSERT_EQ(plan->output_schema.GetColumnCount(), want.size()) << what;
         for (uint32_t c = 0; c < want.size(); ++c) EXPECT_EQ(plan->output_schema.GetColumn(c).type, want[c]) << what << " column " << c;

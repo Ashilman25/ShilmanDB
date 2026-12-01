@@ -18,19 +18,21 @@ reference_checks.csv (every config against every reference it is checked against
 and environment.csv (machine, build and engine versions).
 
 A config label is the config name plus a suffix for each non-default option,
-for example baseline_pen100, baseline_direct, baseline_frac0.25. Columns an
-older load_tpch binary doesn't write are left empty.
+for example columnar+parallel_pen100, columnar+parallel_direct,
+columnar+parallel_1thread_frac0.25. Columns an older load_tpch binary doesn't
+write are left empty.
 
 With --workloads (stream, lookup, mixed) it also writes workloads.csv (one row
 per run), workload_queries.csv (one row per run and query tag) and
 stream_correctness.csv (every workload item checked against SQLite). A
 workload label adds _<workload>_s<seed> after the config name, for example
-baseline_stream_s1. The three files above only cover the single workload.
+columnar+parallel_1thread_stream_s1. The three files above only cover the single
+workload.
 
-The columnar and parallel configs run only when named. Within one call each
-columnar file is loaded once per scale factor and reused by later runs:
-columnar has its own, and the indexed configs share another. --columnar-dir
-keeps the files for later calls, reused while their markers match the data.
+Every ShilmanDB config runs the parallel executor on columnar tables. Within one
+call the indexed columnar file is loaded once per scale factor and reused by
+every later run. --columnar-dir keeps the files for later calls, reused while
+their markers match the data.
 Every run that loads its tables leaves load_times_<label>_sf<sf>.csv in the
 output folder. SF=100 runs only the parallel configs, with a 4 GiB memory limit.
 
@@ -96,20 +98,25 @@ MEMORY_LIMITS: Dict[str, int] = {"100": 4 << 30}
 # Scale factors where an answer may not drift: compare_results.py gets --no-drift
 NO_DRIFT_SCALE_FACTORS: List[str] = ["100"]
 
-# Pages in the tables alone (no indexes), measured by loading each scale factor.
+# The row store's table pages, kept for the eviction studies' row-store results.
 DB_PAGES: Dict[str, int] = {
     "0.01": 1448,
     "0.1": 14417,
     "1.0": 144032,
     "10": 1439816,
 }
+# The columnar tables' chunk pages (no header, catalog or index pages), measured
+# with load_tpch --dump-page-owners on a fresh load of each scale factor.
+COLUMNAR_TABLE_PAGES: Dict[str, int] = {
+    "0.01": 521,
+    "0.1": 5028,
+    "1.0": 50655,
+    "10": 517407,
+}
 MIN_POOL_PAGES: int = 16
-# The file's two header pages, counted in db_pages since the columnar format
-HEADER_PAGES: int = 2
 
 # What load_tpch runs: "single" is one query at a time, the rest are streams of queries.
 WORKLOADS: List[str] = ["single", "stream", "lookup", "mixed"]
-INDEXED_WORKLOADS = {"lookup", "mixed"}     # fraction runs use a config with indexes for these
 
 # CSVs a workload run writes (policy_time only with --policy-timing).
 WORKLOAD_FILES: List[str] = ["stream", "stream_totals", "stream_queries", "stream_results", "run_info", "policy_time"]
@@ -118,51 +125,11 @@ WORKLOAD_REQUIRED_FILES: List[str] = ["stream", "stream_totals", "stream_queries
 POOL_SWEEP_SIZES: List[int] = [128, 256, 512, 1024, 2048]
 POOL_SWEEP_SF: str = "0.1"
 
-JOIN_MODEL_PATH = "ml/join_optimizer/models/join_order_model.pt"
-EVICTION_V2_MODEL_PATH = "ml/eviction_policy/models/eviction_model_v2.pt"
-EVICTION_V1_MODEL_PATH = "ml/eviction_policy/models/eviction_model.pt"
-
 # The parallel executor on the indexed columnar file
 PARALLEL_FLAGS: List[str] = ["--create-indexes", "true", "--execution-mode", "parallel", "--storage", "columnar"]
 
 # Config name -> list of CLI flags to pass to load_tpch.
 PRIMARY_CONFIGS: Dict[str, List[str]] = {
-    "baseline": [
-        "--create-indexes", "false",
-        "--execution-mode", "tuple",
-    ],
-    "+index": [
-        "--create-indexes", "true",
-        "--execution-mode", "tuple",
-    ],
-    "+learned": [
-        "--create-indexes", "true",
-        "--execution-mode", "tuple",
-        "--use-learned-join", "--join-model-path", JOIN_MODEL_PATH,
-        "--use-learned-eviction",
-        "--eviction-model-path", EVICTION_V2_MODEL_PATH,
-        "--eviction-model-version", "v2",
-    ],
-    "+vectorized": [
-        "--create-indexes", "true",
-        "--execution-mode", "vectorized",
-    ],
-    # baseline, +index and +vectorized again, on columnar storage
-    "columnar": [
-        "--create-indexes", "false",
-        "--execution-mode", "tuple",
-        "--storage", "columnar",
-    ],
-    "columnar+index": [
-        "--create-indexes", "true",
-        "--execution-mode", "tuple",
-        "--storage", "columnar",
-    ],
-    "columnar+vectorized": [
-        "--create-indexes", "true",
-        "--execution-mode", "vectorized",
-        "--storage", "columnar",
-    ],
     # The parallel executor on the indexed columnar file, on every core or one
     "columnar+parallel": [*PARALLEL_FLAGS],
     "columnar+parallel_1thread": [*PARALLEL_FLAGS, "--threads", "1"],
@@ -180,13 +147,19 @@ POOL_OVERRIDES: Dict[str, int] = {"columnar+parallel_20g": 2097152}
 MAX_PARALLEL_THREADS: int = 256
 _SWEEP_CONFIG_RE = re.compile(r"columnar\+parallel_(\d+)thread")
 
-# What --configs all runs. The columnar configs run only when named.
-SHILMANDB_CONFIG_NAMES: List[str] = ["baseline", "+index", "+learned", "+vectorized"]
-PARALLEL_CONFIG_NAMES: List[str] = ["columnar+parallel", "columnar+parallel_1thread", "columnar+parallel_spill",
+# Fraction runs and the pool sweep use one thread, so misses repeat.
+ONE_THREAD_CONFIG: str = "columnar+parallel_1thread"
+
+# What --configs all runs. The spill, direct and 20g configs run only when named.
+SHILMANDB_CONFIG_NAMES: List[str] = ["columnar+parallel", ONE_THREAD_CONFIG]
+PARALLEL_CONFIG_NAMES: List[str] = [*SHILMANDB_CONFIG_NAMES, "columnar+parallel_spill",
                                      "columnar+parallel_direct", "columnar+parallel_20g"]
-COLUMNAR_CONFIG_NAMES: List[str] = ["columnar", "columnar+index", "columnar+vectorized", *PARALLEL_CONFIG_NAMES]
 SQLITE_CONFIG_NAMES: List[str] = ["sqlite_disk", "sqlite_memory"]
 ALL_CONFIG_NAMES: List[str] = SHILMANDB_CONFIG_NAMES + SQLITE_CONFIG_NAMES
+
+# Configs whose engine paths are gone; naming one is refused.
+RETIRED_CONFIG_NAMES: List[str] = ["baseline", "+index", "+learned", "+vectorized",
+                                    "columnar", "columnar+index", "columnar+vectorized"]
 
 # Other engines, added to a run only by --duckdb and --postgres. The named ones
 # run only when --configs names them, and only with their engine's flag.
@@ -195,8 +168,8 @@ POSTGRES_CONFIG_NAMES: List[str] = ["postgres", "postgres_1worker"]
 ENGINE_CONFIGS: Dict[str, List[str]] = {"duckdb": DUCKDB_CONFIG_NAMES, "postgres": POSTGRES_CONFIG_NAMES}
 NAMED_ENGINE_CONFIGS: Dict[str, List[str]] = {"duckdb": ["duckdb_20g"], "postgres": []}
 
-KNOWN_CONFIG_NAMES: List[str] = (ALL_CONFIG_NAMES + COLUMNAR_CONFIG_NAMES
-                                 + [c for names in NAMED_ENGINE_CONFIGS.values() for c in names])
+KNOWN_CONFIG_NAMES: List[str] = list(dict.fromkeys(
+    ALL_CONFIG_NAMES + PARALLEL_CONFIG_NAMES + [c for names in NAMED_ENGINE_CONFIGS.values() for c in names]))
 
 
 # The sweep config for n threads; 1 thread is the named columnar+parallel_1thread.
@@ -217,11 +190,6 @@ def config_flags(config_name: str) -> List[str]:
     if m is None:
         raise ValueError(f"unknown ShilmanDB config: {config_name}")
     return PRIMARY_CONFIGS["columnar+parallel"] + ["--threads", m.group(1)]
-
-
-# True for a config whose tables are columnar, sweep configs included.
-def is_columnar_config(config_name: str) -> bool:
-    return config_name in COLUMNAR_CONFIG_NAMES or _SWEEP_CONFIG_RE.fullmatch(config_name) is not None
 
 
 # True for a config that runs the parallel executor, sweep configs included.
@@ -295,7 +263,7 @@ def eprint(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-# Buffer pool size (in pages) that is the given fraction of the tables' size.
+# Pool pages for a fraction of the row store's tables (DB_PAGES).
 def pool_for_fraction(sf: str, fraction: float) -> int:
     if fraction <= 0:
         raise ValueError(f"pool fraction must be positive, got {fraction}")
@@ -304,7 +272,16 @@ def pool_for_fraction(sf: str, fraction: float) -> int:
     return max(MIN_POOL_PAGES, round(fraction * DB_PAGES[sf]))
 
 
-# The eviction policies the runner can compare. The learned ones come with the +learned config.
+# Buffer pool size (in pages) that is the given fraction of the columnar tables' pages.
+def columnar_pool_for_fraction(sf: str, fraction: float) -> int:
+    if fraction <= 0:
+        raise ValueError(f"pool fraction must be positive, got {fraction}")
+    if sf not in COLUMNAR_TABLE_PAGES:
+        raise ValueError(f"COLUMNAR_TABLE_PAGES has no entry for SF={sf} yet")
+    return max(MIN_POOL_PAGES, round(fraction * COLUMNAR_TABLE_PAGES[sf]))
+
+
+# The eviction policies the runner can compare. The learned ones run only through load_tpch's flags.
 EVICTION_POLICIES: List[str] = ["lru", "clock", "lru2", "arc", "lirs"]
 
 
@@ -385,9 +362,9 @@ def workload_flags(workload: str, seed: int, stream_length: Optional[int]) -> Li
     return flags
 
 
-# The config the pool-fraction runs use for a workload.
+# The config the pool-fraction runs use, for every workload.
 def fraction_config(workload: str) -> str:
-    return "+index" if workload in INDEXED_WORKLOADS else "baseline"
+    return ONE_THREAD_CONFIG
 
 
 @dataclass(frozen=True)
@@ -402,20 +379,19 @@ class RunSpec:
 
 
 # Every ShilmanDB run to make, in order. Per scale factor and workload: each config
-# (once per policy and penalty), then the pool-fraction runs (same). +learned is V2 eviction,
-# so it runs once per penalty, as an lru run, whatever the policy list says.
+# (once per policy and penalty), then the pool-fraction runs (same).
 def planned_runs(sfs: Sequence[str], configs: Sequence[str], workloads: Sequence[str], penalties: Sequence[int], fractions: Sequence[float], evictions: Sequence[str] = ("lru",)) -> List[RunSpec]:
     runs: List[RunSpec] = []
     for sf in sfs:
         for workload in workloads:
             for config in configs:
                 pool = POOL_OVERRIDES.get(config, POOL_SIZES[sf])
-                for eviction in (("lru",) if config == "+learned" else evictions):
-                    runs +=[RunSpec(sf, config, workload, pool, penalty, None, eviction) for penalty in penalties]
+                for eviction in evictions:
+                    runs += [RunSpec(sf, config, workload, pool, penalty, None, eviction) for penalty in penalties]
 
             for fraction in fractions:
                 for eviction in evictions:
-                    runs += [RunSpec(sf, fraction_config(workload), workload, pool_for_fraction(sf, fraction), penalty, fraction, eviction) for penalty in penalties]
+                    runs += [RunSpec(sf, fraction_config(workload), workload, columnar_pool_for_fraction(sf, fraction), penalty, fraction, eviction) for penalty in penalties]
     return runs
 
 
@@ -663,21 +639,25 @@ def build_command(binary: Path, sf: str, config_name: str, data_dir: Path, resul
     return cmd
 
 
-# Warn (never fail) when the loaded database isn't the size DB_PAGES says it is.
-# Older binaries report heap pages only; newer ones add the header pages.
-def warn_on_db_pages_mismatch(info: Dict[str, str], sf: str) -> None:
-    reported = info.get("db_pages")
-    if reported is None or sf not in DB_PAGES:
+# Warn (never fail) when a fresh load's table pages aren't what COLUMNAR_TABLE_PAGES says.
+# load_times.csv's TOTAL row counts them; a run that reused its file writes no load_times.csv.
+def warn_on_table_pages_mismatch(load_times: Path, sf: str) -> None:
+    if not load_times.exists() or sf not in COLUMNAR_TABLE_PAGES:
         return
-    if not reported.isdigit() or int(reported) not in (DB_PAGES[sf], DB_PAGES[sf] + HEADER_PAGES):
-        eprint(f"  ! warning: run_info.csv db_pages={reported} but DB_PAGES[{sf}]={DB_PAGES[sf]}; "
-               "pool fractions may be off")
+    with load_times.open(newline="") as f:
+        total = next((row for row in csv.DictReader(f) if row.get("table") == "TOTAL"), None)
+    pages = (total or {}).get("pages")
+    if pages is None:
+        return
+    if not pages.isdigit() or int(pages) != COLUMNAR_TABLE_PAGES[sf]:
+        eprint(f"  ! warning: load_times.csv has {pages} table pages but COLUMNAR_TABLE_PAGES[{sf}]="
+               f"{COLUMNAR_TABLE_PAGES[sf]}; pool fractions may be off")
 
 
-# The database files the columnar configs share, all in one folder.
-# Per scale factor, columnar has a file and the indexed configs share another.
+# The database files the ShilmanDB configs share, all in one folder:
+# one indexed file per scale factor.
 # A kept folder (--columnar-dir) outlives the call: each file has a marker,
-# tpch_sf<sf>_<kind>.loaded, with the row counts it was loaded from.
+# tpch_sf<sf>_indexed.loaded, with the row counts it was loaded from.
 @dataclass
 class ColumnarFiles:
     root: Path
@@ -685,12 +665,11 @@ class ColumnarFiles:
     loaded: set = field(default_factory=set)    # files a run that exited 0 loaded
     counts: Dict[Path, Dict[str, int]] = field(default_factory=dict)   # row counts per data folder
 
-    # The file this config uses at this scale factor; None for a row config.
+    # This config's file at this scale factor; None for another engine's config.
     def db_file(self, sf: str, config_name: str) -> Optional[Path]:
-        if not is_columnar_config(config_name):
+        if not is_parallel_config(config_name):
             return None
-        kind = "plain" if config_name == "columnar" else "indexed"
-        return self.root / f"tpch_sf{sf}_{kind}.db"
+        return self.root / f"tpch_sf{sf}_indexed.db"
 
     # The marker beside a kept file.
     @staticmethod
@@ -935,9 +914,7 @@ def run_shilmandb_config(binary: Path, sf: str, config_name: str, data_dir: Path
         copy_parallel_stats(tmp_path, output_dir, label, sf)
 
         info = read_run_info(tmp_path / "run_info.csv")
-        # DB_PAGES counts heap pages, so only a row run can be checked against it
-        if not is_columnar_config(config_name):
-            warn_on_db_pages_mismatch(info, sf)
+        warn_on_table_pages_mismatch(tmp_path / "load_times.csv", sf)
         policy_ms = read_policy_ms(tmp_path / "policy_time.csv")
 
         options = parse_label(label)
@@ -980,8 +957,7 @@ def run_workload_config(binary: Path, sf: str, config_name: str, data_dir: Path,
         copy_load_times(tmp_path, output_dir, label, sf)
 
         info = read_run_info(tmp_path / "run_info.csv")
-        if not is_columnar_config(config_name):
-            warn_on_db_pages_mismatch(info, sf)
+        warn_on_table_pages_mismatch(tmp_path / "load_times.csv", sf)
         try:
             totals = parse_stream_totals(tmp_path / "stream_totals.csv")
             policy_ms = read_policy_total_ms(tmp_path / "policy_time.csv")
@@ -1115,71 +1091,38 @@ def parse_engine_latencies(path: Path, scale_factors: Sequence[str]) -> Dict[Tup
     }
 
 
-#Secondary sweeps
-#run baseline config at POOL_SWEEP_SF with each pool size
+# The pool sweep: the one-thread config at POOL_SWEEP_SF, once per pool size.
+
+# A pool sweep run's label, for a pool of ps pages.
+def pool_sweep_label(ps: int) -> str:
+    return f"{ONE_THREAD_CONFIG}_pool{ps}"
+
+
+_POOL_SWEEP_LABEL_RE = re.compile(rf"{re.escape(ONE_THREAD_CONFIG)}_pool(\d+)")
+
+
+# Runs the sweep on the shared indexed file; returns its stats by (sf, label, query).
 def run_pool_size_sweep(binary: Path, data_dir: Path, output_dir: Path,
                         pool_sizes: Sequence[int], warmup_runs: int, timed_runs: int,
+                        columnar_files: Optional[ColumnarFiles] = None,
                         problems: Optional[RunProblems] = None) -> Dict[Tuple[str, str, str], QueryStats]:
-    
     sf = POOL_SWEEP_SF
     section(f"Pool-size sweep (SF={sf}, pool_sizes={list(pool_sizes)})")
-    baseline_flags = list(PRIMARY_CONFIGS["baseline"])
     results: Dict[Tuple[str, str, str], QueryStats] = {}
-    
     for ps in pool_sizes:
-        sweep_label = f"baseline_pool{ps}"
-        subsection(f"{sweep_label}")
-        PRIMARY_CONFIGS[sweep_label] = baseline_flags  # shares flags; pool_size differs via --pool-size
-        try:
-            stats = run_shilmandb_config(
-                binary=binary, sf=sf, config_name=sweep_label,
-                data_dir=data_dir, output_dir=output_dir,
-                pool_size=ps, warmup_runs=warmup_runs, timed_runs=timed_runs, problems=problems,
-            )
-            
-        finally:
-            del PRIMARY_CONFIGS[sweep_label]
-            
+        label = pool_sweep_label(ps)
+        subsection(label)
+        stats = run_shilmandb_config(
+            binary=binary, sf=sf, config_name=ONE_THREAD_CONFIG,
+            data_dir=data_dir, output_dir=output_dir,
+            pool_size=ps, warmup_runs=warmup_runs, timed_runs=timed_runs, label=label,
+            columnar_files=columnar_files, problems=problems,
+        )
         if stats is None:
             eprint(f"  pool-sweep {ps} failed — skipping")
             continue
         for query, qs in stats.items():
-            results[(sf, sweep_label, query)] = qs
-            
-    return results
-
-
-#run a +learned -like config but with V1 eviction model at each SF
-def run_v1_eviction_sweep(binary: Path, data_dir: Path, output_dir: Path,
-                          scale_factors: Sequence[str], warmup_runs: int, timed_runs: int,
-                          problems: Optional[RunProblems] = None) -> Dict[Tuple[str, str, str], QueryStats]:
-    
-    section(f"V1 eviction sweep (SFs: {', '.join(scale_factors)})")
-    v1_flags = [
-        "--create-indexes", "true",
-        "--execution-mode", "tuple",
-        "--use-learned-join", "--join-model-path", JOIN_MODEL_PATH,
-        "--use-learned-eviction",
-        "--eviction-model-path", EVICTION_V1_MODEL_PATH,
-        "--eviction-model-version", "v1",
-    ]
-    PRIMARY_CONFIGS["+learned_v1"] = v1_flags
-    try:
-        results: Dict[Tuple[str, str, str], QueryStats] = {}
-        for sf in scale_factors:
-            subsection(f"+learned_v1 @ SF={sf}")
-            stats = run_shilmandb_config(
-                binary=binary, sf=sf, config_name="+learned_v1",
-                data_dir=data_dir, output_dir=output_dir,
-                pool_size=POOL_SIZES[sf], warmup_runs=warmup_runs, timed_runs=timed_runs, problems=problems,
-            )
-            if stats is None:
-                eprint(f"  +learned_v1 @ SF={sf} failed — skipping")
-                continue
-            for query, qs in stats.items():
-                results[(sf, "+learned_v1", query)] = qs
-    finally:
-        del PRIMARY_CONFIGS["+learned_v1"]
+            results[(sf, label, query)] = qs
     return results
 
 
@@ -1232,21 +1175,22 @@ def write_latencies_csv(path: Path, records: Dict[Tuple[str, str, str], QuerySta
     print(f"  -> {path}")
 
 
-# A run's pool as a share of the tables' pages: the label's fraction if it has one, else pool_size / DB_PAGES.
-# Empty when neither is known.
+# A run's pool as a share of the tables' pages: the label's fraction,
+# else pool_size / COLUMNAR_TABLE_PAGES. Empty when neither is known.
 def pool_fraction_text(label: str, sf: str, pool_size) -> str:
     fraction = parse_label(label).fraction
     if fraction is not None:
         return f"{fraction:.4f}"
-    if pool_size != "" and sf in DB_PAGES:
-        return f"{pool_size / DB_PAGES[sf]:.4f}"
+    if pool_size != "" and sf in COLUMNAR_TABLE_PAGES:
+        return f"{pool_size / COLUMNAR_TABLE_PAGES[sf]:.4f}"
     return ""
 
 
 #Aggregate per-query counts into per-(sf,config) hit rates.
 # hit_rate is page level: 1 - sum(misses) / sum(visits). raw_hit_rate is the old fetch-level
-# hits / (hits + misses). improvement_over_lru compares with the baseline row that has the same
-# option suffix (_frac, _pen, _direct); empty when that row is missing or has no page-level rate.
+# hits / (hits + misses). improvement_over_lru compares with the same config's LRU row with the
+# same suffixes (workload, fraction, penalty, direct); empty for that row itself, when it is
+# missing, or when either has no page-level rate.
 def write_hit_rates_csv(path: Path, records: Dict[Tuple[str, str, str], QueryStats], pool_sizes_by_config: Dict[Tuple[str, str], int]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1270,13 +1214,10 @@ def write_hit_rates_csv(path: Path, records: Dict[Tuple[str, str, str], QuerySta
         total_visits = sum(s.median_visits for s in stats_list if s.median_visits is not None)
         page_rates[(sf, config)] = (1.0 - total_misses / total_visits) if have_visits and total_visits > 0 else None
 
+    # Our configs, then the pool sweep, then the other engines.
     def _config_rank(name: str) -> int:
-        base = parse_label(name).base
-        if base == "baseline": return 0
-        if base.startswith("+"): return 1
-        if base.startswith("baseline_pool"): return 2
-        if engine_of(name) != "shilmandb": return 3
-        return 4
+        if engine_of(name) != "shilmandb": return 2
+        return 1 if _POOL_SWEEP_LABEL_RE.fullmatch(name) else 0
 
     keys = sorted(raw_rates.keys(), key=lambda k: (k[0], _config_rank(k[1]), k[1]))
     eviction_by_config = {(sf, config): stats_list[0].eviction for (sf, config), stats_list in by_sc.items()}
@@ -1293,12 +1234,12 @@ def write_hit_rates_csv(path: Path, records: Dict[Tuple[str, str, str], QuerySta
 
             options = parse_label(config)
             rate = page_rates[(sf, config)]
-            baseline_label = config_label("baseline", options.miss_penalty_us, options.direct_io, options.fraction, options.workload, options.seed or 1)
-            base_rate = page_rates.get((sf, baseline_label))
-            if rate is None or base_rate is None or config == baseline_label:
+            lru_label = config_label(options.base, options.miss_penalty_us, options.direct_io, options.fraction, options.workload, options.seed or 1)
+            lru_rate = page_rates.get((sf, lru_label))
+            if rate is None or lru_rate is None or config == lru_label:
                 improvement = ""
             else:
-                improvement = f"{rate - base_rate:.4f}"
+                improvement = f"{rate - lru_rate:.4f}"
 
             w.writerow([
                 sf, config, ps, pool_fraction_text(config, sf, ps), options.miss_penalty_us,
@@ -1689,9 +1630,15 @@ def stream_length_value(text: str) -> int:
     return _int_at_least(text, 1, "--stream-length")
 
 
+V1_EVICTION_REFUSAL: str = ("--v1-eviction is retired with the +learned config; "
+                            "run load_tpch with --use-learned-eviction --eviction-model-version v1")
+
+
 # Why these arguments can't run together, or None. Checked before anything runs.
 def argument_refusal(sfs: Sequence[str], configs: Sequence[str], direct_io: bool, engines: Sequence[str],
                      pool_fractions: Sequence[float], v1_eviction: bool, workloads: Sequence[str]) -> Optional[str]:
+    if v1_eviction:
+        return V1_EVICTION_REFUSAL
     for config in configs:
         engine = engine_of(config)
         if engine in ENGINE_CONFIGS and engine not in engines:
@@ -1705,7 +1652,6 @@ def argument_refusal(sfs: Sequence[str], configs: Sequence[str], direct_io: bool
     # Nothing but the parallel executor has a memory limit, so the rest would swap
     refused = [c for c in configs if engine_of(c) in ("shilmandb", "sqlite") and not is_parallel_config(c)]
     refused += ["--pool-fractions"] if pool_fractions else []
-    refused += ["--v1-eviction"] if v1_eviction else []
     refused += [f"--workloads {w}" for w in workloads if w != "single"]
     if refused:
         return f"only the parallel configs run at SF={big[0]}; refused: {', '.join(refused)}"
@@ -1718,20 +1664,20 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help=f"TPC-H data dir (default: {DEFAULT_DATA_DIR})")
     p.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help=f"Output dir (default: {DEFAULT_OUTPUT_DIR})")
     p.add_argument("--sf", action="append", choices=KNOWN_SCALE_FACTORS + ["all"], help="Scale factor(s). Repeat flag or use 'all'. Default: 'all'.")
-    p.add_argument("--configs", default="all", help=("Comma-separated configs. Accepts 'all' (" + ",".join(ALL_CONFIG_NAMES) + "), 'none' (no ShilmanDB or SQLite config) or a subset of: " + ",".join(KNOWN_CONFIG_NAMES) + ". The columnar configs run only when named; columnar+index loads an indexed file that later columnar+vectorized and parallel runs (and the --parallel-threads sweep) reuse. duckdb_20g runs only with --duckdb. At SF=100 only the parallel configs run"))
+    p.add_argument("--configs", default="all", help=("Comma-separated configs. Accepts 'all' (" + ",".join(ALL_CONFIG_NAMES) + "), 'none' (no ShilmanDB or SQLite config) or a subset of: " + ",".join(KNOWN_CONFIG_NAMES) + ". Every ShilmanDB run (the --parallel-threads sweep, fraction runs and the pool sweep too) shares one indexed columnar file per scale factor; the first run loads it. duckdb_20g runs only with --duckdb. At SF=100 only the parallel configs run"))
     p.add_argument("--parallel-threads", type=parallel_threads_list, default=[], help=f"Comma list of thread counts (1 to {MAX_PARALLEL_THREADS}); each adds columnar+parallel_<N>thread (columnar+parallel with --threads N) after the named configs. 1 is columnar+parallel_1thread")
     p.add_argument("--duckdb", action="store_true", help="Also run DuckDB (duckdb, duckdb_1thread, and duckdb_20g when --configs names it) through run_duckdb_benchmarks.py, after ShilmanDB; exit 3 if it fails")
     p.add_argument("--postgres", action="store_true", help="Also run Postgres (postgres, postgres_1worker) through run_postgres_benchmarks.py, last; needs the server on port 5434; exit 3 if it fails")
     p.add_argument("--warmup", type=int, default=1, help="Warmup runs per query, DuckDB and Postgres included (default 1)")
     p.add_argument("--runs", type=int, default=5, help="Timed runs per query (default 5)")
-    p.add_argument("--pool-sweep", action="store_true", help=f"Also run baseline pool-size sweep at SF={POOL_SWEEP_SF}")
-    p.add_argument("--v1-eviction", action="store_true", help="Also run +learned with V1 eviction model per SF")
+    p.add_argument("--pool-sweep", action="store_true", help=f"Also run {ONE_THREAD_CONFIG} at SF={POOL_SWEEP_SF} once per pool size ({','.join(map(str, POOL_SWEEP_SIZES))} pages)")
+    p.add_argument("--v1-eviction", action="store_true", help="Retired with the +learned config; refused")
     p.add_argument("--miss-penalty-us", type=penalty_list, default=[0], help="Comma list of simulated per-read delays in microseconds; every ShilmanDB config runs once per value (default 0)")
     p.add_argument("--direct-io", action="store_true", help="Read pages with direct I/O (macOS F_NOCACHE: new reads skip the OS file cache, but a page it already holds is still read from memory; adds _direct to labels). Parallel single-query runs also get --cold, which empties the pool and drops the file from the OS file cache before every timed run. Not with the columnar+parallel_direct config, which does the same")
-    p.add_argument("--pool-fractions", type=fraction_list, default=[], help="Comma list of pool sizes as fractions of the tables' pages (0 to 1]; runs baseline once per fraction per SF (+index for the lookup and mixed workloads)")
+    p.add_argument("--pool-fractions", type=fraction_list, default=[], help=f"Comma list of pool sizes as fractions of the columnar tables' pages (0 to 1]; runs {ONE_THREAD_CONFIG} once per fraction per SF and workload")
     p.add_argument("--policy-timing", action="store_true", help="Also time the eviction policy per query (fills policy_ms)")
-    p.add_argument("--eviction-policies", type=eviction_policy_list, default=["lru"], help=f"Comma list of eviction policies from {','.join(EVICTION_POLICIES)}; every ShilmanDB config runs once per policy (default lru). +learned is V2 eviction, so it runs once, not once per policy. single runs start from the pool the load left (warm); the other workloads start from an empty pool (cold)")
-    p.add_argument("--workloads", type=workload_list, default=["single"], help=f"Comma list of workloads from {','.join(WORKLOADS)}; single is one query at a time (default single). lookup and mixed run on every config; without indexes each lookup scans its table")
+    p.add_argument("--eviction-policies", type=eviction_policy_list, default=["lru"], help=f"Comma list of eviction policies from {','.join(EVICTION_POLICIES)}; every ShilmanDB config runs once per policy (default lru). single runs start from the pool the load left (warm); the other workloads start from an empty pool (cold)")
+    p.add_argument("--workloads", type=workload_list, default=["single"], help=f"Comma list of workloads from {','.join(WORKLOADS)}; single is one query at a time (default single). lookup and mixed read through the indexes")
     p.add_argument("--seed", type=seed_value, default=1, help="Seed for the random queries of the non-single workloads (default 1)")
     p.add_argument("--stream-length", type=stream_length_value, default=None, help="Items per pass for every non-single workload (default: load_tpch's default for the scale factor)")
     p.add_argument("--skip-sqlite", action="store_true", help="Skip the SQLite benchmark invocation (reuse existing output)")
@@ -1748,6 +1694,7 @@ def resolve_sfs(arg: Optional[Sequence[str]]) -> List[str]:
     return [sf for sf in KNOWN_SCALE_FACTORS if sf in s]
 
 
+# The configs --configs names; a retired name is refused before anything runs.
 def resolve_configs(arg: str) -> List[str]:
     if arg == "all":
         return list(ALL_CONFIG_NAMES)
@@ -1757,6 +1704,9 @@ def resolve_configs(arg: str) -> List[str]:
             raise SystemExit("'none' can't be mixed with other configs.")
         return []
     for c in requested:
+        if c in RETIRED_CONFIG_NAMES:
+            raise SystemExit(f"Error: {c} is retired: the row store and the tuple and vectorized executors are gone; "
+                             "use columnar+parallel or columnar+parallel_1thread")
         if c not in KNOWN_CONFIG_NAMES:
             raise SystemExit(f"unknown config: {c!r}. Choose from: {','.join(KNOWN_CONFIG_NAMES)} or 'all'.")
     return requested
@@ -1779,8 +1729,7 @@ def main() -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     section(f"TPC-H benchmark runner | SFs={sfs} | configs={configs}")
-    print(f"  warmup={args.warmup}, runs={args.runs}, "
-          f"pool_sweep={args.pool_sweep}, v1_eviction={args.v1_eviction}")
+    print(f"  warmup={args.warmup}, runs={args.runs}, pool_sweep={args.pool_sweep}")
     if args.miss_penalty_us != [0] or args.direct_io or args.pool_fractions or args.policy_timing:
         print(f"  miss_penalty_us={args.miss_penalty_us}, direct_io={args.direct_io}, "
               f"pool_fractions={args.pool_fractions}, policy_timing={args.policy_timing}")
@@ -1794,12 +1743,10 @@ def main() -> int:
 
     shilmandb_configs = [c for c in configs if c in PRIMARY_CONFIGS]
     shilmandb_configs += sweep_configs(args.parallel_threads, shilmandb_configs)
-    if "+learned" in shilmandb_configs and args.eviction_policies != ["lru"]:
-        print("  note: +learned is V2 eviction, so it runs once, not once per policy")
     # latencies.csv, hit_rates.csv and correctness.csv describe single-query runs only, so a call
     # that makes none (workloads only) must leave them alone.
     runs_single = "single" in args.workloads
-    writes_single_files = runs_single or args.pool_sweep or args.v1_eviction
+    writes_single_files = runs_single or args.pool_sweep
     sqlite_configs_requested = any(c.startswith("sqlite_") for c in configs)
     need_sqlite = runs_single and sqlite_configs_requested
     if sqlite_configs_requested and not runs_single:
@@ -1864,9 +1811,10 @@ def main() -> int:
             return
         workload_records.append(stats)
 
-    # Columnar files last this call only, removed at the end even on error,
-    # unless --columnar-dir keeps them
-    uses_columnar = any(is_columnar_config(c) for c in shilmandb_configs)
+    # The shared files last this call only, removed at the end even on error,
+    # unless --columnar-dir keeps them. Fraction runs and the pool sweep use them too.
+    runs = planned_runs(sfs, shilmandb_configs, args.workloads, args.miss_penalty_us, args.pool_fractions, args.eviction_policies)
+    uses_columnar = bool(runs) or args.pool_sweep
     kept = uses_columnar and args.columnar_dir is not None
     if kept:
         args.columnar_dir.mkdir(parents=True, exist_ok=True)
@@ -1874,27 +1822,18 @@ def main() -> int:
               tempfile.TemporaryDirectory(prefix="shilmandb_columnar_") if uses_columnar else nullcontext())
     with shared as shared_dir:
         columnar_files = ColumnarFiles(Path(shared_dir), kept=kept) if shared_dir else None
-        for spec in planned_runs(sfs, shilmandb_configs, args.workloads, args.miss_penalty_us, args.pool_fractions, args.eviction_policies):
+        for spec in runs:
             (run_single if spec.workload == "single" else run_workload)(spec, columnar_files)
 
-    if args.pool_sweep:
-        sweep_records = run_pool_size_sweep(
-            binary=args.binary, data_dir=args.data_dir, output_dir=output_dir,
-            pool_sizes=POOL_SWEEP_SIZES, warmup_runs=args.warmup, timed_runs=args.runs, problems=problems,
-        )
-        all_records.update(sweep_records)
-        for (sf, cfg, _q) in sweep_records:
-            ps = int(cfg.removeprefix("baseline_pool"))
-            pool_sizes_by_config[(sf, cfg)] = ps
-
-    if args.v1_eviction:
-        v1_records = run_v1_eviction_sweep(
-            binary=args.binary, data_dir=args.data_dir, output_dir=output_dir,
-            scale_factors=sfs, warmup_runs=args.warmup, timed_runs=args.runs, problems=problems,
-        )
-        all_records.update(v1_records)
-        for (sf, cfg, _q) in v1_records:
-            pool_sizes_by_config[(sf, cfg)] = POOL_SIZES[sf]
+        if args.pool_sweep:
+            sweep_records = run_pool_size_sweep(
+                binary=args.binary, data_dir=args.data_dir, output_dir=output_dir,
+                pool_sizes=POOL_SWEEP_SIZES, warmup_runs=args.warmup, timed_runs=args.runs,
+                columnar_files=columnar_files, problems=problems,
+            )
+            all_records.update(sweep_records)
+            for (sf, label, _q) in sweep_records:
+                pool_sizes_by_config[(sf, label)] = int(label.rsplit("_pool", 1)[1])
 
     for engine in tried_engines:
         names = ENGINE_CONFIGS[engine] + [c for c in NAMED_ENGINE_CONFIGS[engine] if c in configs]
@@ -1924,8 +1863,7 @@ def main() -> int:
                 output_dir / "correctness.csv",
                 sfs=sfs,
                 configs=ran_labels + [c for c in configs if c.startswith("sqlite_")]
-                        + (["+learned_v1"] if args.v1_eviction else [])
-                        + ([f"baseline_pool{ps}" for ps in POOL_SWEEP_SIZES] if args.pool_sweep else [])
+                        + ([pool_sweep_label(ps) for ps in POOL_SWEEP_SIZES] if args.pool_sweep else [])
                         + engine_configs,
                 output_dir=output_dir,
                 duckdb="duckdb" in tried_engines,

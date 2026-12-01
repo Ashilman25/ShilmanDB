@@ -1,6 +1,8 @@
 # ShilmanDB Architecture
 
-ShilmanDB is a relational database engine written from scratch in C++17. This page explains how it is built today: the path a query takes, what each layer does, the vectorized path, the buffer pool and its eviction policies, the planner, and the two learned components. The code under `src/` is the final word; if this page and the code disagree, the code is right.
+ShilmanDB is a relational database engine written from scratch in C++17. This page explains how it is built today: the path a query takes, what each layer does, the columnar storage, the parallel executor, the buffer pool and its eviction policies, the planner, and the two learned components. The code under `src/` is the final word; if this page and the code disagree, the code is right.
+
+Until 14d (2026-12-01) the engine also had a row store and two older executors (one row at a time, and a vectorized one), beside the columnar core. They are gone: every table is columnar and every query runs in the parallel executor. A frozen copy of the old row-at-a-time executor lives under `test/reference/`, used only by tests as a second answer to check against.
 
 Numbers on this page are marked by how we know them: *measured* (we ran it on this engine, an Apple M5 Max), *from docs* (copied from project notes), or *inferred* (worked out from other numbers). Constants that are simply set in the code (page size, batch size, the 1.5× fallback) are not marked.
 
@@ -21,23 +23,25 @@ A query takes this path through the engine:
   +-------------------+     +------------------------------------+
   |      Planner      |---->| JoinOrderOptimizer (classical)     |
   |  (src/planner/)   |     | LearnedJoinOptimizer (ML, opt-in)  |
-  |                   |---->| IndexSelector + CostModel          |
-  +-------------------+     | BindPlan (column positions)        |
+  |                   |---->| IndexSelector + ColumnarScanCosts  |
+  +-------------------+     | BindPlan, AssignReadColumns        |
       |                     +------------------------------------+
       |  physical plan tree: scans -> filters -> joins -> aggregate
       |  -> HAVING filter -> projection -> sort -> limit
       v
-  +-------------------+
-  |  ExecutorFactory  |  Builds one executor per plan node, in tuple or
-  |  (src/executor/)  |  vectorized mode
-  +-------------------+
-      |
+  +---------------------+
+  |  Parallel executor  |  CompilePlan cuts the plan into pipelines;
+  |  (src/executor/     |  worker threads run each one a row group
+  |   parallel/)        |  at a time, in batches of up to 2,048 rows
+  +---------------------+
+      |  scans read column chunks
       v
-  +-------------------+
-  |     Executors     |  Volcano: Init() -> Next(tuple) -> Close()
-  |  (src/executor/)  |  Vectorized ones also have NextBatch(chunk)
-  +-------------------+
-      |  scans read pages
+  +---------------------+
+  |   ColumnarTable     |  Row groups, column chunks, encodings
+  | (src/storage/       |
+  |  columnar/)         |
+  +---------------------+
+      |
       v
   +-------------------+     +------------------------------------+
   | BufferPoolManager |---->| EvictionPolicy                     |
@@ -51,7 +55,7 @@ A query takes this path through the engine:
   +-------------------+
       |
       v
-    [file]
+    [file]  two header pages, the catalog, column chunks, B+tree pages
 ```
 
 Each layer only depends on the layers below it. The `Database` class in `src/engine/` wires them together.
@@ -60,19 +64,19 @@ Each layer only depends on the layers below it. The `Database` class in `src/eng
 
 | Layer | Folder | Main classes | Job |
 |---|---|---|---|
-| Storage | `src/storage/` | `DiskManager`, `Page`, `SlottedPage`, `TableHeap` | Pages on disk, rows inside pages, tables as chains of pages |
-| Buffer | `src/buffer/` | `BufferPoolManager`, `EvictionPolicy` and its seven policies | Keeps pages in memory, picks which page to drop |
+| Storage | `src/storage/` | `DiskManager`, `Page`, `ColumnarFile`, `ColumnarTable`, `BulkLoad` | Pages on disk; tables stored column by column in one file with their catalog |
+| Buffer | `src/buffer/` | `BufferPoolManager`, `EvictionPolicy` and its seven policies | Keeps pages in memory, picks which page to drop, safe across threads while a query runs |
 | Index | `src/index/` | `BTreeIndex`, `BTreeInternalPage`, `BTreeLeafPage` | B+tree for point and range lookups |
-| Catalog | `src/catalog/` | `Catalog`, `Schema`, `TableStats` | Tables, indexes, column statistics |
-| Types | `src/types/` | `Value`, `Tuple` | Values and the row format |
+| Catalog | `src/catalog/` | `Catalog`, `Schema`, `TableStats` | Tables, indexes, column statistics, saved in the file |
+| Types | `src/types/` | `Value`, `Tuple`, `ColumnType` | Values, result rows, storage types |
 | Parser | `src/parser/` | `Lexer`, `Parser`, AST nodes | SQL text to a syntax tree |
 | Planner | `src/planner/` | `Planner`, `JoinOrderOptimizer`, `CostModel`, `IndexSelector`, `BindPlan` | Syntax tree to a physical plan |
-| Executor | `src/executor/` | 9 tuple operators, 4 vectorized ones, `DataChunk`, `ExecutorFactory` | Runs the plan |
+| Executor | `src/executor/parallel/` | `CompilePlan`, `RunPipeline`, `WorkerPool`, sources, operators, sinks, `MemoryBudget` | Runs the plan on worker threads, spilling to disk past a memory limit |
 | Engine | `src/engine/` | `Database` | The front door: `ExecuteSQL`, `LoadTable` |
 
 ## Storage (`src/storage/`)
 
-**DiskManager** reads and writes fixed 8 KB pages by page id, with `pread` / `pwrite` on one file. New pages are handed out in order. It also has three tools for benchmarking:
+**DiskManager** reads and writes fixed 8 KB pages by page id, with `pread` / `pwrite` on one file. New pages are handed out in order. `ReadPages` reads a run of adjacent pages in one `preadv` call. It also has three tools for benchmarking:
 
 - `GetReadStats()`: how many reads succeeded and how long they took (always on).
 - `SetReadPenalty(us)`: makes every read last at least this long, to stand in for slower storage.
@@ -80,26 +84,51 @@ Each layer only depends on the layers below it. The `Database` class in `src/eng
 
 **Page** is one 8 KB frame in memory with its page id, pin count and dirty flag.
 
-**SlottedPage** works on a raw page buffer. A slot directory grows from the front and row bytes grow from the back, so rows can have different lengths.
+**The B+tree page header.** `slotted_page.*` keeps the 16-byte `PageHeader` every B+tree page starts with (`SlottedPage::Init`, `GetHeader`). It is all that is left of the row store's slotted page, byte for byte as before, so index pages on disk didn't change.
 
-**TableHeap** chains pages into a heap file. `InsertTuple` returns a `RID` (page id, slot). It has two ways to read:
+### Columnar storage (`src/storage/columnar/`)
 
-- `Iterator`: one row at a time, used by the tuple-mode scan. It pins and unpins the page on every call, so no pin is held between calls.
-- `ReadRows(pos, max_rows, on_row)`: hands each live row's bytes to a callback, one pin per page. The vectorized scan uses this to fill a batch.
+Every table is stored column by column, so a query reads only the columns it uses: TPC-H Q6 reads 4 of `lineitem`'s 16 columns.
+
+- **Row groups and chunks.** A table is cut into row groups of 65,536 rows (`kRowGroupSize`; the last may be short). One column of one row group is a **chunk**: a run of 8 KB pages, each with a 32-byte `ColumnarPageHeader` and a CRC32C checksum, checked once per read from disk.
+- **Encodings.** Each chunk is written in the smallest of four encodings (`Encoding`): `CONSTANT` (one value for the whole chunk, no pages), `PLAIN`, `BITPACK` (integers in the fewest bits) and `DICTIONARY` (each distinct string once, then a small code per row). Each can decode one value without reading the ones before it, and packed codes and integers are unpacked eight at a time.
+- **Zone maps.** Each chunk keeps its column's min and max (`ChunkMeta`), so a scan skips a row group its filter can't match.
+- **Types.** Ten storage types (`ColumnType`: `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`, `NUMERIC`, `DOUBLE`, `DATE`, `TIMESTAMP`, `VARCHAR`, `TEXT`), with a NULL count per chunk. Queries see the five `TypeId`s (below): `NUMERIC` and `DOUBLE` as `DECIMAL` (exact inside the executor), `TIMESTAMP` as text, `BOOLEAN` as 1 / 0. TPC-H's money columns are `NUMERIC(15,2)`.
+- **Big values.** A string over 8,155 bytes (`kMaxValueBytes`) goes on big-value pages after its chunk's data pages, up to 1 GiB (`kMaxBigValueBytes`).
+
+**The file.** One file holds everything: two superblocks (pages 0 and 1), the catalog, the chunks and the B+tree pages.
+
+- `ColumnarFile` opens it. The valid superblock (magic, a format version this build reads, a CRC32C) with the higher generation wins, its catalog pages are checked, and pages past its last commit are cut off. A file this build can't read (another program's, a newer format, a damaged header) is refused with a clear message, and nothing is written.
+- The format version is 2 (`kFormatVersion`); a version 1 file still opens and becomes version 2 at its next commit.
+- **Commits are atomic.** A load writes its data pages, then the catalog on fresh pages, syncs, then writes the other superblock with the next generation and syncs again. A crash at any point leaves the last committed version.
+
+**ColumnarTable** reads through the buffer pool: `ReadRows` and `ReadCodes` (dictionary codes) fill a batch for one column of one row group, pinning up to 64 pages at once (`kPinBatch`); `ReadValue` reads one value by its row position.
+
+**BulkLoad** (`bulk_loader.hpp`) loads a delimited file (such as TPC-H `.tbl`) in parallel: one reader and up to 256 workers that encode chunks and write them through the disk manager, never the pool. Their work is merged in file order, so the rows, stats and indexes are the same at any thread count. `HyperLogLog` gives each column's distinct count while loading.
 
 ## Buffer Pool (`src/buffer/`)
 
-Every layer above storage reaches pages only through the `BufferPoolManager`.
+Every layer above storage reaches pages only through the `BufferPoolManager`. The bulk loader is the one exception: it writes new chunks straight through the disk manager.
 
 **BufferPoolManager** holds a fixed number of frames (1,024 by default, 8 MB).
 
-- `FetchPage(page_id)` returns a pinned page, from memory or from disk.
+- `FetchPage(page_id)` returns a pinned page, from memory or from disk; `FetchPages` / `UnpinPages` pin and unpin a run of pages in one call.
 - `NewPage(&page_id)` allocates and pins a new page.
 - `UnpinPage(page_id, is_dirty)` drops a pin. The dirty flag only goes from clean to dirty: unpinning with `false` never clears it.
 - `FlushPage`, `FlushAllPages` write dirty pages out.
 - `DropAllPages()` writes out dirty pages, empties the pool and resets the policy, like a restart with an empty cache. It throws if any page is still pinned. Benchmarks call it before each workload run so every policy starts cold.
 
 A page with a pin count above zero is never evicted.
+
+### Concurrent mode
+
+A query running on 2 or more workers turns the pool's concurrent mode on while they run (`SetConcurrent`), and off when they finish. With it off, every method runs its plain single-thread body, so a one-thread query pays nothing for it. With it on:
+
+- One mutex (the latch) guards the page table, frames, pins, the policy and the counters. A miss makes its policy calls (`Evict`, `RecordAccess`, `SetEvictable`) in one hold, then reads the page outside the latch, on a frame marked as loading.
+- The misses in a run of adjacent pages are read with one `DiskManager::ReadPages` call.
+- A waiter tries the latch up to 32 times, yielding between tries, before it blocks; `GetLatchWaitTime()` adds up the workers' waits.
+
+The latch is what still limits scaling past about 6-8 threads: at SF=1 it takes 6.6-33.3% of worker time at 18 threads (*measured*).
 
 ### Eviction policies
 
@@ -115,11 +144,11 @@ A page with a pin count above zero is never evicted.
 | Learned V1 | `LearnedEvictionPolicy` | A model over a window of the last 64 page accesses | ML build only, for comparison |
 | Learned V2 | `LearnedEvictionPolicyV2` | A model over 4 features per frame | ML build only |
 
-**Picking a policy.** `EvictionPolicyKind` names them (`LRU`, `CLOCK`, `LRU2`, `ARC`, `LIRS`, `LEARNED_V1`, `LEARNED_V2`). `MakeEvictionPolicy(kind, pool_size, model_path)` builds one; a learned kind needs an ML build and a model path, or it throws `DatabaseException`. `ParseEvictionPolicyKind` turns `"lru"`, `"clock"`, `"lru2"`, `"arc"`, `"lirs"`, `"learned-v1"` or `"learned-v2"` into a kind. The benchmark loader exposes this as `load_tpch --eviction-policy`.
+**Picking a policy.** `EvictionPolicyKind` names them (`LRU`, `CLOCK`, `LRU2`, `ARC`, `LIRS`, `LEARNED_V1`, `LEARNED_V2`). `MakeEvictionPolicy(kind, pool_size, model_path)` builds one; a learned kind needs an ML build and a model path, or it throws `DatabaseException`. `ParseEvictionPolicyKind` turns `"lru"`, `"clock"`, `"lru2"`, `"arc"`, `"lirs"`, `"learned-v1"` or `"learned-v2"` into a kind. The benchmark loader exposes this as `load_tpch --eviction-policy`. Every policy also runs under the latch in concurrent mode.
 
 ### Access types and the visit window
 
-A scan pins the same page many times in a row (the heap iterator pins its page several times for every row). If every one of those pins counted as a "use", frequency-based policies like LRU-2 and ARC would think every scanned page was hot. So the buffer pool works out an `AccessType` for each fetch and gives it to the classical policies (those whose `UsesAccessTypes()` returns true):
+A reader can fetch the same page many times in a row (the B+tree iterator pins its page on every call; the old row store's scan pinned its page several times for every row). If every one of those fetches counted as a "use", frequency-based policies like LRU-2 and ARC would think every scanned page was hot. So the buffer pool works out an `AccessType` for each fetch and gives it to the classical policies (those whose `UsesAccessTypes()` returns true):
 
 | Type | When | What policies do |
 |---|---|---|
@@ -136,7 +165,7 @@ The pool counts hits, misses and **visits** (a run of fetches to one page, with 
 - **Misses**, from `GetMissCount()`.
 - **The page-level hit rate**: `1 - misses / visits`.
 
-**Never compare the fetch-level hit rate** (`hits / (hits + misses)`). Because a page is pinned once per dereference, each page gets about 160 fetches (*measured*), and the fetch-level rate comes out near 0.994 for every configuration (*measured*), so it hides every difference. A single TPC-H query has no page reuse at all: its page hit rate is 0.0000 (*measured*). Repeated workloads (the loader's `stream`, `lookup` and `mixed`) are where policies can differ.
+**Never compare the fetch-level hit rate** (`hits / (hits + misses)`). On the row store a page got about 160 fetches, and the fetch-level rate came out near 0.994 for every configuration (*measured*), so it hid every difference. A single TPC-H query had no page reuse at all there: its page hit rate was 0.0000 (*measured*). Repeated workloads (the loader's `stream`, `lookup` and `mixed`) are where policies can differ. With more than one worker the page order, and so the misses, change from run to run; a one-thread query repeats them.
 
 Two more benchmarking tools sit in the pool, both off by default: `SetPolicyTiming(true)` wraps the policy in a `TimedEvictionPolicy` that times every call, and `EnableTracing(path)` writes a `timestamp,page_id` line for every fetch (the timestamp is the fetch number) so a trace can be replayed in a simulator.
 
@@ -144,26 +173,31 @@ A miss served from the OS file cache costs about 0.56 µs (*measured*), so on ca
 
 ## Index (`src/index/`)
 
-**BTreeIndex** is a B+tree over one fixed-size key column (INTEGER, BIGINT, DECIMAL or DATE).
+**BTreeIndex** is a B+tree over one fixed-size key column (INTEGER, BIGINT, DECIMAL or DATE). An entry is a key and a `RID`; for a columnar table the `RID` holds a row position, the row group as the page and the offset as the slot (`ToRid`, `FromRid`).
 
 - `Insert(key, rid)`, `Delete(key, rid)`, `PointLookup(key)` (returns every RID for the key).
-- `Begin()` and `Begin(low_key)` start full and range scans. The iterator yields `(key, RID)` pairs and walks the linked leaves.
+- `Begin()` and `Begin(low_key)` start full and range scans. The iterator yields `(key, RID)` pairs and walks the linked leaves, pinning and unpinning the leaf on every call.
+- `ForEachEntry(from, fn)` walks entries in key order with one pin per leaf; `SplitKeys(low, high, pieces)` cuts a key range into pieces of about equal leaves, so the parallel index scan can walk them on several threads.
 - Duplicate keys can span a leaf split. Reads descend with `LookupLeftmost` (the first separator `>= key`), so a key's first entry is always found; inserts descend with `Lookup`.
 
 `BTreeInternalPage` and `BTreeLeafPage` work on raw page buffers, with binary search inside a page.
 
 ## Catalog (`src/catalog/`)
 
-**Catalog** holds tables (`TableInfo`: schema, heap, stats) and indexes (`IndexInfo`). `CreateIndex` builds a B+tree and fills it from the rows already in the table. The catalog lives in memory only.
+**Catalog** holds tables (`TableInfo`: schema, stats, the table's `ColumnarTable` and its id in the file) and indexes (`IndexInfo`). It is saved in the file: when a `Database` opens a file, `RestoreFromFile` brings back every table and index.
 
-**TableStats** is what the planner estimates with. `UpdateTableStats` fills it with one full scan:
+- `LoadColumnarTable` loads a table and commits it. Loading a table that already exists with the same columns replaces it atomically, its indexes rebuilt in the same commit.
+- `CreateIndex` builds a B+tree in row order and commits it.
+- `CreateTable` registers a table with no storage behind it. It can be planned (`ExplainJoinOrder`), but every read throws `table '<name>' was created but never loaded`, and loading over its name is refused.
+
+**TableStats** is what the planner estimates with. The loader writes it into the file with the table:
 
 - `row_count`
-- `page_count`: real heap pages
-- `distinct_counts`: per column
+- `page_count`: the table's chunk pages
+- `distinct_counts`: per column, from HyperLogLog
 - `min_max`: smallest and largest value of each INTEGER, BIGINT, DECIMAL and DATE column
 
-`Database::LoadTable` calls `UpdateTableStats` after every load.
+`UpdateTableStats` changes nothing: stats stay as loaded (or as a test set them).
 
 **Schema** lists columns (name, type, nullable flag) and finds a column by name.
 
@@ -171,7 +205,9 @@ A miss served from the OS file cache costs about 0.56 µs (*measured*), so on ca
 
 **Value** is a tagged union: INTEGER (int32), BIGINT (int64), DECIMAL (double), VARCHAR (string), DATE (int32 days). Arithmetic and comparisons promote by rank, INTEGER → BIGINT → DECIMAL (`CommonType`). `CastTo` only widens (narrowing throws); `WidenTo` widens when it can and otherwise returns the value unchanged.
 
-**Tuple** is a row stored as bytes: the fixed-size part first, then each string, reached by an offset from the row start. It is built from values with `Tuple(values, schema)`, and `GetValue(schema, i)` decodes one column. `Tuple::Concat` glues two rows into a join row (left columns, then right) by copying bytes.
+**Tuple** is the row format of query results: the fixed-size part first, then each string, reached by an offset from the row start. It is built from values with `Tuple(values, schema)`, and `GetValue(schema, i)` decodes one column.
+
+**ColumnType** is a column's storage type in the file (the ten above, with a `NUMERIC`'s precision and scale and a `VARCHAR`'s length).
 
 ## Parser (`src/parser/`)
 
@@ -192,9 +228,11 @@ scan (SeqScan or IndexScan) per table
   -> Aggregate -> Filter (HAVING) -> Projection -> Sort -> Limit
 ```
 
+Every planner the database makes (`Database::MakePlanner`) plans with **parallel planning** on and the columnar scan prices below. The planner still has its older path (parallel planning off, the old scan prices), used only by the test reference.
+
 ### Splitting the WHERE clause
 
-The `WHERE` clause is split at its top-level `AND`s. A condition on one table goes down to that table's scan. A condition on two or more tables waits for the join that brings in its last table.
+The `WHERE` clause is split at its top-level `AND`s. A condition on one table goes down to that table's scan. A condition on two or more tables waits for the join that brings in its last table. For an `OR` of `AND`s, the planner also adds what every branch shares and, for each table, the `OR` of each branch's own conditions on it, below the joins (`FactorOrConjuncts`); the original condition stays where it was.
 
 ### Filtered row counts
 
@@ -213,7 +251,7 @@ The `WHERE` clause is split at its top-level `AND`s. A condition on one table go
 `JoinOrderOptimizer::FindBestOrder` tries every order of the tables (up to 6 tables, at most 720 orders) and keeps the cheapest. Above 6 tables it keeps the order the query wrote.
 
 - **Connected orders only.** Two tables are linked when an `ON` or a two-table `WHERE` condition ties them. Only orders where each new table links to one already joined compete, so the search never picks a cross product the query didn't ask for. If no order is connected, it tries them all. The learned path's check counts only `ON` links, so a query joined only in `WHERE` always gets the classical order.
-- **The cost** of an order is the estimated row count after each join, added up. Each join multiplies the rows so far by the new table's filtered rows and by `1 / max(distinct values)` for each pair of columns its `ON` compares. Only `JOIN ... ON` conditions price a join; a join written as a `WHERE` condition links tables for the connected check but is priced as a cross product.
+- **The cost** of an order is the estimated row count after each join, added up. Each join multiplies the rows so far by the new table's filtered rows and by `1 / max(distinct values)` for each pair of columns it compares. With parallel planning a two-table `WHERE` equality counts as a join condition here, like an `ON`.
 
 ### Building each join
 
@@ -223,123 +261,111 @@ At each join, every pending condition that uses the new table, at least one tabl
 - **Everything else** goes into a `Filter` right above the hash join.
 - If there is no equality condition, the join is a `NestedLoopJoin` with the conditions as its predicate.
 
-Keep this split. Putting a non-equality condition inside the hash join condition once made TPC-H Q19 drastically slower.
+Keep this split. Putting a non-equality condition inside the hash join condition once made TPC-H Q19 drastically slower. Each join node also records both inputs' row estimates; the hash join builds its table from the smaller one.
 
 ### Scan choice and scan costs
 
-`IndexSelector::SelectScanStrategy` picks a sequential scan or an index scan for each table by comparing costs in microseconds:
+`IndexSelector` picks a sequential scan or an index scan for each table by comparing costs in microseconds. For a columnar table, over the columns the scan reads:
 
 ```
-SeqScanCost   = pages × seq_page_us + rows × scan_row_us
-IndexScanCost = tree_height × random_page_us
-              + max(1, rows × selectivity) × (random_page_us + index_row_us)
+SeqScanCost   = for each filtered column: its pages in the kept row groups × page_us + kept rows × value_us
+              + for each other column:    pages touched × page_us + passing rows × value_us
+IndexScanCost = tree_height × page_us + matches × index_entry_us
+              + for each column:          pages touched × page_us + matches × position_us
 ```
 
-The prices are in `ScanCosts` (`planner/cost_model.hpp`) and come from runs on this engine:
+The kept row groups are those the zone maps can't rule out. Fetching k scattered positions from p pages touches about `p × (1 - (1 - 1/p)^k)` pages (`ExpectedPagesTouched`). The prices are in `ColumnarScanCosts` (`planner/cost_model.hpp`), fitted from forced sequential and index plans timed on one thread at SF=0.1 and SF=1 (*measured*):
 
 | Field | Value | What it is |
 |---|---:|---|
-| `seq_page_us`, `random_page_us` | 0.6 µs | A page read from the OS file cache (*measured*: about 0.56 µs) |
-| | 50 µs | A page read with direct I/O, picked inside the measured range (*measured*: 25–150 µs, very noisy) |
-| `scan_row_us` | 0.06 µs | CPU per row a sequential scan reads and filters (*measured*, SF=0.01) |
-| `index_row_us` | 0.07 µs | CPU per row an index scan returns (*measured*, SF=0.01) |
+| `page_us` | 0.0993 µs | One chunk page through the buffer pool |
+| `value_us` | 0.00194 µs | One value decoded and filtered by the scan |
+| `index_entry_us` | 0.0373 µs | One B+tree entry walked |
+| `position_us` | 0.00290 µs | One row position decoded per read column |
 
-`Database::GetScanCosts()` reads the disk manager every time: the page price is the largest of 0.6 µs, 50 µs if direct I/O is on, and the read penalty. So setting a penalty or direct I/O changes the planner's choices with no extra call. `SetScanCosts` overrides it.
+The model is simple on purpose: one price for hits and misses, and positions assumed scattered, so a range on a clustered key is overpriced. The older `ScanCosts` (a page read priced from the OS file cache, direct I/O or the read penalty) reach only the planner's older path and a table with no storage, so a read penalty or direct I/O changes what a miss costs, never a plan. `Database::SetColumnarScanCosts` overrides the prices.
 
-The model is simple on purpose: one page read per matching index row, pool hits ignored, the same price for sequential and random reads. Even so, it found that TPC-H Q14 should read `lineitem` through its date index: with indexes, Q14 at SF=1.0 runs in 0.12 s against SQLite's 0.40 s on disk (*measured*).
+### Column binding and read columns
 
-### Column binding
-
-`BindPlan` runs last, after every planning decision. It walks the plan and stores each column reference's position (`bound_index`), so executors read a column by index instead of searching by name on every row.
+`BindPlan` runs after every planning decision. It walks the plan and stores each column reference's position (`bound_index`), so the executor reads a column by index, never by name.
 
 - Filter, Aggregate, Projection and Sort bind against their child's output schema. HashJoin and NestedLoopJoin bind against their own (combined) output schema.
-- A name binds to the **first** column with that name; the table qualifier is ignored. An unknown name stays unbound and falls back to a name lookup at run time.
+- A name binds to the **first** column with that name; the table qualifier is ignored. An unknown name stays unbound, and the executor refuses it (`column '<name>' is not bound`).
 - A literal compared to a bound column (`=`, `<>`, `<`, `>`, `<=`, `>=`) is converted once to the column's type when that is a widening (or a date string to a DATE). A conversion that fails leaves the literal alone, so a bad date still fails at run time.
 - A `Clone()` of an expression is unbound.
+
+`AssignReadColumns` then lists on every scan the columns the plan reads (`read_columns`), so a scan decodes nothing else. Each sequential scan also carries copies of its table's conditions (`skip_conjuncts`), which `CostModel::MayMatch` tests against a row group's min and max to skip it; the filter still checks every row it keeps.
 
 ### What the planner reports
 
 `JoinOrderInfo` records the last join decision: the tables, the links between them, the order, who chose it (`JoinOrderSource`: `SINGLE_TABLE`, `CLASSICAL`, `LEARNED`, `LEARNED_REJECTED` or `FORCED`), and the row estimates per table and per join. `Database::ExplainJoinOrder` plans a query without running it and returns this. `QueryOptions::forced_join_order` makes the planner use a given order (it throws if that order would need a cross product).
 
-## Executor (`src/executor/`)
+## Parallel Executor (`src/executor/parallel/`)
 
-Execution is Volcano-style and pull-based. Every operator has `Init()`, `Next(Tuple*)` and `Close()`, and every `Next` asserts that `Init` ran first.
+The only executor. It is push-based: a source pushes batches of rows up through a chain of operators into a sink, instead of each operator pulling rows from the one below. `Database::ExecuteSQL` plans the query and hands the plan to `RunParallelQuery`. (`src/executor/` outside `parallel/` holds only `executor_context.hpp`.)
 
-| Executor | Kind | What it does |
+### Pipelines and breakers
+
+`CompilePlan` cuts the plan at its **breakers**, the operators that must see all their input before they give anything back: a hash join's build side, a nested-loop join's right side, an aggregate and a sort. Each piece is a **pipeline**: one `Source`, any number of streaming `Operator`s and one `Sink`. A breaker is the sink of one pipeline, and its finished state is the source of the next. A filter right above a scan is fused into the scan. Pipelines run in dependency order.
+
+The query at the top of this page becomes two pipelines: (1) scan `lineitem`, reading only `l_returnflag` and `l_extendedprice`, into the aggregate's sink; (2) the aggregate's groups, through the projection, into the result sink. A join adds a pipeline that scans the build side into a hash table; the probe side's pipeline then probes it as an operator.
+
+### Morsels and workers
+
+A pipeline runs on up to `QueryOptions::threads` workers (0 means one per core: 18 on this Mac; at most 256), never more than it has morsels. A **morsel** is one row group of the scanned table; workers take the next one from a shared counter, so a fast worker takes more. With one worker the pipeline is a plain loop on the calling thread, with no worker pool and no latch. The `WorkerPool` lives in the `Database`, starts on the first query that wants 2 or more threads, and is reused.
+
+Each worker keeps its own state for every operator (its part of a hash table, its aggregate table, its top-n heap). After the last morsel the sink combines the workers' parts in worker order, and sort ties are broken by the remaining output columns, so exact answers are identical at any thread count.
+
+### Vectors and batches
+
+Rows move in **batches** of up to 2,048 (`kBatchSize`). A batch holds one typed **vector** per column: 64-bit integers (dates too), 128-bit integers (wide exact decimals), doubles, or strings (a pointer and length per row, or a chunk's dictionary codes). A filter doesn't copy rows: it narrows the batch's **selection**, an ascending list of the active row numbers, and later operators read through it.
+
+- The expression compiler turns each bound expression into a batch kernel (`CompiledExpr`), so a comparison runs over a whole vector in one loop.
+- Exact `NUMERIC` values are scaled integers summed in 128 bits (`decimal.*`), so TPC-H's money sums are exact and the same at every thread count. They leave the executor as `DECIMAL` doubles.
+- **Late materialization:** the scan decodes the filtered columns first and the other columns only for the rows that passed. Dictionary-coded strings are filtered once per dictionary entry.
+- `Value`s are built only in the result sink, on the calling thread. `COUNT` is `BIGINT`.
+
+### The operators
+
+| Piece | Role | What it does |
 |---|---|---|
-| SeqScan | Leaf | Full table scan through the heap iterator |
-| IndexScan | Leaf | B+tree point or range scan |
-| Filter | Streaming | Passes rows whose predicate is true |
-| Projection | Streaming | Computes the output columns |
-| Limit | Streaming | Passes the first N rows |
-| Sort | Materializing | Reads all input in `Init`, sorts, then emits |
-| Aggregate | Materializing | Groups and accumulates COUNT, SUM, AVG, MIN, MAX; groups come out in key order |
-| HashJoin | Join | Builds a hash table (keyed by `Value`) on the smaller input, probes with the other; output is left columns then right |
-| NestedLoopJoin | Join | Streams the left input, keeps the right in memory |
+| Columnar scan (`ScanSource`) | Source | One row group per morsel: skips row groups the zone maps rule out, runs the fused filters, decodes only the columns the plan reads |
+| Index scan (`MakeIndexScanSource`) | Source | Walks a B+tree key range (cut into pieces walked on the worker pool), sorts the positions into row-group morsels; rows come out in position order |
+| Filter, Projection, Limit | Operator | Narrow the selection, compute output columns, stop after N rows |
+| Hash join | Sink (build), then operator (probe) | Builds a hash table from the input with the smaller row estimate, probes with the other; output is left columns then right |
+| Nested-loop join | Sink (right side), then operator | Keeps the right side in memory and checks every pair |
+| Hash aggregate | Sink, then source | Groups and accumulates COUNT, SUM, AVG, MIN, MAX |
+| Sort, top-n | Sink, then source | Sorts every row, or keeps only the first n with a heap |
+| Result sink (`ResultSink`) | Sink | Turns batches into the result's `Tuple`s |
 
-**Expression evaluation.** One template, `EvaluateExpression(expr, row)`, serves both modes. `TupleRow` reads from a `Tuple`; `ChunkRow` reads from one row of a `DataChunk`. A bound column is read by position.
+### Memory limit and spilling
 
-**Profiling.** With `QueryOptions::analyze`, every executor is wrapped in a `ProfilingExecutor` that counts rows and times `Init`/`Next`/`Close`. The query result then carries per-operator rows and times. It works in tuple mode only and adds its own overhead, so use it for proportions and row counts, never to time a query.
+Each query gets a memory limit for what joins, aggregates and sorts hold, apart from the buffer pool and the result: `QueryOptions::memory_limit`, or the database's default, a quarter of the machine's memory (16 GiB here). A `MemoryBudget` gives each worker an 8 MiB floor and hands out the rest in 4 MiB grants; a limit under threads × 8 MiB is refused before anything runs. When a breaker can't get more memory it **spills**: it writes part of its work to temp files and reads it back later, instead of failing.
 
-## The Vectorized Path
+- The hash join writes out its largest partitions (64 by hash, split again at deeper levels when one is still too big) and joins each spilled partition after the main pass, its rows re-entering the pipeline at the join.
+- The aggregate writes partial groups by partition and merges each partition exactly.
+- The sort writes sorted runs and merges them.
+- The nested-loop join's right side doesn't spill; past the limit it throws.
 
-Vectorized mode moves rows in batches of up to 1,024 instead of one at a time. Pass `ExecutionMode::VECTORIZED` to `ExecuteSQL` to use it.
+Temp files go in `<db file>.tmp` (or wherever `Database::SetTempDirectory` says). Each is unlinked as soon as it is opened, so nothing is left behind even after a crash, and each block carries a CRC32C. A query removes the temp folders its own spill made once it ends. Spilled answers are byte-identical to unspilled ones (tests make every breaker spill and compare). At SF=100 with a 256 MiB limit, Q5 wrote and read back about 29.8 GB and gave the same answer (*measured*).
 
-### DataChunk: row bytes with lazy decode
+### Analyze
 
-A `DataChunk` holds one batch. It is filled one of two ways, never both:
-
-- **From rows** (`AppendRow(data, length)`): the row bytes are copied into the chunk and nothing is decoded. The scan fills chunks this way, straight from the page.
-- **From values** (`AppendValues`): every column already decoded, no row bytes. Projection and Aggregate output this way.
-
-Columns are decoded only when someone needs them:
-
-- `EnsureDecoded(cols)` decodes the listed columns, for the active rows only.
-- `DecodeCell(col, row)` decodes one cell from the row bytes without caching it.
-
-So a filter that reads one column of a ten-column table only ever decodes that column, and only for rows it actually checks.
-
-### The selection vector
-
-A filter does not copy surviving rows. It writes a **selection vector**: the positions of the rows that passed. Later operators read through it. Two filters in a row compose: the second one checks only the rows the first kept and writes a smaller selection, still pointing into the original storage. Within a batch a selection only narrows, so a decoded column stays valid.
-
-### The four vectorized operators
-
-| Operator | Kind | How it works |
-|---|---|---|
-| `VectorizedSeqScanExecutor` | Streaming | Fills a chunk with `TableHeap::ReadRows`: one pin per page per batch |
-| `VectorizedFilterExecutor` | Streaming | Evaluates the predicate cell by cell (with the same short-circuiting as tuple mode) and sets the selection vector; decodes nothing up front |
-| `VectorizedProjectionExecutor` | Streaming | Decodes the columns its expressions read, computes the outputs into a fresh chunk |
-| `VectorizedAggregateExecutor` | Materializing | Reads all input in `Init`, decodes the columns it needs, groups in a `std::map` (key order, like tuple mode) |
-
-Both Aggregate operators return one row of zero defaults (COUNT 0, SUM 0.0) for an aggregate with no `GROUP BY` over empty input. TPC-H results depend on this, and tests check that both modes agree.
-
-### Two interfaces per operator
-
-Every vectorized operator has both `NextBatch(DataChunk*)` and `Next(Tuple*)`. `Next` drains an internal chunk one row at a time and refills it with `NextBatch` when empty. So a vectorized operator works under a tuple-mode parent, and the database's `ExecuteSQL` loop (which calls `Next` on the root) works in both modes. Going the other way, the base `Executor::NextBatch` fills a chunk by calling `Next` in a loop, so any tuple operator can feed a batch consumer.
-
-### How ExecutorFactory picks
-
-`ExecutorFactory::CreateExecutor(plan, ctx, mode)` walks the plan and builds an executor per node, passing the mode down.
-
-- In `VECTORIZED` mode, SeqScan, Filter, Projection and Aggregate get their vectorized versions.
-- IndexScan, HashJoin, NestedLoopJoin, Sort and Limit stay tuple-mode. When one of them sits over a vectorized child, the factory puts a `BatchToTupleAdapter` between them. The adapter hands out rows one at a time through the selection vector (`MaterializeTuple`), without flattening the chunk.
-- In `TUPLE` mode every node gets its tuple executor.
-
-Since the chunk started keeping row bytes, vectorized mode is faster than tuple mode with indexes on 6 of the 8 TPC-H queries we run at SF=0.01 (it takes 0.58–0.87 of that time) and is within 7% of it on the other two, Q14 and Q19 (*measured*).
+With `QueryOptions::analyze`, each plan node's rows and time are recorded. A node's time is thread time added up over workers, so it can be larger than the query's wall-clock time. Use it for proportions and row counts, never to time a query.
 
 ## Engine (`src/engine/`)
 
-**Database** owns the disk manager, buffer pool and catalog, plus the join model if one is loaded.
+**Database** owns the disk manager, buffer pool, the `ColumnarFile`, the catalog and the worker pool, plus the join model if one is loaded. Every constructor opens the file before anything else touches a page: a new or empty file gets its two superblocks, an existing one must pass the checks above, and its tables and indexes come back.
 
 - `Database(db_file, pool_size)`: LRU eviction, no learned join.
 - `Database(db_file, pool_size, EvictionPolicyKind, eviction_model_path, join_model_path)`: any eviction policy, and the join model if `join_model_path` is set (ML build only, else it throws).
 - An ML-build constructor takes on/off flags for the learned join and learned eviction, plus `eviction_version` (`"v2"` by default; anything else is V1).
-- `ExecuteSQL(sql, mode)` or `ExecuteSQL(sql, QueryOptions)`: parse, plan, build executors, run, and return a `QueryResult` (schema, rows, and a `QueryProfile` with the join decision). `Close()` is called even if `Next()` throws.
+- `ExecuteSQL(sql)` or `ExecuteSQL(sql, QueryOptions)`: parse, plan, run in the parallel executor, and return a `QueryResult` (schema, rows, and a `QueryProfile` with the join decision). A table with no storage is refused before anything runs. `LastParallelStats()` reports the last query's threads, morsels, latch wait, memory and spill counts.
 - `ExplainJoinOrder(sql, options)`: parse and plan only.
-- `LoadTable(name, schema, file, delimiter)`: bulk-loads a delimited file (such as TPC-H `.tbl`) and computes the table's stats.
+- `LoadTable(name, schema, file, delimiter)` or `LoadTable(name, schema, file, LoadOptions)`: bulk-loads a delimited file as a columnar table and commits it to the file. Loading the same name again with the same columns replaces the table atomically.
+- `SetDefaultMemoryLimit(bytes)` and `SetTempDirectory(dir)`.
 
-`QueryOptions` holds the mode, a forced join order, `analyze`, and `use_learned_join` (true by default; false plans with the classical optimizer even when a model is loaded).
+`QueryOptions` holds the mode (`ExecutionMode::PARALLEL`, its only value), a forced join order, `analyze`, `use_learned_join` (true by default; false plans with the classical optimizer even when a model is loaded), `threads`, `memory_limit` and `spill_everything` (for tests). `LoadOptions` holds the storage (`StorageKind::COLUMNAR`, its only value), the delimiter, the loader's threads and an optional text that means NULL.
 
 ## Learned Components
 
@@ -347,7 +373,7 @@ ShilmanDB has two learned components. Both are **off by default** and exist only
 
 Both models are trained in Python with PyTorch (`ml/join_optimizer/`, `ml/eviction_policy/`), exported to TorchScript, and loaded in C++ through LibTorch. The PyTorch in `.venv/` and the LibTorch in `third_party/` must be the same version (both 2.11.0). The trained `.pt` files are not checked in; the scripts in `ml/` produce them.
 
-**Measured, both lose or tie against the classical answers.** They are kept as research results, not as the recommended setup.
+**Measured, both lose or tie against the classical answers.** They are kept as research results, not as the recommended setup. Most of their results were measured on the row store; on the columnar core they give the same answers, the learned join takes 0.989-1.114 of the classical plan's time at SF=1 (geometric mean 1.028, a tie), and V2 eviction makes queries 10.0-26.4× slower than LRU at SF=0.1 (15.3) (*measured*).
 
 ### Learned join order
 
@@ -372,19 +398,19 @@ Both learned policies plug in through the same `EvictionPolicy` interface, so th
 - **V1** (`LearnedEvictionPolicy`, for comparison only) keeps the last 64 page accesses and, on eviction, scores every candidate with a page-embedding model.
 - **V2** (`LearnedEvictionPolicyV2`, the default learned one) gives each evictable frame 4 features: log time since its last use, log use count, log time since its second-to-last use, and a dirty flag fixed at 0. It evicts the frame the model says will be reused furthest in the future.
 
-Each falls back to a simple choice if inference fails. V2 spends about 17–183 µs deciding each eviction (pools of 128–2,048 frames), saves no misses on TPC-H, and makes queries 3.5–6.9× slower at SF=0.01 (*measured*).
+Each falls back to a simple choice if inference fails. On the row store V2 spent about 17-183 µs deciding each eviction (pools of 128-2,048 frames), saved no misses on TPC-H, and made queries 3.5-6.9× slower at SF=0.01 (*measured*).
 
 ## Current Limits
 
 The main gaps today (all from the code):
 
-- **No NULLs.** Aggregates over empty input return zero defaults, not NULL.
+- **No NULLs in queries.** Columnar tables store NULLs, but a query that reads a column holding one throws. Aggregates over empty input return zero defaults, not NULL.
 - **`LEFT JOIN` runs as an inner join, silently.** The parser records it; nothing downstream reads it.
-- **No functions** (`extract`, `substring`, casts), no `DISTINCT`, subqueries, `WITH`, set operations or window functions.
+- **No functions** (`extract`, `substring`, casts), no `DISTINCT`, subqueries, `WITH`, set operations or window functions. A few shapes the parser accepts are refused when the plan is compiled, such as `GROUP BY` on an expression and `HAVING` with an aggregate.
 - **Table qualifiers are ignored when binding**, so two joined tables with the same column name read the wrong column. TPC-H's prefixed names (`l_`, `o_`, ...) avoid it.
 - **A single-table `WHERE` condition that names no column is dropped** (`WHERE 1 = 0` returns every row).
-- **Joins written in `WHERE`** link tables for the classical connected check but aren't priced as joins by the cost formula, and the learned path's check counts only `ON` links, so such a query always gets the classical order.
+- **Joins written in `WHERE`** are priced as joins, but the learned path's check counts only `ON` links, so such a query always gets the classical order.
 - **Read-only SQL.** No `CREATE`, `INSERT`, `UPDATE` or `DELETE`; tables are bulk-loaded.
-- **Single-threaded.** One query at a time, no latches.
-- **No crash safety.** No write-ahead log or recovery, and the catalog lives in memory, so reopening a file doesn't bring its tables back.
-- **A row bigger than a page** makes `TableHeap::InsertTuple` loop forever (it only refuses rows over 65,535 bytes).
+- **One query at a time,** and the buffer pool's single latch limits scaling past about 6-8 threads.
+- **No write-ahead log.** Loads and index builds commit atomically, but there is no log for small writes, no file lock (a second process opening the file during a load cuts that load off), and the pages of a replaced table are never reused.
+- **A result cell holds at most 65,535 bytes,** though stored values go up to 1 GiB.

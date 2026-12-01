@@ -10,13 +10,12 @@
 #include <string>
 #include <vector>
 
-#include "buffer/buffer_pool_manager.hpp"
-#include "buffer/lru_eviction_policy.hpp"
 #include "catalog/catalog.hpp"
+#include "engine/database.hpp"
+#include "integration/columnar_rows.hpp"
 #include "parser/parser.hpp"
 #include "planner/column_usage.hpp"
 #include "planner/planner.hpp"
-#include "storage/disk_manager.hpp"
 #include "tpch/tpch_workload.hpp"
 
 namespace shilmandb {
@@ -27,37 +26,35 @@ using Cols = std::vector<uint32_t>;
 class ReadColumnsTest : public ::testing::Test {
 protected:
     std::string db_file_;
-    std::unique_ptr<DiskManager> disk_;
-    std::unique_ptr<BufferPoolManager> bpm_;
-    std::unique_ptr<Catalog> catalog_;
+    std::unique_ptr<Database> db_;
+    Catalog* catalog_{nullptr};
 
     void SetUp() override {
         db_file_ = (std::filesystem::temp_directory_path() /
                     ("shilmandb_read_columns_test_" + std::to_string(::getpid()) + ".db")).string();
         std::filesystem::remove(db_file_);
-        disk_ = std::make_unique<DiskManager>(db_file_);
-        bpm_ = std::make_unique<BufferPoolManager>(256, disk_.get(), std::make_unique<LRUEvictionPolicy>(256));
-        catalog_ = std::make_unique<Catalog>(bpm_.get());
+        db_ = std::make_unique<Database>(db_file_, 256);
+        catalog_ = db_->GetCatalog();
 
-        // Empty tables with made-up stats, so the planner has something to price.
+        // Empty columnar tables with made-up stats, so the planner has something to price.
+        // Columnar, since some tests build indexes on them.
         for (const auto& desc : tpch::TableDescs()) {
-            auto* info = catalog_->CreateTable(desc.name, desc.schema);
+            auto* info = test::EmptyColumnarTable(*db_, desc.name, desc.schema);
             ASSERT_NE(info, nullptr);
             info->stats.row_count = 10000;
         }
     }
 
     void TearDown() override {
-        catalog_.reset();
-        bpm_.reset();
-        disk_.reset();
+        catalog_ = nullptr;
+        db_.reset();
         std::filesystem::remove(db_file_);
     }
 
     std::unique_ptr<PlanNode> Plan(const std::string& sql) {
         Parser parser(sql);
         auto stmt = parser.Parse();
-        Planner planner(catalog_.get());
+        Planner planner(catalog_);
         return planner.Plan(std::move(*stmt));
     }
 

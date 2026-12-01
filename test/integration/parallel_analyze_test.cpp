@@ -15,12 +15,12 @@
 #include "catalog/catalog.hpp"
 #include "engine/database.hpp"
 #include "executor/executor_context.hpp"
-#include "executor/executor_factory.hpp"
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
+#include "reference/executor_factory.hpp"
 #include "tpch/tpch_workload.hpp"
 
-// analyze in the parallel executor: tuple mode's names, depths and rows on the
+// analyze in the parallel executor: the reference's names, depths and rows on the
 // same plan, and per-operator thread times that add up.
 namespace shilmandb {
 namespace {
@@ -94,7 +94,7 @@ std::string NameOf(const PlanNode* node) {
     return "Unknown";
 }
 
-// Tuple mode's analyze, without its times.
+// The reference's analyze, without its times.
 struct Reference {
     std::vector<OperatorProfile> operators;
     std::vector<uint64_t> step_rows;
@@ -113,9 +113,9 @@ void Collect(const PlanNode* node, int depth, const OperatorStatsMap& stats, std
     for (const auto& child : node->children) Collect(child.get(), depth + 1, stats, out);
 }
 
-// Tuple mode's executors with analyze on, run over the plan the parallel mode makes.
+// The reference's executors with analyze on, run over the plan the parallel mode makes.
 // The parallel planner may order joins or pick scans differently from tuple mode's.
-Reference TupleAnalyzeOnParallelPlan(const Database& db, const std::string& sql) {
+Reference ReferenceAnalyzeOnParallelPlan(const Database& db, const std::string& sql) {
     QueryOptions options;
     options.mode = ExecutionMode::PARALLEL;
     Planner planner = db.MakePlanner(options);
@@ -125,7 +125,7 @@ Reference TupleAnalyzeOnParallelPlan(const Database& db, const std::string& sql)
 
     OperatorStatsMap stats;
     ExecutorContext ctx{db.GetBufferPoolManager(), db.GetCatalog(), &stats};
-    auto executor = ExecutorFactory::CreateExecutor(plan.get(), &ctx, ExecutionMode::TUPLE);
+    auto executor = reference::ExecutorFactory::CreateExecutor(plan.get(), &ctx);
     Reference ref;
     executor->Init();
     Tuple tuple;
@@ -273,10 +273,10 @@ const std::vector<std::pair<std::string, std::string>>& WideQueries() {
 }  // namespace
 
 // A LIMIT over a SORT runs as one top n. Its Sort reports the rows
-// it hands up, what tuple mode's Limit pulls from its Sort,
+// it hands up, what the reference's Limit pulls from its Sort,
 // so rows match there too.
 // The extra queries add a HAVING filter, a join's filter and a nested-loop join.
-TEST_F(ParallelAnalyzeTest, NamesAndRowsMatchTupleMode) {
+TEST_F(ParallelAnalyzeTest, NamesAndRowsMatchReference) {
     NeedTpch();
     if (IsSkipped()) return;
     Database* db = tpch_db_.get();
@@ -287,7 +287,7 @@ TEST_F(ParallelAnalyzeTest, NamesAndRowsMatchTupleMode) {
     queries.emplace_back("nested loop", "SELECT r_name, n_name FROM region JOIN nation ON r_regionkey < n_regionkey ORDER BY r_name, n_name");
     for (const auto& [tag, sql] : queries) {
         SCOPED_TRACE(tag);
-        const Reference want = TupleAnalyzeOnParallelPlan(*db, sql);
+        const Reference want = ReferenceAnalyzeOnParallelPlan(*db, sql);
         const QueryResult got = Analyze(*db, sql, 1);
         EXPECT_EQ(got.tuples.size(), want.result_rows);
         ExpectSameShapeAndRows(got.profile.operators, want.operators);
@@ -308,7 +308,7 @@ TEST_F(ParallelAnalyzeTest, TimesAreNonNegativeAndAddUp) {
 }
 
 // Rows equal one thread's at every count; times are thread time, summed over
-// workers, so they may pass the query's wall time. Tuple mode is too slow
+// workers, so they may pass the query's wall time. The reference is too slow
 // here in Debug, so the extra queries above compare these operators with it.
 TEST_F(ParallelAnalyzeTest, SeveralThreadsOnFortyRowGroups) {
     Database& db = NeedWide();
@@ -331,11 +331,11 @@ TEST_F(ParallelAnalyzeTest, SeveralThreadsOnFortyRowGroups) {
 }
 
 // A LIMIT with no ORDER BY stops early. Workers read ahead of it,
-// and a scan counts whole morsels, so rows below the limit may pass tuple mode's.
-TEST_F(ParallelAnalyzeTest, EarlyLimitRowsAtLeastTupleMode) {
+// and a scan counts whole morsels, so rows below the limit may pass the reference's.
+TEST_F(ParallelAnalyzeTest, EarlyLimitRowsAtLeastReference) {
     Database& db = NeedWide();
     const std::string sql = "SELECT w_id, w_tag FROM wide40 WHERE w_amt > 100.00 LIMIT 50";
-    const Reference want = TupleAnalyzeOnParallelPlan(db, sql);
+    const Reference want = ReferenceAnalyzeOnParallelPlan(db, sql);
     ASSERT_EQ(want.result_rows, 50u);
     for (unsigned threads : {1u, 4u, 8u}) {
         SCOPED_TRACE(std::to_string(threads) + " threads");

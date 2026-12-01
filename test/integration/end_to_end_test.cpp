@@ -4,7 +4,9 @@
 
 #include "engine/database.hpp"
 #include "common/exception.hpp"
+#include "integration/columnar_rows.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <set>
 
@@ -27,11 +29,12 @@ protected:
     void LoadSimpleTable(Database& db, const std::string& name,
                          const Schema& schema,
                          const std::vector<std::vector<Value>>& rows) {
-        auto* table_info = db.GetCatalog()->CreateTable(name, schema);
-        for (const auto& row : rows) {
-            (void)table_info->table->InsertTuple(Tuple(row, schema));
-        }
-        db.GetCatalog()->UpdateTableStats(name);
+        test::LoadColumnarRows(db, name, schema, rows);
+    }
+
+    // Runs sql in the parallel executor.
+    static QueryResult Run(Database& db, const std::string& sql) {
+        return db.ExecuteSQL(sql, ExecutionMode::PARALLEL);
     }
 };
 
@@ -51,7 +54,7 @@ TEST_F(EndToEndTest, SimpleSelectStar) {
     };
     LoadSimpleTable(db, "t", schema, rows);
 
-    auto result = db.ExecuteSQL("SELECT id, name, score FROM t");
+    auto result = Run(db, "SELECT id, name, score FROM t");
     ASSERT_EQ(result.tuples.size(), 3u);
 }
 
@@ -71,7 +74,7 @@ TEST_F(EndToEndTest, FilterQuery) {
     };
     LoadSimpleTable(db, "t", schema, rows);
 
-    auto result = db.ExecuteSQL("SELECT id, score FROM t WHERE score > 15");
+    auto result = Run(db, "SELECT id, score FROM t WHERE score > 15");
     ASSERT_EQ(result.tuples.size(), 2u);
     for (const auto& tuple : result.tuples) {
         auto score = tuple.GetValue(result.schema, 1).integer_;
@@ -102,7 +105,7 @@ TEST_F(EndToEndTest, JoinQuery) {
     LoadSimpleTable(db, "t1", s1, rows1);
     LoadSimpleTable(db, "t2", s2, rows2);
 
-    auto result = db.ExecuteSQL(
+    auto result = Run(db,
         "SELECT t1.id, name, val FROM t1 JOIN t2 ON t1.id = t2.tid");
     ASSERT_EQ(result.tuples.size(), 3u);
 
@@ -134,17 +137,21 @@ TEST_F(EndToEndTest, AggregateQuery) {
     };
     LoadSimpleTable(db, "t", schema, rows);
 
-    auto result = db.ExecuteSQL(
+    auto result = Run(db,
         "SELECT id, COUNT(*), SUM(val) FROM t GROUP BY id");
     ASSERT_EQ(result.tuples.size(), 2u);
 
-    // std::map orders by key, so group 1 before group 2
+    // Groups come in hash order, so sort them by key; COUNT is a BIGINT
+    std::sort(result.tuples.begin(), result.tuples.end(), [&](const Tuple& a, const Tuple& b) {
+        return a.GetValue(result.schema, 0).integer_ < b.GetValue(result.schema, 0).integer_;
+    });
+    ASSERT_EQ(result.schema.GetColumn(1).type, TypeId::BIGINT);
     EXPECT_EQ(result.tuples[0].GetValue(result.schema, 0).integer_, 1);
-    EXPECT_EQ(result.tuples[0].GetValue(result.schema, 1).integer_, 2);
+    EXPECT_EQ(result.tuples[0].GetValue(result.schema, 1).bigint_, 2);
     EXPECT_DOUBLE_EQ(result.tuples[0].GetValue(result.schema, 2).decimal_, 30.0);
 
     EXPECT_EQ(result.tuples[1].GetValue(result.schema, 0).integer_, 2);
-    EXPECT_EQ(result.tuples[1].GetValue(result.schema, 1).integer_, 1);
+    EXPECT_EQ(result.tuples[1].GetValue(result.schema, 1).bigint_, 1);
     EXPECT_DOUBLE_EQ(result.tuples[1].GetValue(result.schema, 2).decimal_, 30.0);
 }
 
@@ -162,7 +169,7 @@ TEST_F(EndToEndTest, OrderByAndLimit) {
     }
     LoadSimpleTable(db, "t", schema, rows);
 
-    auto result = db.ExecuteSQL(
+    auto result = Run(db,
         "SELECT id, score FROM t ORDER BY score DESC LIMIT 3");
     ASSERT_EQ(result.tuples.size(), 3u);
     EXPECT_EQ(result.tuples[0].GetValue(result.schema, 1).integer_, 100);
@@ -176,7 +183,7 @@ TEST_F(EndToEndTest, OrderByAndLimit) {
 
 TEST_F(EndToEndTest, NonexistentTableThrows) {
     Database db(test_file_);
-    EXPECT_THROW((void)db.ExecuteSQL("SELECT id FROM nonexistent"), DatabaseException);
+    EXPECT_THROW((void)Run(db, "SELECT id FROM nonexistent"), DatabaseException);
 }
 
 // ---------------------------------------------------------------------------
@@ -225,7 +232,7 @@ TEST_F(EndToEndTest, Q10ShapeOnSyntheticData) {
         {Value(20), Value(std::string("UK"))}
     });
 
-    auto result = db.ExecuteSQL(
+    auto result = Run(db,
         "SELECT c_custkey, SUM(l_price) "
         "FROM customer, orders, lineitem, nation "
         "WHERE c_custkey = o_custkey "
@@ -259,7 +266,7 @@ TEST_F(EndToEndTest, CaseInSumGroupedByKey) {
         {Value(std::string("RAIL")), Value(std::string("LOW"))}
     });
 
-    auto result = db.ExecuteSQL(
+    auto result = Run(db,
         "SELECT mode, "
         "SUM(CASE WHEN priority = 'URGENT' THEN 1 ELSE 0 END) "
         "FROM t GROUP BY mode ORDER BY mode");

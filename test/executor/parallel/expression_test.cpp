@@ -3,12 +3,13 @@
 #include "catalog/schema.hpp"
 #include "common/exception.hpp"
 #include "engine/database.hpp"
-#include "executor/expression_evaluator.hpp"
 #include "executor/parallel/batch.hpp"
 #include "executor/parallel/decimal.hpp"
 #include "executor/parallel/expression.hpp"
 #include "executor/parallel/vector.hpp"
 #include "parser/ast.hpp"
+#include "reference/expression_evaluator.hpp"
+#include "reference/reference.hpp"
 #include "types/column_type.hpp"
 #include "types/tuple.hpp"
 #include "types/value.hpp"
@@ -524,7 +525,7 @@ TEST(ParallelExpressionTest, LikeFastPathsMatchMatchLike) {
             auto like = Bin(Op::LIKE, Col("p_type", s), Str(pattern));
             std::vector<uint16_t> expected;
             for (uint16_t r = 0; r < 6; ++r) {
-                if (MatchLike(values[r], pattern)) expected.push_back(r);
+                if (reference::MatchLike(values[r], pattern)) expected.push_back(r);
             }
             EXPECT_EQ(Selected(*Compile(*like, t), t), expected) << pattern << " dictionary " << dictionary;
         }
@@ -539,7 +540,7 @@ TEST(ParallelExpressionTest, LikeFastPathsMatchMatchLike) {
     t.Finish(6);
     std::vector<uint16_t> expected;
     for (uint16_t r = 0; r < 6; ++r) {
-        if (MatchLike(strs[r], pats[r])) expected.push_back(r);
+        if (reference::MatchLike(strs[r], pats[r])) expected.push_back(r);
     }
     auto like = Bin(Op::LIKE, Col("s", s), Col("p", p));
     EXPECT_EQ(Selected(*Compile(*like, t), t), expected);
@@ -761,7 +762,7 @@ TEST(ParallelExpressionTest, IntendedDifferencesFromToday) {
     const Vector v = EvaluateAll(*compiled, t);
     EXPECT_EQ(v.F64()[0], 3.5);
     EXPECT_EQ(v.F64()[1], 0.25);
-    const Value today = EvaluateExpression(half.get(), positive, schema);
+    const Value today = reference::EvaluateExpression(half.get(), positive, schema);
     EXPECT_EQ(today.type_, TypeId::INTEGER);
     EXPECT_EQ(today.integer_, 3);
 
@@ -772,7 +773,7 @@ TEST(ParallelExpressionTest, IntendedDifferencesFromToday) {
     const Vector tv = EvaluateAll(*text_c, t);
     EXPECT_EQ(View(tv.StrAt(0)), "yes");
     EXPECT_EQ(View(tv.StrAt(1)), "");
-    EXPECT_EQ(EvaluateExpression(text.get(), negative, schema).type_, TypeId::INTEGER);
+    EXPECT_EQ(reference::EvaluateExpression(text.get(), negative, schema).type_, TypeId::INTEGER);
 
     auto day = std::make_unique<CaseExpression>();
     day->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(0)), Lit(Value::MakeDate(10)));
@@ -781,7 +782,7 @@ TEST(ParallelExpressionTest, IntendedDifferencesFromToday) {
     const Vector dv = EvaluateAll(*day_c, t);
     EXPECT_EQ(dv.I64()[0], 10);
     EXPECT_EQ(dv.I64()[1], 0);
-    EXPECT_EQ(EvaluateExpression(day.get(), negative, schema).type_, TypeId::INTEGER);
+    EXPECT_EQ(reference::EvaluateExpression(day.get(), negative, schema).type_, TypeId::INTEGER);
 }
 
 TEST(ParallelExpressionTest, WideComparisonsAtExactTies) {
@@ -1028,12 +1029,21 @@ protected:
                 ("shilmandb_parallel_expression_test_" + std::to_string(::getpid()) + suffix)).string();
     }
 
-    // The ids of the rows this WHERE keeps, sorted.
-    std::vector<int32_t> Ids(const std::string& where, ExecutionMode mode) {
+    // The ids of the rows this WHERE keeps in the parallel executor, sorted.
+    std::vector<int32_t> Ids(const std::string& where) {
         QueryOptions options;
-        options.mode = mode;
+        options.mode = ExecutionMode::PARALLEL;
         options.threads = 1;
-        const QueryResult r = db_->ExecuteSQL("SELECT id FROM t WHERE " + where, options);
+        return IdsOf(db_->ExecuteSQL("SELECT id FROM t WHERE " + where, options));
+    }
+
+    // The same through the reference.
+    std::vector<int32_t> ReferenceIds(const std::string& where) {
+        return IdsOf(reference::RunQuery(*db_, "SELECT id FROM t WHERE " + where));
+    }
+
+    // A result's ids, sorted.
+    static std::vector<int32_t> IdsOf(const QueryResult& r) {
         std::vector<int32_t> ids;
         for (const Tuple& row : r.tuples) ids.push_back(row.GetValue(r.schema, 0).integer_);
         std::sort(ids.begin(), ids.end());
@@ -1045,8 +1055,8 @@ TEST_F(ParallelDecimalLiteralTest, FullPrecisionLiteralsFindTheirRow) {
     for (const std::string where : {"m18 = 1234567890123456.78", "m18 >= 1234567890123456.78", "m18 IN (1234567890123456.78, 3)",
                                     "n18 = 123456789012345678.0", "n18 >= 123456789012345678.0", "n18 IN (123456789012345678.0, 3)",
                                     "big = 9007199254740993.0", "big >= 9007199254740993.0", "big IN (9007199254740993.0, 3)"}) {
-        EXPECT_EQ(Ids(where, ExecutionMode::PARALLEL), std::vector<int32_t>{1}) << where;
-        EXPECT_EQ(Ids(where, ExecutionMode::VECTORIZED), std::vector<int32_t>{1}) << where;
+        EXPECT_EQ(Ids(where), std::vector<int32_t>{1}) << where;
+        EXPECT_EQ(ReferenceIds(where), std::vector<int32_t>{1}) << where;
     }
 }
 
@@ -1055,8 +1065,8 @@ TEST_F(ParallelDecimalLiteralTest, IntendedDifferenceNeighbouringLiteralsDontMat
     // The new mode compares the exact values and finds nothing.
     for (const std::string where : {"m18 = 1234567890123456.77", "m18 >= 1234567890123456.79", "m18 IN (1234567890123456.77, 3)",
                                     "n18 = 123456789012345677.0", "big = 9007199254740992.0"}) {
-        EXPECT_EQ(Ids(where, ExecutionMode::PARALLEL), std::vector<int32_t>{}) << where;
-        EXPECT_EQ(Ids(where, ExecutionMode::VECTORIZED), std::vector<int32_t>{1}) << where;
+        EXPECT_EQ(Ids(where), std::vector<int32_t>{}) << where;
+        EXPECT_EQ(ReferenceIds(where), std::vector<int32_t>{1}) << where;
     }
 }
 

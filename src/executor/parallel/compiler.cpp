@@ -1,7 +1,6 @@
 #include "executor/parallel/compiler.hpp"
 #include "catalog/catalog.hpp"
 #include "common/exception.hpp"
-#include "executor/columnar_scan_executor.hpp"
 #include "executor/parallel/basic_operators.hpp"
 #include "executor/parallel/expression.hpp"
 #include "executor/parallel/hash_aggregate.hpp"
@@ -36,7 +35,7 @@ const char* PlanNodeTypeName(PlanNodeType type) {
     return "UNKNOWN";
 }
 
-// Every scan's table must be stored by column; checked before anything compiles.
+// Every scan's table must have storage; checked before anything compiles.
 void CheckTables(const PlanNode& node, Catalog& catalog) {
     const std::string* name = nullptr;
     if (node.type == PlanNodeType::SEQ_SCAN) name = &static_cast<const SeqScanPlanNode&>(node).table_name;
@@ -44,7 +43,7 @@ void CheckTables(const PlanNode& node, Catalog& catalog) {
     if (name != nullptr) {
         const TableInfo* info = catalog.GetTable(*name);
         if (info == nullptr) throw DatabaseException("Table not found: " + *name);
-        if (info->storage != StorageKind::COLUMNAR) throw DatabaseException("the parallel executor reads only columnar tables: " + *name);
+        if (info->columnar == nullptr) throw DatabaseException(NeverLoadedError(*name));
     }
     for (const auto& child : node.children) CheckTables(*child, catalog);
 }
@@ -94,7 +93,7 @@ struct JoinKey {
     uint32_t right{0};  // a right child column, numbered as the right child does
 };
 
-// The first column with this name, as today's hash join looks it up.
+// The first column with this name; table qualifiers are ignored.
 std::optional<uint32_t> FirstNamed(const Schema& schema, const std::string& name) {
     for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) {
         if (schema.GetColumn(i).name == name) return i;
@@ -102,7 +101,7 @@ std::optional<uint32_t> FirstNamed(const Schema& schema, const std::string& name
     return std::nullopt;
 }
 
-// Today's rule: a column found on one side only decides; else a qualified
+// A column found on one side only decides its side; else a qualified
 // column, a before b, is taken as the left one; else a left, b right.
 std::optional<std::pair<uint32_t, uint32_t>> ResolveKeyColumns(const ColumnRef& a, const ColumnRef& b, const Schema& left, const Schema& right) {
     const std::optional<uint32_t> a_left = FirstNamed(left, a.column_name);
@@ -276,7 +275,7 @@ private:
 
     // Slot k holds needed[k]; NUMERIC slots carry their precision so sums can stay narrow.
     // A fused predicate's columns are read inside the scan and never handed up.
-    // NULLs are refused in every column the plan lists, as today's scan does.
+    // NULLs are refused in every column the plan lists, even one never read.
     ScanSpec SpecFor(const std::string& table_name, const Schema& schema, const std::optional<std::vector<uint32_t>>& read_columns, const Expression* predicate, const std::vector<uint32_t>& needed) {
         const TableInfo& info = *ctx_.catalog->GetTable(table_name);
         const ColumnarTable* table = info.columnar.get();
@@ -313,7 +312,7 @@ private:
         return ScanLayout(*ctx_.catalog->GetTable(scan.table_name)->columnar, needed);
     }
 
-    // The same scan over the index's matches, [low, high] inclusive as today's index scan.
+    // The same scan over the index's matches, [low, high] inclusive.
     // Rows come in row-position order; a filter right above still runs inside.
     InputLayout IndexScan(const IndexScanPlanNode& scan, const FilterPlanNode* filter, const std::vector<uint32_t>& needed) {
         if (ctx_.catalog->GetIndex(scan.index_name) == nullptr) throw DatabaseException("IndexScanExecutor: index not found: " + scan.index_name);

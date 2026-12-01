@@ -978,7 +978,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         }
     }
 
-    // The parallel executor counts in 64 bits; the other modes keep INTEGER.
+    // Parallel planning types COUNT as BIGINT; planning without it keeps INTEGER.
     const TypeId count_type = parallel_planning_ ? TypeId::BIGINT : TypeId::INTEGER;
 
     auto has_aggregate_in_select = [&]() {

@@ -17,7 +17,7 @@
 
 // Random tables and random queries for testing the parallel executor.
 // The generator stays clear of the known, intended differences between it and
-// vectorized mode. Every draw comes from mt19937_64's raw output (fixed by the
+// tuple mode. Every draw comes from mt19937_64's raw output (fixed by the
 // standard) and happens in its own statement, so every platform and compiler
 // generates the same queries.
 namespace shilmandb::test {

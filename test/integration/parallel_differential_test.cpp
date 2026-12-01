@@ -23,11 +23,11 @@
 #include "engine/database.hpp"
 #include "executor/parallel/memory_budget.hpp"
 #include "integration/parallel_random_queries.hpp"
-#include "parser/parser.hpp"
 #include "planner/plan_dump.hpp"
-#include "planner/planner.hpp"
+#include "reference/reference.hpp"
 
-// Random tables and random queries: the parallel executor against vectorized mode.
+// Random tables and random queries: the parallel executor against the reference,
+// which answers as tuple mode did.
 // The generator (parallel_random_queries.hpp) stays clear of the known, intended
 // differences between the two, so every mismatch it finds is a bug.
 namespace shilmandb {
@@ -302,13 +302,13 @@ void SkipEmptyInputCells(const GeneratedQuery& q, std::vector<Row>& rows) {
     }
 }
 
-// sql's COUNT columns in today's plan on db, which parallel plans type BIGINT.
+// sql's COUNT columns in the reference's plan on db, which parallel plans type BIGINT.
 std::vector<bool> CountsOf(const Database& db, const std::string& sql) {
-    return test::CountColumns(*db.MakePlanner(QueryOptions{}).Plan(std::move(*Parser(sql).Parse())));
+    return test::CountColumns(*reference::Plan(db, sql).plan);
 }
 
 // How got differs from want_all, or "" when it may stand in for it.
-// With a LIMIT, want_all is vectorized mode's answer without the LIMIT.
+// With a LIMIT, want_all is the reference's answer without the LIMIT.
 // counts marks want_all's COUNT columns: BIGINT in got where want_all has INTEGER.
 std::string Difference(const GeneratedQuery& q, const QueryResult& got, const QueryResult& want_all, const std::vector<bool>& counts) {
     std::vector<uint32_t> got_columns;
@@ -363,6 +363,18 @@ Outcome RunQuery(Database& db, const std::string& sql, ExecutionMode mode, unsig
     return out;
 }
 
+// Runs sql through the reference, catching what it throws.
+Outcome RunReference(Database& db, const std::string& sql) {
+    Outcome out;
+    try {
+        out.result = reference::RunQuery(db, sql);
+    } catch (const std::exception& e) {
+        out.threw = true;
+        out.error = e.what();
+    }
+    return out;
+}
+
 // ---- The test ----
 
 // One shard of the seeds per test, each seed on a fresh file.
@@ -385,7 +397,7 @@ protected:
 INSTANTIATE_TEST_SUITE_P(Seeds, ParallelDifferentialTest, ::testing::Range(0, kShards));
 
 // Shard k runs every kShards-th seed, starting at k + 1.
-TEST_P(ParallelDifferentialTest, RandomQueriesMatchVectorized) {
+TEST_P(ParallelDifferentialTest, RandomQueriesMatchReference) {
     std::map<std::string, int> shapes;
     int failures = 0;
     int errors = 0;
@@ -420,7 +432,7 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchVectorized) {
             if (q.star) ++star_joins;
             if (q.count_column >= 0) ++empty_unsafe;
             const std::string sql = q.Sql();
-            const Outcome want = RunQuery(db, sql, ExecutionMode::VECTORIZED);
+            const Outcome want = RunReference(db, sql);
             const Outcome got = RunQuery(db, sql, ExecutionMode::PARALLEL);
             // The smallest budget one thread allows; every other seed spills everything too.
             // On the other seeds every other query keeps nothing on the floors, so its finished
@@ -447,13 +459,13 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchVectorized) {
                 if (q.keys.empty() && q.limit >= 0) ++unordered_limits;
             }
             Outcome all;
-            if (!want.threw && q.limit >= 0) all = RunQuery(db, q.Sql(false), ExecutionMode::VECTORIZED);
-            // How a parallel outcome differs from vectorized mode's, or "".
+            if (!want.threw && q.limit >= 0) all = RunReference(db, q.Sql(false));
+            // How a parallel outcome differs from the reference's, or "".
             const auto differs = [&](const Outcome& out, const std::string& who) -> std::string {
                 if (want.threw || out.threw) {
                     if (!want.threw) return who + " threw: " + out.error;
-                    if (!out.threw) return who + " didn't throw; vectorized threw: " + want.error;
-                    if (out.error != want.error) return who + " threw '" + out.error + "', vectorized threw '" + want.error + "'";
+                    if (!out.threw) return who + " didn't throw; the reference threw: " + want.error;
+                    if (out.error != want.error) return who + " threw '" + out.error + "', the reference threw '" + want.error + "'";
                     return "";
                 }
                 if (q.limit >= 0) {

@@ -16,8 +16,8 @@ struct PhysicalPlan {
     ResultSink* result{nullptr};
 };
 
-// Throws DatabaseException("the parallel executor reads only columnar tables: <name>")
-// for a row-store table, checked first, and
+// Throws DatabaseException("table '<name>' was created but never loaded")
+// for a table with no storage, checked first, and
 // "the parallel executor can't run <TYPE> yet" for a node it doesn't handle.
 [[nodiscard]] PhysicalPlan CompilePlan(const PlanNode& root, QueryContext& ctx);
 

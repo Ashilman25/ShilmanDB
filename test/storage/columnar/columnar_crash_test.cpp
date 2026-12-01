@@ -28,9 +28,7 @@
 
 #include "catalog/catalog.hpp"
 #include "engine/database.hpp"
-#include "executor/executor_context.hpp"
-#include "executor/executor_factory.hpp"
-#include "planner/plan_node.hpp"
+#include "integration/columnar_rows.hpp"
 #include "storage/columnar/superblock.hpp"
 #include "storage/slotted_page.hpp"
 #include "tpch/tpch_workload.hpp"
@@ -120,32 +118,26 @@ LoadOptions Columnar() {
     return options;
 }
 
-// The single number a COUNT(*) query returns.
-int64_t CountOf(Database& db, const std::string& sql) {
-    const QueryResult result = db.ExecuteSQL(sql);
-    return result.tuples.at(0).GetValue(result.schema, 0).integer_;
+// The parallel executor on one thread, so a table's rows come in file order.
+QueryOptions Serial() {
+    QueryOptions options{ExecutionMode::PARALLEL};
+    options.threads = 1;
+    return options;
 }
 
-// Rows a hand-built index scan returns for one key; checks each row's key.
+// The single number a COUNT(*) query returns; COUNT is a BIGINT.
+int64_t CountOf(Database& db, const std::string& sql) {
+    const QueryResult result = db.ExecuteSQL(sql, Serial());
+    return result.tuples.at(0).GetValue(result.schema, 0).bigint_;
+}
+
+// Rows the index holds for one key, fetched from storage; checks each row's key.
 int64_t IndexCount(Database& db, const std::string& table, const std::string& index, const std::string& column,
                    const std::string& where) {
-    const TableInfo* info = db.GetCatalog()->GetTable(table);
-    const uint32_t col = info->schema.GetColumnIndex(column);
-    auto plan = std::make_unique<IndexScanPlanNode>(info->schema, table, index);
-    plan->low_key = Value(kKey);
-    plan->high_key = Value(kKey);
-
-    ExecutorContext ctx{db.GetBufferPoolManager(), db.GetCatalog()};
-    auto exec = ExecutorFactory::CreateExecutor(plan.get(), &ctx, ExecutionMode::TUPLE);
-    exec->Init();
-    Tuple tuple;
-    int64_t rows = 0;
-    while (exec->Next(&tuple)) {
-        ++rows;
-        EXPECT_EQ(tuple.GetValue(info->schema, col).bigint_, kKey) << where;
-    }
-    exec->Close();
-    return rows;
+    const QueryResult rows = test::IndexRows(db, table, index, Value(kKey), Value(kKey));
+    const uint32_t col = rows.schema.GetColumnIndex(column);
+    for (const Tuple& tuple : rows.tuples) EXPECT_EQ(tuple.GetValue(rows.schema, col).bigint_, kKey) << where;
+    return static_cast<int64_t>(rows.tuples.size());
 }
 
 // Same type, then the same bytes in the member that type uses.
@@ -162,71 +154,53 @@ bool SameBits(const Value& a, const Value& b) {
     return false;
 }
 
-// SELECT * from a row-store load of file, loaded once per table and file.
-const QueryResult& RowStoreRows(const std::string& table, const Schema& schema, const std::string& file) {
+// A .tbl file's rows, parsed as the row store parsed them, read once per file.
+const QueryResult& FileRows(const std::string& table, const Schema& schema, const std::string& file) {
     static std::map<std::string, QueryResult> loaded;
     const std::string key = table + "|" + file;
     if (auto it = loaded.find(key); it != loaded.end()) return it->second;
-
-    const std::string path = TempPath("row_" + std::to_string(loaded.size()));
-    std::filesystem::remove(path);
-    const RemoveOnExit remove_path{path};
-    QueryResult rows;
-    {
-        Database db(path, kPoolSize);
-        db.LoadTable(table, schema, file);
-        rows = db.ExecuteSQL("SELECT * FROM " + table);
-    }
-    return loaded.emplace(key, std::move(rows)).first->second;
+    return loaded.emplace(key, test::TblRows(file, schema)).first->second;
 }
 
 // Checks two row lists match bit for bit, row by row, in order.
-void ExpectSameTuples(const Schema& schema, const std::vector<Tuple>& want, const std::vector<Tuple>& got,
-                      const std::string& what) {
+void ExpectSameTuples(const Schema& want_schema, const std::vector<Tuple>& want, const Schema& got_schema,
+                      const std::vector<Tuple>& got, const std::string& what) {
     ASSERT_EQ(got.size(), want.size()) << what;
     for (size_t r = 0; r < want.size(); ++r) {
-        for (uint32_t c = 0; c < schema.GetColumnCount(); ++c) {
-            const Value x = want[r].GetValue(schema, c);
-            const Value y = got[r].GetValue(schema, c);
-            ASSERT_TRUE(SameBits(x, y)) << what << " row " << r << " column " << schema.GetColumn(c).name << " is "
+        for (uint32_t c = 0; c < want_schema.GetColumnCount(); ++c) {
+            const Value x = want[r].GetValue(want_schema, c);
+            const Value y = got[r].GetValue(got_schema, c);
+            ASSERT_TRUE(SameBits(x, y)) << what << " row " << r << " column " << want_schema.GetColumn(c).name << " is "
                                         << y.ToString() << ", want " << x.ToString();
         }
     }
 }
 
-// Checks every row and column, in row order, against a row-store load of file.
+// Checks every row and column, in row order, against the rows of file.
 void ExpectSameRows(Database& db, const std::string& table, const Schema& schema, const std::string& file,
                     const std::string& at) {
     ASSERT_FALSE(file.empty()) << at << ": no input file named for " << table;
-    const QueryResult& want = RowStoreRows(table, schema, file);
-    const QueryResult got = db.ExecuteSQL("SELECT * FROM " + table);
+    const QueryResult& want = FileRows(table, schema, file);
+    const QueryResult got = db.ExecuteSQL("SELECT * FROM " + table, Serial());
     ASSERT_EQ(got.schema.GetColumnCount(), want.schema.GetColumnCount()) << at << ": " << table;
-    ExpectSameTuples(want.schema, want.tuples, got.tuples, at + ": " + table);
+    ExpectSameTuples(want.schema, want.tuples, got.schema, got.tuples, at + ": " + table);
 }
 
-// Reads every entry of the index, all columns, and checks it against a row-store load.
+// Reads every entry of the index, all columns, and checks it against file's rows.
 // Equal keys sit in file order, so a stable sort by key matches the tree.
 void ExpectSameIndexRows(Database& db, const std::string& table, const Schema& schema, const std::string& file,
                          const std::string& index, const std::string& column, const std::string& at) {
     ASSERT_FALSE(file.empty()) << at << ": no input file named for " << table;
-    const QueryResult& loaded = RowStoreRows(table, schema, file);
+    const QueryResult& loaded = FileRows(table, schema, file);
     const uint32_t key = loaded.schema.GetColumnIndex(column);
     std::vector<Tuple> want = loaded.tuples;
     std::stable_sort(want.begin(), want.end(), [&](const Tuple& a, const Tuple& b) {
         return a.GetValue(loaded.schema, key) < b.GetValue(loaded.schema, key);
     });
 
-    const TableInfo* info = db.GetCatalog()->GetTable(table);
-    ASSERT_NE(info, nullptr) << at;
-    const IndexScanPlanNode plan(info->schema, table, index);
-    ExecutorContext ctx{db.GetBufferPoolManager(), db.GetCatalog()};
-    auto exec = ExecutorFactory::CreateExecutor(&plan, &ctx, ExecutionMode::TUPLE);
-    std::vector<Tuple> got;
-    exec->Init();
-    Tuple tuple;
-    while (exec->Next(&tuple)) got.push_back(tuple);
-    exec->Close();
-    ExpectSameTuples(loaded.schema, want, got, at + ": " + index);
+    ASSERT_NE(db.GetCatalog()->GetTable(table), nullptr) << at;
+    const QueryResult got = test::IndexRows(db, table, index);
+    ExpectSameTuples(loaded.schema, want, got.schema, got.tuples, at + ": " + index);
 }
 
 // What one committed version of the file holds.
@@ -256,7 +230,7 @@ void ExpectVersion(Database& db, const Version& v, const std::string& where) {
 
     if (v.supplier_rows == 0) {
         EXPECT_EQ(catalog->GetTable("supplier"), nullptr) << at;
-        EXPECT_THROW((void)db.ExecuteSQL("SELECT COUNT(*) FROM supplier"), std::exception) << at;
+        EXPECT_THROW((void)db.ExecuteSQL("SELECT COUNT(*) FROM supplier", Serial()), std::exception) << at;
         return;
     }
     ASSERT_NE(catalog->GetTable("supplier"), nullptr) << at;
@@ -658,19 +632,18 @@ TEST_F(ColumnarCrashTest, KillDuringReplaces) {
         for (const std::string& line : TblLines(data_dir_ + "supplier.tbl", 50)) out << line << '\n';
     }
 
-    // The row store's answers for both files
+    // Both files' answers, from their fields parsed as the row store parsed them
     const std::string key_sql = "SELECT COUNT(*) FROM supplier WHERE s_nationkey = " + std::to_string(kKey);
     int64_t row_rows[2] = {0, 0};    // [0] the full file, [1] the 50-line copy
     int64_t row_answer[2] = {0, 0};
     const std::string sources[2] = {data_dir_ + "supplier.tbl", half_path};
     for (int v = 0; v < 2; ++v) {
-        const std::string row_file = TempPath("kill_row_" + std::to_string(v));
-        std::filesystem::remove(row_file);
-        const RemoveOnExit remove_row{row_file};
-        Database row(row_file, kPoolSize);
-        row.LoadTable("supplier", tpch::SupplierSchema(), sources[v]);
-        row_rows[v] = CountOf(row, "SELECT COUNT(*) FROM supplier");
-        row_answer[v] = CountOf(row, key_sql);
+        const QueryResult& rows = FileRows("supplier", tpch::SupplierSchema(), sources[v]);
+        const uint32_t nation = rows.schema.GetColumnIndex("s_nationkey");
+        row_rows[v] = static_cast<int64_t>(rows.tuples.size());
+        row_answer[v] = std::count_if(rows.tuples.begin(), rows.tuples.end(), [&](const Tuple& t) {
+            return t.GetValue(rows.schema, nation) == Value(kKey);
+        });
     }
     ASSERT_EQ(row_rows[0], 100);
     ASSERT_EQ(row_rows[1], 50);

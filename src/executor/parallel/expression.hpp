@@ -30,7 +30,7 @@ private:
 class CompiledExpr {
 public:
     // Throws DatabaseException for AGGREGATE, STAR, an unbound column, a column not in
-    // the layout, and anything today's executor would reject on every row.
+    // the layout, and anything that would fail on every row.
     [[nodiscard]] static std::unique_ptr<CompiledExpr> Compile(const Expression& expr, const InputLayout& in);
 
     // The AND of several expressions as one tree, left first; nullptr for none.

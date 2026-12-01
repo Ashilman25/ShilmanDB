@@ -3,7 +3,7 @@
 #include <unistd.h>
 
 #include "engine/database.hpp"
-#include "common/exception.hpp"
+#include "integration/columnar_rows.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -36,8 +36,11 @@ std::vector<std::string> SortedRows(const QueryResult& result) {
     return rows;
 }
 
+// The parallel executor with no forced order and no analyze.
+const QueryOptions kParallel{ExecutionMode::PARALLEL};
+
 QueryOptions Forced(std::vector<int> order, bool analyze = false) {
-    QueryOptions options;
+    QueryOptions options{ExecutionMode::PARALLEL};
     options.forced_join_order = std::move(order);
     options.analyze = analyze;
     return options;
@@ -71,18 +74,12 @@ protected:
 
     void LoadSimpleTable(const std::string& name, const Schema& schema,
                          const std::vector<std::vector<int32_t>>& rows) {
-        auto* table_info = db_->GetCatalog()->CreateTable(name, schema);
-        for (const auto& row : rows) {
-            std::vector<Value> values;
-            for (int32_t v : row) values.emplace_back(v);
-            (void)table_info->table->InsertTuple(Tuple(values, schema));
-        }
-        db_->GetCatalog()->UpdateTableStats(name);
+        test::LoadColumnarInts(*db_, name, schema, rows);
     }
 };
 
 TEST_F(QueryProfileTest, DefaultFillsJoinInfoOnly) {
-    auto result = db_->ExecuteSQL(kSql);
+    auto result = db_->ExecuteSQL(kSql, kParallel);
 
     ASSERT_EQ(result.tuples.size(), 5u);
     EXPECT_EQ(result.profile.join.tables, (std::vector<std::string>{"a", "b", "c"}));
@@ -94,7 +91,7 @@ TEST_F(QueryProfileTest, DefaultFillsJoinInfoOnly) {
 }
 
 TEST_F(QueryProfileTest, EveryConnectedOrderSameRows) {
-    const auto expected = SortedRows(db_->ExecuteSQL(kSql));
+    const auto expected = SortedRows(db_->ExecuteSQL(kSql, kParallel));
     ASSERT_EQ(expected.size(), 5u);
 
     const std::vector<std::vector<int>> orders = {{0, 1, 2}, {1, 0, 2}, {1, 2, 0}, {2, 1, 0}};
@@ -145,16 +142,11 @@ TEST_F(QueryProfileTest, AnalyzeOperatorTree) {
     }
 }
 
-TEST_F(QueryProfileTest, AnalyzeVectorizedThrows) {
-    EXPECT_THROW((void)db_->ExecuteSQL(kSql, QueryOptions{ExecutionMode::VECTORIZED, std::nullopt, true}),
-                 DatabaseException);
-}
-
 TEST_F(QueryProfileTest, ExplainDoesNotExecute) {
     auto* bpm = db_->GetBufferPoolManager();
     bpm->ResetStats();
 
-    const auto info = db_->ExplainJoinOrder(kSql);
+    const auto info = db_->ExplainJoinOrder(kSql, kParallel);
     EXPECT_EQ(info.order.size(), 3u);
     EXPECT_EQ(info.edges, (std::vector<TableEdge>{{0, 1}, {1, 2}}));
     EXPECT_EQ(bpm->GetHitCount(), 0u);
@@ -165,7 +157,7 @@ TEST_F(QueryProfileTest, ExplainDoesNotExecute) {
 }
 
 TEST_F(QueryProfileTest, ModeOverloadUnchanged) {
-    auto result = db_->ExecuteSQL(kSql, ExecutionMode::VECTORIZED);
+    auto result = db_->ExecuteSQL(kSql, ExecutionMode::PARALLEL);
     EXPECT_EQ(result.tuples.size(), 5u);
 }
 

@@ -47,6 +47,13 @@ struct ScanCounters {
     std::vector<uint64_t> rows_decoded;  // per table column; a whole chunk counts all its rows
 };
 
+// The columns a columnar read covers: the plan's list, or every column.
+// Throws DatabaseException for a column past the end or a table never loaded.
+[[nodiscard]] std::vector<uint32_t> ColumnarReadColumns(const TableInfo& table, const std::optional<std::vector<uint32_t>>& listed);
+
+// The error for reading a column that holds NULLs.
+[[nodiscard]] std::string ColumnarNullError(const std::string& column);
+
 // Slot k holds table column columns[k]; NUMERIC slots carry their precision.
 [[nodiscard]] InputLayout ScanLayout(const ColumnarTable& table, const std::vector<uint32_t>& columns);
 

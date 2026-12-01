@@ -929,6 +929,192 @@ TEST_F(BTreeIndexTest, SplitKeysOnSmallAndDamagedTrees) {
     expect_refused("damaged index: internal page has 0 keys");
 }
 
+namespace {
+
+// A tree written page by page, so its shape is chosen rather than grown.
+struct BuiltTree {
+    page_id_t root{INVALID_PAGE_ID};
+    std::vector<int64_t> leaf_firsts;  // each leaf's first key, left to right
+};
+
+// Leaves cut from sorted entries by leaf_sizes, then one internal level per fanout pattern,
+// then a root over what's left. Sizes and fanouts cycle; separators are subtrees' first keys.
+BuiltTree BuildTree(BufferPoolManager& bpm, const std::vector<Entry>& entries, const std::vector<size_t>& leaf_sizes,
+                    const std::vector<std::vector<size_t>>& fanouts) {
+    struct Node {
+        page_id_t pid;
+        int64_t first;
+    };
+    BuiltTree tree;
+    std::vector<Node> level;
+    for (size_t at = 0, i = 0; at < entries.size(); ++i) {
+        const size_t n = std::min(leaf_sizes[i % leaf_sizes.size()], entries.size() - at);
+        page_id_t pid = INVALID_PAGE_ID;
+        char* data = bpm.NewPage(&pid)->GetData();
+        BTreeLeafPage::Init(data, pid);
+        for (size_t k = at; k < at + n; ++k) (void)BTreeLeafPage::Insert(data, Value(entries[k].first), entries[k].second, TypeId::BIGINT);
+        (void)bpm.UnpinPage(pid, true);
+        // Links the previous leaf to this one (Damage is just the page editor here).
+        if (!level.empty()) Damage(bpm, level.back().pid, [&](char* d) { BTreeLeafPage::SetNextLeafPageId(d, pid); });
+        level.push_back({pid, entries[at].first});
+        tree.leaf_firsts.push_back(entries[at].first);
+        at += n;
+    }
+    for (size_t depth = 0; level.size() > 1; ++depth) {
+        // A lone last child joins the group before it, since a page needs two children.
+        std::vector<size_t> groups;
+        for (size_t left = level.size(), g = 0; left > 0; ++g) {
+            const size_t take = depth < fanouts.size() ? std::min(fanouts[depth][g % fanouts[depth].size()], left) : left;
+            groups.push_back(take);
+            left -= take;
+        }
+        if (groups.size() > 1 && groups.back() == 1) {
+            groups.pop_back();
+            ++groups.back();
+        }
+        std::vector<Node> next;
+        size_t at = 0;
+        for (const size_t n : groups) {
+            page_id_t pid = INVALID_PAGE_ID;
+            char* data = bpm.NewPage(&pid)->GetData();
+            BTreeInternalPage::Init(data, pid);
+            BTreeInternalPage::SetNumKeys(data, static_cast<uint16_t>(n - 1));
+            BTreeInternalPage::SetChild(data, 0, level[at].pid, TypeId::BIGINT);
+            for (size_t c = 1; c < n; ++c) {
+                BTreeInternalPage::SetKey(data, static_cast<uint16_t>(c - 1), Value(level[at + c].first), TypeId::BIGINT);
+                BTreeInternalPage::SetChild(data, static_cast<uint16_t>(c), level[at + c].pid, TypeId::BIGINT);
+            }
+            (void)bpm.UnpinPage(pid, true);
+            next.push_back({pid, level[at].first});
+            at += n;
+        }
+        level = std::move(next);
+    }
+    tree.root = level.front().pid;
+    return tree;
+}
+
+// An internal page's separators.
+std::vector<int64_t> KeysOf(BufferPoolManager& bpm, page_id_t pid) {
+    const char* data = bpm.FetchPage(pid)->GetData();
+    std::vector<int64_t> keys;
+    for (uint16_t i = 0; i < BTreeInternalPage::GetNumKeys(data); ++i) keys.push_back(BTreeInternalPage::GetKey(data, i, TypeId::BIGINT).bigint_);
+    (void)bpm.UnpinPage(pid, false);
+    return keys;
+}
+
+}  // namespace
+
+TEST_F(BTreeIndexTest, SplitKeysPiecesWalkEveryEntryOnce) {
+    // Built trees of two and three internal levels with uneven fanouts; the last has keys
+    // whose copies cross two to four leaves. Keys are even: odd bounds fall between keys.
+    auto bundle = MakeBPM(2048);
+    BufferPoolManager& bpm = *bundle.bpm;
+    struct Shape {
+        std::string name;
+        int levels;  // the leaves included
+        int64_t keys;
+        bool copies;
+        std::vector<size_t> leaf_sizes;
+        std::vector<std::vector<size_t>> fanouts;
+    };
+    const std::vector<Shape> shapes = {
+        {"two internal levels", 3, 600, false, {3, 7, 4, 1, 6, 5, 2}, {{5, 2, 8, 3, 6}}},
+        {"three internal levels", 4, 1500, false, {4, 6, 2, 5, 3}, {{4, 7, 2, 5}, {3, 6, 2}}},
+        {"three internal levels, copies across leaves", 4, 300, true, {5, 3, 4, 6}, {{3, 5, 2}, {2, 4}}},
+    };
+    std::mt19937 rng(15);
+    for (const Shape& shape : shapes) {
+        SCOPED_TRACE(shape.name);
+        std::vector<Entry> entries;
+        for (int64_t k = 0; k < shape.keys; ++k) {
+            const int copies = !shape.copies ? 1 : (k % 11 == 0 ? 13 : (k % 5 == 0 ? 3 : 1));
+            for (int c = 0; c < copies; ++c) entries.emplace_back(2 * k, RID(static_cast<page_id_t>(entries.size()), static_cast<uint16_t>(c)));
+        }
+        const BuiltTree tree = BuildTree(bpm, entries, shape.leaf_sizes, shape.fanouts);
+        BTreeIndex index(&bpm, TypeId::BIGINT, tree.root);
+        ASSERT_EQ(Levels(index, bpm), shape.levels);
+        const std::vector<int64_t>& firsts = tree.leaf_firsts;
+        const size_t leaves = firsts.size();
+        const int64_t last = entries.back().first;
+
+        const auto check = [&](const std::optional<int64_t>& low, const std::optional<int64_t>& high, size_t pieces) {
+            SCOPED_TRACE(std::to_string(low.value_or(-999)) + " .. " + std::to_string(high.value_or(-999)) + ", " + std::to_string(pieces) + " pieces");
+            const auto in_range = [&](int64_t key) { return (!low || key >= *low) && (!high || key <= *high); };
+            const std::vector<Value> cuts = index.SplitKeys(Bound(low), Bound(high), pieces);
+            ExpectSplitKeys(cuts, low, high, pieces);
+
+            // Each cut starts a leaf after the first; unique keys get as many as allowed.
+            for (const Value& cut : cuts) EXPECT_TRUE(std::binary_search(firsts.begin() + 1, firsts.end(), cut.bigint_)) << cut.bigint_ << " starts no leaf";
+            size_t inside = 0;  // distinct leaf starts strictly inside the bounds
+            for (size_t i = 1; i < leaves; ++i) {
+                const bool fresh = i == 1 || firsts[i] != firsts[i - 1];
+                inside += fresh && (!low || firsts[i] > *low) && (!high || firsts[i] < *high) ? 1 : 0;
+            }
+            const size_t most = std::min(inside, pieces < 2 ? size_t{0} : pieces - 1);
+            if (shape.copies) {
+                EXPECT_LE(cuts.size(), most);
+                EXPECT_EQ(cuts.empty(), most == 0);
+            } else {
+                EXPECT_EQ(cuts.size(), most);
+            }
+
+            // Pieces walked leaf by leaf, as the parallel walk does: every entry once, in order.
+            std::vector<Entry> want;
+            for (const Entry& e : entries) {
+                if (in_range(e.first)) want.push_back(e);
+            }
+            std::vector<Entry> got;
+            for (size_t i = 0; i <= cuts.size(); ++i) {
+                const Value* until = i < cuts.size() ? &cuts[i] : nullptr;
+                index.ForEachEntry(i == 0 ? Bound(low) : cuts[i - 1], [&](const Value& key, const RID& rid) {
+                    if (until != nullptr ? key >= *until : high && key.bigint_ > *high) return false;
+                    got.emplace_back(key.bigint_, rid);
+                    return true;
+                });
+            }
+            EXPECT_EQ(got, want);
+            EXPECT_EQ(ScanRange(index, low, high), want);
+        };
+
+        // Open, one-sided, narrow, wide, on separators of the top two levels, and empty.
+        const std::vector<int64_t> top = KeysOf(bpm, tree.root);
+        const std::vector<int64_t> next = KeysOf(bpm, ChildOf(bpm, tree.root, static_cast<uint16_t>(top.size() / 2)));
+        using Bounds = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
+        const std::vector<Bounds> ranges = {
+            {std::nullopt, std::nullopt},
+            {firsts[leaves / 3], std::nullopt},
+            {std::nullopt, firsts[2 * leaves / 3]},
+            {firsts[7] + 1, firsts[8] - 1},
+            {firsts[7] - 1, firsts[7] + 1},
+            {3, last - 3},
+            {top.front(), top.back()},
+            {top[top.size() / 2] - 1, top[top.size() / 2]},
+            {top[top.size() / 2], top[top.size() / 2] + 1},
+            {next.front(), next.back()},
+            {next[next.size() / 2], top.back() + 1},
+            {firsts[20], firsts[10]},
+            {last + 1, std::nullopt},
+            {std::nullopt, -1},
+            {5, 5},
+        };
+        for (const Bounds& r : ranges) {
+            for (const size_t pieces : {size_t{2}, size_t{3}, size_t{4}, size_t{7}, size_t{18}, size_t{64}, leaves + 5}) check(r.first, r.second, pieces);
+        }
+
+        // Random ranges and piece counts, some past the leaf count.
+        std::uniform_int_distribution<int64_t> any_key(-3, last + 3);
+        for (int trial = 0; trial < 150; ++trial) {
+            std::optional<int64_t> low;
+            std::optional<int64_t> high;
+            if (rng() % 5 != 0) low = any_key(rng);
+            if (rng() % 5 != 0) high = any_key(rng);
+            check(low, high, rng() % 10 == 0 ? leaves + 1 : 1 + rng() % 40);
+        }
+        ExpectNoPins(bpm, shape.name);
+    }
+}
+
 TEST_F(BTreeIndexTest, ForEachEntryReadsWhatTheIteratorReads) {
     // Copies of 500 cross leaves, so a start on 500 must find its first copy.
     auto bundle = MakeBPM();
