@@ -3,6 +3,7 @@
 #include "buffer/eviction_policy_factory.hpp"
 #include "common/exception.hpp"
 #include "storage/columnar/encoding.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -15,6 +16,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -236,6 +238,86 @@ bool ColumnarPageIs(const char* page, page_id_t pid) {
 std::string ReadFile(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// Batch lengths around the 64 pages a columnar reader pins at once
+constexpr size_t kEdgeBatchSizes[] = {1, 63, 64, 65};
+// Edge batches start here, past the pages that fill or hold the pool
+constexpr page_id_t kEdgeFirstPage = 300;
+
+// Pages first, first + 1, ..., count of them
+std::vector<page_id_t> PageRun(page_id_t first, size_t count) {
+    std::vector<page_id_t> pages(count);
+    std::iota(pages.begin(), pages.end(), first);
+    return pages;
+}
+
+// Every frame's pin count, in frame order
+std::vector<int> PinCounts(const BufferPoolManager& bpm) {
+    std::vector<int> pins;
+    for (size_t f = 0; f < bpm.GetPoolSize(); ++f) pins.push_back(bpm.GetPage(static_cast<frame_id_t>(f)).GetPinCount());
+    return pins;
+}
+
+// The page each frame holds, in frame order
+std::vector<page_id_t> FramePages(const BufferPoolManager& bpm) {
+    std::vector<page_id_t> held;
+    for (size_t f = 0; f < bpm.GetPoolSize(); ++f) held.push_back(bpm.GetPage(static_cast<frame_id_t>(f)).GetPageId());
+    return held;
+}
+
+// Read calls a batch makes: one per run of adjacent misses its walk pins.
+// The walk stops at a page it is already reading; the rest go singly.
+uint64_t ExpectedBatchReads(const std::vector<page_id_t>& ids, const std::vector<bool>& miss, size_t got) {
+    size_t walk_end = got;
+    std::set<page_id_t> missed;
+    for (size_t i = 0; i < got; ++i) {
+        if (missed.count(ids[i]) > 0) {
+            walk_end = i;
+            break;
+        }
+        if (miss[i]) missed.insert(ids[i]);
+    }
+    uint64_t runs = 0;
+    for (size_t i = 0; i < walk_end; ++i) {
+        // The engine's run rule, invalid-page checks included
+        const bool follows = i > 0 && miss[i - 1] && ids[i - 1] != INVALID_PAGE_ID && ids[i] != INVALID_PAGE_ID &&
+                             ids[i] == ids[i - 1] + 1;
+        if (miss[i] && !follows) ++runs;
+    }
+    return runs;
+}
+
+// Two pools over one file and policy kind: the mode off, and on
+struct OffOnPools {
+    OffOnPools(const std::string& path, size_t frames, EvictionPolicyKind kind) : off_dm(path), on_dm(path) {
+        auto off_policy = std::make_unique<RecordingPolicy>(MakeEvictionPolicy(kind, frames));
+        auto on_policy = std::make_unique<RecordingPolicy>(MakeEvictionPolicy(kind, frames));
+        off_calls = off_policy.get();
+        on_calls = on_policy.get();
+        off = std::make_unique<BufferPoolManager>(frames, &off_dm, std::move(off_policy));
+        on = std::make_unique<BufferPoolManager>(frames, &on_dm, std::move(on_policy));
+        on->SetConcurrent(true);
+    }
+    ~OffOnPools() { on->SetConcurrent(false); }
+
+    OffOnPools(const OffOnPools&) = delete;
+    OffOnPools& operator=(const OffOnPools&) = delete;
+
+    DiskManager off_dm;
+    DiskManager on_dm;
+    const RecordingPolicy* off_calls{nullptr};
+    const RecordingPolicy* on_calls{nullptr};
+    std::unique_ptr<BufferPoolManager> off;
+    std::unique_ptr<BufferPoolManager> on;
+};
+
+// Both pools' policies saw the same calls, in the same order
+void ExpectSameCalls(const RecordingPolicy& off, const RecordingPolicy& on) {
+    ASSERT_EQ(off.Calls().size(), on.Calls().size());
+    for (size_t i = 0; i < off.Calls().size(); ++i) {
+        ASSERT_EQ(off.Calls()[i], on.Calls()[i]) << "policy call " << i;
+    }
 }
 
 // Everything a twin run produced
@@ -1143,6 +1225,265 @@ TEST_F(BufferPoolConcurrentTest, BatchRunStopsAtInvalidPage) {
             EXPECT_NO_THROW(bpm.DropAllPages());
             bpm.SetConcurrent(false);
         }
+    }
+}
+
+// Batches of 1 to 65 pages behave like the mode-off loop, call for call
+TEST_F(BufferPoolConcurrentTest, BatchEdgeSizesMatchOffMode) {
+    constexpr size_t kFrames = 200;
+    WriteColumnarPages(db_file_, 600);
+
+    struct Case {
+        std::string name;
+        std::vector<page_id_t> warm;  // fetched and unpinned first, odd pages dirty when warm_dirty
+        std::vector<page_id_t> held;  // fetched first and pinned until the batch is given back
+        std::vector<page_id_t> ids;
+        bool warm_dirty{false};
+    };
+
+    for (const size_t n : kEdgeBatchSizes) {
+        std::vector<Case> cases;
+        cases.push_back({"adjacent misses", {}, {}, PageRun(kEdgeFirstPage, n)});
+        Case scattered{"scattered misses", {}, {}, {}};
+        for (size_t i = 0; i < n; ++i) scattered.ids.push_back(kEdgeFirstPage + static_cast<page_id_t>(2 * i));
+        cases.push_back(scattered);
+        cases.push_back({"all hits", PageRun(kEdgeFirstPage, n), {}, PageRun(kEdgeFirstPage, n)});
+        // Runs of two misses between hits, ending with a step back
+        Case mixed{"mixed", {}, {}, PageRun(kEdgeFirstPage, n)};
+        for (size_t i = 1; i < n; i += 3) mixed.warm.push_back(kEdgeFirstPage + static_cast<page_id_t>(i));
+        if (n >= 2) std::swap(mixed.ids[n - 2], mixed.ids[n - 1]);
+        cases.push_back(mixed);
+        // A full pool, so every miss evicts, some victims dirty
+        cases.push_back({"evicting", PageRun(0, kFrames), {}, PageRun(kEdgeFirstPage, n), true});
+        if (n >= 3) {
+            // A page this batch is reading itself, then one more page after the walk stops
+            Case repeat{"repeat near the end", {}, {}, PageRun(kEdgeFirstPage, n)};
+            repeat.ids[n - 2] = repeat.ids[(n - 1) / 2];
+            cases.push_back(repeat);
+        }
+        const size_t free_frames = n >= 3 ? n - 3 : 0;
+        cases.push_back({"out of frames", {}, PageRun(0, kFrames - free_frames), PageRun(kEdgeFirstPage, n)});
+
+        for (const auto kind : kKinds) {
+            for (const auto& c : cases) {
+                SCOPED_TRACE(std::string(EvictionPolicyKindName(kind)) + ", " + std::to_string(n) + " pages, " + c.name);
+                OffOnPools pools(db_file_, kFrames, kind);
+                BufferPoolManager& off = *pools.off;
+                BufferPoolManager& on = *pools.on;
+                off.EnableTracing(trace_file_);
+                on.EnableTracing(twin_trace_file_);
+                for (BufferPoolManager* bpm : {&off, &on}) {
+                    for (const page_id_t pid : c.warm) {
+                        ASSERT_NE(bpm->FetchPage(pid), nullptr);
+                        ASSERT_TRUE(bpm->UnpinPage(pid, c.warm_dirty && pid % 2 == 1));
+                    }
+                    for (const page_id_t pid : c.held) ASSERT_NE(bpm->FetchPage(pid), nullptr);
+                }
+                const uint64_t reads_before = pools.on_dm.GetReadStats().reads;
+                const uint64_t batches_before = pools.on_dm.GetBatchReadCount();
+                const uint64_t misses_before = on.GetMissCount();
+
+                // The mode-off loop, one page at a time, noting which pages miss
+                std::vector<Page*> off_pages(n, nullptr);
+                std::vector<bool> miss(n, false);
+                size_t off_got = 0;
+                for (; off_got < n; ++off_got) {
+                    const uint64_t misses = off.GetMissCount();
+                    Page* page = off.FetchPage(c.ids[off_got]);
+                    if (page == nullptr) break;
+                    off_pages[off_got] = page;
+                    miss[off_got] = off.GetMissCount() > misses;
+                }
+
+                std::vector<Page*> on_pages(n, nullptr);
+                const size_t got = on.FetchPages(c.ids.data(), n, on_pages.data());
+                ASSERT_EQ(got, off_got);
+                EXPECT_EQ(got, c.held.empty() ? n : kFrames - c.held.size());  // held pages leave a prefix
+                for (size_t i = 0; i < got; ++i) {
+                    EXPECT_EQ(on_pages[i] - &on.GetPage(0), off_pages[i] - &off.GetPage(0)) << "entry " << i;
+                    EXPECT_TRUE(ColumnarPageIs(on_pages[i]->GetData(), c.ids[i])) << "entry " << i;
+                }
+                const uint64_t misses = on.GetMissCount() - misses_before;
+                EXPECT_EQ(misses, static_cast<uint64_t>(std::count(miss.begin(), miss.end(), true)));
+                EXPECT_EQ(pools.on_dm.GetReadStats().reads - reads_before, misses);
+                EXPECT_EQ(pools.on_dm.GetBatchReadCount() - batches_before, ExpectedBatchReads(c.ids, miss, got));
+                EXPECT_EQ(on.GetHitCount(), off.GetHitCount());
+                EXPECT_EQ(on.GetMissCount(), off.GetMissCount());
+                EXPECT_EQ(on.GetVisitCount(), off.GetVisitCount());
+                EXPECT_EQ(PinCounts(on), PinCounts(off));
+
+                // Given back, nothing stays pinned, and the frames hold the same pages
+                on.UnpinPages(c.ids.data(), got);
+                off.UnpinPages(c.ids.data(), got);
+                for (BufferPoolManager* bpm : {&off, &on}) {
+                    for (const page_id_t pid : c.held) EXPECT_TRUE(bpm->UnpinPage(pid, false));
+                    EXPECT_EQ(PinCounts(*bpm), std::vector<int>(kFrames, 0));
+                }
+                EXPECT_EQ(FramePages(on), FramePages(off));
+                off.DisableTracing();
+                on.DisableTracing();
+                ExpectSameCalls(*pools.off_calls, *pools.on_calls);
+                EXPECT_TRUE(ReadFile(trace_file_) == ReadFile(twin_trace_file_)) << "trace files differ";
+            }
+        }
+    }
+}
+
+// A failed read at either end of a batch leaves no pin
+TEST_F(BufferPoolConcurrentTest, BatchEdgeSizesFailedRead) {
+    constexpr size_t kFrames = 200;
+    WriteColumnarPages(db_file_, 600);
+
+    for (const auto kind : kKinds) {
+        // LRU and CLOCK fail at the read, as the mode-off loop does; the others refuse
+        // the invalid page in the walk's RecordAccess, before any read
+        const bool fails_at_read = kind == EvictionPolicyKind::LRU || kind == EvictionPolicyKind::CLOCK;
+        for (const size_t n : kEdgeBatchSizes) {
+            std::vector<size_t> bad_entries{0};
+            if (n > 1) bad_entries.push_back(n - 1);
+            for (const size_t bad : bad_entries) {
+                SCOPED_TRACE(std::string(EvictionPolicyKindName(kind)) + ", " + std::to_string(n) + " pages, bad entry " +
+                             std::to_string(bad));
+                std::vector<page_id_t> ids = PageRun(kEdgeFirstPage, n);
+                ids[bad] = INVALID_PAGE_ID;
+                std::vector<page_id_t> warm;
+                std::vector<bool> miss(n, true);
+                for (size_t i = 1; i < n; i += 3) {
+                    if (i == bad) continue;
+                    warm.push_back(ids[i]);
+                    miss[i] = false;
+                }
+
+                OffOnPools pools(db_file_, kFrames, kind);
+                BufferPoolManager& off = *pools.off;
+                BufferPoolManager& on = *pools.on;
+                for (BufferPoolManager* bpm : {&off, &on}) {
+                    for (const page_id_t pid : warm) {
+                        ASSERT_NE(bpm->FetchPage(pid), nullptr);
+                        ASSERT_TRUE(bpm->UnpinPage(pid, false));
+                    }
+                }
+                const auto frames_before = FramePages(on);
+                const uint64_t hits_before = on.GetHitCount();
+                const uint64_t misses_before = on.GetMissCount();
+                const uint64_t reads_before = pools.on_dm.GetReadStats().reads;
+                const uint64_t batches_before = pools.on_dm.GetBatchReadCount();
+
+                std::vector<Page*> pages(n, nullptr);
+                std::string on_error;
+                try {
+                    (void)on.FetchPages(ids.data(), n, pages.data());
+                } catch (const std::exception& e) {
+                    on_error = e.what();
+                }
+                EXPECT_FALSE(on_error.empty()) << "the batch should throw";
+                EXPECT_EQ(PinCounts(on), std::vector<int>(kFrames, 0));
+
+                if (fails_at_read) {
+                    std::string off_error;
+                    try {
+                        (void)off.FetchPages(ids.data(), n, pages.data());
+                    } catch (const std::exception& e) {
+                        off_error = e.what();
+                    }
+                    EXPECT_EQ(on_error, off_error);
+                    EXPECT_EQ(PinCounts(off), std::vector<int>(kFrames, 0));
+                    EXPECT_EQ(on.GetHitCount(), off.GetHitCount());
+                    EXPECT_EQ(on.GetMissCount(), off.GetMissCount());
+                    EXPECT_EQ(on.GetVisitCount(), off.GetVisitCount());
+                    EXPECT_EQ(FramePages(on), FramePages(off));
+                    EXPECT_EQ(pools.on_dm.GetBatchReadCount() - batches_before, ExpectedBatchReads(ids, miss, bad));
+                    EXPECT_EQ(pools.on_dm.GetReadStats().reads - reads_before,
+                              static_cast<uint64_t>(std::count(miss.begin(), miss.begin() + static_cast<std::ptrdiff_t>(bad), true)));
+                } else {
+                    EXPECT_EQ(on.GetHitCount(), hits_before);
+                    EXPECT_EQ(on.GetMissCount(), misses_before);
+                    EXPECT_EQ(pools.on_dm.GetReadStats().reads, reads_before);
+                    EXPECT_EQ(FramePages(on), frames_before);
+                }
+
+                // Every frame is usable after: a whole-pool batch, longer than any pin batch
+                const auto all = PageRun(0, kFrames);
+                std::vector<Page*> full(kFrames, nullptr);
+                ASSERT_EQ(on.FetchPages(all.data(), all.size(), full.data()), kFrames);
+                for (size_t i = 0; i < kFrames; ++i) {
+                    EXPECT_TRUE(ColumnarPageIs(full[i]->GetData(), all[i])) << "entry " << i;
+                }
+                on.UnpinPages(all.data(), all.size());
+                EXPECT_EQ(PinCounts(on), std::vector<int>(kFrames, 0));
+            }
+        }
+    }
+}
+
+// Batches of 1 to 65 pages wait for a page another thread is reading
+TEST_F(BufferPoolConcurrentTest, BatchEdgeSizesWaitForLoadingPage) {
+    constexpr size_t kFrames = 200;
+    WriteColumnarPages(db_file_, 600);
+
+    for (const size_t n : kEdgeBatchSizes) {
+        SCOPED_TRACE(std::to_string(n) + " pages");
+        DiskManager dm(db_file_);
+        BufferPoolManager bpm(kFrames, &dm, MakeEvictionPolicy(EvictionPolicyKind::LRU, kFrames));
+        const auto ids = PageRun(kEdgeFirstPage, n);
+        const page_id_t loading = ids.back();
+        for (size_t i = 0; i + 1 < n; ++i) {
+            ASSERT_NE(bpm.FetchPage(ids[i]), nullptr);
+            ASSERT_TRUE(bpm.UnpinPage(ids[i], false));
+        }
+        bpm.ResetStats();
+        bpm.EnableTracing(trace_file_);
+        dm.SetReadPenalty(std::chrono::milliseconds(500));  // a long read, so the batch surely meets it
+        const uint64_t reads_before = dm.GetReadStats().reads;
+
+        std::vector<Page*> pages(n, nullptr);
+        size_t got = 0;
+        {
+            Watchdog watchdog(std::chrono::seconds(30), "BatchEdgeSizesWaitForLoadingPage");
+            bpm.SetConcurrent(true, 2);
+            std::thread loader([&] {
+                if (bpm.FetchPage(loading) != nullptr) (void)bpm.UnpinPage(loading, false);
+            });
+
+            // Start the batch once the last page sits in a frame, pinned, mid-read
+            auto mid_read = [&] {
+                for (size_t f = 0; f < kFrames; ++f) {
+                    const Page& page = bpm.GetPage(static_cast<frame_id_t>(f));
+                    if (page.GetPageId() == loading && page.GetPinCount() > 0) return true;
+                }
+                return false;
+            };
+            while (!mid_read()) std::this_thread::yield();
+            got = bpm.FetchPages(ids.data(), n, pages.data());
+            // Back only once the loader's read was counted
+            EXPECT_EQ(bpm.GetMissCount(), 1u);
+            loader.join();
+            bpm.SetConcurrent(false);
+        }
+        dm.SetReadPenalty(std::chrono::microseconds(0));
+        bpm.DisableTracing();
+
+        ASSERT_EQ(got, n);
+        for (size_t i = 0; i < n; ++i) {
+            EXPECT_TRUE(ColumnarPageIs(pages[i]->GetData(), ids[i])) << "entry " << i;
+        }
+        EXPECT_EQ(dm.GetReadStats().reads - reads_before, 1u);
+        EXPECT_EQ(bpm.GetMissCount(), 1u);
+        EXPECT_EQ(bpm.GetHitCount(), static_cast<uint64_t>(n));
+
+        // The walk counted its n - 1 hits before the loader's read finished
+        std::vector<page_id_t> traced;
+        std::istringstream trace(ReadFile(trace_file_));
+        std::string line;
+        std::getline(trace, line);
+        while (std::getline(trace, line)) traced.push_back(static_cast<page_id_t>(std::stoul(line.substr(line.find(',') + 1))));
+        std::vector<page_id_t> expected(ids.begin(), ids.end() - 1);
+        expected.push_back(loading);
+        expected.push_back(loading);
+        EXPECT_EQ(traced, expected);
+
+        bpm.UnpinPages(ids.data(), got);
+        EXPECT_EQ(PinCounts(bpm), std::vector<int>(kFrames, 0));
     }
 }
 

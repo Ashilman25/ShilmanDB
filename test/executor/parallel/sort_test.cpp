@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -28,6 +29,7 @@
 
 #include "catalog/catalog.hpp"
 #include "engine/database.hpp"
+#include "executor/parallel/basic_operators.hpp"
 #include "executor/parallel/batch.hpp"
 #include "executor/parallel/column_buffer.hpp"
 #include "executor/parallel/expression.hpp"
@@ -1071,20 +1073,44 @@ struct SortCase {
     std::vector<uint32_t> kept{0, 1, 2, 3, 4};
     std::optional<int64_t> limit;
     std::string label;
+    bool computed_keys{false};  // each key behind a CASE that gives it back unchanged
 };
 
-// The case compiled over the input slots.
-SortSpec SpecFor(const SortCase& c) {
+// The spill input's slots as a layout.
+InputLayout SpillLayout() {
     InputLayout in;
     in.slot_of_column = {0, 1, 2, 3, 4};
     in.slot_types = SpillTypes();
     in.slot_precision = {0, 0, 0, 30, 0};
+    return in;
+}
+
+// A bound reference to input slot c.
+std::unique_ptr<Expression> SlotRef(uint32_t c) {
+    auto ref = std::make_unique<ColumnRef>();
+    ref->column_name = "c" + std::to_string(c);
+    ref->bound_index = c;
+    return ref;
+}
+
+// Slot c behind a CASE that gives it back unchanged, never read in place.
+std::unique_ptr<CompiledExpr> SameValue(uint32_t c) {
+    auto always = std::make_unique<BinaryOp>();
+    always->op = BinaryOp::Op::EQ;
+    always->left = SlotRef(4);
+    always->right = SlotRef(4);
+    CaseExpression pick;
+    pick.when_clauses.emplace_back(std::move(always), SlotRef(c));
+    pick.else_clause = SlotRef(c);
+    return CompiledExpr::Compile(pick, SpillLayout());
+}
+
+// The case compiled over the input slots.
+SortSpec SpecFor(const SortCase& c) {
+    const InputLayout in = SpillLayout();
     SortSpec spec;
     for (const auto& [slot, ascending] : c.keys) {
-        ColumnRef key;
-        key.column_name = "c" + std::to_string(slot);
-        key.bound_index = slot;
-        spec.keys.push_back(CompiledExpr::Compile(key, in));
+        spec.keys.push_back(c.computed_keys ? SameValue(slot) : CompiledExpr::Compile(*SlotRef(slot), in));
         spec.ascending.push_back(ascending);
     }
     for (const uint32_t slot : c.kept) {
@@ -1277,10 +1303,12 @@ protected:
         return !std::filesystem::exists(temp_dir_, ec) || std::filesystem::is_empty(temp_dir_, ec);
     }
 
-    // Sorts the source's rows through two pipelines, as a query would; after_sink runs between.
+    // Sorts the source's rows through two pipelines, as a query would; after_sink runs between,
+    // operators between the source and the sort.
     // Once the sort is gone, no grant, file or descriptor is left.
     SpillResult RunSpill(const SortCase& c, uint32_t rows, size_t morsels, const RowMaker& make, bool dictionary,
-                         const SpillConfig& cfg, const std::function<void(MemoryBudget&)>& after_sink = {}) {
+                         const SpillConfig& cfg, const std::function<void(MemoryBudget&)>& after_sink = {},
+                         const std::vector<Operator*>& operators = {}) {
         const std::string label = c.label + ", " + std::to_string(cfg.threads) + " threads" +
                                   (cfg.spill_everything ? ", everything" : "") +
                                   (cfg.limit ? ", limit " + std::to_string(*cfg.limit) : "") +
@@ -1306,7 +1334,7 @@ protected:
         ctx.temp_dir = &temp_dir_;
         ctx.spill_everything = cfg.spill_everything;
 
-        Pipeline sort_in{&input, {}, made.first.get(), {}};
+        Pipeline sort_in{&input, operators, made.first.get(), {}};
         Pipeline sort_out{made.second.get(), {}, &out, {0}};
         std::string error;
         try {
@@ -1774,6 +1802,145 @@ TEST_F(ParallelSortSpillTest, SpillEverythingMatches) {
             EXPECT_EQ(ExactDifference(RunWith(sql, threads, true), want), "") << sql << ", " << threads << " threads";
             EXPECT_GT(db_->LastParallelStats().spill_files, 0u) << sql << ", " << threads << " threads";
             EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u) << sql << ", " << threads << " threads";
+        }
+    }
+    EXPECT_TRUE(TempDirEmpty());
+}
+
+// Rows for every key kind: k with ties, s from a few hundred strings,
+// f with zeros of both signs, w past 64 bits, id unique.
+SpillRow KindRow(uint32_t i) {
+    const double zeros[] = {0.0, -0.0};
+    SpillRow r;
+    r.k = static_cast<int64_t>(uint64_t{i} * 7919 % 1000);
+    r.s = std::string(kWords[i % 7]) + std::to_string(uint64_t{i} * 104729 % 211);
+    r.f = i % 17 < 2 ? zeros[i % 17] : static_cast<double>(static_cast<int64_t>(uint64_t{i} * 31 % 977) - 488) / 8.0;
+    r.w = (static_cast<__int128>(uint64_t{i} * 13 % 101) - 50) * 1000000000000000000LL * 1000 + i % 3;
+    r.id = i;
+    return r;
+}
+
+// A filter over the spill input that keeps the rows with k under 600.
+std::unique_ptr<FilterOperator> KUnder600() {
+    BinaryOp under;
+    under.op = BinaryOp::Op::LT;
+    under.left = SlotRef(0);
+    auto limit = std::make_unique<Literal>();
+    limit->value = Value(int32_t{600});
+    under.right = std::move(limit);
+    return std::make_unique<FilterOperator>(CompiledExpr::Compile(under, SpillLayout()));
+}
+
+// -1, 0 or 1: rows a and b by one slot, as sort keys compare.
+int CompareSlot(const SpillRow& a, const SpillRow& b, uint32_t slot) {
+    const auto order = [](const auto& x, const auto& y) { return (y < x) - (x < y); };
+    switch (slot) {
+        case 0: return order(a.k, b.k);
+        case 1: return order(a.s, b.s);
+        case 2: return order(a.f, b.f);
+        case 3: return order(a.w, b.w);
+        default: return order(a.id, b.id);
+    }
+}
+
+TEST_F(ParallelSortSpillTest, BareAndComputedKeysSortAlike) {
+    // A bare key is its batch slot; behind a CASE it is evaluated.
+    Batch b;
+    ShapeBatch(b, SpillTypes());
+    b.Reset(1);
+    for (const uint32_t slot : {0u, 1u, 2u, 3u, 4u}) {
+        EXPECT_EQ(CompiledExpr::Compile(*SlotRef(slot), SpillLayout())->Direct(b), &b.slots[slot]) << slot;
+        EXPECT_EQ(SameValue(slot)->Direct(b), nullptr) << slot;
+        EXPECT_EQ(SameValue(slot)->Type(), SpillTypes()[slot]) << slot;
+    }
+
+    // Keys of every kind with id last, so one order is right;
+    // some keys aren't kept, some cases are a top n.
+    // Four morsels of 3,500 rows: batches of 2,048, 1,000, 7, 333 and 112 rows.
+    constexpr uint32_t kRows = 14000;
+    constexpr size_t kMorsels = 4;
+    const std::vector<SortCase> cases = {
+        {{{0, true}, {4, true}}, {0, 1, 2, 3, 4}, std::nullopt, "k, id"},
+        {{{1, false}, {4, true}}, {0, 1, 2, 3, 4}, std::nullopt, "s DESC, id"},
+        {{{2, true}, {4, false}}, {1, 2, 4}, std::nullopt, "f, id DESC"},
+        {{{3, false}, {0, true}, {4, true}}, {1, 4}, std::nullopt, "w DESC, k, id, keys not kept"},
+        {{{1, true}, {2, false}, {4, true}}, {0, 1, 2, 3, 4}, 2049, "s, f DESC, id LIMIT 2049"},
+        {{{3, true}, {4, true}}, {2, 4}, 100, "w, id LIMIT 100"},
+    };
+    std::vector<SpillRow> input;
+    for (uint32_t i = 0; i < kRows; ++i) input.push_back(KindRow(i));
+    const std::unique_ptr<FilterOperator> filter = KUnder600();
+
+    // Bare and computed keys, with and without a selection, plain and coded, spilled and
+    // not, on 1 and 4 threads, each against the order written without the sort.
+    for (const SortCase& bare : cases) {
+        SortCase computed = bare;
+        computed.computed_keys = true;
+        for (const bool select : {false, true}) {
+            std::vector<SpillRow> rows;
+            std::copy_if(input.begin(), input.end(), std::back_inserter(rows), [select](const SpillRow& r) { return !select || r.k < 600; });
+            std::sort(rows.begin(), rows.end(), [&bare](const SpillRow& x, const SpillRow& y) {
+                for (const auto& [slot, ascending] : bare.keys) {
+                    const int c = CompareSlot(x, y, slot);
+                    if (c != 0) return ascending ? c < 0 : c > 0;
+                }
+                return false;
+            });
+            if (bare.limit) rows.resize(std::min<size_t>(rows.size(), static_cast<size_t>(*bare.limit)));
+            std::vector<std::string> want;
+            for (const SpillRow& r : rows) want.push_back(EncodeRow(r, bare.kept));
+
+            const std::vector<Operator*> ops = select ? std::vector<Operator*>{filter.get()} : std::vector<Operator*>{};
+            for (const bool dictionary : {false, true}) {
+                for (const unsigned threads : {1u, kSpillThreads}) {
+                    for (const SpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
+                        const std::string at = bare.label + (select ? ", selected" : "") + (dictionary ? ", coded, " : ", ") +
+                                               std::to_string(threads) + " threads" + (cfg.spill_everything ? ", spilled" : "");
+                        const SpillResult in_place = RunSpill(bare, kRows, kMorsels, KindRow, dictionary, cfg, {}, ops);
+                        const SpillResult evaluated = RunSpill(computed, kRows, kMorsels, KindRow, dictionary, cfg, {}, ops);
+                        EXPECT_EQ(FirstDifference(in_place.rows, want), "") << at << ", bare";
+                        EXPECT_EQ(FirstDifference(evaluated.rows, want), "") << at << ", computed";
+                        if (cfg.spill_everything && !want.empty()) EXPECT_GT(in_place.written, 0u) << at;
+                        if (threads == 1) {
+                            // One worker writes the same runs either way.
+                            EXPECT_EQ(in_place.files, evaluated.files) << at;
+                            EXPECT_EQ(in_place.written, evaluated.written) << at;
+                            EXPECT_EQ(in_place.read, evaluated.read) << at;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Through queries: dates, money and dictionary-coded modes from the scan, behind its fused filter.
+    // One row group each, so one worker; the matrix above covers several.
+    Load("v", UniqueSchema(), UniqueText(kSmallRows));
+    std::string text;
+    for (uint32_t r = 0; r < kSmallRows; ++r) text += std::to_string(r) + "|" + kModes[(r * 3 + r / 5) % 7] + "|" + Note(r) + "|\n";
+    Load("str", StrSchema(), text);
+    ASSERT_EQ(db_->GetCatalog()->GetTable("str")->columnar->ChunkAt(0, 1).encoding, Encoding::DICTIONARY);
+    const std::vector<std::pair<std::string, std::string>> queries = {
+        {"SELECT k, d, m FROM v WHERE g <> 4 ORDER BY d DESC, k",
+         "SELECT k, d, m FROM v WHERE g <> 4 ORDER BY CASE WHEN k = k THEN d ELSE d END DESC, k"},
+        {"SELECT s, m, k FROM v WHERE g <> 4 ORDER BY s, m DESC",
+         "SELECT s, m, k FROM v WHERE g <> 4 ORDER BY CASE WHEN k = k THEN s ELSE s END, CASE WHEN k = k THEN m ELSE m END DESC"},
+        {"SELECT id, mode FROM str WHERE id < 4000 ORDER BY mode DESC, id",
+         "SELECT id, mode FROM str WHERE id < 4000 ORDER BY CASE WHEN id = id THEN mode ELSE mode END DESC, id"},
+    };
+    for (const auto& [bare_sql, computed_sql] : queries) {
+        const QueryResult want = RunWith(computed_sql, 1, false);
+        ASSERT_GT(want.tuples.size(), kSmallRows / 2) << bare_sql;
+        EXPECT_EQ(OrderedDifference(want, Reference(bare_sql)), "") << bare_sql;
+        for (const unsigned threads : {1u, kSpillThreads}) {
+            for (const bool spill : {false, true}) {
+                const std::string at = bare_sql + ", " + std::to_string(threads) + " threads" + (spill ? ", spilled" : "");
+                const QueryResult got = RunWith(bare_sql, threads, spill);
+                if (spill) EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u) << at;
+                EXPECT_EQ(ExactDifference(got, want), "") << at;
+                if (threads == 1 && !spill) continue;  // want is this cell's computed run
+                EXPECT_EQ(ExactDifference(RunWith(computed_sql, threads, spill), want), "") << at << ", computed";
+            }
         }
     }
     EXPECT_TRUE(TempDirEmpty());

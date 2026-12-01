@@ -31,6 +31,7 @@
 
 #include "catalog/catalog.hpp"
 #include "engine/database.hpp"
+#include "executor/parallel/basic_operators.hpp"
 #include "executor/parallel/batch.hpp"
 #include "executor/parallel/column_buffer.hpp"
 #include "executor/parallel/compiler.hpp"
@@ -258,6 +259,18 @@ std::unique_ptr<Expression> RefTo(uint32_t c) {
     return ref;
 }
 
+// Slot c behind a CASE that gives it back unchanged, never read in place.
+std::unique_ptr<CompiledExpr> SameValue(uint32_t c, const InputLayout& in) {
+    auto always = std::make_unique<BinaryOp>();
+    always->op = BinaryOp::Op::EQ;
+    always->left = RefTo(0);
+    always->right = RefTo(0);
+    CaseExpression pick;
+    pick.when_clauses.emplace_back(std::move(always), RefTo(c));
+    pick.else_clause = RefTo(c);
+    return CompiledExpr::Compile(pick, in);
+}
+
 // Hand column c behind an expression with the same values, never read in place:
 // c + 0, or for s a CASE that always gives s.
 std::unique_ptr<CompiledExpr> ComputedColumn(uint32_t c, const InputLayout& in) {
@@ -270,14 +283,7 @@ std::unique_ptr<CompiledExpr> ComputedColumn(uint32_t c, const InputLayout& in) 
         add.right = std::move(zero);
         return CompiledExpr::Compile(add, in);
     }
-    auto same = std::make_unique<BinaryOp>();
-    same->op = BinaryOp::Op::EQ;
-    same->left = RefTo(0);
-    same->right = RefTo(0);
-    CaseExpression pick;
-    pick.when_clauses.emplace_back(std::move(same), RefTo(1));
-    pick.else_clause = RefTo(1);
-    return CompiledExpr::Compile(pick, in);
+    return SameValue(1, in);
 }
 
 // The given keys, then COUNT(*), SUM(m), MIN(s), MAX(s), AVG(m), MIN(m), MAX(f).
@@ -1781,6 +1787,7 @@ struct AggCase {
     std::vector<uint32_t> keys;
     std::vector<std::pair<Func, int>> aggs;
     std::string label;
+    bool computed_args{false};  // each argument behind a CASE that gives it back unchanged
 };
 
 // The case compiled over the input slots; no keys is a global aggregate.
@@ -1792,8 +1799,9 @@ AggregateSpec SpecOf(const AggCase& c) {
         spec.out_types.push_back(in.slot_types[k]);
     }
     for (const auto& a : c.aggs) {
+        const auto slot = static_cast<uint32_t>(a.second);
         spec.funcs.push_back(a.first);
-        spec.args.push_back(a.second < 0 ? nullptr : Col(static_cast<uint32_t>(a.second), in));
+        spec.args.push_back(a.second < 0 ? nullptr : (c.computed_args ? SameValue(slot, in) : Col(slot, in)));
         spec.out_types.push_back(AggregateOutputType(a.first, spec.args.back().get()));
     }
     spec.global = c.keys.empty();
@@ -1901,7 +1909,19 @@ struct AggData {
     uint32_t rows;
     AggRowMaker make;
     bool dictionary{false};
+    bool select{false};  // a filter keeps only the rows with m under 3,000.00
 };
+
+// The filter AggData's select puts in front of the aggregate: m < 3000.
+std::unique_ptr<FilterOperator> MUnder3000() {
+    BinaryOp under;
+    under.op = BinaryOp::Op::LT;
+    under.left = RefTo(2);
+    auto limit = std::make_unique<Literal>();
+    limit->value = Value(int32_t{3000});
+    under.right = std::move(limit);
+    return std::make_unique<FilterOperator>(CompiledExpr::Compile(under, AggLayout()));
+}
 
 // One output row: its exact cells as bytes, its DOUBLE sums and averages as numbers.
 struct OutRow {
@@ -2328,7 +2348,7 @@ protected:
                           const std::function<void(MemoryBudget*)>& after_sink = {}, const std::function<void()>& before_finalize = {}) {
         const std::string label = c.label + ", " + std::to_string(cfg.threads) + " threads" + (cfg.spill_everything ? ", everything" : "") +
                                   (cfg.limit ? ", limit " + std::to_string(*cfg.limit) : "") + ", held " + std::to_string(cfg.held) +
-                                  (data.dictionary ? ", coded" : "");
+                                  (data.dictionary ? ", coded" : "") + (data.select ? ", selected" : "") + (c.computed_args ? ", computed" : "");
         const size_t descriptors = OpenDescriptors();
         EXPECT_GT(descriptors, 0u) << "can't list /dev/fd";
         // The budget comes first, so everything counted in it goes before it.
@@ -2352,7 +2372,9 @@ protected:
         ctx.spill_everything = cfg.spill_everything;
 
         BeforeFinalize sink(*made.first, before_finalize);
+        std::unique_ptr<FilterOperator> filter = data.select ? MUnder3000() : nullptr;
         Pipeline group_in{&input, {}, &sink, {}};
+        if (filter) group_in.operators.push_back(filter.get());
         Pipeline group_out{made.second.get(), {}, &out, {0}};
         std::string error;
         try {
@@ -2855,6 +2877,251 @@ TEST_F(ParallelHashAggregateSpillTest, MinMaxCountAvgAllMerge) {
             }
         }
     }
+}
+
+// Appends a string as the aggregate shows it: its length, then its bytes.
+void AppendString(std::string& out, const std::string& s) {
+    const auto size = static_cast<uint32_t>(s.size());
+    AppendRaw(out, &size, sizeof(size));
+    AppendRaw(out, s.data(), s.size());
+}
+
+// The exact aggregates over every slot each takes: COUNT, SUM of k, m and w,
+// MIN and MAX of k, s, m, w and d.
+const std::vector<std::pair<Func, int>> kExactAggs = {{Func::COUNT, -1}, {Func::SUM, 0}, {Func::SUM, 2}, {Func::SUM, 4}, {Func::MIN, 0},
+                                                      {Func::MAX, 0},    {Func::MIN, 1}, {Func::MAX, 1}, {Func::MIN, 2}, {Func::MAX, 2},
+                                                      {Func::MIN, 4},    {Func::MAX, 4}, {Func::MIN, 5}, {Func::MAX, 5}};
+
+// kExactAggs over rows grouped by key slots k (0) and s (1), worked out
+// without the aggregate, as its bytes. No keys is one global row.
+std::vector<OutRow> ExactAggsReference(const std::vector<AggRow>& rows, const std::vector<uint32_t>& keys) {
+    struct State {
+        int64_t count{0};
+        __int128 sum_k{0}, sum_m{0}, sum_w{0};
+        int64_t min_k{0}, max_k{0}, min_m{0}, max_m{0}, min_d{0}, max_d{0};
+        __int128 min_w{0}, max_w{0};
+        std::string min_s, max_s;
+    };
+    std::map<std::string, State> groups;
+    for (const AggRow& r : rows) {
+        std::string key;
+        for (const uint32_t k : keys) {
+            if (k == 0) AppendRaw(key, &r.k, sizeof(r.k));
+            if (k == 1) AppendString(key, r.s);
+        }
+        const auto [it, fresh] = groups.try_emplace(key);
+        State& g = it->second;
+        if (fresh) {
+            g.min_k = g.max_k = r.k;
+            g.min_m = g.max_m = r.cents;
+            g.min_d = g.max_d = r.d;
+            g.min_w = g.max_w = r.w;
+            g.min_s = g.max_s = r.s;
+        }
+        ++g.count;
+        g.sum_k += r.k;
+        g.sum_m += r.cents;
+        g.sum_w += r.w;
+        g.min_k = std::min(g.min_k, r.k);
+        g.max_k = std::max(g.max_k, r.k);
+        g.min_m = std::min(g.min_m, r.cents);
+        g.max_m = std::max(g.max_m, r.cents);
+        g.min_d = std::min(g.min_d, r.d);
+        g.max_d = std::max(g.max_d, r.d);
+        g.min_w = std::min(g.min_w, r.w);
+        g.max_w = std::max(g.max_w, r.w);
+        g.min_s = std::min(g.min_s, r.s);
+        g.max_s = std::max(g.max_s, r.s);
+    }
+    std::vector<OutRow> want;
+    for (const auto& [key, g] : groups) {
+        OutRow row;
+        row.exact = key;
+        const auto raw = [&row](const auto& v) { AppendRaw(row.exact, &v, sizeof(v)); };
+        raw(g.count);
+        raw(g.sum_k);
+        raw(g.sum_m);
+        raw(g.sum_w);
+        raw(g.min_k);
+        raw(g.max_k);
+        AppendString(row.exact, g.min_s);
+        AppendString(row.exact, g.max_s);
+        raw(g.min_m);
+        raw(g.max_m);
+        raw(g.min_w);
+        raw(g.max_w);
+        raw(g.min_d);
+        raw(g.max_d);
+        want.push_back(std::move(row));
+    }
+    return want;
+}
+
+// COUNT, then SUM, AVG, MIN and MAX of f.
+const std::vector<std::pair<Func, int>> kDoubleAggs = {{Func::COUNT, -1}, {Func::SUM, 3}, {Func::AVG, 3}, {Func::MIN, 3}, {Func::MAX, 3}};
+
+// kDoubleAggs over rows grouped as ExactAggsReference groups them, worked out without
+// the aggregate: MIN and MAX by the engine's total order, SUM and AVG as numbers.
+std::vector<OutRow> DoubleAggsReference(const std::vector<AggRow>& rows, const std::vector<uint32_t>& keys) {
+    struct State {
+        int64_t count{0};
+        double sum{0.0};
+        double min{0.0};
+        double max{0.0};
+    };
+    std::map<std::string, State> groups;
+    for (const AggRow& r : rows) {
+        std::string key;
+        for (const uint32_t k : keys) {
+            if (k == 0) AppendRaw(key, &r.k, sizeof(r.k));
+            if (k == 1) AppendString(key, r.s);
+        }
+        const auto [it, fresh] = groups.try_emplace(key);
+        State& g = it->second;
+        if (fresh) g.min = g.max = r.f;
+        ++g.count;
+        g.sum += r.f;
+        if (TotalOrder(r.f, g.min) < 0) g.min = r.f;
+        if (TotalOrder(g.max, r.f) < 0) g.max = r.f;
+    }
+    std::vector<OutRow> want;
+    for (const auto& [key, g] : groups) {
+        OutRow row;
+        row.exact = key;
+        AppendRaw(row.exact, &g.count, sizeof(g.count));
+        AppendRaw(row.exact, &g.min, sizeof(g.min));
+        AppendRaw(row.exact, &g.max, sizeof(g.max));
+        row.approx = {g.sum, g.sum / static_cast<double>(g.count)};
+        want.push_back(std::move(row));
+    }
+    return want;
+}
+
+TEST_F(ParallelHashAggregateSpillTest, BareAndComputedArgumentsAgreeOnEveryKind) {
+    // A bare argument is its batch slot; behind a CASE it is evaluated.
+    Batch b;
+    ShapeBatch(b, AggLayout().slot_types);
+    b.Reset(1);
+    for (const uint32_t slot : {0u, 1u, 2u, 3u, 4u, 5u}) {
+        EXPECT_EQ(Col(slot, AggLayout())->Direct(b), &b.slots[slot]) << slot;
+        EXPECT_EQ(SameValue(slot, AggLayout())->Direct(b), nullptr) << slot;
+        EXPECT_EQ(SameValue(slot, AggLayout())->Type(), AggLayout().slot_types[slot]) << slot;
+    }
+
+    // Every vector kind: k INTEGER, s plain or coded, m NUMERIC(15,2), f DOUBLE with NaN,
+    // zeros of both signs and infinities, w NUMERIC(30,3) past 64 bits, d DATE.
+    constexpr uint32_t kRows = 12000;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const AggRowMaker make = [nan, inf](uint32_t i) {
+        const double odd[] = {nan, -0.0, 0.0, inf, -inf};
+        AggRow r;
+        r.k = static_cast<int64_t>(uint64_t{i} * 7919 % 211) - 100;
+        r.s = std::string(kWords[i % 7]) + std::to_string(uint64_t{i} * 104729 % 53);
+        if (i % 331 == 7) r.s += std::string(200 + i % 50, 'x');
+        r.cents = static_cast<int64_t>(uint64_t{i} * 15485863 % 2000001) - 1000000;
+        r.f = i % 61 < 5 ? odd[i % 61] : static_cast<double>(r.cents) / 8.0;  // eighths, so plain sums are exact
+        r.w = static_cast<__int128>(r.cents) * 1000000007 * 1000000007 + i;
+        r.d = 8000 + static_cast<int64_t>(uint64_t{i} * 37 % 3000);
+        return r;
+    };
+    std::vector<std::pair<Func, int>> every = {{Func::COUNT, -1}};
+    for (const int slot : {0, 2, 4, 3}) {
+        every.emplace_back(Func::SUM, slot);
+        every.emplace_back(Func::AVG, slot);
+    }
+    for (const int slot : {0, 1, 2, 3, 4, 5}) {
+        every.emplace_back(Func::MIN, slot);
+        every.emplace_back(Func::MAX, slot);
+    }
+
+    // Each case with bare arguments and with computed ones, plain and coded, with and
+    // without a selection, spilled and not, on 1 and 4 threads, against the computed
+    // arguments unspilled on one thread; the exact and double lists also against references.
+    using ReferenceFn = std::function<std::vector<OutRow>(const std::vector<AggRow>&, const std::vector<uint32_t>&)>;
+    const std::vector<std::tuple<std::string, std::vector<std::pair<Func, int>>, ReferenceFn>> lists = {
+        {"exact ", kExactAggs, ExactAggsReference}, {"doubles ", kDoubleAggs, DoubleAggsReference}, {"every ", every, nullptr}};
+    const std::vector<std::pair<std::vector<uint32_t>, std::string>> groupings = {{{0}, "by k"}, {{}, "global"}, {{1}, "by s"}};
+    for (const bool dictionary : {false, true}) {
+        for (const bool select : {false, true}) {
+            const AggData data{kRows, make, dictionary, select};
+            std::vector<AggRow> kept;
+            for (uint32_t i = 0; i < kRows; ++i) {
+                AggRow r = make(i);
+                if (!select || r.cents < 300000) kept.push_back(std::move(r));
+            }
+            for (const auto& [keys, grouping] : groupings) {
+                for (const auto& [name, aggs, reference] : lists) {
+                    const AggCase bare{keys, aggs, name + grouping};
+                    AggCase computed = bare;
+                    computed.computed_args = true;
+                    const std::string where = bare.label + (dictionary ? ", coded" : "") + (select ? ", selected" : "");
+                    const AggSpillResult want = RunAgg(computed, data, Unspilled(1));
+                    ASSERT_FALSE(want.rows.empty()) << where;
+                    if (reference) EXPECT_EQ(GroupDifference(want.rows, reference(kept, keys)), "") << where;
+                    for (const unsigned threads : {1u, kSpillThreads}) {
+                        for (const AggSpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
+                            const std::string at = where + ", " + std::to_string(threads) + " threads" + (cfg.spill_everything ? ", spilled" : "");
+                            // want is the computed run of the first cell.
+                            const bool first = threads == 1 && !cfg.spill_everything;
+                            const AggSpillResult in_place = RunAgg(bare, data, cfg);
+                            const AggSpillResult evaluated = first ? want : RunAgg(computed, data, cfg);
+                            EXPECT_EQ(GroupDifference(in_place.rows, want.rows), "") << at << ", bare";
+                            if (!first) EXPECT_EQ(GroupDifference(evaluated.rows, want.rows), "") << at << ", computed";
+                            if (cfg.spill_everything) EXPECT_GT(in_place.written, 0u) << at;
+                            if (threads == 1) {
+                                // One worker spills the same states either way.
+                                EXPECT_EQ(in_place.files, evaluated.files) << at;
+                                EXPECT_EQ(in_place.written, evaluated.written) << at;
+                                EXPECT_EQ(in_place.read, evaluated.read) << at;
+                                EXPECT_EQ(in_place.partitions, evaluated.partitions) << at;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Through queries: the scan's own vectors (s stored as a dictionary) behind its fused filter.
+    // One row group, so one worker; the matrix above covers several.
+    std::string text;
+    for (uint32_t x = 0; x < 6000; ++x) {
+        text += std::to_string(x) + "|" + std::to_string(int64_t{x} * 7919 % 6007) + "|" + Money(static_cast<int64_t>(x % 977) * 131 - 50000) +
+                "|" + std::to_string(static_cast<double>(x % 401) / 4.0 - 50.0) +  // quarter steps: exact sums, bit for bit
+                "|1995-01-" + (x / 7 % 28 < 9 ? "0" : "") +
+                std::to_string(x / 7 % 28 + 1) + "|" + kModes[(x * 3 + x / 5) % 7] + "|\n";
+    }
+    Load("kinds", Schema({Column("x", ColumnType::Integer()), Column("b", ColumnType::BigInt()), Column("m", ColumnType::Numeric(15, 2)),
+                          Column("f", ColumnType::Double()), Column("d", ColumnType::Date()), Column("s", ColumnType::Varchar(10))}),
+         text);
+    ASSERT_EQ(db_->GetCatalog()->GetTable("kinds")->columnar->ChunkAt(0, 5).encoding, Encoding::DICTIONARY);
+    for (const std::string bare : {"SELECT d, COUNT(*), SUM(x), SUM(b), SUM(m), AVG(m), AVG(f), MIN(s), MAX(s), MIN(d), MAX(b), MIN(m), "
+                                   "MAX(f) FROM kinds WHERE b < 4000 GROUP BY d",
+                                   "SELECT s, MIN(s), MAX(s), MIN(d), SUM(m) FROM kinds WHERE b < 4000 GROUP BY s",
+                                   "SELECT MIN(s), MAX(s), MAX(d), SUM(x), AVG(m) FROM kinds WHERE b < 4000"}) {
+        std::string computed = bare;
+        for (const char* c : {"(x)", "(b)", "(m)", "(f)", "(s)", "(d)"}) {
+            const std::string col(c + 1, 1);
+            for (size_t at = computed.find(c); at != std::string::npos; at = computed.find(c, at + 1)) {
+                computed.replace(at, 3, "(CASE WHEN x = x THEN " + col + " ELSE " + col + " END)");
+            }
+        }
+        const QueryResult want = RunWith(*db_, computed, 1, false);
+        ASSERT_FALSE(want.tuples.empty()) << bare;
+        EXPECT_EQ(Difference(want, Reference(bare), Counts(bare)), "") << bare;
+        for (const unsigned threads : {1u, kSpillThreads}) {
+            for (const bool spill : {false, true}) {
+                const std::string at = bare + ", " + std::to_string(threads) + " threads" + (spill ? ", spilled" : "");
+                const QueryResult got = RunWith(*db_, bare, threads, spill);
+                if (spill) EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u) << at;
+                EXPECT_EQ(ExactMultisetDifference(got, want), "") << at;
+                if (threads == 1 && !spill) continue;  // want is this cell's computed run
+                EXPECT_EQ(ExactMultisetDifference(RunWith(*db_, computed, threads, spill), want), "") << at << ", computed";
+            }
+        }
+    }
+    EXPECT_TRUE(TempDirEmpty());
 }
 
 TEST_F(ParallelHashAggregateSpillTest, CountOffsetAddsOncePerGroupWhenSpilled) {
