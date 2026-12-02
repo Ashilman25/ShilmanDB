@@ -679,7 +679,7 @@ private:
     std::string Bool(int depth) {
         if (depth <= 0 || Chance(rng_, 0.45)) return BoolLeaf();
         const size_t roll = Pick(rng_, 6);
-        if (roll == 5) return "(NOT (" + Bool(depth - 1) + "))";  // NOT binds tighter than LIKE and comparisons
+        if (roll == 5) return "(NOT (" + Bool(depth - 1) + "))";  // parenthesized, so the text means the same under any NOT precedence
         const std::string left = Bool(depth - 1);
         const std::string right = Bool(depth - 1);
         return "(" + left + (roll < 3 ? " AND " : " OR ") + right + ")";

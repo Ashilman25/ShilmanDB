@@ -112,6 +112,8 @@ bool HasUnplacedColumn(const Expression* expr, const std::vector<TableRef>& tabl
         }
         case ExprType::UNARY_OP:
             return HasUnplacedColumn(static_cast<const UnaryOp*>(expr)->operand.get(), tables, table_infos);
+        case ExprType::IS_NULL:
+            return HasUnplacedColumn(static_cast<const NullTest*>(expr)->operand.get(), tables, table_infos);
         case ExprType::AGGREGATE:
             return HasUnplacedColumn(static_cast<const Aggregate*>(expr)->arg.get(), tables, table_infos);
         case ExprType::CASE: {
@@ -152,6 +154,9 @@ public:
             }
             case ExprType::UNARY_OP:
                 Add(static_cast<const UnaryOp*>(expr)->operand.get());
+                return;
+            case ExprType::IS_NULL:
+                Add(static_cast<const NullTest*>(expr)->operand.get());
                 return;
             case ExprType::AGGREGATE: {
                 // COUNT(*) reads no column.
@@ -385,6 +390,11 @@ bool ExpressionEquals(const Expression* a, const Expression* b) {
             const auto* bu = static_cast<const UnaryOp*>(b);
             return au->op == bu->op && ExpressionEquals(au->operand.get(), bu->operand.get()); 
         }
+        case ExprType::IS_NULL: {
+            const auto* an = static_cast<const NullTest*>(a);
+            const auto* bn = static_cast<const NullTest*>(b);
+            return an->negated == bn->negated && ExpressionEquals(an->operand.get(), bn->operand.get());
+        }
         case ExprType::AGGREGATE: {
             const auto* aa = static_cast<const Aggregate*>(a);
             const auto* ba = static_cast<const Aggregate*>(b);
@@ -586,6 +596,9 @@ void CollectReadNames(const Expression* expr, std::unordered_set<std::string>& n
         }
         case ExprType::UNARY_OP:
             CollectReadNames(static_cast<const UnaryOp*>(expr)->operand.get(), names, reads_all);
+            return;
+        case ExprType::IS_NULL:
+            CollectReadNames(static_cast<const NullTest*>(expr)->operand.get(), names, reads_all);
             return;
         case ExprType::AGGREGATE: {
             // COUNT(*) reads no column.

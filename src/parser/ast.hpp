@@ -9,7 +9,7 @@
 namespace shilmandb {
 
 enum class ExprType {
-    COLUMN_REF, LITERAL, BINARY_OP, UNARY_OP, AGGREGATE, STAR, CASE
+    COLUMN_REF, LITERAL, BINARY_OP, UNARY_OP, AGGREGATE, STAR, CASE, IS_NULL
 };
 
 struct Expression {
@@ -77,6 +77,20 @@ struct UnaryOp : Expression {
         auto c = std::make_unique<UnaryOp>();
         c->op = op;
         c->operand = operand ? operand->Clone() : nullptr;
+        return c;
+    }
+};
+
+// operand IS NULL, or operand IS NOT NULL when negated
+struct NullTest : Expression {
+    std::unique_ptr<Expression> operand;
+    bool negated{false};
+    NullTest() : Expression(ExprType::IS_NULL) {}
+
+    [[nodiscard]] std::unique_ptr<Expression> Clone() const override {
+        auto c = std::make_unique<NullTest>();
+        c->operand = operand ? operand->Clone() : nullptr;
+        c->negated = negated;
         return c;
     }
 };

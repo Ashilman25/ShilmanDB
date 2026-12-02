@@ -1581,6 +1581,7 @@ public:
                 return Case(static_cast<const CaseExpression&>(e));
             case ExprType::AGGREGATE:
             case ExprType::STAR:
+            case ExprType::IS_NULL:
                 break;
         }
         throw DatabaseException("Cannot evaluate AGGREGATE or STAR expression in this context");
@@ -1810,6 +1811,9 @@ void Collect(const Expression& e, std::vector<uint32_t>& out) {
         }
         case ExprType::UNARY_OP:
             Collect(*static_cast<const UnaryOp&>(e).operand, out);
+            break;
+        case ExprType::IS_NULL:
+            Collect(*static_cast<const NullTest&>(e).operand, out);
             break;
         case ExprType::AGGREGATE: {
             const auto& a = static_cast<const Aggregate&>(e);

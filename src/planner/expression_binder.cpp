@@ -54,6 +54,9 @@ void BindExpression(Expression* expr, const Schema& schema) {
         case ExprType::UNARY_OP:
             BindExpression(static_cast<UnaryOp*>(expr)->operand.get(), schema);
             break;
+        case ExprType::IS_NULL:
+            BindExpression(static_cast<NullTest*>(expr)->operand.get(), schema);
+            break;
         case ExprType::AGGREGATE:
             BindExpression(static_cast<Aggregate*>(expr)->arg.get(), schema);
             break;

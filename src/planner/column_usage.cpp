@@ -37,6 +37,9 @@ void Walk(const Expression* expr, const Schema& schema, std::vector<uint32_t>& o
         case ExprType::UNARY_OP:
             Walk(static_cast<const UnaryOp&>(*expr).operand.get(), schema, out);
             break;
+        case ExprType::IS_NULL:
+            Walk(static_cast<const NullTest&>(*expr).operand.get(), schema, out);
+            break;
         case ExprType::AGGREGATE:
             Walk(static_cast<const Aggregate&>(*expr).arg.get(), schema, out);
             break;

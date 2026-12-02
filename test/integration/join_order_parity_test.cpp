@@ -84,6 +84,9 @@ void CheckBound(const Expression* expr, const Schema& schema, const std::string&
         case ExprType::UNARY_OP:
             CheckBound(static_cast<const UnaryOp*>(expr)->operand.get(), schema, where, problems);
             break;
+        case ExprType::IS_NULL:
+            CheckBound(static_cast<const NullTest*>(expr)->operand.get(), schema, where, problems);
+            break;
         case ExprType::AGGREGATE:
             CheckBound(static_cast<const Aggregate*>(expr)->arg.get(), schema, where, problems);
             break;

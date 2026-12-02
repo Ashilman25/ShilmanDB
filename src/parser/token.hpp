@@ -26,7 +26,10 @@ enum class TokenType {
     COMMA, DOT, LPAREN, RPAREN, SEMICOLON,
 
     // Special
-    END_OF_INPUT, INVALID
+    END_OF_INPUT, INVALID,
+
+    // Later keywords, kept last so parse errors keep their token numbers
+    NULL_LITERAL, IS, OUTER, RIGHT, FULL
 };
 
 struct Token {

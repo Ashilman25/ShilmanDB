@@ -154,6 +154,11 @@ bool SameExpression(const Expression& a, const Expression& b) {
             const auto& bu = static_cast<const UnaryOp&>(b);
             return au.op == bu.op && SameChild(au.operand.get(), bu.operand.get());
         }
+        case ExprType::IS_NULL: {
+            const auto& an = static_cast<const NullTest&>(a);
+            const auto& bn = static_cast<const NullTest&>(b);
+            return an.negated == bn.negated && SameChild(an.operand.get(), bn.operand.get());
+        }
         case ExprType::AGGREGATE: {
             const auto& aa = static_cast<const Aggregate&>(a);
             const auto& ba = static_cast<const Aggregate&>(b);

@@ -115,6 +115,10 @@ inline std::string ExprText(const Expression* expr) {
             if (ce->else_clause) out += " ELSE " + ExprText(ce->else_clause.get());
             return out + " END";
         }
+        case ExprType::IS_NULL: {
+            const auto* null_test = static_cast<const NullTest*>(expr);
+            return "(" + ExprText(null_test->operand.get()) + (null_test->negated ? " IS NOT NULL)" : " IS NULL)");
+        }
     }
     return "?";
 }
