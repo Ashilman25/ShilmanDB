@@ -105,6 +105,24 @@ public:
         return str_[row];
     }
 
+    // True while the NULL array is in use; its rows may still all be zero.
+    [[nodiscard]] bool HasNulls() const { return nulls_in_use_; }
+
+    // kBatchSize flags, 1 = NULL; nullptr while the array isn't in use.
+    [[nodiscard]] const uint8_t* Nulls() const { return nulls_in_use_ ? nulls_.data() : nullptr; }
+
+    // Puts the NULL array in use, all zeros on the first call since ClearNulls.
+    uint8_t* MutableNulls();
+
+    // No row is NULL any more; the array's memory stays for the next batch.
+    void ClearNulls() { nulls_in_use_ = false; }
+
+    // True when the row is NULL; always false while the array isn't in use.
+    [[nodiscard]] bool IsNullAt(uint32_t row) const {
+        assert(row < kBatchSize);
+        return nulls_in_use_ && nulls_[row] != 0;
+    }
+
 private:
     // INTEGER, DATE and narrow DECIMAL share the 64-bit array.
     [[nodiscard]] bool HoldsI64() const {
@@ -122,6 +140,8 @@ private:
     std::vector<StringRef> str_;
     std::vector<uint32_t> codes_;
     const std::vector<StringRef>* dict_{nullptr};  // not owned
+    std::vector<uint8_t> nulls_;  // sized on first use, then kept
+    bool nulls_in_use_{false};
 };
 
 }  // namespace shilmandb::parallel

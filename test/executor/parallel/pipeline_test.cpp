@@ -10,11 +10,15 @@
 #include "executor/parallel/memory_budget.hpp"
 #include "executor/parallel/parallel_executor.hpp"
 #include "executor/parallel/pipeline.hpp"
+#include "executor/parallel/result_sink.hpp"
 #include "executor/parallel/sort.hpp"
 #include "executor/parallel/vector.hpp"
 #include "executor/parallel/worker_pool.hpp"
 #include "parser/ast.hpp"
+#include "storage/columnar/string_arena.hpp"
 #include "storage/disk_manager.hpp"
+#include "types/column_type.hpp"
+#include "types/tuple.hpp"
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
@@ -936,6 +940,123 @@ TEST(ParallelPipelineTest, FreedBuildReachesTheNextSinksFinalize) {
     }
     EXPECT_EQ(budget.HeldBytes(), 0u);
     std::filesystem::remove_all(dir);
+}
+
+TEST(ParallelPipelineTest, ShapeBatchReuseClearsNulls) {
+    const std::vector<VType> types = {VTypeOf(ColumnType::BigInt()), VTypeOf(ColumnType::Text()),
+                                      VTypeOf(ColumnType::Numeric(20, 2))};
+    Batch batch;
+    ShapeBatch(batch, types);
+    for (Vector& slot : batch.slots) slot.MutableNulls()[0] = 1;
+    const Vector* first = batch.slots.data();
+
+    // The same types reuse the slots, and none keeps the last batch's NULLs.
+    ShapeBatch(batch, types);
+    EXPECT_EQ(batch.slots.data(), first);
+    for (const Vector& slot : batch.slots) {
+        EXPECT_FALSE(slot.HasNulls());
+        EXPECT_FALSE(slot.IsNullAt(0));
+    }
+}
+
+namespace {
+
+// One result column of each in-memory form.
+std::vector<VType> ResultTypes() {
+    return {VTypeOf(ColumnType::Integer()),     VTypeOf(ColumnType::BigInt()), VTypeOf(ColumnType::Numeric(15, 2)),
+            VTypeOf(ColumnType::Numeric(20, 2)), VTypeOf(ColumnType::Double()), VTypeOf(ColumnType::Date()),
+            VTypeOf(ColumnType::Text())};
+}
+
+// Row r of every slot from k; the slots listed are NULL there, with placeholders.
+void FillRow(Batch& b, uint32_t r, int k, const std::vector<size_t>& null_slots, StringArena& arena) {
+    b.slots[0].I64()[r] = k;
+    b.slots[1].I64()[r] = int64_t{k} * 1'000'000'000'000;
+    b.slots[2].I64()[r] = int64_t{k} * 100 + 25;
+    b.slots[3].I128()[r] = __int128{k} * 100 + 50;
+    b.slots[4].F64()[r] = k + 0.5;
+    b.slots[5].I64()[r] = k;
+    b.slots[6].Str()[r] = arena.Copy("s" + std::to_string(k));
+    for (size_t s : null_slots) {
+        b.slots[s].MutableNulls()[r] = 1;
+        switch (s) {
+            case 3: b.slots[s].I128()[r] = 0; break;
+            case 4: b.slots[s].F64()[r] = 0.0; break;
+            case 6: b.slots[s].Str()[r] = StringRef{}; break;
+            default: b.slots[s].I64()[r] = 0; break;
+        }
+    }
+}
+
+// The values FillRow's row k becomes.
+std::vector<Value> ExpectedRow(int k) {
+    return {Value(int32_t{k}), Value(int64_t{k} * 1'000'000'000'000), Value(k + 0.25), Value(k + 0.5),
+            Value(k + 0.5),    Value::MakeDate(k),                   Value("s" + std::to_string(k))};
+}
+
+}  // namespace
+
+TEST(ParallelResultSinkTest, NullCellsBecomeNullValues) {
+    const std::vector<VType> types = ResultTypes();
+    std::vector<Column> columns;
+    InputLayout layout;
+    for (size_t c = 0; c < types.size(); ++c) {
+        columns.emplace_back("c" + std::to_string(c), types[c].result);
+        layout.slot_of_column.push_back(static_cast<int>(c));
+        layout.slot_types.push_back(types[c]);
+        layout.slot_precision.push_back(0);
+    }
+    const Schema schema(columns);
+    ResultSink sink(schema, layout);
+    StringArena arena;
+    Batch batch;
+
+    // Worker 0: a batch with no NULL, then NULLs, then none again.
+    auto first = sink.MakeLocal();
+    ShapeBatch(batch, types);
+    batch.Reset(2);
+    FillRow(batch, 0, 1, {}, arena);
+    FillRow(batch, 1, 2, {}, arena);
+    sink.Consume(batch, *first);
+
+    ShapeBatch(batch, types);
+    batch.Reset(3);
+    FillRow(batch, 0, 3, {}, arena);
+    FillRow(batch, 1, 4, {0, 1, 2, 3, 4, 5, 6}, arena);
+    FillRow(batch, 2, 5, {6}, arena);
+    sink.Consume(batch, *first);
+
+    ShapeBatch(batch, types);
+    batch.Reset(1);
+    FillRow(batch, 0, 6, {}, arena);
+    sink.Consume(batch, *first);
+    sink.Combine(std::move(first));
+
+    // Worker 1: no NULL at all.
+    auto second = sink.MakeLocal();
+    ShapeBatch(batch, types);
+    batch.Reset(1);
+    FillRow(batch, 0, 7, {}, arena);
+    sink.Consume(batch, *second);
+    sink.Combine(std::move(second));
+
+    QueryContext ctx = NoDatabase();
+    sink.Finalize(ctx);
+    const std::vector<Tuple> rows = sink.TakeTuples();
+    ASSERT_EQ(rows.size(), 7u);
+
+    // Rows 1..7 in order: row 4 NULL everywhere, row 5 only in its text.
+    for (int k = 1; k <= 7; ++k) {
+        const Tuple& row = rows[static_cast<size_t>(k - 1)];
+        const std::vector<Value> want = ExpectedRow(k);
+        for (uint32_t c = 0; c < types.size(); ++c) {
+            const bool is_null = k == 4 || (k == 5 && c == 6);
+            const Value got = row.GetValue(schema, c);
+            EXPECT_EQ(row.IsNull(c), is_null) << "row " << k << " column " << c;
+            EXPECT_EQ(got.IsNull(), is_null) << "row " << k << " column " << c;
+            if (!is_null) EXPECT_EQ(got, want[c]) << "row " << k << " column " << c;
+        }
+    }
 }
 
 }  // namespace shilmandb::parallel

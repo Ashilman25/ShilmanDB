@@ -67,6 +67,15 @@ Vector::Vector(VType type) : type_(type) {
     }
 }
 
+// Sized once, so a reused vector zeroes its flags without allocating.
+uint8_t* Vector::MutableNulls() {
+    if (!nulls_in_use_) {
+        nulls_.assign(kBatchSize, 0);
+        nulls_in_use_ = true;
+    }
+    return nulls_.data();
+}
+
 // The entries belong to the caller and must outlive this form.
 void Vector::SetDictionary(const std::vector<StringRef>* entries) {
     assert(type_.kind == Kind::STRING && "SetDictionary() on a vector that isn't strings");

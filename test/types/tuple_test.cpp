@@ -336,4 +336,101 @@ TEST(TupleTest, SchemaVarcharOffsets) {
     EXPECT_TRUE(none.GetVarcharOffsets().empty());
 }
 
+// --- NULL cells ---
+
+TEST(TupleTest, NullCellsReadAsNullValue) {
+    Schema schema({Column("a", TypeId::INTEGER), Column("b", TypeId::BIGINT), Column("c", TypeId::DECIMAL),
+                   Column("d", TypeId::DATE), Column("s", TypeId::VARCHAR), Column("t", TypeId::VARCHAR)});
+
+    // NULLs whose unions hold junk, so only an explicit placeholder gives zeros.
+    Value junk_int(int64_t{99});
+    junk_int.type_ = TypeId::INVALID;
+    Value junk_text(std::string("junk"));
+    junk_text.type_ = TypeId::INVALID;
+    ASSERT_TRUE(junk_int.IsNull());
+    ASSERT_TRUE(junk_text.IsNull());
+
+    const Tuple row({Value(int32_t{7}), junk_int, Value(2.5), Value(), junk_text, Value(std::string("xy"))}, schema);
+    const std::vector<bool> is_null = {false, true, false, true, true, false};
+    for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) {
+        EXPECT_EQ(row.IsNull(i), is_null[i]) << "column " << i;
+        EXPECT_EQ(row.GetValue(schema, i).IsNull(), is_null[i]) << "column " << i;
+    }
+    EXPECT_EQ(row.GetValue(schema, 1).type_, TypeId::INVALID);
+    EXPECT_EQ(row.GetValue(schema, 0), Value(int32_t{7}));
+    EXPECT_DOUBLE_EQ(row.GetValue(schema, 2).decimal_, 2.5);
+    EXPECT_EQ(row.GetValue(schema, 5).varchar_, "xy");
+
+    // A NULL cell's bytes are a zero placeholder: zeros, or an empty string.
+    const Tuple zeros({Value(int32_t{7}), Value(int64_t{0}), Value(2.5), Value::MakeDate(0), Value(std::string()),
+                       Value(std::string("xy"))},
+                      schema);
+    ASSERT_EQ(row.GetLength(), zeros.GetLength());
+    EXPECT_EQ(std::memcmp(row.GetData(), zeros.GetData(), zeros.GetLength()), 0);
+    for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) EXPECT_FALSE(zeros.IsNull(i));
+}
+
+TEST(TupleTest, ConcatCarriesNullFlags) {
+    Schema ls({Column("a", TypeId::INTEGER), Column("s", TypeId::VARCHAR)});
+    Schema rs({Column("t", TypeId::VARCHAR), Column("d", TypeId::DATE), Column("b", TypeId::BIGINT)});
+    Schema joined = JoinSchemas(ls, rs);
+    const std::vector<Value> left_null = {Value(int32_t{1}), Value()};
+    const std::vector<Value> left_plain = {Value(int32_t{1}), Value(std::string("ab"))};
+    const std::vector<Value> right_null = {Value(), Value::MakeDate(9), Value()};
+    const std::vector<Value> right_plain = {Value(std::string("xyz")), Value::MakeDate(9), Value(int64_t{5})};
+
+    struct Case {
+        const std::vector<Value>* left;
+        const std::vector<Value>* right;
+        std::vector<bool> nulls;  // the joined row's flags
+    };
+    const std::vector<Case> cases = {
+        {&left_null, &right_plain, {false, true, false, false, false}},
+        {&left_plain, &right_null, {false, false, true, false, true}},
+        {&left_null, &right_null, {false, true, true, false, true}},
+        {&left_plain, &right_plain, {false, false, false, false, false}},
+    };
+    for (size_t k = 0; k < cases.size(); ++k) {
+        const Case& c = cases[k];
+        const Tuple got = Tuple::Concat(Tuple(*c.left, ls), ls, Tuple(*c.right, rs), rs);
+        const Tuple want = JoinedByConstructor(*c.left, *c.right, joined);
+        ASSERT_EQ(got.GetLength(), want.GetLength()) << "case " << k;
+        EXPECT_EQ(std::memcmp(got.GetData(), want.GetData(), want.GetLength()), 0) << "case " << k;
+        for (uint32_t i = 0; i < joined.GetColumnCount(); ++i) {
+            EXPECT_EQ(got.IsNull(i), c.nulls[i]) << "case " << k << " column " << i;
+            EXPECT_EQ(got.GetValue(joined, i).IsNull(), c.nulls[i]) << "case " << k << " column " << i;
+            if (!c.nulls[i]) EXPECT_EQ(got.GetValue(joined, i), want.GetValue(joined, i)) << "case " << k;
+        }
+    }
+}
+
+TEST(TupleTest, NoNullRowIsByteIdentical) {
+    Schema schema({Column("a", TypeId::INTEGER), Column("s", TypeId::VARCHAR), Column("b", TypeId::BIGINT)});
+    const Tuple row({Value(int32_t{7}), Value(std::string("hi")), Value(int64_t{9})}, schema);
+
+    // The fixed part, 16 bytes, then the string's 2-byte length and its bytes.
+    std::vector<char> want(20, 0);
+    const int32_t a = 7;
+    const uint32_t offset = 16;
+    const int64_t b = 9;
+    const uint16_t len = 2;
+    std::memcpy(want.data(), &a, 4);
+    std::memcpy(want.data() + 4, &offset, 4);
+    std::memcpy(want.data() + 8, &b, 8);
+    std::memcpy(want.data() + 16, &len, 2);
+    std::memcpy(want.data() + 18, "hi", 2);
+    ASSERT_EQ(row.GetLength(), 20u);
+    EXPECT_EQ(std::memcmp(row.GetData(), want.data(), want.size()), 0);
+    for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) EXPECT_FALSE(row.IsNull(i));
+
+    // Joined to itself, still the same bytes as the constructor's and no NULL.
+    const Tuple twice = Tuple::Concat(row, schema, row, schema);
+    const Schema joined = JoinSchemas(schema, schema);
+    const Tuple by_hand({Value(int32_t{7}), Value(std::string("hi")), Value(int64_t{9}), Value(int32_t{7}),
+                         Value(std::string("hi")), Value(int64_t{9})},
+                        joined);
+    ExpectSameRow(twice, by_hand, joined);
+    for (uint32_t i = 0; i < joined.GetColumnCount(); ++i) EXPECT_FALSE(twice.IsNull(i));
+}
+
 }  // namespace shilmandb
