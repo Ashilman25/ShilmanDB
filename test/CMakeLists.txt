@@ -9,6 +9,9 @@ endmacro()
 # SQLite's committed TPC-H answers at SF=0.01, for the tests that check against them
 set(TPCH_SQLITE_ANSWERS_DIR "${CMAKE_SOURCE_DIR}/test/integration/data/tpch_sqlite_sf0.01")
 
+# The NULL oracle: small tables, queries and Postgres's committed answers
+set(NULL_ORACLE_DIR "${CMAKE_SOURCE_DIR}/test/integration/data/null_oracle")
+
 # The parallel executor's reference in tests: a frozen copy of the old tuple executor.
 # Its objects go into each test that links it.
 add_library(shilmandb_reference OBJECT
@@ -174,6 +177,8 @@ shilmandb_add_test(parallel_spill_test integration/parallel_spill_test.cpp)
 target_include_directories(parallel_spill_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 shilmandb_add_test(page_owners_test integration/page_owners_test.cpp)
 target_include_directories(page_owners_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+shilmandb_add_test(null_oracle_reader_test integration/null_oracle_reader_test.cpp)
+target_compile_definitions(null_oracle_reader_test PRIVATE NULL_ORACLE_DIR="${NULL_ORACLE_DIR}")
 shilmandb_add_test(eviction_sim_test integration/eviction_sim_test.cpp)
 target_include_directories(eviction_sim_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 if(APPLE)
