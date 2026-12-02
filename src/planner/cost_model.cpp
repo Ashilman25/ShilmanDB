@@ -239,6 +239,7 @@ bool CostModel::MayMatch(const std::vector<const Expression*>& conjuncts, const 
 
         const auto cmp = CompareWithValue(bin);
         if (!cmp) continue;
+        if (cmp->value.IsNull()) continue;  // a NULL literal is never a skip test
         const auto range = ranges.find(cmp->col->column_name);
         if (range == ranges.end()) continue;
 
@@ -293,6 +294,14 @@ double CostModel::EstimateSelectivity(const std::vector<const Expression*>& conj
     std::map<std::string, Interval> intervals;
 
     for (const auto* leaf : leaves) {
+        if (leaf->type == ExprType::IS_NULL) {
+            const auto& test = static_cast<const NullTest&>(*leaf);
+            const auto* col = dynamic_cast<const ColumnRef*>(test.operand.get());
+            if (only_one && (col == nullptr || col->column_name != only_column)) continue;
+            sel *= test.negated ? kIsNotNullSelectivity : kIsNullSelectivity;
+            continue;
+        }
+
         const auto* bin = dynamic_cast<const BinaryOp*>(leaf);
 
         if (bin && bin->op == BinaryOp::Op::OR) {

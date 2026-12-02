@@ -52,6 +52,8 @@ struct CostModel {
     static constexpr double kMinSelectivity = 0.001;        
     static constexpr double kOpenRangeSelectivity = 0.33;   // heuristic for col > v / col < v
     static constexpr double kDefaultSelectivity = 0.1;      
+    static constexpr double kIsNullSelectivity = 0.1;       // col IS NULL
+    static constexpr double kIsNotNullSelectivity = 0.9;    // col IS NOT NULL
     static constexpr int kBTreeFanOut = 500;                // ~PAGE_SIZE / (key + pointer + overhead)
 
     [[nodiscard]] static double EstimateTablePages(uint64_t row_count, const Schema& schema);

@@ -11,9 +11,11 @@
 #include "engine/database.hpp"
 #include "integration/columnar_rows.hpp"
 #include "reference/reference.hpp"
+#include "tpch/tpch_workload.hpp"
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace shilmandb {
 
@@ -889,6 +891,123 @@ TEST_F(ParallelPlanningTest, CountIsBigintOnlyWhenParallel) {
         ASSERT_EQ(agg->output_schema.GetColumnCount(), want.size()) << what;
         for (uint32_t c = 0; c < want.size(); ++c) EXPECT_EQ(agg->output_schema.GetColumn(c).type, want[c]) << what << " column " << c;
     }
+}
+
+// ---------------------------------------------------------------------------
+// NULL literals, nullable columns and the LEFT JOIN refusal.
+// ---------------------------------------------------------------------------
+
+TEST_F(PlannerTest, NullLiteralTakesTheOtherSidesType) {
+    auto bundle = MakeBPM(test_file_);
+    Catalog catalog(bundle.bpm.get());
+    (void)catalog.CreateTable("t", Schema({Column("x", TypeId::INTEGER), Column("d", TypeId::DECIMAL),
+                                           Column("dt", TypeId::DATE)}));
+
+    Parser parser("SELECT x + NULL, NULL + x, NULL * d, x = NULL, "
+                  "CASE WHEN x > 1 THEN NULL ELSE d END, CASE WHEN x > 1 THEN dt ELSE NULL END, "
+                  "CASE WHEN x > 1 THEN NULL WHEN x > 2 THEN x END, CASE WHEN x > 1 THEN NULL END FROM t");
+    Planner planner(&catalog);
+    auto plan = planner.Plan(std::move(*parser.Parse()));
+
+    const std::vector<TypeId> want = {TypeId::INTEGER, TypeId::INTEGER, TypeId::DECIMAL, TypeId::INTEGER,
+                                      TypeId::DECIMAL, TypeId::DATE,    TypeId::INTEGER, TypeId::VARCHAR};
+    ASSERT_EQ(plan->type, PlanNodeType::PROJECTION);
+    ASSERT_EQ(plan->output_schema.GetColumnCount(), want.size());
+    for (uint32_t c = 0; c < want.size(); ++c) {
+        EXPECT_EQ(plan->output_schema.GetColumn(c).type, want[c]) << "column " << c;
+        EXPECT_TRUE(plan->output_schema.GetColumn(c).nullable) << "column " << c;
+    }
+}
+
+TEST_F(PlannerTest, SelectNullIsVarchar) {
+    auto bundle = MakeBPM(test_file_);
+    Catalog catalog(bundle.bpm.get());
+    (void)catalog.CreateTable("t", Schema({Column("x", TypeId::INTEGER)}));
+
+    Parser parser("SELECT NULL, NULL AS n, x FROM t");
+    Planner planner(&catalog);
+    auto plan = planner.Plan(std::move(*parser.Parse()));
+
+    ASSERT_EQ(plan->type, PlanNodeType::PROJECTION);
+    ASSERT_EQ(plan->output_schema.GetColumnCount(), 3u);
+    for (uint32_t c = 0; c < 2; ++c) {
+        EXPECT_EQ(plan->output_schema.GetColumn(c).type, TypeId::VARCHAR) << "column " << c;
+        EXPECT_TRUE(plan->output_schema.GetColumn(c).nullable) << "column " << c;
+    }
+    EXPECT_EQ(plan->output_schema.GetColumn(1).name, "n");
+    EXPECT_EQ(plan->output_schema.GetColumn(2).type, TypeId::INTEGER);
+    EXPECT_FALSE(plan->output_schema.GetColumn(2).nullable);
+}
+
+TEST_F(PlannerTest, LeftJoinIsRefusedForNow) {
+    Database db(test_file_);
+    ASSERT_NE(db.GetCatalog()->CreateTable("a", Schema({Column("k", TypeId::INTEGER)})), nullptr);
+    ASSERT_NE(db.GetCatalog()->CreateTable("b", Schema({Column("j", TypeId::INTEGER)})), nullptr);
+    ASSERT_NE(db.GetCatalog()->CreateTable("c", Schema({Column("m", TypeId::INTEGER)})), nullptr);
+
+    const auto error_of = [](const std::function<void()>& fn) -> std::string {
+        try {
+            fn();
+        } catch (const DatabaseException& e) {
+            return e.what();
+        }
+        return "no error";
+    };
+
+    const std::string want = "LEFT JOIN isn't supported yet";
+    for (const std::string sql : {"SELECT * FROM a LEFT JOIN b ON a.k = b.j",
+                                  "SELECT k FROM a LEFT OUTER JOIN b ON k = j",
+                                  "SELECT k FROM a JOIN b ON k = j LEFT JOIN c ON k = m"}) {
+        EXPECT_EQ(error_of([&] { (void)db.ExecuteSQL(sql); }), want) << sql;
+        EXPECT_EQ(error_of([&] { (void)db.ExplainJoinOrder(sql); }), want) << sql;
+        EXPECT_EQ(error_of([&] { (void)reference::Plan(db, sql); }), want) << sql;
+
+        QueryOptions forced;
+        forced.forced_join_order = std::vector<int>{0, 1};
+        EXPECT_EQ(error_of([&] { (void)db.ExplainJoinOrder(sql, forced); }), want) << sql;
+    }
+
+    // An inner join still plans.
+    EXPECT_EQ(db.ExplainJoinOrder("SELECT * FROM a JOIN b ON a.k = b.j").order.size(), 2u);
+}
+
+// The database's planner and the reference's, over the 8 TPC-H queries: only a global
+// aggregate's outputs, and what's computed from them, may be NULL.
+TEST_F(PlannerTest, TpchSchemasAreNotNullable) {
+    Database db(test_file_);
+    for (const auto& table : tpch::TableDescs()) {
+        ASSERT_NE(db.GetCatalog()->CreateTable(table.name, table.schema), nullptr) << table.name;
+    }
+
+    // Every column of node and the nodes below it must have this nullable flag,
+    // until the global aggregate: nothing under it may be NULL.
+    std::function<void(const PlanNode&, bool, const std::string&, size_t&)> check =
+        [&](const PlanNode& node, bool nullable, const std::string& what, size_t& nullable_nodes) {
+            for (uint32_t c = 0; c < node.output_schema.GetColumnCount(); ++c) {
+                EXPECT_EQ(node.output_schema.GetColumn(c).nullable, nullable)
+                    << what << ": node type " << static_cast<int>(node.type) << ", column " << node.output_schema.GetColumn(c).name;
+            }
+            if (nullable) ++nullable_nodes;
+            const bool below = nullable && node.type != PlanNodeType::AGGREGATE;
+            for (const auto& child : node.children) check(*child, below, what, nullable_nodes);
+        };
+
+    size_t queries = 0;
+    for (const auto& q : tpch::Queries()) {
+        const bool global = q.sql.find("GROUP BY") == std::string::npos;
+        std::vector<std::pair<std::string, std::unique_ptr<PlanNode>>> plans;
+        plans.emplace_back(q.tag + " parallel", db.MakePlanner(QueryOptions{}).Plan(std::move(*Parser(q.sql).Parse())));
+        plans.emplace_back(q.tag + " reference", reference::Plan(db, q.sql).plan);
+        for (const auto& [what, plan] : plans) {
+            ASSERT_NE(plan, nullptr) << what;
+            size_t nullable_nodes = 0;
+            check(*plan, global, what, nullable_nodes);
+            // Q6, Q14 and Q19: the aggregate and the projection above it.
+            EXPECT_EQ(nullable_nodes, global ? 2u : 0u) << what;
+        }
+        ++queries;
+    }
+    EXPECT_EQ(queries, 8u);
 }
 
 }  // namespace shilmandb

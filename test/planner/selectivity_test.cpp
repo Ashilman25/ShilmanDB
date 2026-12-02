@@ -271,4 +271,29 @@ TEST(SelectivityTest, FilteredRowsScalesAndFloors) {
     EXPECT_DOUBLE_EQ(CostModel::EstimateFilteredRows({}, s), 1000.0);
 }
 
+// IS NULL keeps a flat tenth of the rows, IS NOT NULL nine tenths.
+TEST(SelectivityTest, IsNullSelectivity) {
+    const TableStats s = XStats(0, 999);
+    const auto test = [](ExprPtr operand, bool negated) {
+        auto n = std::make_unique<NullTest>();
+        n->operand = std::move(operand);
+        n->negated = negated;
+        return ExprPtr(std::move(n));
+    };
+    auto is_null = test(Col("x"), false);
+    auto not_null = test(Col("x"), true);
+    auto y_null = test(Col("y"), false);
+    EXPECT_DOUBLE_EQ(Sel(s, {is_null.get()}), 0.1);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_null.get()}), 0.9);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_null.get(), y_null.get()}), 0.09);
+
+    // Pricing one column's index counts only that column's tests.
+    EXPECT_DOUBLE_EQ(Sel(s, {not_null.get(), y_null.get()}, "x"), 0.9);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_null.get(), y_null.get()}, "z"), 1.0);
+
+    // Beside a range on the same column, both count.
+    auto lt = Bin(Op::LT, Col("x"), Int(100));
+    EXPECT_NEAR(Sel(s, {lt.get(), not_null.get()}), 0.09, 1e-12);
+}
+
 }  // namespace shilmandb

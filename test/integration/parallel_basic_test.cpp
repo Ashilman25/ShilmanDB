@@ -336,6 +336,46 @@ TEST_F(ParallelBasicTest, FilterKeepsNothingInSomeBatches) {
     EXPECT_EQ(Difference(got, Reference(some)), "");
 }
 
+// A WHERE term naming no column filters one table too, as it does a join.
+TEST_F(ParallelBasicTest, ColumnFreeWhereOnOneTable) {
+    for (const unsigned threads : {1u, 3u}) {
+        EXPECT_TRUE(Run("SELECT a FROM t WHERE 1 = 0", ExecutionMode::PARALLEL, threads).tuples.empty()) << threads;
+        EXPECT_EQ(Run("SELECT a FROM t WHERE 1 = 1", ExecutionMode::PARALLEL, threads).tuples.size(), kRows) << threads;
+        EXPECT_TRUE(Run("SELECT a, i FROM t WHERE c < 100 AND 2 < 1", ExecutionMode::PARALLEL, threads).tuples.empty()) << threads;
+        EXPECT_EQ(Run("SELECT a, i FROM t WHERE c < 100 AND 1 < 2", ExecutionMode::PARALLEL, threads).tuples.size(), 20000u) << threads;
+        EXPECT_TRUE(Run("SELECT 7 FROM t WHERE 1 = 0", ExecutionMode::PARALLEL, threads).tuples.empty()) << threads;
+
+        const QueryResult counted = Run("SELECT COUNT(*) FROM t WHERE 1 = 0", ExecutionMode::PARALLEL, threads);
+        ASSERT_EQ(counted.tuples.size(), 1u) << threads;
+        EXPECT_EQ(counted.tuples[0].GetValue(counted.schema, 0).bigint_, 0) << threads;
+    }
+
+    // A term with columns only inside a CASE looks column-free; it filters too.
+    const std::string in_case = "SELECT a FROM t WHERE CASE WHEN a < 10 THEN 1 ELSE 0 END = 1";
+    EXPECT_EQ(Run(in_case, ExecutionMode::PARALLEL, 3).tuples.size(), 10u);
+
+    // An unknown column fails when the query runs; it's never dropped.
+    EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT a FROM t WHERE nosuch = 5", ExecutionMode::PARALLEL); }), "column 'nosuch' is not bound");
+
+    // The reference plans the same filter.
+    for (const std::string& sql : {std::string("SELECT a FROM t WHERE 1 = 0"), std::string("SELECT a, i FROM t WHERE c < 100 AND 1 < 2"), in_case}) {
+        EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), Reference(sql)), "") << sql;
+    }
+
+    // Terms with a NULL literal are kept as the filter on top, never dropped.
+    const std::vector<std::pair<std::string, std::string>> kept = {
+        {"SELECT a FROM t WHERE 1 IN (2, NULL)", "((INTEGER:1 = INTEGER:2) OR (INTEGER:1 = NULL))"},
+        {"SELECT a FROM t WHERE NOT (1 = NULL)", "NOT((INTEGER:1 = NULL))"},
+        {"SELECT a FROM t WHERE c > 1 AND NULL = NULL", "(NULL = NULL)"},
+    };
+    for (const auto& [sql, predicate] : kept) {
+        const auto plan = PlanFor(sql, ExecutionMode::PARALLEL);
+        ASSERT_EQ(plan->type, PlanNodeType::PROJECTION) << sql;
+        ASSERT_EQ(plan->children[0]->type, PlanNodeType::FILTER) << sql;
+        EXPECT_EQ(test::ExprText(static_cast<const FilterPlanNode&>(*plan->children[0]).predicate.get()), predicate) << sql;
+    }
+}
+
 TEST_F(ParallelBasicTest, IndexScanReadsTheIndexRange) {
     (void)db_->GetCatalog()->CreateIndex("t_a", "t", "a");
     (void)db_->GetCatalog()->CreateIndex("t_g", "t", "g");

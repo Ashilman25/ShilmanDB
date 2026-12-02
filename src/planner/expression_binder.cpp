@@ -7,8 +7,7 @@ namespace shilmandb {
 namespace {
 
 constexpr bool IsComparison(BinaryOp::Op op) {
-    return op == BinaryOp::Op::EQ || op == BinaryOp::Op::NEQ || op == BinaryOp::Op::LT ||
-           op == BinaryOp::Op::GT || op == BinaryOp::Op::LTE || op == BinaryOp::Op::GTE;
+    return op == BinaryOp::Op::EQ || op == BinaryOp::Op::NEQ || op == BinaryOp::Op::LT || op == BinaryOp::Op::GT || op == BinaryOp::Op::LTE || op == BinaryOp::Op::GTE;
 }
 
 // Converts a literal to the column's type once, so it is not converted again for every row
@@ -17,8 +16,10 @@ void ConvertLiteral(const Expression* column_side, Expression* literal_side, con
     const auto& col = static_cast<const ColumnRef&>(*column_side);
     if (!col.bound_index) return;
 
-    const TypeId column_type = schema.GetColumns()[*col.bound_index].type;
     auto& value = static_cast<Literal*>(literal_side)->value;
+    if (value.IsNull()) return;  // NULL has no value to convert
+
+    const TypeId column_type = schema.GetColumns()[*col.bound_index].type;
     value = value.WidenTo(column_type);
 }
 

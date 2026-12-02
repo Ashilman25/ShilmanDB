@@ -207,5 +207,22 @@ TEST(MayMatchTest, BigintBeyondExactDoublesMayMatch) {
     EXPECT_TRUE(May(Bin(Op::EQ, Col("b"), Lit(Value(int64_t{150}))), Ranges{{"b", MinMax{Value(-base - 1), Value(int64_t{200})}}}));
 }
 
+// A comparison with a NULL literal is never a skip test.
+// It's ignored, and the other terms still skip.
+TEST(MayMatchTest, NullLiteralIsNeverAZoneMapTest) {
+    const auto null_literal = [] { return std::make_unique<Literal>(); };
+    for (const Op op : {Op::EQ, Op::LT, Op::LTE, Op::GT, Op::GTE}) {
+        EXPECT_TRUE(May(Bin(op, Col("x"), null_literal()), XRange())) << "op " << static_cast<int>(op);
+        EXPECT_TRUE(May(Bin(op, null_literal(), Col("x")), XRange())) << "op " << static_cast<int>(op);
+        EXPECT_TRUE(May(Bin(op, Col("x"), Negate(null_literal())), XRange())) << "op " << static_cast<int>(op);
+    }
+    const Ranges dates = {{"d", MinMax{Date("1995-01-01"), Date("1995-12-31")}}};
+    EXPECT_TRUE(May(Bin(Op::LT, Col("d"), null_literal()), dates));
+
+    EXPECT_FALSE(May(Bin(Op::AND, Bin(Op::EQ, Col("x"), null_literal()), Cmp("x", Op::EQ, 5)), XRange()));
+    EXPECT_TRUE(May(Bin(Op::AND, Bin(Op::EQ, Col("x"), null_literal()), Cmp("x", Op::EQ, 15)), XRange()));
+    EXPECT_TRUE(May(Bin(Op::OR, Bin(Op::EQ, Col("x"), null_literal()), Cmp("x", Op::EQ, 5)), XRange()));
+}
+
 }  // namespace
 }  // namespace shilmandb

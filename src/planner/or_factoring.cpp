@@ -43,6 +43,8 @@ bool HoldsCase(const Expression* expr) {
         }
         case ExprType::UNARY_OP:
             return HoldsCase(static_cast<const UnaryOp*>(expr)->operand.get());
+        case ExprType::IS_NULL:
+            return HoldsCase(static_cast<const NullTest*>(expr)->operand.get());
         case ExprType::AGGREGATE:
             return HoldsCase(static_cast<const Aggregate*>(expr)->arg.get());
         default:
