@@ -63,7 +63,7 @@ public:
 
     // Copies rows[0..n) of these columns into a partition's buffer; strings are copied too.
     // Full buffers are written out. Rows refused room go out gathered, in blocks
-    // of at most a buffer; an oversized row is its own block.
+    // of at most a buffer; an oversized row is its own block. NULLs come along.
     void Add(size_t partition, const std::vector<const ColumnBuffer*>& columns, const uint32_t* rows, size_t n);
 
     // Adds rows 0..n-1 of these columns, row i to partition_of[i], each partition's in order.
@@ -80,20 +80,35 @@ public:
 
 private:
     // One partition's rows in payload form, waiting to be written as one block.
+    // The value streams come first, then a NULL stream per column. A NULL stream
+    // starts at its column's first NULL in the buffer, with zeros for the rows before.
     struct Buffer {
         std::vector<std::vector<char>> streams;  // a fixed column's values; a string column's lengths, then bytes
         uint64_t rows{0};
-        size_t used{0};      // payload bytes held
-        size_t capacity{0};  // room the streams hold, all of it counted
+        size_t used{0};          // payload bytes held, the NULL section included
+        size_t capacity{0};      // room the streams hold, all of it counted
+        size_t null_columns{0};  // NULL streams started
+        bool null_room{false};   // NULL streams may hold room, so they're sized with the rest
     };
 
     enum class Room { OK, FULL, REFUSED };
 
+    // kNulls: the rows or the buffer may hold NULLs; without it, no NULL work.
+    template <bool kNulls>
+    void AddRows(size_t partition, const std::vector<const ColumnBuffer*>& columns, const uint32_t* rows, size_t n);
+    template <bool kNulls>
     [[nodiscard]] size_t SizeRow(const std::vector<const ColumnBuffer*>& columns, uint32_t row);
-    void AppendRow(Buffer& b, const std::vector<const ColumnBuffer*>& columns, uint32_t row, size_t row_bytes);
+    template <bool kNulls>
+    void AppendRow(Buffer& b, const std::vector<const ColumnBuffer*>& columns, uint32_t row, size_t added);
+    template <bool kNulls>
     [[nodiscard]] Room MakeRoom(Buffer& b);
-    void WriteRowAlone(size_t partition, const std::vector<const ColumnBuffer*>& columns, uint32_t row);
+    template <bool kNulls>
     void WriteRest(size_t partition, const std::vector<const ColumnBuffer*>& columns, const uint32_t* rows, size_t n);
+
+    // True when the current row or the buffer needs b's NULL streams.
+    [[nodiscard]] bool UsesNullStreams(const Buffer& b) const { return row_null_cells_ > 0 || b.null_room; }
+    [[nodiscard]] size_t BytesInto(const Buffer& b);
+    void WriteRowAlone(size_t partition, const std::vector<const ColumnBuffer*>& columns, uint32_t row);
     void FlushPartition(size_t partition, bool release);
     void Record(size_t partition, uint64_t at, uint64_t rows);
     TempFile& File();
@@ -102,13 +117,17 @@ private:
 
     std::vector<ValueArray> arrays_;
     std::vector<size_t> first_stream_;  // per column, its first stream
-    size_t stream_count_{0};
+    size_t stream_count_{0};            // value streams; the NULL streams follow them
     std::string dir_;
     SpillCounters* counters_;
     MemoryReservation* reservation_;
     std::array<Buffer, kSpillPartitions> buffers_;
     std::vector<size_t> adds_;  // per stream, the bytes the current row adds
     std::vector<size_t> plan_;  // per stream, the room MakeRoom plans
+    std::vector<uint8_t> row_nulls_;    // per column, 1 when the current row's value is NULL
+    size_t row_null_cells_{0};          // how many of its values are NULL
+    size_t row_values_{0};              // its value bytes
+    std::vector<uint8_t> block_nulls_;  // per column, 1 when the block WriteRest gathers holds a NULL
     std::vector<uint32_t> order_;  // AddByPartition's rows, grouped by partition
     std::optional<SpillFile> spilled_;
     bool file_buffer_charged_{false};  // else the file's buffer is kept uncounted

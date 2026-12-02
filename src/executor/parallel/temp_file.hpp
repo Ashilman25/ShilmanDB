@@ -1,6 +1,7 @@
 #pragma once
 #include "executor/parallel/column_buffer.hpp"
 #include "storage/columnar/string_arena.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -11,9 +12,14 @@ namespace shilmandb::parallel {
 
 struct SpillCounters;
 
+// The top bit of a block header's columns: the payload ends with a NULL section.
+inline constexpr uint32_t kBlockHasNulls = 0x80000000u;
+
 // Starts every block. The CRC32C covers the rest of the header, then the payload.
 // The payload is each column in turn: I64, I128 and F64 as raw arrays,
 // strings as their uint32_t lengths, then their bytes.
+// A block holding a NULL sets kBlockHasNulls and ends with its NULL section:
+// a byte per column (1 when its flags follow), then those flags, one per row.
 struct TempBlockHeader {
     uint32_t crc;
     uint32_t columns;
@@ -22,6 +28,17 @@ struct TempBlockHeader {
 };
 static_assert(sizeof(TempBlockHeader) == 24, "temp block header is 24 bytes");
 static_assert(offsetof(TempBlockHeader, columns) == 4 && offsetof(TempBlockHeader, rows) == 8 && offsetof(TempBlockHeader, payload_bytes) == 16, "temp block header layout");
+
+// True when any of these columns keeps NULL flags, so a row may be NULL.
+[[nodiscard]] inline bool AnyNullFlags(const std::vector<const ColumnBuffer*>& columns) {
+    return std::any_of(columns.begin(), columns.end(), [](const ColumnBuffer* c) { return BufferHasNulls(*c); });
+}
+
+// A block's NULL section bytes: none when no column holds a NULL,
+// else a byte per column, plus a byte per row for each column that does.
+[[nodiscard]] constexpr uint64_t NullSectionBytes(uint64_t columns, uint64_t null_columns, uint64_t rows) {
+    return null_columns == 0 ? 0 : columns + null_columns * rows;
+}
 
 // A spill file in dir: unlinked once opened, so it vanishes when closed. Never synced.
 // One thread writes it; once writing is finished, any number of threads may read it.
@@ -52,6 +69,7 @@ public:
 
     // Appends the block at *offset to out (a buffer per column); moves *offset past it.
     // Strings go into arena. False at the end; bad blocks throw "damaged temp file: ...".
+    // A column gets NULL flags when the block has some or it already keeps them.
     [[nodiscard]] bool ReadBlock(uint64_t* offset, std::vector<ColumnBuffer>& out, const std::vector<ValueArray>& arrays, StringArena& arena) const;
 
     // Bytes written so far, buffered ones included.
@@ -86,7 +104,8 @@ private:
     };
 
     // Writes one block from pieces already in payload form; returns where it starts.
-    uint64_t WriteEncodedBlock(uint32_t columns, uint64_t rows, const std::vector<std::vector<char>>& pieces);
+    // Pieces from first_null on are each column's NULL flags, empty for a column without.
+    uint64_t WriteEncodedBlock(uint32_t columns, uint64_t rows, const std::vector<std::vector<char>>& pieces, size_t first_null);
 
     // Where a gathered block starts and how many rows it holds.
     struct RowsBlock {
@@ -98,9 +117,15 @@ private:
     RowsBlock WriteRowsUpTo(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n, uint64_t max_row_bytes);
 
     // Blocks whose CRC is known only at the end: BeginBlock, Put each piece, EndBlock.
+    // A block holding a NULL passes kBlockHasNulls in columns, counts NullSectionBytes
+    // in payload_bytes, and puts PutNullSection after its column payloads.
     void BeginBlock(uint32_t columns, uint64_t rows, uint64_t payload_bytes);
     void Put(const void* data, size_t n);
     void EndBlock();
+
+    // Puts the NULL section for these rows of the columns: rows[0..n) when rows is set,
+    // else the n rows from first. has[c] is 1 for each column with flags.
+    void PutNullSection(const std::vector<const ColumnBuffer*>& columns, const std::vector<uint8_t>& has, const uint32_t* rows, size_t first, size_t n);
 
     void AppendFull(const void* data, size_t n);
     void FlushBuffer();

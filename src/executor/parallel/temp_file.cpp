@@ -113,11 +113,19 @@ size_t WidthOf(ValueArray a) {
     return 0;
 }
 
-// A row's payload bytes: each fixed value's width, each string's length and bytes.
-uint64_t RowPayloadBytes(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, uint32_t row) {
+// A row's value bytes: each fixed value's width, each string's length and bytes.
+// With kNulls, null_columns also counts its NULL values.
+template <bool kNulls>
+uint64_t RowPayloadBytes(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, uint32_t row, size_t& null_columns) {
     uint64_t bytes = 0;
     for (size_t c = 0; c < columns.size(); ++c) {
         const ColumnBuffer& col = *columns[c];
+        if constexpr (kNulls) {
+            if (BufferHasNulls(col)) {
+                assert(row < col.nulls.size() && "temp block row past the column's NULL flags");
+                null_columns += col.nulls[row] != 0 ? 1 : 0;
+            }
+        }
         switch (arrays[c]) {
             case ValueArray::I64: assert(row < col.i64.size() && "temp block row past the column"); break;
             case ValueArray::I128: assert(row < col.i128.size() && "temp block row past the column"); break;
@@ -130,6 +138,71 @@ uint64_t RowPayloadBytes(const std::vector<const ColumnBuffer*>& columns, const 
         bytes += WidthOf(arrays[c]);
     }
     return bytes;
+}
+
+// The value bytes of the rows WriteRowsUpTo keeps: each row whose payload alone,
+// NULL section included, is at most max_row_bytes. Once one is left out,
+// kept_rows lists the kept ones and all turns false.
+template <bool kNulls>
+uint64_t KeptRowBytes(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n, uint64_t max_row_bytes, std::vector<uint32_t>& kept_rows, bool& all) {
+    uint64_t payload = 0;
+    bool every = true;  // no row left out yet
+    for (size_t i = 0; i < n; ++i) {
+        size_t null_columns = 0;
+        uint64_t bytes = RowPayloadBytes<kNulls>(columns, arrays, rows[i], null_columns);
+        const uint64_t values = bytes;
+
+        if constexpr (kNulls) bytes += NullSectionBytes(columns.size(), null_columns, 1);
+        if (bytes > max_row_bytes) {
+            if (every) kept_rows.assign(rows, rows + i);
+            every = false;
+            continue;
+        }
+        if (!every) kept_rows.push_back(rows[i]);
+        payload += values;
+    }
+    all = every;
+    return payload;
+}
+
+// The header's columns field: the count, flagged when a NULL section follows.
+uint32_t HeaderColumns(size_t columns, size_t null_columns) {
+    assert(columns < kBlockHasNulls && "too many columns for a temp block");
+    return static_cast<uint32_t>(columns) | (null_columns > 0 ? kBlockHasNulls : 0);
+}
+
+// True when the column has a NULL among the rows:
+// rows[0..n), or with rows null, the n rows from first.
+bool HoldsNull(const ColumnBuffer& col, const uint32_t* rows, size_t first, size_t n) {
+    if (!BufferHasNulls(col)) return false;
+    const std::vector<uint8_t>& nulls = col.nulls;
+    if (rows != nullptr) return std::any_of(rows, rows + n, [&nulls](uint32_t r) { return nulls[r] != 0; });
+    assert(first + n <= nulls.size() && "temp block rows past the column's NULL flags");
+    const auto begin = nulls.begin() + static_cast<std::ptrdiff_t>(first);
+    return std::any_of(begin, begin + static_cast<std::ptrdiff_t>(n), [](uint8_t f) { return f != 0; });
+}
+
+// Marks in has each column with a NULL among the rows; returns how many.
+// has is filled only when there is one, so blocks without NULLs allocate nothing.
+size_t FindNullColumns(const std::vector<const ColumnBuffer*>& columns, const uint32_t* rows, size_t first, size_t n, std::vector<uint8_t>& has) {
+    size_t count = 0;
+    for (size_t c = 0; c < columns.size(); ++c) {
+        if (!HoldsNull(*columns[c], rows, first, n)) continue;
+        if (count++ == 0) has.assign(columns.size(), 0);
+        has[c] = 1;
+    }
+    return count;
+}
+
+// Values a buffer holds in the array its kind uses.
+size_t ValuesIn(const ColumnBuffer& col, ValueArray a) {
+    switch (a) {
+        case ValueArray::I64: return col.i64.size();
+        case ValueArray::I128: return col.i128.size();
+        case ValueArray::F64: return col.f64.size();
+        case ValueArray::STR: return col.str.size();
+    }
+    return 0;
 }
 
 // Hands put each row's value_of(row), a stack chunk at a time.
@@ -213,9 +286,12 @@ uint64_t TempFile::WriteBlock(const std::vector<const ColumnBuffer*>& columns, c
         payload += sizeof(uint32_t) * n;
         for (size_t r = first; r < first + n; ++r) payload += columns[c]->str[r].size;
     }
+    std::vector<uint8_t> has;
+    const size_t null_columns = FindNullColumns(columns, nullptr, first, n, has);
+    payload += NullSectionBytes(columns.size(), null_columns, n);
 
     const uint64_t start = Bytes();
-    BeginBlock(static_cast<uint32_t>(columns.size()), n, payload);
+    BeginBlock(HeaderColumns(columns.size(), null_columns), n, payload);
     for (size_t c = 0; c < columns.size(); ++c) {
         const ColumnBuffer& col = *columns[c];
         switch (arrays[c]) {
@@ -243,24 +319,46 @@ uint64_t TempFile::WriteBlock(const std::vector<const ColumnBuffer*>& columns, c
             }
         }
     }
+    if (null_columns > 0) PutNullSection(columns, has, nullptr, first, n);
     EndBlock();
     return start;
 }
 
 // The CRC is computed first, so a block may span writes without a patch.
-// The pieces are already in payload order, so they go out as they are.
-uint64_t TempFile::WriteEncodedBlock(uint32_t columns, uint64_t rows, const std::vector<std::vector<char>>& pieces) {
+// The value pieces go out as they are; with any NULL flags,
+// the per-column bytes, then the flags, follow.
+uint64_t TempFile::WriteEncodedBlock(uint32_t columns, uint64_t rows, const std::vector<std::vector<char>>& pieces, size_t first_null) {
     assert(!in_block_ && "a temp block is already open");
+    assert(first_null <= pieces.size() && pieces.size() - first_null == columns && "one NULL piece per column");
     uint64_t payload = 0;
-    for (const auto& piece : pieces) payload += piece.size();
-    TempBlockHeader header{0, columns, rows, payload};
+    size_t null_columns = 0;
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        payload += pieces[i].size();
+        if (i >= first_null && !pieces[i].empty()) ++null_columns;
+    }
+
+    std::vector<char> has;  // a byte per column, only when some column has flags
+    if (null_columns > 0) {
+        for (size_t i = first_null; i < pieces.size(); ++i) has.push_back(pieces[i].empty() ? 0 : 1);
+        payload += has.size();
+    }
+
+    // Hands fn each payload piece in order; empty NULL pieces add nothing.
+    const auto each_piece = [&](auto fn) {
+        for (size_t i = 0; i < first_null; ++i) fn(pieces[i].data(), pieces[i].size());
+        if (null_columns == 0) return;
+        fn(has.data(), has.size());
+        for (size_t i = first_null; i < pieces.size(); ++i) fn(pieces[i].data(), pieces[i].size());
+    };
+
+    TempBlockHeader header{0, HeaderColumns(columns, null_columns), rows, payload};
     uint32_t crc = HeaderCrc(header);
-    for (const auto& piece : pieces) crc = Crc32c(piece.data(), piece.size(), crc);
+    each_piece([&crc](const char* data, size_t n) { crc = Crc32c(data, n, crc); });
     header.crc = crc;
 
     const uint64_t start = Bytes();
     AppendFull(&header, sizeof(header));
-    for (const auto& piece : pieces) AppendFull(piece.data(), piece.size());
+    each_piece([this](const char* data, size_t n) { AppendFull(data, n); });
     if (counters_ != nullptr) counters_->bytes_written.fetch_add(Bytes() - start, std::memory_order_relaxed);
     return start;
 }
@@ -285,28 +383,22 @@ uint64_t TempFile::WriteRows(const std::vector<const ColumnBuffer*>& columns, co
 
 // Sizes each row once, checking it's in its columns, since the header carries the payload.
 // Left-out rows are dropped from the list the columns are gathered by.
-TempFile::RowsBlock TempFile::WriteRowsUpTo(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n,
-                                            uint64_t max_row_bytes) {
+TempFile::RowsBlock TempFile::WriteRowsUpTo(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n, uint64_t max_row_bytes) {
     if (columns.size() != arrays.size()) throw DatabaseException("a temp block needs one array kind per column");
-    uint64_t payload = 0;
+    // Columns without NULL flags are sized by the plain loop.
+    const bool nulls = AnyNullFlags(columns);
     std::vector<uint32_t> kept_rows;  // filled only once a row is left out
     bool all = true;
-    for (size_t i = 0; i < n; ++i) {
-        const uint64_t bytes = RowPayloadBytes(columns, arrays, rows[i]);
-        if (bytes > max_row_bytes) {
-            if (all) kept_rows.assign(rows, rows + i);
-            all = false;
-            continue;
-        }
-        if (!all) kept_rows.push_back(rows[i]);
-        payload += bytes;
-    }
+    uint64_t payload = nulls ? KeptRowBytes<true>(columns, arrays, rows, n, max_row_bytes, kept_rows, all) : KeptRowBytes<false>(columns, arrays, rows, n, max_row_bytes, kept_rows, all);
     const uint32_t* kept = all ? rows : kept_rows.data();
     const size_t count = all ? n : kept_rows.size();
     const auto put = [this](const void* data, size_t bytes) { Put(data, bytes); };
+    std::vector<uint8_t> has;
+    const size_t null_columns = nulls ? FindNullColumns(columns, kept, 0, count, has) : 0;
+    payload += NullSectionBytes(columns.size(), null_columns, count);
 
     const uint64_t start = Bytes();
-    BeginBlock(static_cast<uint32_t>(columns.size()), count, payload);
+    BeginBlock(HeaderColumns(columns.size(), null_columns), count, payload);
     for (size_t c = 0; c < columns.size(); ++c) {
         const ColumnBuffer& col = *columns[c];
         switch (arrays[c]) {
@@ -319,8 +411,27 @@ TempFile::RowsBlock TempFile::WriteRowsUpTo(const std::vector<const ColumnBuffer
                 break;
         }
     }
+    if (null_columns > 0) PutNullSection(columns, has, kept, 0, count);
     EndBlock();
     return RowsBlock{start, count};
+}
+
+// The per-column bytes, then each flagged column's flags: as they lie, or gathered.
+void TempFile::PutNullSection(const std::vector<const ColumnBuffer*>& columns, const std::vector<uint8_t>& has, const uint32_t* rows, size_t first, size_t n) {
+    assert(has.size() == columns.size() && "a NULL byte per column");
+    Put(has.data(), has.size());
+    const auto put = [this](const void* data, size_t bytes) { Put(data, bytes); };
+    for (size_t c = 0; c < columns.size(); ++c) {
+        if (has[c] == 0) continue;
+        const std::vector<uint8_t>& nulls = columns[c]->nulls;
+
+        if (rows == nullptr) {
+            assert(first + n <= nulls.size() && "temp block rows past the column's NULL flags");
+            Put(nulls.data() + first, n);
+        } else {
+            PutGathered<uint8_t>(rows, n, [&nulls](uint32_t r) { return nulls[r]; }, put);
+        }
+    }
 }
 
 // The header goes out with a zero CRC; EndBlock fills it in.
@@ -445,8 +556,10 @@ bool TempFile::ReadBlock(uint64_t* offset, std::vector<ColumnBuffer>& out, const
     uint32_t crc = HeaderCrc(header);
     crc = Crc32c(payload.data(), payload.size(), crc);
     if (crc != header.crc) ThrowDamaged("checksum mismatch");
-    if (header.columns != arrays.size()) {
-        ThrowDamaged("block has " + std::to_string(header.columns) + " columns, expected " + std::to_string(arrays.size()));
+    const bool has_nulls = (header.columns & kBlockHasNulls) != 0;
+    const uint32_t column_count = header.columns & ~kBlockHasNulls;
+    if (column_count != arrays.size()) {
+        ThrowDamaged("block has " + std::to_string(column_count) + " columns, expected " + std::to_string(arrays.size()));
     }
 
     // Walk the layout once before touching out, so a bad block appends nothing.
@@ -469,6 +582,19 @@ bool TempFile::ReadBlock(uint64_t* offset, std::vector<ColumnBuffer>& out, const
         }
         if (bytes > total - pos) ThrowDamaged("strings past the block");
         pos += bytes;
+    }
+    const char* null_bytes = nullptr;  // a byte per column, when the block has NULLs
+    if (has_nulls) {
+        if (arrays.size() > total - pos) ThrowDamaged("NULL flags past the block");
+        null_bytes = p + pos;
+        pos += arrays.size();
+        for (size_t c = 0; c < arrays.size(); ++c) {
+            const auto flag = static_cast<uint8_t>(null_bytes[c]);
+            if (flag > 1) ThrowDamaged("bad NULL flag for column " + std::to_string(c));
+            if (flag == 0) continue;
+            if (rows > total - pos) ThrowDamaged("NULL array past the block");
+            pos += rows;
+        }
     }
     if (pos != total) ThrowDamaged("block has extra bytes");
 
@@ -495,6 +621,23 @@ bool TempFile::ReadBlock(uint64_t* offset, std::vector<ColumnBuffer>& out, const
             }
         }
         p += rows * WidthOf(arrays[c]);
+    }
+
+    // A column takes the block's flags, or zeros when it already keeps flags.
+    const char* flags = null_bytes == nullptr ? nullptr : null_bytes + arrays.size();
+    for (size_t c = 0; c < arrays.size(); ++c) {
+        std::vector<uint8_t>& nulls = out[c].nulls;
+        const bool own = null_bytes != nullptr && null_bytes[c] == 1;
+
+        if (!own && nulls.empty()) continue;
+        const size_t before = ValuesIn(out[c], arrays[c]) - rows;
+        assert((nulls.empty() || nulls.size() == before) && "NULL flags out of line with the rows");
+        nulls.resize(before + rows, 0);
+        
+        if (own) {
+            for (uint64_t r = 0; r < rows; ++r) nulls[before + r] = flags[r] != 0 ? 1 : 0;
+            flags += rows;
+        }
     }
 
     if (counters_ != nullptr) counters_->bytes_read.fetch_add(sizeof(header) + header.payload_bytes, std::memory_order_relaxed);
