@@ -1531,10 +1531,10 @@ TEST(ParallelExpressionDifferentialTest, CaseWithoutElseIsNullOnUntakenRows) {
             }
 
             // The same CASE with ELSE 0 gives the taken rows' values.
+            const std::string label = "seed " + std::to_string(seed) + " tree " + std::to_string(t) + ": " + Show(c);
             const std::unique_ptr<CompiledExpr> no_else = CompiledExpr::Compile(c, fx.layout);
             c.else_clause = LitE(Value(int32_t{0}));
             const std::unique_ptr<CompiledExpr> with_zero = CompiledExpr::Compile(c, fx.layout);
-            const std::string label = "seed " + std::to_string(seed) + " tree " + std::to_string(t) + ": " + Show(c);
             EXPECT_TRUE(no_else->MayBeNull()) << label;
             ASSERT_EQ(no_else->Type(), with_zero->Type()) << label;
 

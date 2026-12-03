@@ -859,7 +859,7 @@ TEST(ParallelExpressionTest, IntendedDifferencesFromToday) {
     EXPECT_EQ(today.type_, TypeId::INTEGER);
     EXPECT_EQ(today.integer_, 3);
 
-    // No ELSE over text or dates is NULL, '' or day 0 behind (today INTEGER 0).
+    // No ELSE over text or dates: NULL, '' or day 0 behind (today INTEGER 0).
     auto text = std::make_unique<CaseExpression>();
     text->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(0)), Str("yes"));
     auto text_c = Compile(*text, t);
@@ -1309,6 +1309,30 @@ TEST(ParallelExpressionTest, KleeneAndOrNot) {
     }
 }
 
+TEST(ParallelExpressionTest, NeverTrueNullableValuesAreFalseUnlessNull) {
+    // BIGINT, DOUBLE and text as truths are never true: FALSE, or NULL where NULL.
+    TestBatch t;
+    const uint32_t b = t.AddInts(ColumnType::BigInt(), {5, 7, 0, 9});
+    const uint32_t f = t.AddDoubles({1.5, 2.5, 0.0, 3.5});
+    const uint32_t s = t.AddStrings({"a", "b", "", "c"});
+    for (const uint32_t c : {b, f, s}) t.SetNull(c, {1, 3});
+    t.Finish(4);
+
+    for (const auto& [name, c] : {std::pair<std::string, uint32_t>{"b", b}, {"f", f}, {"s", s}}) {
+        auto value = Compile(*Col(name, c), t);
+        ASSERT_TRUE(value->MayBeNull()) << name;
+        EXPECT_TRUE(Selected(*value, t).empty()) << name;
+        EXPECT_EQ(SelectedFalse(*value, t), Rows({0, 2})) << name;
+        EXPECT_EQ(SelectedFalseFrom(*value, t, Rows({1, 2, 3})), Rows({2})) << name;
+
+        // WHERE NOT x keeps exactly the rows that aren't NULL.
+        auto negated = Compile(*Un(UnaryOp::Op::NOT, Col(name, c)), t);
+        EXPECT_EQ(Selected(*negated, t), Rows({0, 2})) << name;
+        EXPECT_TRUE(SelectedFalse(*negated, t).empty()) << name;
+        ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Un(UnaryOp::Op::NOT, Col(name, c))), t), t, {F, N, F, N}, "NOT NOT " + name);
+    }
+}
+
 TEST(ParallelExpressionTest, IsNullAndIsNotNull) {
     TestBatch t;
     const uint32_t x = t.AddInts(ColumnType::Integer(), {1, 5, 3, 7, 3, 9});
@@ -1529,7 +1553,7 @@ TEST(ParallelExpressionTest, InListWithNull) {
     ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, std::move(one)), t), t, {N, N, N, N, N, N}, "1 NOT IN (2, NULL)");
     ExpectTruth(*Compile(*in(*Int(1), list(Int(1), Null()), std::nullopt), t), t, {T, T, T, T, T, T}, "1 IN (1, NULL)");
 
-    // x IN (1, NULL) is TRUE where x is 1, else NULL; NOT IN keeps nothing.
+    // x IN (1, NULL): TRUE where x is 1, else NULL; NOT IN keeps nothing.
     auto xin = in(*Col("x", x), list(Int(1), Null()), x);
     ExpectTruth(*Compile(*xin, t), t, {T, N, N, T, N, N}, "x IN (1, NULL)");
     auto xnot = Compile(*Un(UnaryOp::Op::NOT, std::move(xin)), t);
@@ -1885,7 +1909,7 @@ TEST(ParallelExpressionTest, NoNullInputsRunTodaysPath) {
     check(Col("x", x), {T, T, T, T, F, T}, "x as a truth");
     check(Bin(Op::OR, Bin(Op::EQ, Col("x", x), Int(5)), Bin(Op::EQ, Col("x", x), Int(7))), {F, T, F, T, F, F}, "x IN (5, 7)");
 
-    // Values: a division by the 0s behind the flags throws, as it always did.
+    // Values: dividing by the 0s behind the flags gives +inf, as it always did.
     auto div = Compile(*Bin(Op::DIV, Dec("1.0"), Col("n", n)), t);
     EXPECT_FALSE(div->MayBeNull());
     const Vector dv = EvaluateAll(*div, t);

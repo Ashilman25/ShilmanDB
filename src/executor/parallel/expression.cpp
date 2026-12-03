@@ -642,16 +642,16 @@ void Node::SelectFalse(const Batch& in, Selection& sel, EvalScratch& scratch) co
     Subtract(sel, *yes, sel);
 }
 
-// Rows not NULL whose value is zero; a value never true is false wherever it isn't NULL.
+// Non-NULL rows whose value is zero; a never-true value is false wherever it isn't NULL.
 void Node::FalseRows(const Batch& in, Selection& sel, EvalScratch& scratch) const {
     TempVector hold(scratch);
     const Vector& v = ValuesOf(*this, in, sel, scratch, hold);
     if (!CanBeTrue(type_)) {
-        KeepRows(sel, v.Nulls(), nullptr, true, [](uint32_t) { return true; });
+        KeepRows(sel, NullsOf(*this, v), nullptr, true, [](uint32_t) { return true; });
         return;
     }
     const int64_t* a = v.I64();
-    KeepRows(sel, v.Nulls(), nullptr, true, [a](uint32_t i) { return a[i] == 0; });
+    KeepRows(sel, NullsOf(*this, v), nullptr, true, [a](uint32_t i) { return a[i] == 0; });
 }
 
 // A node whose value is 1, 0 or NULL, built from Select and SelectFalse.
