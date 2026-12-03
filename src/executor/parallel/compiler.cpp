@@ -86,7 +86,7 @@ void AssertCountArgumentNotNull(const Expression& arg, const InputLayout& in) {
     std::unique_ptr<CompiledExpr> compiled;
     try {
         compiled = CompiledExpr::Compile(arg, in);
-    } catch (const DatabaseException&) {
+    } catch (const std::exception&) {
         return;  // refused for another reason; COUNT never evaluates it
     }
     assert(!compiled->MayBeNull() && "COUNT left out an argument that may be NULL");

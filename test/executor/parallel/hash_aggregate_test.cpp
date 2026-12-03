@@ -882,6 +882,16 @@ TEST_F(ParallelHashAggregateTest, EmptyInputWithGroupByGivesNoRows) {
     }
 }
 
+// COUNT never evaluates an argument that can't be NULL, so Debug and Release agree here.
+// Postgres would refuse 'x' as a date; this pins today's behavior, not Postgres's.
+TEST_F(ParallelHashAggregateTest, CountOfANotNullArgumentNeverEvaluatesIt) {
+    Load("cd", Schema({Column("k", TypeId::INTEGER), Column("d", TypeId::DATE)}), "1|2024-01-02\n2|2024-01-02\n3|2024-01-03\n");
+    const QueryResult got = Run("SELECT d, COUNT(d = 'x') FROM cd GROUP BY d ORDER BY d", ExecutionMode::PARALLEL);
+    ASSERT_EQ(got.tuples.size(), 2u);
+    EXPECT_EQ(got.tuples[0].GetValue(got.schema, 1), Value(int64_t{2}));
+    EXPECT_EQ(got.tuples[1].GetValue(got.schema, 1), Value(int64_t{1}));
+}
+
 //  Exact sums
 
 TEST_F(ParallelHashAggregateTest, SumPastInt64) {
@@ -4380,12 +4390,15 @@ TEST_F(ParallelHashAggregateSpillTest, BitpackAndDictionaryPlaceholdersNeverCoun
             }
         }
     }
-    // The garbage would have counted: a wide SUM over the raw values throws.
+    // The garbage would have counted: a wide SUM over the raw values passes 38 digits.
+    // An overflow of the 128-bit sum counts as too wide too.
     __int128 raw = 0;
     bool too_wide = false;
     for (const AggRow& r : rows) {
-        raw += r.w;
-        too_wide = too_wide || raw > static_cast<__int128>(kWideGarbage);
+        if (__builtin_add_overflow(raw, r.w, &raw) || !detail::FitsDecimal(raw)) {
+            too_wide = true;
+            break;
+        }
     }
     EXPECT_TRUE(too_wide);
 }
