@@ -39,7 +39,7 @@ REASK_LINE = "Re-asked with a reading named. Not part of the test, so its rates 
 UNREAD = "Not checked, because the SQL couldn't be read."
 TRAP_FALLBACK = "The SQL uses something today's engine runs wrong."
 GUARD_REASON = "The SQL couldn't be checked, and it mentions an outer join, which today's engine doesn't run yet."
-ALIAS_JOIN_REASON = "The SQL uses an outer join, which today's engine doesn't run yet."
+READ_GUARD_REASON = "The SQL uses an outer join, which today's engine doesn't run yet."
 LEFT_JOIN_REASON = "The SQL uses LEFT JOIN, and today's engine doesn't run outer joins yet."
 
 
@@ -96,7 +96,7 @@ def _fallback(result) -> tuple[str, str | None]:
 def trap_reason(result) -> str:
     evidence = result.evidence if result is not None else {}
     if evidence.get("guard"):
-        return ALIAS_JOIN_REASON if evidence.get("readable") else GUARD_REASON
+        return READ_GUARD_REASON if evidence.get("readable") else GUARD_REASON
 
     reasons = [LEFT_JOIN_REASON] if evidence.get("left_join") else []
 
@@ -107,9 +107,9 @@ def trap_reason(result) -> str:
 
     constants = evidence.get("constant_conjuncts") or []
     if len(constants) == 1:
-        reasons.append(f"The SQL's WHERE term {constants[0]} names no column. Today's engine applies it, but the analyst wasn't tested on terms like that.")
+        reasons.append(f"The SQL's WHERE term {constants[0]} names no column outside a CASE. Today's engine applies it, but the analyst wasn't tested on terms like that.")
     elif constants:
-        reasons.append(f"The SQL's WHERE terms {_join(constants)} name no column. Today's engine applies them, but the analyst wasn't tested on terms like that.")
+        reasons.append(f"The SQL's WHERE terms {_join(constants)} name no column outside a CASE. Today's engine applies them, but the analyst wasn't tested on terms like that.")
 
     for on in evidence.get("few_table_ons") or []:
         tables = on.get("tables") or []
@@ -155,7 +155,7 @@ def _empty_row(result) -> tuple[str, str | None]:
     if result.level == "warn" and result.evidence.get("row_count") == 0:
         return "The result is empty.", detail
     if result.level == "warn":
-        return "An aggregate read no rows, so SUM, AVG, MIN and MAX show NULL.", detail
+        return "An aggregate read no rows, so its SUM, AVG, MIN and MAX cells read NULL.", detail
     if result.level == "pass":
         return "Every input had rows.", detail
     return _fallback(result)

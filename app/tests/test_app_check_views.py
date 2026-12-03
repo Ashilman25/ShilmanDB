@@ -10,6 +10,7 @@ import pytest
 from app.core import analyst_check
 # tested_line and tested_panel are reached through cv: pytest collects any test* name in a test module.
 from app.server import check_views as cv
+from app.server import views
 from app.server.check_views import (
     KINDS,
     OUTCOMES,
@@ -307,7 +308,7 @@ def test_verdict_not_run_guard():
 def test_readable_guard_reason():
     sentence = "The SQL uses an outer join, which today's engine doesn't run yet."
     readable = _r("engine_traps", "refuse", {"guard": True, "readable": True})
-    assert trap_reason(readable) == cv.ALIAS_JOIN_REASON == sentence
+    assert trap_reason(readable) == cv.READ_GUARD_REASON == sentence
     assert problems(sentence) == []
     assert verdict(_sql(engine_traps=readable), "done", "not_run") == {"kind": "not_run", "text": f"Not run. {sentence}"}
     assert verdict(_answer(engine_traps=readable), "done", "shown") == {
@@ -333,22 +334,22 @@ def test_trap_reason_other_traps():
         assert text.startswith("The SQL") and text.endswith(".")
 
 
-# The engine refuses outer joins now, so no reason may say it runs them as inner joins.
+# Outer joins are refused now: no reason may say they run as inner joins.
 def test_outer_join_reasons_say_refused():
     reasons = [trap_reason(_r("engine_traps", "refuse", evidence))
                for evidence in ({**NO_TRAPS, "left_join": True}, {"guard": True, "readable": True}, {"guard": True})]
-    assert reasons == [cv.LEFT_JOIN_REASON, cv.ALIAS_JOIN_REASON, cv.GUARD_REASON]
+    assert reasons == [cv.LEFT_JOIN_REASON, cv.READ_GUARD_REASON, cv.GUARD_REASON]
     for reason in reasons:
         assert "inner join" not in reason and "alias" not in reason and "drop out" not in reason
         assert "outer join" in reason and "doesn't run" in reason and reason.endswith("yet.")
         assert problems(reason) == []
 
 
-# The engine applies a WHERE term with no column now; the analyst still refuses, untested on one.
+# The engine applies a column-free WHERE term now; the analyst, untested on one, refuses.
 def test_constant_term_reason_says_applied():
     for constants, named in ((["1 = 0"], "WHERE term 1 = 0 names"), (["1 = 0", "2 > 1"], "WHERE terms 1 = 0 and 2 > 1 name")):
         reason = trap_reason(_r("engine_traps", "refuse", {**NO_TRAPS, "constant_conjuncts": constants}))
-        assert named in reason and "no column" in reason
+        assert named in reason and "no column outside a CASE" in reason
         assert "drops" not in reason and "ignore" not in reason
         assert "engine applies" in reason and "analyst wasn't tested on terms like that" in reason
         assert problems(reason) == []
@@ -359,8 +360,14 @@ def test_empty_aggregate_line_says_null():
     for kind in KINDS:
         results = _sql(empty_input=empty) if kind in cv.SQL_KINDS else _answer(empty_input=empty)
         (row,) = [r for r in check_rows(results, "done", kind) if r["name"] == "empty_input"]
-        assert row["text"] == "An aggregate read no rows, so SUM, AVG, MIN and MAX show NULL."
+        assert row["text"] == "An aggregate read no rows, so its SUM, AVG, MIN and MAX cells read NULL."
         assert row["detail"] == "Rows out of each scan: 0, 25. Rows after each join: 0."
+    # What those cells show: NULL in the grid, where a lone one goes too.
+    revenue = {"name": "revenue", "type": "DECIMAL"}
+    reply = {"columns": [revenue], "rows": [[None]], "row_count": 1, "truncated": False, "profile": {"operators": []}, "ms": 1.0}
+    view = views.answer_view(reply, "SELECT SUM(x) AS revenue FROM t WHERE 1 = 0")
+    assert view["chart"] == {"kind": "none"}
+    assert view["rows"] == [["NULL"]]
 
 
 def test_reask_text():
