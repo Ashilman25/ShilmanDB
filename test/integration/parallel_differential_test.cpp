@@ -298,10 +298,14 @@ struct EmptyInputCounts {
     int division{0};     // the reference divided its zero default by zero; the parallel row checked
 };
 
+// True when a COUNT cell, INTEGER or BIGINT, is 0.
+bool IsZeroCount(const Value& count) {
+    return !count.IsNull() && (count.type_ == TypeId::BIGINT ? count.bigint_ : count.integer_) == 0;
+}
+
 // True when a row's COUNT(*) cell says the input was empty.
 bool EmptyInputRow(const GeneratedQuery& q, const Row& row) {
-    const Value& count = row[static_cast<size_t>(q.count_column)].value;
-    return !count.IsNull() && (count.type_ == TypeId::BIGINT ? count.bigint_ : count.integer_) == 0;
+    return IsZeroCount(row[static_cast<size_t>(q.count_column)].value);
 }
 
 // In a COUNT(*) = 0 row, each output reading a SUM, AVG, MIN or MAX
@@ -504,12 +508,22 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchReference) {
                 const Outcome unlimited = RunQuery(db, q.Sql(false), ExecutionMode::PARALLEL);
                 return !unlimited.threw && EmptyGlobalRow(q, unlimited.result).empty();
             };
+            // True when the reference's COUNT(*) over the query's FROM and WHERE is 0; run once.
+            std::optional<bool> input_empty;
+            const auto reference_input_empty = [&] {
+                if (!input_empty) {
+                    const Outcome count = RunReference(db, "SELECT COUNT(*)" + q.from_where);
+                    input_empty = !count.threw && count.result.tuples.size() == 1 && IsZeroCount(count.result.tuples[0].GetValue(count.result.schema, 0));
+                }
+                return *input_empty;
+            };
             // How a parallel outcome differs from the reference's, or "". counted marks the
             // default run, whose ways through the empty-input rule are counted.
             const auto differs = [&](const Outcome& out, const std::string& who, bool counted) -> std::string {
                 // Over empty input the reference's zero default can divide by zero, where the
-                // parallel answer's NULL never divides: then its one row is checked instead.
-                if (want.threw && !out.threw && want.error == "Division by zero" && empty_global(out)) {
+                // parallel answer's NULL never divides: then its one row is checked instead,
+                // once the reference also counts no input rows.
+                if (want.threw && !out.threw && want.error == "Division by zero" && empty_global(out) && reference_input_empty()) {
                     if (counted) ++empty_input.division;
                     return "";
                 }
@@ -563,6 +577,8 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchReference) {
     // One thread and fixed seeds, so this count doesn't move with the machine.
     EXPECT_GT(tiny_default_spilled, 0) << "some runs at the default kept cap still spill";
     EXPECT_GT(tiny_exact, 0) << "some tiny-budget answers are compared bit for bit";
+    // Every shard has empty global rows; the division way is pinned by its own test.
+    EXPECT_GT(empty_input.checked, 0) << "some empty-input rows are checked NULL";
     // Counts for the record, read from --gtest_output=xml.
     RecordProperty("errors", errors);
     RecordProperty("ordered", ordered);
@@ -580,6 +596,44 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchReference) {
     RecordProperty("tiny_default_spilled", tiny_default_spilled);
     RecordProperty("tiny_exact", tiny_exact);
     for (const auto& [shape, count] : shapes) RecordProperty(shape, count);
+}
+
+// Seed 50's first query: the reference divides its zero default by zero over empty input.
+// The parallel answer must be the empty global row; the reference must count no input.
+TEST(ParallelEmptyInputTest, DivisionOverEmptyInputTakesTheExactCheck) {
+    constexpr int kSeed = 50;
+    const std::string base = (std::filesystem::temp_directory_path() / ("shilmandb_parallel_empty_input_" + std::to_string(::getpid()))).string();
+    std::filesystem::remove(base + ".db");
+    Rng rng = SeedRng(kSeed);
+    const std::vector<TableData> tables = SeedTables(rng, kSeed);
+    {
+        Database db(base + ".db", 4096);
+        LoadOptions options;
+        options.storage = StorageKind::COLUMNAR;
+        options.threads = 4;
+        for (const TableData& t : tables) {
+            const std::string path = base + "_" + t.name + ".tbl";
+            WriteTable(t, path);
+            db.LoadTable(t.name, SchemaOf(t), path, options);
+            std::filesystem::remove(path);
+        }
+
+        QueryGen gen(rng, tables);
+        const GeneratedQuery q = gen.Next();
+        const std::string sql = q.Sql();
+        ASSERT_GE(q.count_column, 0) << sql;
+        const Outcome want = RunReference(db, sql);
+        ASSERT_TRUE(want.threw) << sql;
+        EXPECT_EQ(want.error, "Division by zero") << sql;
+        const Outcome got = RunQuery(db, sql, ExecutionMode::PARALLEL);
+        ASSERT_FALSE(got.threw) << sql << ": " << got.error;
+        EXPECT_EQ(EmptyGlobalRow(q, got.result), "") << sql;
+        const Outcome count = RunReference(db, "SELECT COUNT(*)" + q.from_where);
+        ASSERT_FALSE(count.threw) << count.error;
+        ASSERT_EQ(count.result.tuples.size(), 1u);
+        EXPECT_TRUE(IsZeroCount(count.result.tuples[0].GetValue(count.result.schema, 0))) << q.from_where;
+    }
+    std::filesystem::remove(base + ".db");
 }
 
 }  // namespace

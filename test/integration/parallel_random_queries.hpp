@@ -312,6 +312,7 @@ struct Expr {
 // A query, its output column names, and how it orders and limits.
 struct GeneratedQuery {
     std::string body;                            // SELECT ... up to ORDER BY
+    std::string from_where;                      // its " FROM ... WHERE ..." text, kept as written
     std::vector<std::string> outputs;            // output column names, in order
     std::vector<std::pair<size_t, bool>> keys;   // ORDER BY: output column, ascending
     int64_t limit{-1};
@@ -880,7 +881,8 @@ private:
     void Select(GeneratedQuery& q, const std::string& from, const std::vector<std::string>& where) {
         q.shape += "/select";
         if (Chance(rng_, 0.1)) {
-            q.body = "SELECT * FROM " + from + Where(where);
+            q.from_where = " FROM " + from + Where(where);
+            q.body = "SELECT *" + q.from_where;
             for (int t : scope_) {
                 for (const auto& c : tables_[t].cols) q.outputs.push_back(c.name);
             }
@@ -894,7 +896,8 @@ private:
             list += (i ? ", " : "") + SelectValue().sql + " AS " + name;
             q.outputs.push_back(name);
         }
-        q.body = "SELECT " + list + " FROM " + from + Where(where);
+        q.from_where = " FROM " + from + Where(where);
+        q.body = "SELECT " + list + q.from_where;
     }
 
     // One aggregate and its result type. SUM, AVG, MIN and MAX are marked:
@@ -970,7 +973,8 @@ private:
         for (int64_t i = 0; i < aggs; ++i) add(AggregateValue().sql);
         std::string group_by;
         for (size_t i = 0; i < keys.size(); ++i) group_by += (i ? ", " : "") + tables_[keys[i].first].cols[keys[i].second].name;
-        q.body = "SELECT " + list + " FROM " + from + Where(where) + " GROUP BY " + group_by;
+        q.from_where = " FROM " + from + Where(where);
+        q.body = "SELECT " + list + q.from_where + " GROUP BY " + group_by;
         if (Chance(rng_, 0.3)) q.body += " HAVING " + KeyCondition(keys);
     }
 
@@ -1036,7 +1040,8 @@ private:
             q.outputs.push_back("o" + std::to_string(aggs));
             list += ", COUNT(*) AS " + q.outputs.back();
         }
-        q.body = "SELECT " + list + " FROM " + from + Where(where);
+        q.from_where = " FROM " + from + Where(where);
+        q.body = "SELECT " + list + q.from_where;
     }
 
     Rng& rng_;
