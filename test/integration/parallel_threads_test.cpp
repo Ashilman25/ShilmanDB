@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -33,7 +34,6 @@ namespace {
 constexpr size_t kWideGroups = 40;
 constexpr size_t kWideRows = (kWideGroups - 1) * 65536 + 1000;  // 40 row groups
 constexpr size_t kZeroGroup = 17;                              // w_div is 0 only here
-constexpr size_t kNullRow = 23 * 65536 + 500;                  // w_null's one NULL
 constexpr size_t kSideRows = 70000;                            // past one hash partition
 constexpr double kDoubleTol = 1e-9;                            // DECIMAL cells, random queries
 constexpr unsigned kThreadCounts[] = {1, 2, 4, 8, 18};
@@ -64,6 +64,13 @@ std::string FindDataDir() {
     return {};
 }
 
+// w_null at row r of wide40: NULL on every 13th row,
+// so in every row group; else 1 to 7.
+std::optional<int> WideNull(size_t r) {
+    if (r % 13 == 0) return std::nullopt;
+    return static_cast<int>(1 + (r / 7) % 7);
+}
+
 // Row r of wide40: w_id, w_grp, w_amt, w_div, w_null, w_tag, w_dbl.
 // w_dbl holds quarters, so its sums are exact in any order.
 void WriteWide(const std::string& path) {
@@ -74,7 +81,8 @@ void WriteWide(const std::string& path) {
         const size_t group = r / 65536;
         const unsigned cents = static_cast<unsigned>((r * 7919) % 100000);
         const unsigned div = group == kZeroGroup ? 0 : static_cast<unsigned>(1 + r % 5);
-        const std::string null_field = r == kNullRow ? "\\N" : std::to_string(r % 50);
+        const std::optional<int> w_null = WideNull(r);
+        const std::string null_field = w_null ? std::to_string(*w_null) : "\\N";
         std::snprintf(buf, sizeof(buf), "%zu|%zu|%u.%02u|%u|%s|%s|%.2f|\n", r, group, cents / 100, cents % 100, div, null_field.c_str(),
                       kTags[r % 7], static_cast<double>(r % 1000) * 0.25);
         out += buf;
@@ -651,6 +659,110 @@ TEST_F(ParallelThreadsTest, EmptyMorselsAndEmptyWorkers) {
     EXPECT_TRUE(none.tuples[0].IsNull(1));
     EXPECT_TRUE(SameBits(none, Run("SELECT COUNT(*), SUM(w_amt) FROM wide40 WHERE w_grp - 99 = 0", 1)));
     EXPECT_TRUE(Run("SELECT w_tag, COUNT(*) FROM wide40 WHERE w_grp - 99 = 0 GROUP BY w_tag", 18).tuples.empty());
+}
+
+TEST_F(ParallelThreadsTest, NullsInEveryRowGroupGiveExactAnswers) {
+    NeedWide();
+    // What WideNull says: rows per value (index 0 for NULL), their count and sum.
+    std::array<int64_t, 8> rows_with{};
+    int64_t values = 0;
+    int64_t sum = 0;
+    for (size_t r = 0; r < kWideRows; ++r) {
+        const std::optional<int> v = WideNull(r);
+        ++rows_with[v ? *v : 0];
+        values += v ? 1 : 0;
+        sum += v.value_or(0);
+    }
+    ASSERT_GT(rows_with[0], 0);
+
+    // Rows with w_amt > 999.50 (cents past 99950), spread over every row group.
+    std::vector<std::pair<std::optional<int>, int64_t>> picked;
+    for (size_t r = 0; r < kWideRows; ++r) {
+        if ((r * 7919) % 100000 > 99950) picked.emplace_back(WideNull(r), static_cast<int64_t>(r));
+    }
+    // NULL after every value ascending, before them descending; ties by w_id.
+    const auto ordered = [&](bool descending) {
+        auto rows = picked;
+        std::sort(rows.begin(), rows.end(), [descending](const auto& a, const auto& b) {
+            if (a.first != b.first) {
+                if (!a.first || !b.first) return descending ? !a.first : !b.first;
+                return descending ? *a.first > *b.first : *a.first < *b.first;
+            }
+            return a.second < b.second;
+        });
+        return rows;
+    };
+
+    for (const bool spill : {false, true}) {
+        SCOPED_TRACE(spill ? "spilling everything" : "unspilled");
+        const auto run = [&](const std::string& sql) {
+            QueryOptions options;
+            options.threads = 18;
+            options.spill_everything = spill;
+            const QueryResult got = Db().ExecuteSQL(sql, options);
+            EXPECT_EQ(Db().LastParallelStats().threads, 18u) << sql;
+            EXPECT_GE(Db().LastParallelStats().morsels, kWideGroups) << sql;
+            return got;
+        };
+        const auto cell = [](const QueryResult& q, size_t row, uint32_t c) { return q.tuples[row].GetValue(q.schema, c); };
+
+        const QueryResult global = run("SELECT COUNT(*), COUNT(w_null), SUM(w_null), MIN(w_null), MAX(w_null), AVG(w_null) FROM wide40");
+        ASSERT_EQ(global.tuples.size(), 1u);
+        EXPECT_EQ(cell(global, 0, 0).bigint_, static_cast<int64_t>(kWideRows));
+        EXPECT_EQ(cell(global, 0, 1).bigint_, values);
+        EXPECT_EQ(cell(global, 0, 2).decimal_, static_cast<double>(sum));
+        EXPECT_EQ(cell(global, 0, 3).integer_, 1);
+        EXPECT_EQ(cell(global, 0, 4).integer_, 7);
+        EXPECT_NEAR(cell(global, 0, 5).decimal_, static_cast<double>(sum) / static_cast<double>(values), 1e-12);
+
+        const QueryResult nulls = run("SELECT COUNT(*) FROM wide40 WHERE w_null IS NULL");
+        const QueryResult not_nulls = run("SELECT COUNT(*) FROM wide40 WHERE w_null IS NOT NULL");
+        ASSERT_EQ(nulls.tuples.size(), 1u);
+        ASSERT_EQ(not_nulls.tuples.size(), 1u);
+        EXPECT_EQ(cell(nulls, 0, 0).bigint_, rows_with[0]);
+        EXPECT_EQ(cell(not_nulls, 0, 0).bigint_, values);
+
+        // One group per value, then the NULL group, last ascending.
+        const QueryResult groups = run("SELECT w_null, COUNT(*), COUNT(w_null), SUM(w_null) FROM wide40 GROUP BY w_null ORDER BY w_null");
+        ASSERT_EQ(groups.tuples.size(), 8u);
+        for (int v = 1; v <= 7; ++v) {
+            const size_t row = static_cast<size_t>(v - 1);
+            EXPECT_EQ(cell(groups, row, 0).integer_, v);
+            EXPECT_EQ(cell(groups, row, 1).bigint_, rows_with[v]) << v;
+            EXPECT_EQ(cell(groups, row, 2).bigint_, rows_with[v]) << v;
+            EXPECT_EQ(cell(groups, row, 3).decimal_, static_cast<double>(v * rows_with[v])) << v;
+        }
+        EXPECT_TRUE(groups.tuples[7].IsNull(0));
+        EXPECT_EQ(cell(groups, 7, 1).bigint_, rows_with[0]);
+        EXPECT_EQ(cell(groups, 7, 2).bigint_, 0);
+        EXPECT_TRUE(groups.tuples[7].IsNull(3));
+
+        // Sorted: the whole order of the picked rows, both ways.
+        for (const bool descending : {false, true}) {
+            const std::string sql = std::string("SELECT w_id, w_null FROM wide40 WHERE w_amt > 999.50 ORDER BY w_null") +
+                                    (descending ? " DESC" : "") + ", w_id";
+            const QueryResult sorted = run(sql);
+            const auto want = ordered(descending);
+            ASSERT_EQ(sorted.tuples.size(), want.size()) << sql;
+            for (size_t i = 0; i < want.size(); ++i) {
+                EXPECT_EQ(cell(sorted, i, 0).bigint_, want[i].second) << sql << " row " << i;
+                EXPECT_EQ(sorted.tuples[i].IsNull(1), !want[i].first) << sql << " row " << i;
+                if (want[i].first) EXPECT_EQ(cell(sorted, i, 1).integer_, *want[i].first) << sql << " row " << i;
+            }
+        }
+
+        // Top rows of the whole table: NULLs first descending, 1s first ascending.
+        const QueryResult top_desc = run("SELECT w_id, w_null FROM wide40 ORDER BY w_null DESC, w_id LIMIT 3");
+        const QueryResult top_asc = run("SELECT w_id, w_null FROM wide40 ORDER BY w_null, w_id LIMIT 3");
+        ASSERT_EQ(top_desc.tuples.size(), 3u);
+        ASSERT_EQ(top_asc.tuples.size(), 3u);
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_EQ(cell(top_desc, i, 0).bigint_, static_cast<int64_t>(13 * i));
+            EXPECT_TRUE(top_desc.tuples[i].IsNull(1));
+            EXPECT_EQ(cell(top_asc, i, 0).bigint_, static_cast<int64_t>(i + 1));
+            EXPECT_EQ(cell(top_asc, i, 1).integer_, 1);
+        }
+    }
 }
 
 TEST_F(ParallelThreadsTest, ErrorMidQuery) {

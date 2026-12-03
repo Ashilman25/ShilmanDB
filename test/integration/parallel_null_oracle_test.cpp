@@ -18,6 +18,8 @@ namespace shilmandb::test {
 namespace {
 
 const std::string kOracleDir = NULL_ORACLE_DIR;
+// Tables are one row group each, so scans run one worker even at 18 threads;
+// only the spilled pass's merges and join spill phases reach several workers.
 constexpr unsigned kThreadCounts[] = {1, 18};
 constexpr int kShownFailures = 25;
 
