@@ -147,6 +147,36 @@ double EqualitySelectivity(const TableStats& stats, const std::string& column) {
     return 1.0 / static_cast<double>(it->second);
 }
 
+// The IS [NOT] NULL test under any NOTs, or nullptr; not_null says what it keeps.
+const NullTest* AsNullTest(const Expression* e, bool& not_null) {
+    bool flipped = false;
+    while (e->type == ExprType::UNARY_OP && static_cast<const UnaryOp*>(e)->op == UnaryOp::Op::NOT) {
+        flipped = !flipped;
+        e = static_cast<const UnaryOp*>(e)->operand.get();
+    }
+    if (e->type != ExprType::IS_NULL) return nullptr;
+    const auto* test = static_cast<const NullTest*>(e);
+    not_null = test->negated != flipped;
+    return test;
+}
+
+// True when e is always NULL: a column compared with a NULL literal, or
+// an OR or NOT of those (x IN (NULL, NULL)). only_column limits the column.
+bool AlwaysNull(const Expression* e, std::string_view only_column) {
+    if (e->type == ExprType::UNARY_OP) {
+        const auto* un = static_cast<const UnaryOp*>(e);
+        return un->op == UnaryOp::Op::NOT && AlwaysNull(un->operand.get(), only_column);
+    }
+    
+    const auto* bin = dynamic_cast<const BinaryOp*>(e);
+    if (bin == nullptr) return false;
+    if (bin->op == BinaryOp::Op::OR) return AlwaysNull(bin->left.get(), only_column) && AlwaysNull(bin->right.get(), only_column);
+    if (bin->op != BinaryOp::Op::EQ && bin->op != BinaryOp::Op::NEQ && !IsInequality(bin->op)) return false;
+    const NormalizedCompare n = NormalizeCompare(bin);
+    if (n.col == nullptr || !n.lit->value.IsNull()) return false;
+    return only_column.empty() || n.col->column_name == only_column;
+}
+
 // Splits nested ANDs into their leaves.
 void Flatten(const Expression* e, std::vector<const Expression*>& out) {
     if (!e) return;
@@ -294,11 +324,17 @@ double CostModel::EstimateSelectivity(const std::vector<const Expression*>& conj
     std::map<std::string, Interval> intervals;
 
     for (const auto* leaf : leaves) {
-        if (leaf->type == ExprType::IS_NULL) {
-            const auto& test = static_cast<const NullTest&>(*leaf);
-            const auto* col = dynamic_cast<const ColumnRef*>(test.operand.get());
+        bool not_null = false;
+        if (const NullTest* test = AsNullTest(leaf, not_null)) {
+            const auto* col = dynamic_cast<const ColumnRef*>(test->operand.get());
             if (only_one && (col == nullptr || col->column_name != only_column)) continue;
-            sel *= test.negated ? kIsNotNullSelectivity : kIsNullSelectivity;
+            sel *= not_null ? kIsNotNullSelectivity : kIsNullSelectivity;
+            continue;
+        }
+
+        // Never true, so nothing passes; the clamp below gives the floor.
+        if (AlwaysNull(leaf, only_column)) {
+            sel = 0.0;
             continue;
         }
 

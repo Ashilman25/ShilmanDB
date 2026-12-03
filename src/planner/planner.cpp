@@ -1025,7 +1025,8 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
 
     // The terms no scan or join step took filter the whole result here.
     // On one table those are terms I can't place: no column, CASE-only columns,
-    // or a name no table has (binding then fails it).
+    // a name no table has (binding then fails it), or a qualifier naming no table
+    // (WHERE t2.a = 5 over FROM t), which binds by its bare name.
     if (!residual_predicates.empty()) {
         auto residual = CombinePredicates(residual_predicates);
         auto filter = std::make_unique<FilterPlanNode>(current->output_schema, std::move(residual));
