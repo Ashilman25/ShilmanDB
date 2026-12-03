@@ -1,10 +1,12 @@
 """Tests for bench/null_check/generate.py: the seeded query generator."""
 from __future__ import annotations
 
+import datetime
 import importlib.util
 import re
 import sys
 from pathlib import Path
+from typing import List, Optional
 
 HERE = Path(__file__).resolve().parent
 KIT = HERE.parent
@@ -29,6 +31,8 @@ gen = _load("nc_generate", "generate.py")
 NOT_FUNCTIONS = {"COUNT", "SUM", "AVG", "MIN", "MAX", "IN", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE",
                  "WHERE", "ON", "SELECT", "BETWEEN"}
 OWNER = {c.name: t.name for t in cases.TABLES for c in t.columns}
+TYPE = {c.name: c.type.split("(")[0] for t in cases.TABLES for c in t.columns}
+COMPARE = r"(?:<>|<=|>=|=|<|>)"
 
 
 def _outputs(sql: str):
@@ -42,6 +46,98 @@ def _clause(sql: str, start: str, ends):
     for end in ends:
         rest = rest.split(end, 1)[0]
     return rest
+
+
+# True when text is a real date, like 2024-02-29.
+def _is_date(text: str) -> bool:
+    try:
+        datetime.date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
+# A CASE result's kind: string, number or date; null for NULL, None when unknown.
+def _result_kind(result: str) -> Optional[str]:
+    if result == "NULL":
+        return "null"
+    if re.fullmatch(r"'[^']*'", result):
+        return "string"
+    if re.fullmatch(r"-?\d+(\.\d+)?", result):
+        return "number"
+    kind = TYPE.get(result)
+    if kind is None:
+        return None
+    return {"VARCHAR": "string", "DATE": "date"}.get(kind, "number")
+
+
+# Quoted literals compared with, listed against or bounding a DATE column.
+def _date_column_literals(sql: str) -> List[str]:
+    found = []
+    for col, literal in re.findall(rf"\b(\w+)\s*{COMPARE}\s*(?:DATE\s+)?'([^']*)'", sql):
+        if TYPE.get(col) == "DATE":
+            found.append(literal)
+    for literal, col in re.findall(rf"'([^']*)'\s*{COMPARE}\s*(\w+)\b", sql):
+        if TYPE.get(col) == "DATE":
+            found.append(literal)
+    for col, items in re.findall(r"\b(\w+)\s+(?:NOT\s+)?IN\s*\(([^)]*)\)", sql):
+        if TYPE.get(col) == "DATE":
+            found += re.findall(r"'([^']*)'", items)
+    bound = r"('[^']*'|[^\s)]+)"
+    for col, low, high in re.findall(rf"\b(\w+)\s+(?:NOT\s+)?BETWEEN\s+(?:DATE\s+)?{bound}\s+AND\s+(?:DATE\s+)?{bound}", sql):
+        if TYPE.get(col) == "DATE":
+            found += [b[1:-1] for b in (low, high) if b.startswith("'")]
+    return found
+
+
+# Forms the engine refuses or reads differently from Postgres; [] when sql has none.
+def _shape_problems(sql: str) -> List[str]:
+    problems = []
+    if sql.count("SELECT ") != 1:
+        problems.append("more than one SELECT")
+    for name in re.findall(r"(\w+)\s+(?:NOT\s+)?LIKE\b", sql):
+        if TYPE.get(name) != "VARCHAR":
+            problems.append(f"LIKE on {name}, not a VARCHAR column")
+    for body in re.findall(r"\bCASE\s+(.*?)\s+END\b", sql):
+        kinds = set()
+        for result in re.findall(r"\b(?:THEN|ELSE)\s+(.+?)(?=\s+WHEN\s|\s+ELSE\s|$)", body):
+            kind = _result_kind(result)
+            if kind is None:
+                problems.append(f"CASE result {result!r} of unknown kind")
+            elif kind != "null":
+                kinds.add(kind)
+        if len(kinds) > 1:
+            problems.append(f"CASE mixes {sorted(kinds)}")
+    literals = re.findall(r"'(\d{4}-[^']*)'", sql) + _date_column_literals(sql)
+    problems += [f"bad date '{text}'" for text in literals if not _is_date(text)]
+    for on in re.findall(r" ON (.*?)(?= JOIN | WHERE | GROUP BY | ORDER BY |$)", sql):
+        if "CASE" in on:
+            problems.append(f"CASE in ON {on!r}")
+    return problems
+
+
+def test_shape_checks_catch_each_problem():
+    assert _shape_problems("SELECT n_id FROM nt WHERE n_s LIKE 'a%' AND n_d < '2024-03-01'") == []
+    assert _shape_problems("SELECT n_id FROM nt WHERE n_id IN (SELECT j_id FROM jt)")
+    assert _shape_problems("SELECT n_id FROM nt WHERE n_i LIKE '1%'")
+    assert _shape_problems("SELECT n_id FROM nt WHERE NOT n_d LIKE '2024%'")
+    assert _shape_problems("SELECT CASE WHEN n_i > 1 THEN n_s ELSE 0 END AS o1 FROM nt")
+    assert _shape_problems("SELECT CASE WHEN n_i > 1 THEN 'a' ELSE n_i END AS o1 FROM nt")
+    assert not _shape_problems("SELECT CASE WHEN n_i > 1 THEN NULL ELSE n_m END AS o1 FROM nt")
+    assert _shape_problems("SELECT n_id FROM nt WHERE n_d = '2024-02-30'")
+    assert _shape_problems("SELECT n_id FROM nt WHERE n_d IN ('2024-01-01', 'soon')")
+    assert _shape_problems("SELECT n_id FROM nt WHERE n_d BETWEEN '2024-01-01' AND 'later'")
+    assert _shape_problems("SELECT n_id FROM nt WHERE (n_d BETWEEN 'soon' AND '2024-01-01')")
+    assert not _shape_problems("SELECT n_id FROM nt WHERE (n_i = 1 OR n_d NOT BETWEEN '2024-06-30' AND '2023-01-01')")
+    assert _shape_problems("SELECT n_id FROM nt WHERE 'x' < n_d")
+    assert _shape_problems("SELECT n_id FROM nt WHERE n_s = '2024-13-01'")
+    assert _shape_problems("SELECT n_id FROM nt JOIN jt ON n_k = j_k AND CASE WHEN n_i > 1 THEN 1 ELSE 0 END = 1")
+
+
+def test_hand_cases_pass_the_shape_checks():
+    for c in cases.CASES:
+        if not c.error:
+            assert not _shape_problems(c.sql), f"{c.id}: {_shape_problems(c.sql)}"
 
 
 def test_generator_is_deterministic():
@@ -83,6 +179,7 @@ def test_generated_sql_stays_in_the_subset():
             for term in on.split(" AND "):
                 tables = {OWNER[name] for name in re.findall(r"[a-z]_[a-z]+", term) if name in OWNER}
                 assert len(tables) == 2, f"ON term {term!r} in {sql}"
+        assert not _shape_problems(sql), f"{_shape_problems(sql)} in {sql}"
 
 
 def test_generator_covers_every_shape():

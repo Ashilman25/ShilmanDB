@@ -118,7 +118,7 @@ TEST_F(NullOracleReaderTest, ComparesNullOnlyToNull) {
 }
 
 TEST_F(NullOracleReaderTest, ComparesNumbersByTheRule) {
-    // Half a unit of the answer's scale, or 1e-9 relative: either passes.
+    // It passes within half a unit of the answer's scale or 1e-12 relative, the larger.
     WriteAnswer("n1", "15.50\n");
     const OracleCase n1{"n1", "SELECT a AS o1 FROM t", false, false};
     EXPECT_EQ(CompareOracleRows(n1, {{Value(15.504)}}, Dir()), "");
@@ -127,13 +127,32 @@ TEST_F(NullOracleReaderTest, ComparesNumbersByTheRule) {
     WriteAnswer("n2", "35.0000000000000000\n");
     const OracleCase n2{"n2", "SELECT a AS o1 FROM t", false, false};
     EXPECT_EQ(CompareOracleRows(n2, {{Value(35.0 + 1e-12)}}, Dir()), "");
+    EXPECT_NE(CompareOracleRows(n2, {{Value(35.0 + 1e-10)}}, Dir()), "");
     EXPECT_NE(CompareOracleRows(n2, {{Value(35.0000001)}}, Dir()), "");
 
-    // An integer answer has no scale, so only the relative rule applies.
+    // An integer answer below 2^53 compares exactly.
     WriteAnswer("n3", "140\n");
     const OracleCase n3{"n3", "SELECT a AS o1 FROM t", false, false};
     EXPECT_EQ(CompareOracleRows(n3, {{Value(140.0)}}, Dir()), "");
+    EXPECT_NE(CompareOracleRows(n3, {{Value(140.0000001)}}, Dir()), "");
     EXPECT_NE(CompareOracleRows(n3, {{Value(140.4)}}, Dir()), "");
+
+    // h120's answer: a SUM off by 7 and an AVG off by 0.5 fail,
+    // while the AVG's last bits pass.
+    WriteAnswer("n5", "9647483777|689105984.07142857\n");
+    const OracleCase n5{"n5", "SELECT a AS o1, b AS o2 FROM t", false, false};
+    EXPECT_EQ(CompareOracleRows(n5, {{Value(9647483777.0), Value(689105984.07142857)}}, Dir()), "");
+    EXPECT_EQ(CompareOracleRows(n5, {{Value(9647483777.0), Value(689105984.0714286)}}, Dir()), "");
+    EXPECT_NE(CompareOracleRows(n5, {{Value(9647483777.0 + 7), Value(689105984.07142857)}}, Dir()), "");
+    EXPECT_NE(CompareOracleRows(n5, {{Value(9647483777.0 + 1), Value(689105984.07142857)}}, Dir()), "");
+    EXPECT_NE(CompareOracleRows(n5, {{Value(9647483777.0), Value(689105984.07142857 + 0.5)}}, Dir()), "");
+    EXPECT_NE(CompareOracleRows(n5, {{Value(9647483777.0), Value(689105984.07142857 + 0.01)}}, Dir()), "");
+
+    // From 2^53 on an integer answer takes the relative rule.
+    WriteAnswer("n6", "20000000000000000\n");
+    const OracleCase n6{"n6", "SELECT a AS o1 FROM t", false, false};
+    EXPECT_EQ(CompareOracleRows(n6, {{Value(2e16 + 4)}}, Dir()), "");
+    EXPECT_NE(CompareOracleRows(n6, {{Value(2e16 * (1 + 1e-11))}}, Dir()), "");
 
     // Integer results compare exactly, whatever their width.
     WriteAnswer("n4", "5\n-3000000000\n");

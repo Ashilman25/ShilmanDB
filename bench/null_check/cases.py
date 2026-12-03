@@ -150,7 +150,7 @@ def schema_lines() -> List[str]:
 
 
 _SQL: List[str] = [
-    # The design session's cases on these tables (the outer-join and HAVING-aggregate ones wait).
+    # A first pass over every rule on these tables (outer-join and HAVING-aggregate cases wait).
     "SELECT 1 = NULL AS o1, NULL = NULL AS o2, 1 <> NULL AS o3, 1 + NULL AS o4, NULL * 0 AS o5 FROM rt WHERE r_id = 1",
     "SELECT (1 = NULL AND 1 = 0) AS o1, (1 = NULL AND 1 = 1) AS o2, (1 = NULL OR 1 = 1) AS o3, "
     "(1 = NULL OR 1 = 0) AS o4, NOT (1 = NULL) AS o5 FROM rt WHERE r_id = 1",
@@ -361,6 +361,15 @@ _ERRORS: List[str] = [
     "SELECT n_id FROM nt WHERE n_d = '2024-13-01'",
 ]
 
-CASES: List[Case] = [Case(f"h{i:03d}", sql) for i, sql in enumerate(_SQL, start=1)] + [
-    Case(f"h{len(_SQL) + i:03d}", sql, error=True) for i, sql in enumerate(_ERRORS, start=1)
+# After the refused ones, so earlier ids stay: BETWEEN with a NULL high bound.
+_MORE: List[str] = [
+    "SELECT n_id AS o1, n_i AS o2 FROM nt WHERE n_i BETWEEN 0 AND NULL ORDER BY o1, o2",
+    "SELECT n_id AS o1, n_i AS o2 FROM nt WHERE n_i NOT BETWEEN 0 AND NULL ORDER BY o1, o2",
+    "SELECT r_id AS o1, r_v AS o2 FROM rt WHERE r_v NOT BETWEEN 10 AND NULL ORDER BY o1, o2",
 ]
+
+CASES: List[Case] = (
+    [Case(f"h{i:03d}", sql) for i, sql in enumerate(_SQL, start=1)]
+    + [Case(f"h{len(_SQL) + i:03d}", sql, error=True) for i, sql in enumerate(_ERRORS, start=1)]
+    + [Case(f"h{len(_SQL) + len(_ERRORS) + i:03d}", sql) for i, sql in enumerate(_MORE, start=1)]
+)

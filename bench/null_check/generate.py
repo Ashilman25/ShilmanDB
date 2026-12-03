@@ -65,6 +65,7 @@ def _literal(value, kind: str) -> Optional[str]:
     return value  # NUMERIC values are kept as their text
 
 
+# A table's columns with their kinds and their own values as literals.
 def _table_cols(table) -> List[Col]:
     out = []
     for i, c in enumerate(table.columns):
@@ -84,10 +85,12 @@ KEYS = {t.name: list(t.keys) for t in cases.TABLES}
 SINGLE_WEIGHTS = [("nt", 50), ("jt", 22), ("ft", 12), ("rt", 11), ("et", 5)]
 
 
+# "number" for any number kind, so numbers compare with each other; else the kind.
 def _family(kind: str) -> str:
     return "number" if kind in NUMBERS else kind
 
 
+# The column with this name, from any table.
 def _col(name: str) -> Col:
     return next(c for cols in TABLE_COLS.values() for c in cols if c.name == name)
 
@@ -121,16 +124,21 @@ def _pair_weight(a: str, b: str) -> int:
 WEIGHTED_PAIRS = [(p, _pair_weight(p[0], p[2])) for p in JOIN_PAIRS]
 
 
+# Builds one query at a time from its own seeded random stream.
 class _Gen:
+    # A fresh stream for seed.
     def __init__(self, seed: int):
         self.rng = random.Random(seed)
 
+    # True with probability p.
     def chance(self, p: float) -> bool:
         return self.rng.random() < p
 
+    # One of items, each as likely.
     def pick(self, items):
         return self.rng.choice(items)
 
+    # One of (item, weight) pairs, by weight.
     def weighted(self, items):
         total = sum(w for _, w in items)
         r = self.rng.randrange(total)
@@ -140,6 +148,7 @@ class _Gen:
             r -= w
         raise AssertionError("unreachable")
 
+    # A literal for col: mostly one of its own values, else one of its kind.
     def literal(self, col: Col) -> str:
         if col.literals and self.chance(0.8):
             return self.pick(col.literals)
@@ -151,6 +160,7 @@ class _Gen:
             return "DATE " + lit
         return lit
 
+    # A small integer, or now and then a decimal.
     def number_literal(self) -> Expr:
         if self.chance(0.7):
             return Expr(str(self.rng.randint(1, 10)), "int")
@@ -158,6 +168,7 @@ class _Gen:
 
     # predicates
 
+    # A condition: a leaf, or AND, OR or NOT over smaller ones while depth lasts.
     def predicate(self, cols: List[Col], depth: int) -> str:
         if depth > 0 and self.chance(0.4):
             how = self.weighted([("AND", 4), ("OR", 3), ("NOT", 3)])
@@ -166,6 +177,7 @@ class _Gen:
             return f"({self.predicate(cols, depth - 1)} {how} {self.predicate(cols, depth - 1)})"
         return self.leaf(cols)
 
+    # One test on the columns: a comparison, IS NULL, IN, BETWEEN, LIKE and so on.
     def leaf(self, cols: List[Col]) -> str:
         col = self.pick(cols)
         strings = [c for c in cols if c.kind == "str"]
@@ -209,6 +221,7 @@ class _Gen:
 
     #  values 
 
+    # Two number operands joined by +, - or *; two BIGINTs never multiply.
     def arithmetic(self, numbers: List[Col], depth: int) -> Expr:
         left = self.number_operand(numbers, depth)
         right = self.number_operand(numbers, 0) if self.chance(0.5) else self.number_literal()
@@ -220,6 +233,7 @@ class _Gen:
         kind = next((k for k in ("dbl", "num", "big") if k in kinds), "int")
         return Expr(f"{left.sql} {op} {right.sql}", kind, left.big or right.big)
 
+    # A number column, or while depth lasts a bracketed sum or product.
     def number_operand(self, numbers: List[Col], depth: int) -> Expr:
         if depth > 0 and self.chance(0.3):
             inner = self.arithmetic(numbers, depth - 1)
@@ -227,6 +241,7 @@ class _Gen:
         c = self.pick(numbers)
         return Expr(c.name, c.kind, c.kind == "big")
 
+    # One select-list value: a column, arithmetic, a CASE, a condition or a NULL sum.
     def value(self, cols: List[Col]) -> Expr:
         numbers = [c for c in cols if c.kind in NUMBERS]
         how = self.weighted([("col", 40), ("arith", 18), ("case", 16), ("pred", 10), ("neg", 5), ("null_arith", 5)])
@@ -247,6 +262,7 @@ class _Gen:
         c = self.pick(cols)
         return Expr(c.name, c.kind, c.kind == "big")
 
+    # A CASE of all-string or all-number results, maybe with no ELSE or a NULL.
     def case(self, cols: List[Col], numbers: List[Col]) -> Expr:
         strings = [c for c in cols if c.kind == "str"]
         use_strings = bool(strings) and (not numbers or self.chance(0.4))
@@ -274,6 +290,7 @@ class _Gen:
 
     # aggregates 
 
+    # One aggregate call, sometimes over a CASE or inside arithmetic.
     def aggregate(self, cols: List[Col]) -> Expr:
         numbers = [c for c in cols if c.kind in NUMBERS]
         how = self.weighted([("count_star", 14), ("count", 14), ("sum", 18), ("avg", 14), ("min", 14), ("max", 14), ("sum_case", 6), ("count_case", 4), ("wrapped", 10)])
@@ -300,6 +317,7 @@ class _Gen:
 
     # queries 
 
+    # ORDER BY every output in a shuffled order, maybe with a LIMIT; "" when unordered.
     def order_tail(self, outputs: int, ordered: bool) -> str:
         if not ordered:
             return ""
@@ -312,10 +330,12 @@ class _Gen:
             tail += f" LIMIT {self.rng.randint(1, 8)}"
         return tail
 
+    # The expressions named o1, o2, ... in order.
     @staticmethod
     def select_list(exprs: List[str]) -> str:
         return ", ".join(f"{e} AS o{i + 1}" for i, e in enumerate(exprs))
 
+    # Two tables joined on same-kind keys, maybe a third, and a comma join's WHERE terms.
     def from_join(self) -> Tuple[str, List[Col], List[str]]:
         a, ka, b, kb = self.weighted(WEIGHTED_PAIRS)
         cols = TABLE_COLS[a] + TABLE_COLS[b]
@@ -343,12 +363,14 @@ class _Gen:
         x, y = self.pick(pairs)
         return f"{x.name} {self.pick(OPS)} {y.name}"
 
+    # A WHERE of the given terms, plus a random condition with probability p.
     def where(self, terms: List[str], cols: List[Col], p: float) -> str:
         terms = list(terms)
         if self.chance(p):
             terms.append(self.predicate(cols, 2))
         return " WHERE " + " AND ".join(terms) if terms else ""
 
+    # One query: a filter, a global or grouped aggregate, or a join of either.
     def query(self) -> str:
         shape = self.weighted([("filter", 33), ("global", 14), ("grouped", 19), ("join", 21), ("join_agg", 13)])
         if shape in ("filter", "global", "grouped"):

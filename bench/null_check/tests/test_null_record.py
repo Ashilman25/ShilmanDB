@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import itertools
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -105,6 +106,63 @@ def test_collect_drops_refused_generated_queries():
     for answer, case in zip(hand, cases.CASES):
         assert ("e" in answer.flags) == case.error
         assert (answer.rows is None) == case.error
+
+
+def test_collect_stops_after_a_run_of_refusals():
+    stream = list(itertools.islice(gen.query_stream(1), 500))
+    errors = {c.sql for c in cases.CASES if c.error}
+    run_of = rec.MAX_STRAIGHT_REFUSALS
+    with pytest.raises(RuntimeError, match="in a row"):
+        rec.collect(_fake_run(errors | set(stream[5:5 + run_of])), seed=1, count=400)
+
+    # One short of the limit goes on, and an answer starts the count again.
+    one_short = set(stream[5:5 + run_of - 1]) | set(stream[5 + run_of:5 + 2 * run_of - 1])
+    dropped = []
+    answers = rec.collect(_fake_run(errors | one_short), seed=1, count=400, dropped=dropped)
+    assert len(dropped) == 2 * (run_of - 1)
+    assert sum(a.id.startswith("g") for a in answers) == 400
+
+
+# A stand-in for psycopg: its error classes, as the recorder catches them.
+def _fake_psycopg():
+    class Error(Exception):
+        pass
+
+    class OperationalError(Error):
+        pass
+
+    class QueryCanceled(OperationalError):
+        pass
+
+    return types.SimpleNamespace(Error=Error, OperationalError=OperationalError, errors=types.SimpleNamespace(QueryCanceled=QueryCanceled))
+
+
+# A connection whose every execute raises error.
+class _FailingConnection:
+    def __init__(self, error):
+        self.error = error
+
+    def execute(self, sql):
+        raise self.error
+
+
+def test_lost_connections_and_timeouts_are_not_refusals(monkeypatch):
+    fake = _fake_psycopg()
+    monkeypatch.setitem(sys.modules, "psycopg", fake)
+    with pytest.raises(fake.OperationalError):
+        rec._runner(_FailingConnection(fake.OperationalError("server closed the connection")))("SELECT 1")
+    with pytest.raises(fake.errors.QueryCanceled):
+        rec._runner(_FailingConnection(fake.errors.QueryCanceled("statement timeout")))("SELECT 1")
+    with pytest.raises(rec.Refused, match="no such column"):
+        rec._runner(_FailingConnection(fake.Error("no such column\nLINE 1")))("SELECT 1")
+
+
+def test_missing_psycopg_says_how_to_start_the_server(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "psycopg", None)  # import psycopg raises ImportError
+    assert rec.main(["--check"]) == 1
+    out = capsys.readouterr().out
+    assert rec.START_COMMAND in out
+    assert "psycopg" in out
 
 
 def test_collect_stops_on_an_unexpected_hand_written_answer():

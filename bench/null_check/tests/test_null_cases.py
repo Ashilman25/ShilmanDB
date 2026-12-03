@@ -131,6 +131,43 @@ def test_schema_lines_name_every_column():
         assert _family(type_name) in TYPE_FAMILIES and nullable in ("0", "1")
 
 
+# The select list's items, split at commas outside brackets and quotes.
+def _select_items(sql: str):
+    head = sql[len("SELECT "):sql.index(" FROM ")]
+    items, depth, quoted, start = [], 0, False, 0
+    for i, ch in enumerate(head):
+        if ch == "'":
+            quoted = not quoted
+        elif not quoted and ch == "(":
+            depth += 1
+        elif not quoted and ch == ")":
+            depth -= 1
+        elif not quoted and depth == 0 and ch == ",":
+            items.append(head[start:i].strip())
+            start = i + 1
+    items.append(head[start:].strip())
+    return items
+
+
+# An output's name: its alias, else the bare column.
+def _output_name(item: str) -> str:
+    return item.rsplit(" AS ", 1)[1] if " AS " in item else item
+
+
+def test_ordered_hand_cases_order_by_exactly_their_outputs():
+    ordered = 0
+    for c in cases.CASES:
+        if c.error or " ORDER BY " not in c.sql:
+            continue
+        ordered += 1
+        order = c.sql.split(" ORDER BY ", 1)[1].split(" LIMIT ")[0]
+        keys = {re.sub(r" (ASC|DESC)$", "", item.strip()) for item in order.split(", ")}
+        outputs = {_output_name(item) for item in _select_items(c.sql)}
+        assert keys == outputs, f"{c.id}: orders by {sorted(keys)}, outputs {sorted(outputs)}"
+    assert ordered >= 100
+    assert _select_items("SELECT a AS o1, b IN (1, 2) AS o2, 'x, y' AS o3 FROM t") == ["a AS o1", "b IN (1, 2) AS o2", "'x, y' AS o3"]
+
+
 def test_hand_cases_stay_in_the_subset():
     ids = [c.id for c in cases.CASES]
     assert len(ids) == len(set(ids)) and len(ids) >= 100

@@ -21,6 +21,7 @@ PG_PORT = 5434
 VECTOR_CHECK_PORT = 5433
 START_COMMAND = "bash bench/tpch/pg_baseline_server.sh start"
 NULL_TEXT = "\\N"
+MAX_STRAIGHT_REFUSALS = 25  # this many refused generated queries in a row stops the run
 
 
 # Loads a sibling module by path as nc_<name>, so scripts and tests share one copy.
@@ -123,15 +124,20 @@ def collect(run: Callable[[str], Tuple[List[int], List[List[Optional[str]]]]], s
 
     stream = generate.query_stream(seed)
     kept = 0
+    straight = 0  # refusals in a row
     while kept < count:
         sql = next(stream)
         try:
             oids, raw = run(sql)
-        except Refused:
+        except Refused as e:
             if dropped is not None:
                 dropped.append(sql)
+            straight += 1
+            if straight >= MAX_STRAIGHT_REFUSALS:
+                raise RuntimeError(f"Postgres refused {straight} generated queries in a row, the last {sql!r}: {e}") from e
             continue
-        
+
+        straight = 0
         kept += 1
         flags = flags_for(sql, False)
         answers.append(Answer(f"g{kept:03d}", flags, sql, answer_rows(raw, oids, "o" in flags)))
@@ -238,6 +244,8 @@ def _runner(conn) -> Callable[[str], Tuple[List[int], List[List[Optional[str]]]]
         try:
             cur = conn.execute(sql)
             raw = cur.fetchall()
+        except (psycopg.OperationalError, psycopg.errors.QueryCanceled):
+            raise  # a lost connection or a timeout isn't a refusal
         except psycopg.Error as e:
             raise Refused(str(e).strip().splitlines()[0]) from e
         return [d.type_code for d in cur.description], [list(r) for r in raw]
@@ -283,6 +291,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     
     try:
         import psycopg
+    except ImportError as e:
+        print(f"No Postgres on port {args.port}. Start it with: {START_COMMAND}")
+        print(f"  (psycopg won't import, so run this from .venv: {e})")
+        return 1
+
+    try:
         _connect("postgres", args.port).close()
     except psycopg.OperationalError as e:
         print(f"No Postgres on port {args.port}. Start it with: {START_COMMAND}")

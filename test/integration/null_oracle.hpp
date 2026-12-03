@@ -182,6 +182,7 @@ struct Cell {
     return 0.5 * std::pow(10.0, -static_cast<double>(text.size() - dot - 1));
 }
 
+// A result column's kind from its type.
 [[nodiscard]] inline Kind KindOf(TypeId type) {
     if (type == TypeId::INTEGER || type == TypeId::BIGINT) return Kind::kInteger;
     return type == TypeId::DECIMAL ? Kind::kNumber : Kind::kText;
@@ -224,15 +225,18 @@ struct Cell {
     return "";
 }
 
-// True when a result cell agrees with the answer's cell.
+// True when a result cell agrees with the answer's cell. An integer answer below 2^53
+// compares exactly; other numbers within half a unit or 1e-12 relative, the larger.
 [[nodiscard]] inline bool Agree(Kind kind, const Cell& got, const Cell& want) {
     if (got.null || want.null) return got.null && want.null;
     if (kind != Kind::kNumber) return got.text == want.text;
+    const bool integer = want.text.find_first_of(".eE") == std::string::npos;
+    if (integer && std::abs(want.number) < 9007199254740992.0) return got.number == want.number;
     const double diff = std::abs(got.number - want.number);
-    const double relative = 1e-9 * std::max({1.0, std::abs(got.number), std::abs(want.number)});
-    return diff <= relative || diff <= HalfUnit(want.text);
+    return diff <= std::max(HalfUnit(want.text), 1e-12 * std::max(1.0, std::abs(want.number)));
 }
 
+// A row's cells as text, for messages.
 [[nodiscard]] inline std::string Show(const std::vector<Cell>& row) {
     std::string out;
     for (size_t i = 0; i < row.size(); ++i) out += (i ? " | " : "") + (row[i].null ? kOracleNull : row[i].text);
