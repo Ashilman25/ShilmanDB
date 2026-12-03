@@ -208,6 +208,8 @@ void CopyRows(const ColumnBuffer& from, ValueArray a, const uint32_t* rows, size
     }
     if (!from.nulls.empty() || !to.nulls.empty()) {
         const size_t before = RowsIn(to) - n;
+        assert((from.nulls.empty() || from.nulls.size() == RowsIn(from)) && "NULL flags out of line with the rows copied from");
+        assert((to.nulls.empty() || to.nulls.size() == before) && "NULL flags out of line with the rows copied to");
         to.nulls.resize(before + n, 0);
         if (!from.nulls.empty()) {
             for (size_t i = 0; i < n; ++i) to.nulls[before + i] = from.nulls[rows[i]];
@@ -274,6 +276,7 @@ void AbsorbAll(ColumnStore& to, const std::vector<ValueArray>& arrays, const std
             assert(s->columns.size() == to.columns.size() && "absorbing a store with other columns");
             keep_nulls = keep_nulls || BufferHasNulls(s->columns[c]);
         }
+        assert((out.nulls.empty() || out.nulls.size() == RowsIn(out)) && "NULL flags out of line with the rows");
         if (keep_nulls) out.nulls.resize(RowsIn(out), 0);
         Reserve(out, arrays[c], total);
         for (ColumnStore* s : from) {
@@ -284,6 +287,7 @@ void AbsorbAll(ColumnStore& to, const std::vector<ValueArray>& arrays, const std
             AppendAndFree(out.f64, in.f64);
             AppendAndFree(out.str, in.str);
         }
+        assert((!keep_nulls || out.nulls.size() == RowsIn(out)) && "NULL flags out of line after absorbing");
     }
     for (ColumnStore* s : from) {
         to.absorbed.push_back(std::move(s->arena));

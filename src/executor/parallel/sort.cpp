@@ -74,6 +74,7 @@ int TieCompareAt(const ColumnBuffer& x, uint32_t a, const ColumnBuffer& y, uint3
 }
 
 // to = from's listed rows, in that order; strings still point where from's do.
+// NULL flags come along when from keeps them.
 void GatherRows(const ColumnBuffer& from, ValueArray a, const uint32_t* rows, size_t n, ColumnBuffer& to) {
     ClearBuffer(to);
     switch (a) {
@@ -89,6 +90,9 @@ void GatherRows(const ColumnBuffer& from, ValueArray a, const uint32_t* rows, si
         case ValueArray::STR:
             for (size_t i = 0; i < n; ++i) to.str.push_back(from.str[rows[i]]);
             break;
+    }
+    if (BufferHasNulls(from)) {
+        for (size_t i = 0; i < n; ++i) to.nulls.push_back(from.nulls[rows[i]]);
     }
 }
 
@@ -125,10 +129,20 @@ void MoveAndFree(std::vector<T>& to, std::vector<T>& from) {
 }
 
 // Moves from's rows after to's, freeing each of from's columns once it's copied.
-// from's arenas move too, so its strings stay where they are.
+// from's arenas move too, so its strings stay where they are. A column keeps
+// NULL flags when either side has them; the side without adds zeros.
 void MoveRows(ColumnStore& to, ColumnStore& from) {
     assert(to.columns.size() == from.columns.size() && "moving rows between stores of other columns");
     for (size_t c = 0; c < to.columns.size(); ++c) {
+        std::vector<uint8_t>& to_nulls = to.columns[c].nulls;
+        std::vector<uint8_t>& from_nulls = from.columns[c].nulls;
+        if (!to_nulls.empty() || !from_nulls.empty()) {
+            assert((to_nulls.empty() || to_nulls.size() == to.rows) && (from_nulls.empty() || from_nulls.size() == from.rows) &&
+                   "NULL flags out of line with the rows");
+            to_nulls.resize(to.rows, 0);
+            from_nulls.resize(from.rows, 0);
+            MoveAndFree(to_nulls, from_nulls);
+        }
         MoveAndFree(to.columns[c].i64, from.columns[c].i64);
         MoveAndFree(to.columns[c].i128, from.columns[c].i128);
         MoveAndFree(to.columns[c].f64, from.columns[c].f64);
@@ -362,6 +376,17 @@ public:
     // Column c (keys, then kept) of a cursor's loaded block.
     [[nodiscard]] const ColumnBuffer& Column(uint32_t cursor, size_t c) const { return cursors_[cursor].block[c]; }
 
+    // True when column c of any loaded block keeps NULL flags; dropped cursors have none.
+    [[nodiscard]] bool HasNulls(size_t c) const {
+        return std::any_of(cursors_.begin(), cursors_.end(), [c](const Cursor& k) { return c < k.block.size() && BufferHasNulls(k.block[c]); });
+    }
+
+    // True when the picked row of column c is NULL.
+    [[nodiscard]] bool IsNull(const Pick& p, size_t c) const {
+        const ColumnBuffer& b = Column(p.cursor, c);
+        return BufferHasNulls(b) && b.nulls[p.row] != 0;
+    }
+
 private:
     // One run being read: its loaded block and the next row in it.
     struct Cursor {
@@ -437,8 +462,14 @@ private:
 };
 
 // out's rows 0..n-1 = column c of each pick; strings stay in the merge's blocks.
+// NULL flags come along when any loaded block keeps them for that column.
 void GatherPicks(const RunMerge& merge, size_t c, const std::vector<Pick>& picks, Vector& out) {
     const size_t n = picks.size();
+    out.ClearNulls();
+    if (merge.HasNulls(c)) {
+        uint8_t* flags = out.MutableNulls();
+        for (size_t i = 0; i < n; ++i) flags[i] = merge.IsNull(picks[i], c) ? 1 : 0;
+    }
     switch (ArrayOf(out.Type())) {
         case ValueArray::STR: {
             out.SetDictionary(nullptr);
@@ -465,6 +496,7 @@ void GatherPicks(const RunMerge& merge, size_t c, const std::vector<Pick>& picks
 }
 
 // to = column c of each pick; strings stay in the merge's blocks.
+// NULL flags come along when any loaded block keeps them for that column.
 void GatherPicks(const RunMerge& merge, size_t c, ValueArray a, const std::vector<Pick>& picks, ColumnBuffer& to) {
     ClearBuffer(to);
     const auto copy = [&](auto member) {
@@ -476,6 +508,9 @@ void GatherPicks(const RunMerge& merge, size_t c, ValueArray a, const std::vecto
         case ValueArray::I128: copy(&ColumnBuffer::i128); break;
         case ValueArray::F64: copy(&ColumnBuffer::f64); break;
         case ValueArray::STR: copy(&ColumnBuffer::str); break;
+    }
+    if (merge.HasNulls(c)) {
+        for (const Pick& p : picks) to.nulls.push_back(merge.IsNull(p, c) ? 1 : 0);
     }
 }
 

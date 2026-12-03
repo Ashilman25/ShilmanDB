@@ -300,7 +300,8 @@ struct Expr {
     double mag{0};      // |value| is at most this
     bool noisy{false};  // decimal arithmetic: today's doubles may differ in the last bits
     int muls{0};        // decimal multiplications inside
-    bool empty_unsafe{false};  // a MIN / MAX of BIGINT or DECIMAL: undefined today on empty input
+    bool null_on_empty{false};  // reads a SUM, AVG, MIN or MAX: NULL over empty input
+    bool wide_extreme{false};   // a MIN / MAX of BIGINT, DECIMAL or DOUBLE
 };
 
 // A query, its output column names, and how it orders and limits.
@@ -311,8 +312,9 @@ struct GeneratedQuery {
     int64_t limit{-1};
     std::string shape;                           // for the coverage counts
     bool star{false};                            // SELECT * over a join: columns matched by name
-    std::vector<size_t> empty_unsafe;            // outputs not compared when the input is empty
+    std::vector<size_t> null_on_empty;           // outputs that must be NULL when the input is empty
     int count_column{-1};                        // the COUNT(*) output that says so
+    bool count_unordered{false};                 // that COUNT(*) stays out of ORDER BY
     bool uses_double{false};                     // some expression reads a DOUBLE value
 
     // The full text, with or without the LIMIT.
@@ -355,7 +357,7 @@ public:
             Global(q, from, where);
         }
         if (ordered_) {
-            std::vector<size_t> order(q.outputs.size());
+            std::vector<size_t> order(q.outputs.size() - (q.count_unordered ? 1 : 0));
             for (size_t i = 0; i < order.size(); ++i) order[i] = i;
             Shuffle(order, rng_);
             for (size_t i : order) q.keys.emplace_back(i, Chance(rng_, 0.6));
@@ -890,8 +892,8 @@ private:
         q.body = "SELECT " + list + " FROM " + from + Where(where);
     }
 
-    // One aggregate and its result type. A MIN / MAX of BIGINT or DECIMAL is
-    // marked, since today's empty-input row leaves it undefined.
+    // One aggregate and its result type. SUM, AVG, MIN and MAX are marked:
+    // over empty input they're NULL. Marking draws nothing.
     Expr AggregateCall() {
         const size_t roll = Pick(rng_, 12);
         Expr out;
@@ -905,6 +907,7 @@ private:
             return out;
         }
         out.type = T::NUM;
+        out.null_on_empty = true;
         if (roll < 6) {
             out.sql = "SUM(" + Num(2).sql + ")";
             return out;
@@ -933,7 +936,8 @@ private:
                 }
             }
             e.sql = func + e.sql + ")";
-            e.empty_unsafe = e.type == T::BIG || e.type == T::NUM || e.type == T::DBL;
+            e.null_on_empty = true;
+            e.wide_extreme = e.type == T::BIG || e.type == T::NUM || e.type == T::DBL;
             return e;
         }
     }
@@ -970,6 +974,7 @@ private:
         const size_t roll = Pick(rng_, 10);
         if (roll == 1 && division_ok_) {
             Expr e;
+            e.null_on_empty = true;  // both read a SUM or a MIN
             const size_t kind = Pick(rng_, 3);
             if (kind == 0) {
                 e.sql = "(SUM(" + Num(1).sql + ") / COUNT(*))";
@@ -1008,16 +1013,21 @@ private:
         q.shape += "/global";
         const int64_t aggs = Between(rng_, 1, 4);
         std::string list;
+        bool wide_extreme = false;
         for (int64_t i = 0; i < aggs; ++i) {
             const std::string name = "o" + std::to_string(i);
             const Expr agg = AggregateValue();
-            if (agg.empty_unsafe) q.empty_unsafe.push_back(static_cast<size_t>(i));
+            if (agg.null_on_empty) q.null_on_empty.push_back(static_cast<size_t>(i));
+            wide_extreme = wide_extreme || agg.wide_extreme;
             list += (i ? ", " : "") + agg.sql + " AS " + name;
             q.outputs.push_back(name);
         }
-        // A COUNT(*) beside them says whether the input was empty.
-        if (!q.empty_unsafe.empty()) {
+        // A COUNT(*) beside them says whether the input was empty. It joins ORDER BY,
+        // and so the draws, only beside a wide MIN / MAX, which keeps each seed's
+        // queries fixed. One row has no order for it to change.
+        if (!q.null_on_empty.empty()) {
             q.count_column = static_cast<int>(aggs);
+            q.count_unordered = !wide_extreme;
             q.outputs.push_back("o" + std::to_string(aggs));
             list += ", COUNT(*) AS " + q.outputs.back();
         }

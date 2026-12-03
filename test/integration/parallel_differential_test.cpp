@@ -252,11 +252,15 @@ std::string OrderedBlocks(const std::vector<Row>& got, size_t g0, size_t g1, con
     return "";
 }
 
-// Every tuple's bytes, one string per row.
+// Every tuple's bytes, then one flag per column, so a NULL equals only a NULL.
 std::vector<std::string> RowBytes(const QueryResult& r) {
     std::vector<std::string> rows;
     rows.reserve(r.tuples.size());
-    for (const Tuple& t : r.tuples) rows.emplace_back(t.GetData(), t.GetLength());
+    for (const Tuple& t : r.tuples) {
+        std::string row(t.GetData(), t.GetLength());
+        for (uint32_t c = 0; c < r.schema.GetColumnCount(); ++c) row += t.IsNull(c) ? '1' : '0';
+        rows.push_back(std::move(row));
+    }
     return rows;
 }
 
@@ -288,18 +292,46 @@ std::string ExactDifference(const GeneratedQuery& q, const QueryResult& got, con
     return "";
 }
 
-// Over empty input today's MIN / MAX of BIGINT or DECIMAL is undefined, so those
-// cells are set aside in a row whose COUNT(*) is 0.
-void SkipEmptyInputCells(const GeneratedQuery& q, std::vector<Row>& rows) {
-    if (q.count_column < 0) return;
+// How many queries took each way through the empty-input rule.
+struct EmptyInputCounts {
+    int checked{0};      // a COUNT(*) of 0: the parallel cells checked NULL, the reference's set aside
+    int division{0};     // the reference divided its zero default by zero; the parallel row checked
+};
+
+// True when a row's COUNT(*) cell says the input was empty.
+bool EmptyInputRow(const GeneratedQuery& q, const Row& row) {
+    const Value& count = row[static_cast<size_t>(q.count_column)].value;
+    return !count.IsNull() && (count.type_ == TypeId::BIGINT ? count.bigint_ : count.integer_) == 0;
+}
+
+// In a COUNT(*) = 0 row, each output reading a SUM, AVG, MIN or MAX
+// must be NULL in the parallel answer; the reference's zero default is set aside.
+// Both sides' cells become one marker. Returns why a parallel cell fails, or "".
+std::string CheckEmptyInputCells(const GeneratedQuery& q, std::vector<Row>& rows, bool parallel, bool* checked = nullptr) {
+    if (q.count_column < 0) return "";
     for (Row& row : rows) {
-        const Value& count = row[static_cast<size_t>(q.count_column)].value;
-        if ((count.type_ == TypeId::BIGINT ? count.bigint_ : count.integer_) != 0) continue;
-        for (size_t c : q.empty_unsafe) {
+        if (!EmptyInputRow(q, row)) continue;
+        for (size_t c : q.null_on_empty) {
+            if (parallel && !row[c].value.IsNull()) return "column " + q.outputs[c] + " isn't NULL over empty input: " + Describe(row);
             row[c] = Cell();
             row[c].text = "(empty input)";
         }
+        if (checked != nullptr) *checked = true;
     }
+    return "";
+}
+
+// "" when result is a global query's one row over empty input: COUNT(*) 0
+// and every output reading a SUM, AVG, MIN or MAX NULL. Else why not.
+std::string EmptyGlobalRow(const GeneratedQuery& q, const QueryResult& result) {
+    if (q.count_column < 0) return "not a global query with a COUNT(*)";
+    std::vector<uint32_t> columns;
+    const std::string why = ColumnsByName(q, result.schema, columns);
+    if (!why.empty()) return why;
+    std::vector<Row> rows = RowsOf(result, columns);
+    if (rows.size() != 1) return std::to_string(rows.size()) + " rows, expected one";
+    if (!EmptyInputRow(q, rows[0])) return "its COUNT(*) isn't 0";
+    return CheckEmptyInputCells(q, rows, true);
 }
 
 // sql's COUNT columns in the reference's plan on db, which parallel plans type BIGINT.
@@ -310,7 +342,9 @@ std::vector<bool> CountsOf(const Database& db, const std::string& sql) {
 // How got differs from want_all, or "" when it may stand in for it.
 // With a LIMIT, want_all is the reference's answer without the LIMIT.
 // counts marks want_all's COUNT columns: BIGINT in got where want_all has INTEGER.
-std::string Difference(const GeneratedQuery& q, const QueryResult& got, const QueryResult& want_all, const std::vector<bool>& counts) {
+// checked, when given, is set when the empty-input rule checked a row.
+std::string Difference(const GeneratedQuery& q, const QueryResult& got, const QueryResult& want_all, const std::vector<bool>& counts,
+                       bool* checked = nullptr) {
     std::vector<uint32_t> got_columns;
     std::vector<uint32_t> want_columns;
     std::string why = ColumnsByName(q, got.schema, got_columns);
@@ -326,8 +360,9 @@ std::string Difference(const GeneratedQuery& q, const QueryResult& got, const Qu
     }
     std::vector<Row> g = RowsOf(got, got_columns);
     std::vector<Row> w = RowsOf(want_all, want_columns);
-    SkipEmptyInputCells(q, g);
-    SkipEmptyInputCells(q, w);
+    why = CheckEmptyInputCells(q, g, true, checked);
+    if (!why.empty()) return why;
+    (void)CheckEmptyInputCells(q, w, false);
     const size_t expected = q.limit >= 0 ? std::min(w.size(), static_cast<size_t>(q.limit)) : w.size();
     if (g.size() != expected) return std::to_string(g.size()) + " rows, expected " + std::to_string(expected);
     if (q.keys.empty()) return Unmatched(g, w, q.limit < 0);
@@ -404,7 +439,8 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchReference) {
     int ordered = 0;
     int unordered_limits = 0;
     int star_joins = 0;
-    int empty_unsafe = 0;
+    int global_with_count = 0;
+    EmptyInputCounts empty_input;
     int tiny_runs[2] = {0, 0};     // by spill_everything
     int tiny_spilled[2] = {0, 0};
     int tiny_no_keep[2] = {0, 0};  // tiny runs that keep nothing on the floors, and those that spilled
@@ -430,7 +466,7 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchReference) {
             const GeneratedQuery q = gen.Next();
             ++shapes[q.shape];
             if (q.star) ++star_joins;
-            if (q.count_column >= 0) ++empty_unsafe;
+            if (q.count_column >= 0) ++global_with_count;
             const std::string sql = q.Sql();
             const Outcome want = RunReference(db, sql);
             const Outcome got = RunQuery(db, sql, ExecutionMode::PARALLEL);
@@ -460,21 +496,41 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchReference) {
             }
             Outcome all;
             if (!want.threw && q.limit >= 0) all = RunReference(db, q.Sql(false));
-            // How a parallel outcome differs from the reference's, or "".
-            const auto differs = [&](const Outcome& out, const std::string& who) -> std::string {
+            // True when a parallel outcome is the empty global row, or, under LIMIT 0,
+            // no row while the query without its LIMIT gives that row.
+            const auto empty_global = [&](const Outcome& out) {
+                if (q.limit != 0) return EmptyGlobalRow(q, out.result).empty();
+                if (!out.result.tuples.empty()) return false;
+                const Outcome unlimited = RunQuery(db, q.Sql(false), ExecutionMode::PARALLEL);
+                return !unlimited.threw && EmptyGlobalRow(q, unlimited.result).empty();
+            };
+            // How a parallel outcome differs from the reference's, or "". counted marks the
+            // default run, whose ways through the empty-input rule are counted.
+            const auto differs = [&](const Outcome& out, const std::string& who, bool counted) -> std::string {
+                // Over empty input the reference's zero default can divide by zero, where the
+                // parallel answer's NULL never divides: then its one row is checked instead.
+                if (want.threw && !out.threw && want.error == "Division by zero" && empty_global(out)) {
+                    if (counted) ++empty_input.division;
+                    return "";
+                }
                 if (want.threw || out.threw) {
                     if (!want.threw) return who + " threw: " + out.error;
                     if (!out.threw) return who + " didn't throw; the reference threw: " + want.error;
                     if (out.error != want.error) return who + " threw '" + out.error + "', the reference threw '" + want.error + "'";
                     return "";
                 }
+                bool checked = false;
+                std::string why;
                 if (q.limit >= 0) {
-                    return all.threw ? "the unlimited query threw: " + all.error : Difference(q, out.result, all.result, CountsOf(db, q.Sql(false)));
+                    why = all.threw ? "the unlimited query threw: " + all.error : Difference(q, out.result, all.result, CountsOf(db, q.Sql(false)), &checked);
+                } else {
+                    why = Difference(q, out.result, want.result, CountsOf(db, sql), &checked);
                 }
-                return Difference(q, out.result, want.result, CountsOf(db, sql));
+                if (counted && checked) ++empty_input.checked;
+                return why;
             };
-            std::string why = differs(got, "the parallel executor");
-            if (why.empty()) why = differs(tiny, "the parallel executor at the tiny budget");
+            std::string why = differs(got, "the parallel executor", true);
+            if (why.empty()) why = differs(tiny, "the parallel executor at the tiny budget", false);
             if (why.empty() && !tiny.threw && tiny_stats.memory_limit != kTinyLimit) {
                 why = "the tiny-budget run had a memory limit of " + std::to_string(tiny_stats.memory_limit);
             }
@@ -512,7 +568,9 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchReference) {
     RecordProperty("ordered", ordered);
     RecordProperty("unordered_limits", unordered_limits);
     RecordProperty("star_joins", star_joins);
-    RecordProperty("global_min_max_with_count", empty_unsafe);
+    RecordProperty("global_with_count", global_with_count);
+    RecordProperty("empty_input_checked", empty_input.checked);
+    RecordProperty("empty_input_division", empty_input.division);
     RecordProperty("tiny_runs", tiny_runs[0]);
     RecordProperty("tiny_spilled", tiny_spilled[0]);
     RecordProperty("tiny_everything_runs", tiny_runs[1]);

@@ -94,7 +94,14 @@ void WriteSide(const std::string& path) {
     std::ofstream(path, std::ios::binary) << out;
 }
 
-// Every tuple's bytes equal: the same cells, bit for bit.
+// A row's bytes, then one flag per column: a NULL equals only a NULL.
+std::string BytesAndNulls(const Tuple& t, uint32_t columns) {
+    std::string out(t.GetData(), t.GetLength());
+    for (uint32_t c = 0; c < columns; ++c) out += t.IsNull(c) ? '1' : '0';
+    return out;
+}
+
+// Every tuple's bytes and NULL flags equal: the same cells, bit for bit.
 ::testing::AssertionResult SameBits(const QueryResult& got, const QueryResult& want) {
     if (got.schema.GetColumnCount() != want.schema.GetColumnCount()) return ::testing::AssertionFailure() << "column counts differ";
     for (uint32_t c = 0; c < want.schema.GetColumnCount(); ++c) {
@@ -106,7 +113,8 @@ void WriteSide(const std::string& path) {
     for (size_t r = 0; r < want.tuples.size(); ++r) {
         const Tuple& a = got.tuples[r];
         const Tuple& b = want.tuples[r];
-        if (a.GetLength() != b.GetLength() || std::memcmp(a.GetData(), b.GetData(), b.GetLength()) != 0) {
+        const uint32_t columns = want.schema.GetColumnCount();
+        if (BytesAndNulls(a, columns) != BytesAndNulls(b, columns)) {
             auto failure = ::testing::AssertionFailure() << "row " << r << " differs:";
             for (uint32_t c = 0; c < want.schema.GetColumnCount(); ++c) {
                 failure << " [" << a.GetValue(got.schema, c).ToString() << " vs " << b.GetValue(want.schema, c).ToString() << "]";
@@ -262,8 +270,9 @@ bool ParallelThreadsTest::wide_loaded_ = false;
 
 // ---- Comparing random answers ----
 
-// One cell: DECIMAL as a number, everything else exactly as text.
+// One cell: DECIMAL as a number, the rest exactly as text; NULL equals only NULL.
 struct Cell {
+    bool null{false};
     bool decimal{false};
     double number{0};
     std::string text;
@@ -279,6 +288,7 @@ std::vector<Row> RowsOf(const QueryResult& r) {
         for (uint32_t c = 0; c < r.schema.GetColumnCount(); ++c) {
             const Value v = t.GetValue(r.schema, c);
             Cell cell;
+            cell.null = t.IsNull(c);
             cell.decimal = v.type_ == TypeId::DECIMAL;
             if (cell.decimal) {
                 cell.number = v.decimal_;
@@ -296,7 +306,7 @@ std::vector<Row> RowsOf(const QueryResult& r) {
 bool SameRow(const Row& a, const Row& b) {
     if (a.size() != b.size()) return false;
     for (size_t c = 0; c < a.size(); ++c) {
-        if (a[c].decimal != b[c].decimal) return false;
+        if (a[c].null != b[c].null || a[c].decimal != b[c].decimal) return false;
         if (!a[c].decimal) {
             if (a[c].text != b[c].text) return false;
             continue;
@@ -313,7 +323,7 @@ bool SameRow(const Row& a, const Row& b) {
 std::string TextKey(const Row& row) {
     std::string key;
     for (const Cell& c : row) {
-        key += c.decimal ? std::string("#") : c.text;
+        key += c.null ? std::string("\x1e") : (c.decimal ? std::string("#") : c.text);
         key += '\x1f';
     }
     return key;
@@ -330,7 +340,9 @@ std::string ExactKey(const Row& row) {
         key.append(static_cast<const char*>(data), length);
     };
     for (const Cell& c : row) {
-        if (c.decimal) {
+        if (c.null) {
+            key.append(sizeof(uint32_t), '\xff');  // a length no real cell has
+        } else if (c.decimal) {
             append(&c.number, sizeof(double));
         } else {
             append(c.text.data(), static_cast<uint32_t>(c.text.size()));
@@ -383,11 +395,11 @@ bool InKeyOrder(const QueryResult& r, const std::vector<std::pair<size_t, bool>>
     return true;
 }
 
-// Every tuple's bytes, one string per row.
+// Every tuple's bytes and NULL flags, one string per row.
 std::vector<std::string> RowBytes(const QueryResult& r) {
     std::vector<std::string> rows;
     rows.reserve(r.tuples.size());
-    for (const Tuple& t : r.tuples) rows.emplace_back(t.GetData(), t.GetLength());
+    for (const Tuple& t : r.tuples) rows.push_back(BytesAndNulls(t, r.schema.GetColumnCount()));
     return rows;
 }
 
@@ -623,11 +635,12 @@ TEST_F(ParallelThreadsTest, EmptyMorselsAndEmptyWorkers) {
         EXPECT_FALSE(one.tuples.empty());
     }
 
-    // A filter that keeps nothing: the aggregate's one zero-default row, and no groups.
+    // A filter keeping nothing: one row of COUNT 0 and SUM NULL, and no groups.
     const QueryResult none = Run("SELECT COUNT(*), SUM(w_amt) FROM wide40 WHERE w_grp - 99 = 0", 18);
     ASSERT_EQ(none.tuples.size(), 1u);
     EXPECT_EQ(none.tuples[0].GetValue(none.schema, 0).bigint_, 0);
-    EXPECT_EQ(none.tuples[0].GetValue(none.schema, 1).decimal_, 0.0);
+    EXPECT_FALSE(none.tuples[0].IsNull(0));
+    EXPECT_TRUE(none.tuples[0].IsNull(1));
     EXPECT_TRUE(SameBits(none, Run("SELECT COUNT(*), SUM(w_amt) FROM wide40 WHERE w_grp - 99 = 0", 1)));
     EXPECT_TRUE(Run("SELECT w_tag, COUNT(*) FROM wide40 WHERE w_grp - 99 = 0 GROUP BY w_tag", 18).tuples.empty());
 }

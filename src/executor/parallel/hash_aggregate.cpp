@@ -48,6 +48,9 @@ size_t test_merge_groups = 0;
 // Tables written out by any aggregate sink; read only by tests.
 std::atomic<uint64_t> table_spills{0};
 
+// What a NULL key folds into its row's hash, in place of its placeholder's bits.
+constexpr uint64_t kNullKeyBits = 0x6e756c6c2d6b6579ULL;
+
 // How an aggregate keeps its state.
 enum class StateKind : uint8_t { COUNT, SUM_EXACT, SUM_DOUBLE, AVG_EXACT, AVG_DOUBLE, MIN, MAX, NOT_NUMERIC };
 
@@ -69,12 +72,31 @@ struct AggInfo {
     StateKind kind;
     VType arg;
     VType out;
+    bool nullable{false};      // the argument may be NULL: only its values take part
+    bool out_nullable{false};  // what it emits may be NULL: not a COUNT, and nullable or global
 };
+
+// True when the state counts rows beside its value: COUNT, AVG, and a nullable SUM,
+// whose count of values says whether it saw any.
+bool KeepsCount(const AggInfo& info) {
+    switch (info.kind) {
+        case StateKind::COUNT:
+        case StateKind::AVG_EXACT:
+        case StateKind::AVG_DOUBLE: return true;
+        case StateKind::SUM_EXACT:
+        case StateKind::SUM_DOUBLE: return info.nullable;
+        case StateKind::MIN:
+        case StateKind::MAX:
+        case StateKind::NOT_NUMERIC: return false;
+    }
+    return false;
+}
 
 // What every table of one aggregate shares: key types and the aggregates.
 struct GroupShape {
     std::vector<VType> keys;
-    std::vector<size_t> double_keys;  // indexes of the DOUBLE keys
+    std::vector<uint8_t> key_nullable;  // per key: it may be NULL
+    std::vector<size_t> double_keys;    // indexes of the DOUBLE keys
     std::vector<AggInfo> aggs;
     bool global{false};
     std::vector<ValueArray> spill_arrays;  // a spilled group's columns: keys, hash, each state's fields
@@ -83,7 +105,7 @@ struct GroupShape {
 
 // One aggregate's state for every group, in the arrays its kind uses.
 struct StateColumn {
-    std::vector<int64_t> count;   // COUNT, AVG
+    std::vector<int64_t> count;   // COUNT, AVG, a nullable SUM's values
     std::vector<__int128> exact;  // SUM / AVG of integers and decimals
     std::vector<double> real;     // SUM / AVG of doubles
     ColumnBuffer extreme;         // MIN / MAX
@@ -92,7 +114,7 @@ struct StateColumn {
 
 // Groups by id: keys, hashes and states, with an open-addressing index over them.
 struct GroupTable {
-    std::vector<ColumnBuffer> keys;   // one per key column
+    std::vector<ColumnBuffer> keys;   // one per key column; a NULL key keeps its flag and placeholder
     std::vector<uint64_t> hashes;     // one per group
     std::vector<StateColumn> states;  // one per aggregate
     std::vector<uint32_t> index;      // group id + 1 per slot, 0 when empty; a power of two
@@ -124,9 +146,51 @@ inline void KeepSmallerKey(double& kept, double seen) {
     if (TotalOrder(seen, kept) < 0) kept = seen;
 }
 
+// HashKey for a key with NULL rows: a NULL folds kNullKeyBits, never its placeholder,
+// so every NULL hashes alike and a coded NULL never takes entry 0's hash.
+void HashNullableKey(const Vector& v, const Selection& sel, uint32_t n, uint64_t* hashes, std::vector<uint64_t>& entry_hashes) {
+    const uint8_t* nulls = v.Nulls();
+    const auto fold = [&](auto bits) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t row = sel[i];
+            hashes[i] = FoldKey(hashes[i], nulls[row] != 0 ? kNullKeyBits : bits(row));
+        }
+    };
+
+    switch (ArrayOf(v.Type())) {
+        case ValueArray::I64: {
+            const int64_t* a = v.I64();
+            fold([a](uint32_t row) { return static_cast<uint64_t>(a[row]); });
+            break;
+        }
+        case ValueArray::I128: {
+            const __int128* a = v.I128();
+            fold([a](uint32_t row) { return WideBits(a[row]); });
+            break;
+        }
+        case ValueArray::F64: {
+            const double* a = v.F64();
+            fold([a](uint32_t row) { return DoubleBits(a[row]); });
+            break;
+        }
+        case ValueArray::STR:
+            if (detail::HashEntries(v, n, entry_hashes)) {
+                const uint32_t* codes = v.Codes();
+                fold([&entry_hashes, codes](uint32_t row) { return entry_hashes[codes[row]]; });
+                break;
+            }
+            fold([&v](uint32_t row) { return HashBytes(View(v.StrAt(row))); });
+            break;
+    }
+}
+
 // Folds key k of every active row into hashes[0..n).
 // A small dictionary's entries are hashed once each.
 void HashKey(const Vector& v, const Selection& sel, uint32_t n, uint64_t* hashes, std::vector<uint64_t>& entry_hashes) {
+    if (v.Nulls() != nullptr) {
+        HashNullableKey(v, sel, n, hashes, entry_hashes);
+        return;
+    }
     switch (ArrayOf(v.Type())) {
         case ValueArray::I64: {
             const int64_t* a = v.I64();
@@ -156,7 +220,32 @@ void HashKey(const Vector& v, const Selection& sel, uint32_t n, uint64_t* hashes
 
 //  Cells
 
-// Appends the zero of type t: what an empty MIN / MAX shows.
+// Values a buffer holds in the array type t uses.
+size_t CellCount(const ColumnBuffer& b, const VType& t) {
+    switch (ArrayOf(t)) {
+        case ValueArray::I64: return b.i64.size();
+        case ValueArray::I128: return b.i128.size();
+        case ValueArray::F64: return b.f64.size();
+        case ValueArray::STR: return b.str.size();
+    }
+    return 0;
+}
+
+// True when b's value g is NULL.
+inline bool NullCell(const ColumnBuffer& b, uint32_t g) {
+    return !b.nulls.empty() && b.nulls[g] != 0;
+}
+
+// Notes the NULL flag of b's newest value; flags start at its first NULL.
+void PushNullFlag(ColumnBuffer& b, const VType& t, bool null) {
+    if (b.nulls.empty()) {
+        if (!null) return;
+        b.nulls.assign(CellCount(b, t) - 1, 0);
+    }
+    b.nulls.push_back(null ? 1 : 0);
+}
+
+// Appends type t's zero: an empty MIN / MAX, or a NULL key's placeholder.
 void PushZero(ColumnBuffer& buf, const VType& t) {
     switch (ArrayOf(t)) {
         case ValueArray::I64: buf.i64.push_back(0); break;
@@ -166,7 +255,7 @@ void PushZero(ColumnBuffer& buf, const VType& t) {
     }
 }
 
-// Appends from's value g; strings keep pointing where from's do.
+// Appends from's value g and its NULL flag; strings keep pointing where from's do.
 void PushCell(ColumnBuffer& to, const ColumnBuffer& from, uint32_t g, const VType& t) {
     switch (ArrayOf(t)) {
         case ValueArray::I64: to.i64.push_back(from.i64[g]); break;
@@ -174,16 +263,24 @@ void PushCell(ColumnBuffer& to, const ColumnBuffer& from, uint32_t g, const VTyp
         case ValueArray::F64: to.f64.push_back(from.f64[g]); break;
         case ValueArray::STR: to.str.push_back(from.str[g]); break;
     }
+    if (BufferHasNulls(from) || BufferHasNulls(to)) PushNullFlag(to, t, NullCell(from, g));
 }
 
-// Appends a vector's row, strings copied into arena.
+// Appends a vector's row, strings copied into arena. A NULL row appends
+// its type's placeholder and its flag, whatever value its slot holds.
 void PushRow(ColumnBuffer& to, const Vector& v, uint32_t row, StringArena& arena) {
-    switch (ArrayOf(v.Type())) {
-        case ValueArray::I64: to.i64.push_back(v.I64()[row]); break;
-        case ValueArray::I128: to.i128.push_back(v.I128()[row]); break;
-        case ValueArray::F64: to.f64.push_back(v.F64()[row]); break;
-        case ValueArray::STR: to.str.push_back(arena.Copy(View(v.StrAt(row)))); break;
+    const bool null = v.IsNullAt(row);
+    if (null) {
+        PushZero(to, v.Type());
+    } else {
+        switch (ArrayOf(v.Type())) {
+            case ValueArray::I64: to.i64.push_back(v.I64()[row]); break;
+            case ValueArray::I128: to.i128.push_back(v.I128()[row]); break;
+            case ValueArray::F64: to.f64.push_back(v.F64()[row]); break;
+            case ValueArray::STR: to.str.push_back(arena.Copy(View(v.StrAt(row)))); break;
+        }
     }
+    if (null || BufferHasNulls(to)) PushNullFlag(to, v.Type(), null);
 }
 
 // MIN / MAX order: Value's < for integers and decimals, a total order for doubles,
@@ -229,8 +326,14 @@ void AddFreshStates(GroupTable& t, const GroupShape& shape) {
         StateColumn& s = t.states[a];
         switch (shape.aggs[a].kind) {
             case StateKind::COUNT: s.count.push_back(0); break;
-            case StateKind::SUM_EXACT: s.exact.push_back(0); break;
-            case StateKind::SUM_DOUBLE: s.real.push_back(0.0); break;
+            case StateKind::SUM_EXACT:
+                s.exact.push_back(0);
+                if (shape.aggs[a].nullable) s.count.push_back(0);
+                break;
+            case StateKind::SUM_DOUBLE:
+                s.real.push_back(0.0);
+                if (shape.aggs[a].nullable) s.count.push_back(0);
+                break;
             case StateKind::AVG_EXACT:
                 s.exact.push_back(0);
                 s.count.push_back(0);
@@ -263,8 +366,14 @@ void CopyStates(GroupTable& t, const GroupShape& shape, const GroupTable& from, 
         const StateColumn& f = from.states[a];
         switch (shape.aggs[a].kind) {
             case StateKind::COUNT: s.count.push_back(f.count[g]); break;
-            case StateKind::SUM_EXACT: s.exact.push_back(f.exact[g]); break;
-            case StateKind::SUM_DOUBLE: s.real.push_back(f.real[g]); break;
+            case StateKind::SUM_EXACT:
+                s.exact.push_back(f.exact[g]);
+                if (shape.aggs[a].nullable) s.count.push_back(f.count[g]);
+                break;
+            case StateKind::SUM_DOUBLE:
+                s.real.push_back(f.real[g]);
+                if (shape.aggs[a].nullable) s.count.push_back(f.count[g]);
+                break;
             case StateKind::AVG_EXACT:
                 s.exact.push_back(f.exact[g]);
                 s.count.push_back(f.count[g]);
@@ -290,8 +399,14 @@ void MergeStates(GroupTable& t, uint32_t into, const GroupShape& shape, const Gr
         const StateColumn& f = from.states[a];
         switch (shape.aggs[a].kind) {
             case StateKind::COUNT: s.count[into] += f.count[g]; break;
-            case StateKind::SUM_EXACT: s.exact[into] = CheckedAdd(s.exact[into], f.exact[g]); break;
-            case StateKind::SUM_DOUBLE: s.real[into] += f.real[g]; break;
+            case StateKind::SUM_EXACT:
+                s.exact[into] = CheckedAdd(s.exact[into], f.exact[g]);
+                if (shape.aggs[a].nullable) s.count[into] += f.count[g];
+                break;
+            case StateKind::SUM_DOUBLE:
+                s.real[into] += f.real[g];
+                if (shape.aggs[a].nullable) s.count[into] += f.count[g];
+                break;
             case StateKind::AVG_EXACT:
                 s.exact[into] = CheckedAdd(s.exact[into], f.exact[g]);
                 s.count[into] += f.count[g];
@@ -366,11 +481,17 @@ uint32_t FindOrAdd(GroupTable& t, uint64_t h, Equal equal, Add add, bool& added)
     }
 }
 
-// True when t's group g has the keys of a batch row.
+// True when t's group g has a batch row's keys; NULL equals only NULL.
 bool KeysMatchRow(const GroupTable& t, uint32_t g, const std::vector<const Vector*>& keys, uint32_t row) {
     for (size_t k = 0; k < keys.size(); ++k) {
         const ColumnBuffer& b = t.keys[k];
         const Vector& v = *keys[k];
+        if (BufferHasNulls(b) || v.HasNulls()) {
+            const bool group_null = NullCell(b, g);
+            const bool row_null = v.IsNullAt(row);
+            if (group_null != row_null) return false;
+            if (row_null) continue;
+        }
         switch (ArrayOf(v.Type())) {
             case ValueArray::I64:
                 if (!SameKey(b.i64[g], v.I64()[row])) return false;
@@ -419,35 +540,64 @@ void DropUnless(uint32_t n, uint32_t* group, Same same) {
     }
 }
 
+// DropUnless where the key may be NULL: a NULL key equals only a NULL, and
+// same(g, i) runs only when neither the row's key nor its group's is NULL.
+template <typename Same>
+void DropUnlessNullable(uint32_t n, uint32_t* group, const ColumnBuffer& b, const Vector& v, const Selection& sel, Same same) {
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t g = group[i];
+        if (g == kNoGroup) continue;
+        const bool group_null = NullCell(b, g);
+        const bool row_null = v.IsNullAt(sel[i]);
+        if (group_null || row_null ? group_null != row_null : !same(g, i)) group[i] = kNoGroup;
+    }
+}
+
 // Drops each row whose key in v differs from its group's key in b.
+// Keys with no NULL flags on either side take today's loops.
 void DropKeyMismatches(const ColumnBuffer& b, const Vector& v, const Selection& sel, uint32_t n, uint32_t* group) {
+    const bool nulls = BufferHasNulls(b) || v.HasNulls();
+    // Drops by same(g, i), minding NULLs only when either side has them.
+    const auto drop = [&](auto same) {
+        if (nulls) {
+            DropUnlessNullable(n, group, b, v, sel, same);
+        } else {
+            DropUnless(n, group, same);
+        }
+    };
     switch (ArrayOf(v.Type())) {
         case ValueArray::I64: {
             const int64_t* x = v.I64();
-            DropUnless(n, group, [&](uint32_t g, uint32_t i) { return SameKey(b.i64[g], x[sel[i]]); });
+            drop([&](uint32_t g, uint32_t i) { return SameKey(b.i64[g], x[sel[i]]); });
             break;
         }
         case ValueArray::I128: {
             const __int128* x = v.I128();
-            DropUnless(n, group, [&](uint32_t g, uint32_t i) { return SameKey(b.i128[g], x[sel[i]]); });
+            drop([&](uint32_t g, uint32_t i) { return SameKey(b.i128[g], x[sel[i]]); });
             break;
         }
         case ValueArray::F64: {
             const double* x = v.F64();
-            DropUnless(n, group, [&](uint32_t g, uint32_t i) { return SameKey(b.f64[g], x[sel[i]]); });
+            drop([&](uint32_t g, uint32_t i) { return SameKey(b.f64[g], x[sel[i]]); });
             break;
         }
         case ValueArray::STR:
-            DropUnless(n, group, [&](uint32_t g, uint32_t i) { return SameKey(b.str[g], v.StrAt(sel[i])); });
+            drop([&](uint32_t g, uint32_t i) { return SameKey(b.str[g], v.StrAt(sel[i])); });
             break;
     }
 }
 
-// True when t's group g and from's group h have the same keys.
+// True when t's group g and from's group h share keys; NULL equals only NULL.
 bool KeysMatchGroup(const GroupTable& t, uint32_t g, const GroupTable& from, uint32_t h, const GroupShape& shape) {
     for (size_t k = 0; k < shape.keys.size(); ++k) {
         const ColumnBuffer& a = t.keys[k];
         const ColumnBuffer& b = from.keys[k];
+        if (BufferHasNulls(a) || BufferHasNulls(b)) {
+            const bool a_null = NullCell(a, g);
+            const bool b_null = NullCell(b, h);
+            if (a_null != b_null) return false;
+            if (a_null) continue;
+        }
         switch (ArrayOf(shape.keys[k])) {
             case ValueArray::I64:
                 if (!SameKey(a.i64[g], b.i64[h])) return false;
@@ -501,16 +651,26 @@ void ReserveCells(ColumnBuffer& buf, const VType& t, size_t n) {
     }
 }
 
-// Room for `groups` groups in every array the table keeps, so merging never regrows one.
+// Room for `groups` groups in every value array, so merging never regrows one.
+// Flags a key already keeps get room too; flags a merge starts grow as needed.
 void ReserveGroups(GroupTable& t, const GroupShape& shape, size_t groups) {
-    for (size_t k = 0; k < shape.keys.size(); ++k) ReserveCells(t.keys[k], shape.keys[k], groups);
+    for (size_t k = 0; k < shape.keys.size(); ++k) {
+        ReserveCells(t.keys[k], shape.keys[k], groups);
+        if (BufferHasNulls(t.keys[k])) t.keys[k].nulls.reserve(groups);
+    }
     t.hashes.reserve(groups);
     for (size_t a = 0; a < shape.aggs.size(); ++a) {
         StateColumn& s = t.states[a];
         switch (shape.aggs[a].kind) {
             case StateKind::COUNT: s.count.reserve(groups); break;
-            case StateKind::SUM_EXACT: s.exact.reserve(groups); break;
-            case StateKind::SUM_DOUBLE: s.real.reserve(groups); break;
+            case StateKind::SUM_EXACT:
+                s.exact.reserve(groups);
+                if (shape.aggs[a].nullable) s.count.reserve(groups);
+                break;
+            case StateKind::SUM_DOUBLE:
+                s.real.reserve(groups);
+                if (shape.aggs[a].nullable) s.count.reserve(groups);
+                break;
             case StateKind::AVG_EXACT:
                 s.exact.reserve(groups);
                 s.count.reserve(groups);
@@ -592,6 +752,7 @@ GroupTable MergePartition(const std::vector<GroupTable>& tables, const std::vect
 
 // A spilled group's columns: keys, the hash, then each state's fields as kept.
 // Also one group's fixed bytes in memory, MIN / MAX's seen flag as one byte.
+// A nullable SUM adds its count; NULL key flags ride in the block's NULL section.
 void FillSpillLayout(GroupShape& shape) {
     size_t bytes = 0;
     // A column kept in memory at its array's width.
@@ -605,8 +766,14 @@ void FillSpillLayout(GroupShape& shape) {
     for (const AggInfo& info : shape.aggs) {
         switch (info.kind) {
             case StateKind::COUNT: column(ValueArray::I64); break;
-            case StateKind::SUM_EXACT: column(ValueArray::I128); break;
-            case StateKind::SUM_DOUBLE: column(ValueArray::F64); break;
+            case StateKind::SUM_EXACT:
+                column(ValueArray::I128);
+                if (info.nullable) column(ValueArray::I64);
+                break;
+            case StateKind::SUM_DOUBLE:
+                column(ValueArray::F64);
+                if (info.nullable) column(ValueArray::I64);
+                break;
             case StateKind::AVG_EXACT:
                 column(ValueArray::I128);
                 column(ValueArray::I64);
@@ -627,9 +794,16 @@ void FillSpillLayout(GroupShape& shape) {
     shape.group_bytes = bytes;
 }
 
-// A table's fixed bytes by the estimate: its groups and index slots.
+// Bytes the keys' NULL flags take: a byte per group per key keeping them.
+size_t KeyNullBytes(const GroupTable& t) {
+    size_t bytes = 0;
+    for (const ColumnBuffer& key : t.keys) bytes += key.nulls.size();
+    return bytes;
+}
+
+// A table's fixed bytes by the estimate: its groups, index slots and NULL flags.
 size_t FixedBytes(const GroupTable& t, const GroupShape& shape) {
-    return t.size * shape.group_bytes + t.index.size() * sizeof(uint32_t);
+    return t.size * shape.group_bytes + t.index.size() * sizeof(uint32_t) + KeyNullBytes(t);
 }
 
 // A table's bytes by the estimate: fixed bytes, then copied strings.
@@ -655,8 +829,14 @@ void AppendSpilledGroup(const GroupTable& t, uint32_t g, const GroupShape& shape
         const StateColumn& s = t.states[a];
         switch (shape.aggs[a].kind) {
             case StateKind::COUNT: cols[c++].i64.push_back(s.count[g]); break;
-            case StateKind::SUM_EXACT: cols[c++].i128.push_back(s.exact[g]); break;
-            case StateKind::SUM_DOUBLE: cols[c++].f64.push_back(s.real[g]); break;
+            case StateKind::SUM_EXACT:
+                cols[c++].i128.push_back(s.exact[g]);
+                if (shape.aggs[a].nullable) cols[c++].i64.push_back(s.count[g]);
+                break;
+            case StateKind::SUM_DOUBLE:
+                cols[c++].f64.push_back(s.real[g]);
+                if (shape.aggs[a].nullable) cols[c++].i64.push_back(s.count[g]);
+                break;
             case StateKind::AVG_EXACT:
                 cols[c++].i128.push_back(s.exact[g]);
                 cols[c++].i64.push_back(s.count[g]);
@@ -699,11 +879,14 @@ void WriteGroups(const GroupTable& t, const GroupShape& shape, size_t n, IdAt id
 }
 
 // A spilled block's rows as a table of groups, its columns moved out of block.
-// The table has no index: it's only merged from.
+// The table has no index: it's only merged from. Keys bring their NULL flags.
 GroupTable FromBlock(std::vector<ColumnBuffer>& block, const GroupShape& shape) {
     GroupTable t;
     size_t c = 0;
     for (size_t k = 0; k < shape.keys.size(); ++k) t.keys.push_back(std::move(block[c++]));
+#ifndef NDEBUG
+    for (size_t at = c; at < block.size(); ++at) assert(!BufferHasNulls(block[at]) && "only keys spill NULL flags");
+#endif
     for (const int64_t h : block[c++].i64) t.hashes.push_back(static_cast<uint64_t>(h));
     t.size = t.hashes.size();
     t.states.resize(shape.aggs.size());
@@ -712,8 +895,14 @@ GroupTable FromBlock(std::vector<ColumnBuffer>& block, const GroupShape& shape) 
         StateColumn& s = t.states[a];
         switch (shape.aggs[a].kind) {
             case StateKind::COUNT: s.count = std::move(block[c++].i64); break;
-            case StateKind::SUM_EXACT: s.exact = std::move(block[c++].i128); break;
-            case StateKind::SUM_DOUBLE: s.real = std::move(block[c++].f64); break;
+            case StateKind::SUM_EXACT:
+                s.exact = std::move(block[c++].i128);
+                if (shape.aggs[a].nullable) s.count = std::move(block[c++].i64);
+                break;
+            case StateKind::SUM_DOUBLE:
+                s.real = std::move(block[c++].f64);
+                if (shape.aggs[a].nullable) s.count = std::move(block[c++].i64);
+                break;
             case StateKind::AVG_EXACT:
                 s.exact = std::move(block[c++].i128);
                 s.count = std::move(block[c++].i64);
@@ -752,6 +941,7 @@ struct MergedGroups {
     std::vector<SpillFile> files;    // each spilling worker's partial states
     std::vector<size_t> morsels;     // the spill partitions holding any group
     int64_t count_offset{0};         // tests only: added to every COUNT the source emits
+    uint64_t rows{0};                // rows every worker took in: a global aggregate with none gives NULLs
 };
 
 //  Sink
@@ -765,7 +955,10 @@ struct AggLocal : LocalState {
     std::vector<uint64_t> hashes;    // per active row
     std::vector<uint64_t> entry_hashes;  // a string key's dictionary entries, hashed
     std::vector<uint32_t> group_of;  // per active row
+    Selection with_value;            // an argument's rows that aren't NULL
+    std::vector<uint32_t> value_group_of;  // per row of with_value: its group
     std::vector<uint32_t> pending;   // groups holding a batch's MIN / MAX string
+    uint64_t rows{0};                // rows this worker took in, whatever became of its tables
     EvalScratch scratch;
     MemoryReservation reservation;   // the table's room, plus the writer's buffers once it spills
     size_t counted{0};               // the part of the reservation that counts the table
@@ -784,6 +977,20 @@ enum class SpillAt : uint8_t { CONSUME, FINALIZE };
 size_t WriterBytes(const AggLocal& l) {
     assert(l.reservation.Bytes() >= l.counted + l.spare_room && "the table's room is all held");
     return l.reservation.Bytes() - l.counted - l.spare_room;
+}
+
+// Narrows the first n rows of sel to those whose value isn't NULL, groups alongside.
+// Returns how many are left.
+uint32_t KeepValues(const uint8_t* nulls, const Selection& sel, uint32_t n, const uint32_t* group, Selection& kept, uint32_t* kept_group) {
+    uint16_t* rows = kept.Data();
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (nulls[sel[i]] != 0) continue;
+        rows[m] = sel[i];
+        kept_group[m++] = group[i];
+    }
+    kept.Resize(m);
+    return m;
 }
 
 // Counts each active row in its group; a global aggregate has just group 0.
@@ -841,6 +1048,7 @@ public:
         auto& l = static_cast<AggLocal&>(local);
         const uint32_t n = in.Active();
         if (n == 0) return;
+        l.rows += n;
         if (!shape_->global) AssignGroups(in, l, n);
         for (size_t a = 0; a < shape_->aggs.size(); ++a) Update(a, in, l, n);
         if (l.spill_everything || !Recount(l)) SpillTable(l, SpillAt::CONSUME);
@@ -853,6 +1061,7 @@ public:
     // they merge in memory; else the source merges them with any runs,
     // one spill partition per morsel.
     void Finalize(QueryContext& ctx) override {
+        for (size_t i = 0; i < parts_.size(); ++i) out_.Mutable().rows += Part(i).rows;
         KeepOnlyTables(ctx);
         std::optional<MemoryReservation> pooled = LeaveFloors(ctx);
         const bool spilled = std::any_of(parts_.begin(), parts_.end(), [](const std::unique_ptr<LocalState>& part) {
@@ -889,6 +1098,7 @@ private:
         for (size_t a = 0; a < shape_->aggs.size(); ++a) local->arg_values.emplace_back(spec_.args[a] ? spec_.args[a]->Type() : VType{});
         local->hashes.resize(kBatchSize);
         local->group_of.assign(kBatchSize, 0);
+        local->value_group_of.resize(kBatchSize);
         if (shape_->global) AddGlobalGroup(local->table, *shape_);
         return local;
     }
@@ -975,15 +1185,25 @@ private:
         const GroupShape& shape = *shape_;
         if (shape.global) return shape.group_bytes;
         if (parts_.empty()) return 0;
+        // A key with NULL flags in any part adds up to a byte per group.
+        size_t null_keys = 0;
+        for (size_t k = 0; k < shape.keys.size(); ++k) {
+            for (size_t i = 0; i < parts_.size(); ++i) {
+                if (!BufferHasNulls(Part(i).table.keys[k])) continue;
+                ++null_keys;
+                break;
+            }
+        }
+        const size_t groups = summed * (shape.group_bytes + null_keys);
         if (partitions == 1) {
             // The base's arrays are copied once into arrays sized for every group.
             const GroupTable& base = Part(Biggest(parts_.size(), [this](size_t i) { return Part(i).table.size; })).table;
-            return summed * shape.group_bytes + (SlotsFor(summed, base.index.size()) - base.index.size()) * sizeof(uint32_t);
+            return groups + (SlotsFor(summed, base.index.size()) - base.index.size()) * sizeof(uint32_t);
         }
         // A partition's index holds at most max(kMinIndexSlots, 4 x its groups) slots.
         const size_t index = (partitions * kMinIndexSlots + 4 * summed) * sizeof(uint32_t);
         const size_t buckets = summed * sizeof(uint32_t) + (parts_.size() + 1) * (partitions + 1) * sizeof(size_t);
-        return summed * shape.group_bytes + index + buckets;
+        return groups + index + buckets;
     }
 
     // Merges every table in memory; merge counts the estimate plus any tables pooled into it.
@@ -1025,7 +1245,7 @@ private:
             const size_t before = FixedBytes(tables[biggest], shape);
             keep[biggest] = counted[biggest];
             out.tables.push_back(MergeIntoOne(tables, biggest, shape));
-            merged = summed * shape.group_bytes + out.tables[0].index.size() * sizeof(uint32_t) - before;
+            merged = summed * shape.group_bytes + out.tables[0].index.size() * sizeof(uint32_t) + KeyNullBytes(out.tables[0]) - before;
         } else if (!tables.empty()) {
             const int bits = __builtin_ctzll(partitions);
             std::vector<Buckets> buckets;
@@ -1034,7 +1254,7 @@ private:
             out.tables.resize(partitions);
             ForEachTask(ctx, partitions, [&](size_t p) { out.tables[p] = MergePartition(tables, buckets, p, shape); });
             merged = summed * shape.group_bytes;
-            for (const GroupTable& t : out.tables) merged += t.index.size() * sizeof(uint32_t);
+            for (const GroupTable& t : out.tables) merged += t.index.size() * sizeof(uint32_t) + KeyNullBytes(t);
         }
         if (count_offset_ != 0) {
             for (GroupTable& t : out.tables) AddToCounts(t, shape, count_offset_);
@@ -1151,7 +1371,10 @@ private:
     // Finds each row's group a batch at a time; leftover rows go one by one,
     // so groups are numbered, and the index grows, as one row at a time would.
     void AssignGroups(const Batch& in, AggLocal& l, uint32_t n) const {
-        for (size_t k = 0; k < spec_.keys.size(); ++k) l.key_vectors[k] = &ValuesFor(*spec_.keys[k], in, l.key_values[k], l.scratch);
+        for (size_t k = 0; k < spec_.keys.size(); ++k) {
+            l.key_vectors[k] = &ValuesFor(*spec_.keys[k], in, l.key_values[k], l.scratch);
+            assert((shape_->key_nullable[k] != 0 || l.key_vectors[k]->Nulls() == nullptr) && "a NULL in a key that can't be NULL");
+        }
         std::fill(l.hashes.begin(), l.hashes.begin() + n, 0);
         for (const Vector* v : l.key_vectors) HashKey(*v, in.sel, n, l.hashes.data(), l.entry_hashes);
 
@@ -1163,8 +1386,9 @@ private:
         for (size_t k = 0; k < l.key_vectors.size(); ++k) DropKeyMismatches(t.keys[k], *l.key_vectors[k], in.sel, n, group);
         for (size_t k : shape.double_keys) {
             const double* x = l.key_vectors[k]->F64();
+            const uint8_t* nulls = l.key_vectors[k]->Nulls();  // a NULL key's slot holds no value
             for (uint32_t i = 0; i < n; ++i) {
-                if (group[i] != kNoGroup) KeepSmallerKey(t.keys[k].f64[group[i]], x[in.sel[i]]);
+                if (group[i] != kNoGroup && (nulls == nullptr || nulls[in.sel[i]] == 0)) KeepSmallerKey(t.keys[k].f64[group[i]], x[in.sel[i]]);
             }
         }
 
@@ -1184,27 +1408,38 @@ private:
                 last_added = i;
                 continue;
             }
-            for (size_t k : shape.double_keys) KeepSmallerKey(t.keys[k].f64[group[i]], l.key_vectors[k]->F64()[row]);
+            for (size_t k : shape.double_keys) {
+                if (!l.key_vectors[k]->IsNullAt(row)) KeepSmallerKey(t.keys[k].f64[group[i]], l.key_vectors[k]->F64()[row]);
+            }
         }
         // A later row's FindOrAdd would grow the index after the last add.
         if (last_added + 1 < n && (t.size + 1) * 2 > t.index.size()) Reserve(t, t.size + 1);
     }
 
-    // Folds one batch into aggregate a's states.
+    // Folds one batch into aggregate a's states. Rows whose argument is NULL go first,
+    // so the loops see only values; a batch with no NULL runs them as is.
     void Update(size_t a, const Batch& in, AggLocal& l, uint32_t n) const {
         const AggInfo& info = shape_->aggs[a];
         StateColumn& s = l.table.states[a];
         const uint32_t* group = l.group_of.data();
         const bool global = shape_->global;
 
-        if (info.kind == StateKind::COUNT) {
+        if (info.kind == StateKind::COUNT && !info.nullable) {
             CountRows(s.count, group, n, global);
             return;
         }
 
         Vector& v = l.arg_values[a];
         spec_.args[a]->Evaluate(in, in.sel, v, l.scratch);
-        const Selection& sel = in.sel;
+        assert((info.nullable || v.Nulls() == nullptr) && "a NULL in an argument that can't be NULL");
+        if (info.kind == StateKind::NOT_NUMERIC) throw DatabaseException("Cannot aggregate non-numeric type");
+        const Selection* rows = &in.sel;
+        if (v.Nulls() != nullptr) {
+            n = KeepValues(v.Nulls(), in.sel, n, group, l.with_value, l.value_group_of.data());
+            rows = &l.with_value;
+            group = l.value_group_of.data();
+        }
+        const Selection& sel = *rows;
         switch (info.kind) {
             case StateKind::SUM_EXACT:
             case StateKind::AVG_EXACT:
@@ -1220,12 +1455,11 @@ private:
             case StateKind::MAX:
                 UpdateExtreme(info, v, sel, n, group, s, l);
                 break;
-            case StateKind::NOT_NUMERIC:
-                throw DatabaseException("Cannot aggregate non-numeric type");
             case StateKind::COUNT:
+            case StateKind::NOT_NUMERIC:
                 break;
         }
-        if (info.kind == StateKind::AVG_EXACT || info.kind == StateKind::AVG_DOUBLE) CountRows(s.count, group, n, global);
+        if (KeepsCount(info)) CountRows(s.count, group, n, global);
     }
 
     // Exact sums. A batch of 64-bit values can't pass 2^75, so a global sum
@@ -1405,12 +1639,14 @@ private:
     }
 
     // Groups first..first+n-1 of t into out: keys, then each aggregate's value.
+    // A global aggregate that took in no rows emits NULL for all but its COUNTs.
     void FillBatch(const GroupTable& t, uint32_t first, uint32_t n, const uint32_t* rows, Batch& out) const {
         ShapeBatch(out, types_);
         out.Reset(n);
         const size_t key_count = shape_->keys.size();
+        const bool no_rows = shape_->global && groups_->rows == 0;
         for (size_t k = 0; k < key_count; ++k) Gather(t.keys[k], rows, n, out.slots[k]);
-        for (size_t a = 0; a < shape_->aggs.size(); ++a) Emit(shape_->aggs[a], t.states[a], first, n, rows, out.slots[key_count + a]);
+        for (size_t a = 0; a < shape_->aggs.size(); ++a) Emit(shape_->aggs[a], t.states[a], first, n, rows, no_rows, out.slots[key_count + a]);
     }
 
     // Frees the last morsel's piece and splits, then queues partition p.
@@ -1562,7 +1798,8 @@ private:
     }
 
     // Writes groups first..first+n-1 of one aggregate into out's rows 0..n-1.
-    static void Emit(const AggInfo& info, const StateColumn& s, uint32_t first, uint32_t n, const uint32_t* rows, Vector& out) {
+    // An aggregate whose output may be NULL then flags the groups with no value.
+    static void Emit(const AggInfo& info, const StateColumn& s, uint32_t first, uint32_t n, const uint32_t* rows, bool no_rows, Vector& out) {
         switch (info.kind) {
             case StateKind::COUNT: {
                 int64_t* o = out.I64();
@@ -1605,6 +1842,42 @@ private:
                 for (uint32_t i = 0; i < n; ++i) o[i] = 0.0;
                 break;
             }
+        }
+        if (info.out_nullable) FlagEmpty(info, s, first, n, no_rows, out);
+    }
+
+    // Flags out's rows whose group saw no value, or every row when the global aggregate
+    // took in no rows. Their values are already placeholders: zeros, or an empty string.
+    // out's flags stay out of use when no row is NULL.
+    static void FlagEmpty(const AggInfo& info, const StateColumn& s, uint32_t first, uint32_t n, bool no_rows, Vector& out) {
+        const auto flag = [&](auto empty) {
+            uint8_t* flags = nullptr;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (!empty(first + i)) continue;
+                if (flags == nullptr) flags = out.MutableNulls();
+                flags[i] = 1;
+            }
+        };
+        if (no_rows || info.kind == StateKind::NOT_NUMERIC) {
+            flag([](uint32_t) { return true; });  // a non-numeric state has a group only without rows
+            return;
+        }
+        switch (info.kind) {
+            case StateKind::SUM_EXACT:
+            case StateKind::SUM_DOUBLE:
+                if (info.nullable) flag([&s](uint32_t g) { return s.count[g] == 0; });
+                break;
+            case StateKind::AVG_EXACT:
+            case StateKind::AVG_DOUBLE:
+                flag([&s](uint32_t g) { return s.count[g] == 0; });
+                break;
+            case StateKind::MIN:
+            case StateKind::MAX:
+                flag([&s](uint32_t g) { return s.seen[g] == 0; });
+                break;
+            case StateKind::COUNT:
+            case StateKind::NOT_NUMERIC:
+                break;
         }
     }
 
@@ -1656,10 +1929,20 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeHashAggregate(Aggr
     }
     if (spec.global && !spec.keys.empty()) throw DatabaseException("the parallel executor's global aggregate has keys");
 
+    if ((!spec.arg_nullable.empty() && spec.arg_nullable.size() != spec.funcs.size()) ||
+        (!spec.key_nullable.empty() && spec.key_nullable.size() != spec.keys.size())) {
+        throw DatabaseException("the parallel executor's aggregate spec has mismatched lists");
+    }
+    // A flag, or an expression that may give NULL, makes it nullable.
+    const auto nullable = [](const std::vector<uint8_t>& flags, size_t i, const CompiledExpr* e) {
+        return (i < flags.size() && flags[i] != 0) || (e != nullptr && e->MayBeNull());
+    };
+
     auto shape = std::make_shared<GroupShape>();
     shape->global = spec.global;
     for (size_t k = 0; k < spec.keys.size(); ++k) {
         shape->keys.push_back(spec.keys[k]->Type());
+        shape->key_nullable.push_back(nullable(spec.key_nullable, k, spec.keys[k].get()) ? 1 : 0);
         if (spec.out_types[k] != shape->keys.back()) throw DatabaseException("the parallel executor's aggregate key types don't match");
         if (ArrayOf(shape->keys.back()) == ValueArray::F64) shape->double_keys.push_back(k);
     }
@@ -1669,8 +1952,10 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeHashAggregate(Aggr
         info.out = AggregateOutputType(spec.funcs[a], arg);
         info.arg = arg != nullptr ? arg->Type() : VType{};
         info.kind = StateKindOf(spec.funcs[a], info.arg);
+        info.nullable = spec.args[a] != nullptr && nullable(spec.arg_nullable, a, spec.args[a].get());
+        info.out_nullable = info.kind != StateKind::COUNT && (info.nullable || spec.global);
         if (spec.out_types[spec.keys.size() + a] != info.out) throw DatabaseException("the parallel executor's aggregate output types don't match");
-        if (info.kind == StateKind::COUNT) spec.args[a].reset();  // COUNT never reads its argument
+        if (info.kind == StateKind::COUNT && !info.nullable) spec.args[a].reset();  // COUNT(*) never reads an argument
         shape->aggs.push_back(info);
     }
     FillSpillLayout(*shape);

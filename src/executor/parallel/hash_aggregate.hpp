@@ -16,11 +16,15 @@ namespace shilmandb::parallel {
 inline constexpr size_t kMergeIntoOneMaxGroups = 100000;
 
 // A GROUP BY and its aggregates, or one global row when there are no keys.
+// arg_nullable / key_nullable mark what may be NULL, as MayBeNull() says;
+// an empty list leaves it to MayBeNull().
 struct AggregateSpec {
     std::vector<std::unique_ptr<CompiledExpr>> keys;  // compiled over the input batch
     std::vector<Aggregate::Func> funcs;
-    std::vector<std::unique_ptr<CompiledExpr>> args;  // one per func; nullptr for COUNT, which never reads it
+    std::vector<std::unique_ptr<CompiledExpr>> args;  // one per func; nullptr for COUNT(*)
     std::vector<VType> out_types;                     // keys, then aggregates, as the plan's output schema
+    std::vector<uint8_t> arg_nullable;                // per func: its argument may be NULL
+    std::vector<uint8_t> key_nullable;                // per key: it may be NULL
     bool global{false};                               // no GROUP BY: one row, even on empty input
 };
 
@@ -37,6 +41,9 @@ struct AggregateSpec {
 // in several morsels and no set order. Throws when out_types disagree with the rest.
 // Past the memory budget a worker's table goes to disk by spill partition,
 // and the source merges one partition per morsel instead.
+// NULL arguments are skipped: COUNT of a nullable argument counts its values.
+// SUM, AVG, MIN and MAX with no value give NULL, also globally over no rows.
+// NULL keys form one group.
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeHashAggregate(AggregateSpec spec);
 
 // Tests only: the sink adds offset to every COUNT state when it finalizes.
