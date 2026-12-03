@@ -284,8 +284,7 @@ def test_verdict_refused_left_join():
     trap = _r("engine_traps", "refuse", {**NO_TRAPS, "left_join": True})
     assert verdict(_answer(engine_traps=trap), "done", "shown") == {
         "kind": "refused",
-        "text": "Can't answer this yet. The SQL uses LEFT JOIN, which today's engine runs as an inner join, "
-                "so rows with no match would drop out without a warning.",
+        "text": "Can't answer this yet. The SQL uses LEFT JOIN, and today's engine doesn't run outer joins yet.",
     }
 
 
@@ -301,13 +300,12 @@ def test_verdict_not_run_guard():
     assert verdict(_sql(engine_traps=guard), "done", "not_run") == {
         "kind": "not_run",
         "text": "Not run. The SQL couldn't be checked, and it mentions an outer join, "
-                "which today's engine runs as an inner join.",
+                "which today's engine doesn't run yet.",
     }
 
 
 def test_readable_guard_reason():
-    sentence = ("The SQL uses an outer join that today's engine reads as a table alias and runs as an inner join, "
-                "so rows with no match would drop out without a warning.")
+    sentence = "The SQL uses an outer join, which today's engine doesn't run yet."
     readable = _r("engine_traps", "refuse", {"guard": True, "readable": True})
     assert trap_reason(readable) == cv.ALIAS_JOIN_REASON == sentence
     assert problems(sentence) == []
@@ -315,7 +313,7 @@ def test_readable_guard_reason():
     assert verdict(_answer(engine_traps=readable), "done", "shown") == {
         "kind": "refused", "text": f"Can't answer this yet. {sentence}"}
 
-    # Unreadable SQL keeps the old sentence, with readable false or absent.
+    # Unreadable SQL gets the guard's own sentence, with readable false or absent.
     for evidence in ({"guard": True, "readable": False}, {"guard": True}):
         assert trap_reason(_r("engine_traps", "refuse", evidence)) == cv.GUARD_REASON
 
@@ -333,6 +331,36 @@ def test_trap_reason_other_traps():
     for _, evidence in SAMPLES["engine_traps"]:
         text = trap_reason(_r("engine_traps", "refuse", evidence))
         assert text.startswith("The SQL") and text.endswith(".")
+
+
+# The engine refuses outer joins now, so no reason may say it runs them as inner joins.
+def test_outer_join_reasons_say_refused():
+    reasons = [trap_reason(_r("engine_traps", "refuse", evidence))
+               for evidence in ({**NO_TRAPS, "left_join": True}, {"guard": True, "readable": True}, {"guard": True})]
+    assert reasons == [cv.LEFT_JOIN_REASON, cv.ALIAS_JOIN_REASON, cv.GUARD_REASON]
+    for reason in reasons:
+        assert "inner join" not in reason and "alias" not in reason and "drop out" not in reason
+        assert "outer join" in reason and "doesn't run" in reason and reason.endswith("yet.")
+        assert problems(reason) == []
+
+
+# The engine applies a WHERE term with no column now; the analyst still refuses, untested on one.
+def test_constant_term_reason_says_applied():
+    for constants, named in ((["1 = 0"], "WHERE term 1 = 0 names"), (["1 = 0", "2 > 1"], "WHERE terms 1 = 0 and 2 > 1 name")):
+        reason = trap_reason(_r("engine_traps", "refuse", {**NO_TRAPS, "constant_conjuncts": constants}))
+        assert named in reason and "no column" in reason
+        assert "drops" not in reason and "ignore" not in reason
+        assert "engine applies" in reason and "analyst wasn't tested on terms like that" in reason
+        assert problems(reason) == []
+
+
+def test_empty_aggregate_line_says_null():
+    empty = _r("empty_input", "warn", {"row_count": 1, "scan_rows": [0, 25], "step_rows": [0]})
+    for kind in KINDS:
+        results = _sql(empty_input=empty) if kind in cv.SQL_KINDS else _answer(empty_input=empty)
+        (row,) = [r for r in check_rows(results, "done", kind) if r["name"] == "empty_input"]
+        assert row["text"] == "An aggregate read no rows, so SUM, AVG, MIN and MAX show NULL."
+        assert row["detail"] == "Rows out of each scan: 0, 25. Rows after each join: 0."
 
 
 def test_reask_text():
