@@ -257,7 +257,8 @@ protected:
     }
 
     // One shard of the random queries: every kRandomShards-th seed from shard + 1.
-    static void RandomShard(int shard);
+    // With NULLs, the tables' columns are nullable and about a tenth of their cells NULL.
+    static void RandomShard(int shard, bool with_nulls = false);
 };
 
 std::unique_ptr<Database> ParallelThreadsTest::db_;
@@ -478,7 +479,7 @@ Outcome RunCaught(Database& db, const std::string& sql, unsigned threads, std::o
     return out;
 }
 
-void ParallelThreadsTest::RandomShard(int shard) {
+void ParallelThreadsTest::RandomShard(int shard, bool with_nulls) {
     const std::string base = (std::filesystem::temp_directory_path() / ("shilmandb_parallel_threads_random_" + std::to_string(::getpid()))).string();
     int failures = 0;
     int compared = 0;
@@ -487,16 +488,18 @@ void ParallelThreadsTest::RandomShard(int shard) {
     int tiny_spilled[2] = {0, 0};
     int tiny_no_keep[2] = {0, 0};  // tiny runs that keep nothing on the floors, and those that spilled
     int tiny_default_spilled = 0;  // tiny runs at the default kept cap, not spilling everything, that spilled
+    int null_cells = 0;            // NULL cells in the 1-thread answers
     for (int seed = 1 + shard; seed <= kRandomSeeds; seed += kRandomShards) {
         test::Rng rng = test::SeedRng(seed);
         // Each seed gets a table of 2 or 3 row groups, so 4 threads use several workers.
-        const std::vector<test::TableData> tables = test::SeedTables(rng, seed, true);
+        const std::vector<test::TableData> tables = test::SeedTables(rng, seed, true, with_nulls);
         std::filesystem::remove(base + ".db");
         {
             Database db(base + ".db", 4096);
             LoadOptions options;
             options.storage = StorageKind::COLUMNAR;
             options.threads = 4;
+            if (with_nulls) options.null_text = test::kNullText;
             for (const test::TableData& t : tables) {
                 const std::string path = base + "_" + t.name + ".tbl";
                 test::WriteTable(t, path);
@@ -509,6 +512,9 @@ void ParallelThreadsTest::RandomShard(int shard) {
                 const std::string sql = q.Sql();
                 const Outcome one = RunCaught(db, sql, 1);
                 const Outcome four = RunCaught(db, sql, 4);
+                for (const Tuple& t : one.result.tuples) {
+                    for (uint32_t c = 0; c < one.result.schema.GetColumnCount(); ++c) null_cells += t.IsNull(c) ? 1 : 0;
+                }
                 // The smallest budget 4 threads allow; every other seed spills everything too.
                 // On the other seeds every other query keeps nothing on the floors, so its
                 // finished state spills as before kept state existed; the rest keep what fits.
@@ -563,6 +569,8 @@ void ParallelThreadsTest::RandomShard(int shard) {
     EXPECT_GT(tiny_spilled[1], 0) << "some runs spill everything";
     EXPECT_GT(tiny_spilled[0], 0) << "some tiny-budget runs spill on their own";
     EXPECT_GT(tiny_no_keep[1], 0) << "runs that keep nothing on the floors spill as before";
+    if (with_nulls) EXPECT_GT(null_cells, 0) << "NULLs reach the answers";
+    RecordProperty("null_cells", null_cells);
     RecordProperty("compared", compared);
     RecordProperty("exact", exact);
     RecordProperty("tiny_runs", tiny_runs[0]);
@@ -663,15 +671,6 @@ TEST_F(ParallelThreadsTest, ErrorMidQuery) {
         EXPECT_EQ(std::string(e.what()), one_error);
     }
     ExpectCleanAfterError();
-
-    // Only row group 23's w_null chunk holds a NULL.
-    try {
-        (void)Run("SELECT SUM(w_null) FROM wide40", 18);
-        ADD_FAILURE() << "the NULL should throw";
-    } catch (const DatabaseException& e) {
-        EXPECT_EQ(std::string(e.what()), "column 'w_null' holds NULLs, which queries can't read yet");
-    }
-    ExpectCleanAfterError();
 }
 
 TEST_F(ParallelThreadsTest, LimitStopsEarly) {
@@ -733,5 +732,9 @@ TEST_F(ParallelThreadsTest, RandomQueriesAtFourThreads1) { RandomShard(1); }
 TEST_F(ParallelThreadsTest, RandomQueriesAtFourThreads2) { RandomShard(2); }
 TEST_F(ParallelThreadsTest, RandomQueriesAtFourThreads3) { RandomShard(3); }
 TEST_F(ParallelThreadsTest, RandomQueriesAtFourThreads4) { RandomShard(4); }
+
+// The same queries over nullable copies of shard 0's tables: 4 threads and the tiny
+// budget must give the 1-thread answer. The reference never reads these tables.
+TEST_F(ParallelThreadsTest, RandomQueriesWithNullsAgreeAcrossThreads) { RandomShard(0, true); }
 
 }  // namespace shilmandb

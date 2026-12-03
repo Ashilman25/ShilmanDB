@@ -1146,7 +1146,7 @@ void RequireKind(const ColumnType& type, PhysicalKind kind) {
     }
 }
 
-// Callers refuse chunks with NULLs first, so reaching one means the chunk is wrong.
+// Reached only without a NULL array, where the caller expects no NULL rows.
 [[noreturn]] void ThrowNullRow(uint32_t row) {
     throw DatabaseException("damaged column chunk: row " + std::to_string(row) + " is NULL");
 }
@@ -1204,10 +1204,38 @@ void RequireNoNulls(const PageView& view, const uint32_t* rows, uint32_t first, 
     });
 }
 
+// Writes each requested row's NULL flag from the page's NULL bits.
+void MarkNulls(const PageView& view, const uint32_t* rows, uint32_t first, uint32_t k0, uint32_t k1, uint8_t* nulls) {
+    if (view.null_bits == nullptr) {
+        std::fill(nulls + k0, nulls + k1, uint8_t{0});
+        return;
+    }
+    ForEachSlot(rows, first, k0, k1, [&](uint32_t k, uint32_t slot) { nulls[k] = view.IsNull(slot) ? 1 : 0; });
+}
+
+// The value a NULL row's slot gets: 0, 0.0, or an empty string.
+template <typename T>
+T Placeholder() {
+    if constexpr (std::is_same_v<T, StringRef>) {
+        return StringRef{"", 0};
+    } else {
+        return T{};
+    }
+}
+
+// Puts the placeholder in every slot whose row is NULL.
+template <typename T>
+void FillPlaceholders(T* out, const uint8_t* nulls, uint32_t n) {
+    const T placeholder = Placeholder<T>();
+    for (uint32_t k = 0; k < n; ++k) {
+        if (nulls[k] != 0) out[k] = placeholder;
+    }
+}
+
 // Walks the data pages holding a requested row, in order, pinning each once.
 // visit(view, first, k0, k1) gets rows k0..k1-1 on that page; pages.Expect gets the list first.
 template <typename Visit>
-void WalkDataPages(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, Visit visit) {
+void WalkDataPages(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, uint8_t* nulls, Visit visit) {
     struct Step {
         uint32_t page, k0, k1;
     };
@@ -1237,7 +1265,12 @@ void WalkDataPages(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& t
         if (view.header.value_count != end - first) {
             ThrowDamaged("page holds " + std::to_string(view.header.value_count) + " values, the chunk says " + std::to_string(end - first));
         }
-        RequireNoNulls(view, rows, first, s.k0, s.k1);
+        // Flags are written before the visit; without nulls, a NULL row throws.
+        if (nulls == nullptr) {
+            RequireNoNulls(view, rows, first, s.k0, s.k1);
+        } else {
+            MarkNulls(view, rows, first, s.k0, s.k1, nulls);
+        }
         visit(view, first, s.k0, s.k1);
     }
 }
@@ -1447,45 +1480,63 @@ void ReadPackedSlots(const PageView& view, const uint32_t* rows, uint32_t first,
 }
 
 // Throws for the first of n codes at or past the dictionary's size.
-void CheckCodes(const uint32_t* codes, uint32_t n, uint32_t dict_size) {
+// With nulls, a NULL row's code is never read, so it isn't checked.
+void CheckCodes(const uint32_t* codes, uint32_t n, uint32_t dict_size, const uint8_t* nulls = nullptr) {
     uint32_t most = 0;
-    for (uint32_t i = 0; i < n; ++i) most = std::max(most, codes[i]);
+    if (nulls == nullptr) {
+        for (uint32_t i = 0; i < n; ++i) most = std::max(most, codes[i]);
+    } else {
+        for (uint32_t i = 0; i < n; ++i) most = nulls[i] != 0 ? most : std::max(most, codes[i]);
+    }
     if (most < dict_size) return;
     for (uint32_t i = 0; i < n; ++i) {
-        if (codes[i] >= dict_size) ThrowDamaged("dictionary code " + std::to_string(codes[i]) + " past the dictionary");
+        if ((nulls == nullptr || nulls[i] == 0) && codes[i] >= dict_size) ThrowDamaged("dictionary code " + std::to_string(codes[i]) + " past the dictionary");
     }
 }
 
 // The codes of the requested rows; each must fall inside the dictionary.
-void ReadAllCodes(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, uint32_t* out) {
-    WalkDataPages(meta, pages, type, rows, n, [&](const PageView& view, uint32_t first, uint32_t k0, uint32_t k1) {
-        if (rows != nullptr) {
+// With nulls, a NULL row's flag is set; the caller puts in its placeholder code.
+void ReadAllCodes(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, uint32_t* out, uint8_t* nulls = nullptr) {
+    WalkDataPages(meta, pages, type, rows, n, nulls, [&](const PageView& view, uint32_t first, uint32_t k0, uint32_t k1) {
+        if (rows != nullptr && nulls == nullptr) {
             for (uint32_t k = k0; k < k1; ++k) out[k] = ReadCode(view, rows[k] - first, meta.dict_size);
+            return;
+        }
+        if (rows != nullptr) {
+            for (uint32_t k = k0; k < k1; ++k) out[k] = nulls[k] != 0 ? 0 : ReadCode(view, rows[k] - first, meta.dict_size);
             return;
         }
 
         const uint32_t bits = view.header.bit_width;
         if (bits > 32) {  // checked one by one, so the text shows every bit
             UnpackSlots(view, k0 - first, k1 - first, [&](uint32_t slot, uint64_t code) {
-                if (code >= meta.dict_size) ThrowDamaged("dictionary code " + std::to_string(code) + " past the dictionary");
-                out[first + slot] = static_cast<uint32_t>(code);
+                const bool null = nulls != nullptr && nulls[first + slot] != 0;
+                if (!null && code >= meta.dict_size) ThrowDamaged("dictionary code " + std::to_string(code) + " past the dictionary");
+                out[first + slot] = null ? 0 : static_cast<uint32_t>(code);
             });
             return;
         }
 
         uint32_t* const page_out = out + first;
         UnpackRun(view, k0 - first, k1 - first, [page_out](uint32_t slot, uint64_t code) { page_out[slot] = static_cast<uint32_t>(code); });
-        if ((uint64_t{1} << bits) > meta.dict_size) CheckCodes(out + k0, k1 - k0, meta.dict_size);
+        if ((uint64_t{1} << bits) > meta.dict_size) CheckCodes(out + k0, k1 - k0, meta.dict_size, nulls != nullptr ? nulls + k0 : nullptr);
     });
 }
 
 // A DICTIONARY chunk's rows: their codes, then only the dictionary pages they use.
+// A NULL row uses no entry; the caller puts its placeholder in.
 template <typename T>
-void DecodeDictionaryRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, T* out, StringArena* arena) {
+void DecodeDictionaryRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, T* out, StringArena* arena, uint8_t* nulls) {
     std::vector<uint32_t> codes(n);
-    ReadAllCodes(meta, pages, type, rows, n, codes.data());
+    ReadAllCodes(meta, pages, type, rows, n, codes.data(), nulls);
     std::vector<uint8_t> used(meta.dict_size, 0);
-    for (uint32_t code : codes) used[code] = 1;
+    if (nulls == nullptr) {
+        for (uint32_t code : codes) used[code] = 1;
+    } else {
+        for (uint32_t k = 0; k < n; ++k) {
+            if (nulls[k] == 0) used[codes[k]] = 1;
+        }
+    }
 
     std::vector<T> entries(meta.dict_size);
     WalkDictionaryPages(
@@ -1493,7 +1544,13 @@ void DecodeDictionaryRows(const ChunkMeta& meta, ChunkPages& pages, const Column
         [&](uint32_t e0, uint32_t e1) { return std::find(used.begin() + e0, used.begin() + e1, uint8_t{1}) != used.begin() + e1; },
         [&](const PageView& view, uint32_t e0, uint32_t e1) { ReadPlainSlots(view, type, nullptr, e0, e0, e1, entries.data(), arena); }
     );
-    for (uint32_t k = 0; k < n; ++k) out[k] = entries[codes[k]];
+    if (nulls == nullptr) {
+        for (uint32_t k = 0; k < n; ++k) out[k] = entries[codes[k]];
+        return;
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        if (nulls[k] == 0) out[k] = entries[codes[k]];
+    }
 }
 
 // A CONSTANT chunk's value as one output element; a string is copied into arena.
@@ -1511,68 +1568,87 @@ T ConstantValue(const ChunkMeta& meta, uint32_t first_row, StringArena* arena) {
     }
 }
 
-// The body of the four DecodeRows overloads; arena is null except for strings.
+// A stored (not CONSTANT) chunk's rows by its encoding.
+// NULL slots are left to the caller.
 template <typename T>
-void DecodeTypedRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, T* out, StringArena* arena) {
-    RequireKind(type, OutputKind<T>());
-    CheckRows(meta, rows, n);
-    if (n == 0) return;
-    if (meta.encoding == Encoding::CONSTANT) {
-        std::fill(out, out + n, ConstantValue<T>(meta, rows != nullptr ? rows[0] : 0, arena));
-        return;
-    }
-    CheckPageLists(meta);
+void DecodeStoredRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, T* out, StringArena* arena, uint8_t* nulls) {
     switch (meta.encoding) {
         case Encoding::PLAIN: {
             // Big-value pages are pinned one at a time, never listed in the walk's batches.
             const BigSource big{meta, pages};
-            WalkDataPages(meta, pages, type, rows, n, [&](const PageView& view, uint32_t first, uint32_t k0, uint32_t k1) {
+            WalkDataPages(meta, pages, type, rows, n, nulls, [&](const PageView& view, uint32_t first, uint32_t k0, uint32_t k1) {
                 ReadPlainSlots(view, type, rows, first, k0, k1, out, arena, &big);
             });
             return;
         }
         case Encoding::BITPACK:
             if constexpr (std::is_same_v<T, int64_t> || std::is_same_v<T, __int128>) {
-                WalkDataPages(meta, pages, type, rows, n, [&](const PageView& view, uint32_t first, uint32_t k0, uint32_t k1) {
+                WalkDataPages(meta, pages, type, rows, n, nulls, [&](const PageView& view, uint32_t first, uint32_t k0, uint32_t k1) {
                     ReadPackedSlots(view, rows, first, k0, k1, out);
                 });
                 return;
             }
             ThrowDamaged("BITPACK on a column that isn't an integer");
         case Encoding::DICTIONARY:
-            DecodeDictionaryRows(meta, pages, type, rows, n, out, arena);
+            DecodeDictionaryRows(meta, pages, type, rows, n, out, arena, nulls);
             return;
-        case Encoding::CONSTANT: return;  // filled above
+        case Encoding::CONSTANT: return;  // the caller fills it
     }
     ThrowDamaged("unknown encoding " + std::to_string(static_cast<int>(meta.encoding)));
+}
+
+// The body of the four DecodeRows overloads; arena is null except for strings.
+// With nulls, flags first, then a placeholder over each NULL row's slot.
+template <typename T>
+void DecodeTypedRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, T* out, StringArena* arena, uint8_t* nulls) {
+    RequireKind(type, OutputKind<T>());
+    CheckRows(meta, rows, n);
+    if (n == 0) return;
+    if (meta.encoding == Encoding::CONSTANT) {
+        if (nulls != nullptr) {
+            const bool all_null = !meta.constant.has_value();
+            std::fill(nulls, nulls + n, static_cast<uint8_t>(all_null ? 1 : 0));
+            if (all_null) {
+                std::fill(out, out + n, Placeholder<T>());
+                return;
+            }
+        }
+        std::fill(out, out + n, ConstantValue<T>(meta, rows != nullptr ? rows[0] : 0, arena));
+        return;
+    }
+    CheckPageLists(meta);
+    DecodeStoredRows(meta, pages, type, rows, n, out, arena, nulls);
+    if (nulls != nullptr) FillPlaceholders(out, nulls, n);
 }
 
 }  // namespace
 
 // The four overloads share one body; each picks its output kind.
-void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, int64_t* out) {
-    DecodeTypedRows(meta, pages, type, rows, n, out, nullptr);
+void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, int64_t* out, uint8_t* nulls) {
+    DecodeTypedRows(meta, pages, type, rows, n, out, nullptr, nulls);
 }
 
-void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, __int128* out) {
-    DecodeTypedRows(meta, pages, type, rows, n, out, nullptr);
+void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, __int128* out, uint8_t* nulls) {
+    DecodeTypedRows(meta, pages, type, rows, n, out, nullptr, nulls);
 }
 
-void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, double* out) {
-    DecodeTypedRows(meta, pages, type, rows, n, out, nullptr);
+void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, double* out, uint8_t* nulls) {
+    DecodeTypedRows(meta, pages, type, rows, n, out, nullptr, nulls);
 }
 
-void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, StringRef* out, StringArena& arena) {
-    DecodeTypedRows(meta, pages, type, rows, n, out, &arena);
+void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, StringRef* out, StringArena& arena, uint8_t* nulls) {
+    DecodeTypedRows(meta, pages, type, rows, n, out, &arena, nulls);
 }
 
 // Reads only the data pages; the dictionary is never pinned.
-void DecodeCodes(const ChunkMeta& meta, ChunkPages& pages, const uint32_t* rows, uint32_t n, uint32_t* out) {
+// A NULL row's code is 0.
+void DecodeCodes(const ChunkMeta& meta, ChunkPages& pages, const uint32_t* rows, uint32_t n, uint32_t* out, uint8_t* nulls) {
     if (meta.encoding != Encoding::DICTIONARY) throw DatabaseException("only a DICTIONARY chunk has codes");
     CheckRows(meta, rows, n);
     if (n == 0) return;
     CheckPageLists(meta);
-    ReadAllCodes(meta, pages, ColumnType::BigInt(), rows, n, out);
+    ReadAllCodes(meta, pages, ColumnType::BigInt(), rows, n, out, nulls);
+    if (nulls != nullptr) FillPlaceholders(out, nulls, n);
 }
 
 // Reads each dictionary page once, in order; the data pages are never pinned.

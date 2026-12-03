@@ -25,6 +25,7 @@
 #include "engine/database.hpp"
 #include "executor/parallel/memory_budget.hpp"
 #include "executor/parallel/temp_file.hpp"
+#include "integration/parallel_random_queries.hpp"
 #include "reference/reference.hpp"
 #include "tpch/tpch_workload.hpp"
 
@@ -86,6 +87,37 @@ std::vector<Shard> Shards() {
         for (const unsigned threads : kThreadCounts) shards.push_back(Shard{sf, threads});
     }
     return shards;
+}
+
+// Every row's bytes, then a flag per column: a NULL equals only a NULL.
+std::vector<std::string> RowsWithNulls(const QueryResult& r) {
+    std::vector<std::string> rows;
+    for (const Tuple& t : r.tuples) {
+        std::string row(t.GetData(), t.GetLength());
+        for (uint32_t c = 0; c < r.schema.GetColumnCount(); ++c) row += t.IsNull(c) ? '1' : '0';
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+// "" when types and rows (bytes and NULL flags) match, in order when ordered,
+// else as multisets; otherwise the first difference.
+std::string RowsDifference(const QueryResult& got, const QueryResult& want, bool ordered) {
+    if (got.schema.GetColumnCount() != want.schema.GetColumnCount()) return "column counts differ";
+    for (uint32_t c = 0; c < got.schema.GetColumnCount(); ++c) {
+        if (got.schema.GetColumn(c).type != want.schema.GetColumn(c).type) return "column " + std::to_string(c) + " has another type";
+    }
+    std::vector<std::string> x = RowsWithNulls(got);
+    std::vector<std::string> y = RowsWithNulls(want);
+    if (!ordered) {
+        std::sort(x.begin(), x.end());
+        std::sort(y.begin(), y.end());
+    }
+    if (x.size() != y.size()) return std::to_string(x.size()) + " rows, expected " + std::to_string(y.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        if (x[i] != y[i]) return (ordered ? "row " : "sorted row ") + std::to_string(i) + " differs in its bytes or NULL flags";
+    }
+    return "";
 }
 
 // Descriptors this process has open, counted from /dev/fd.
@@ -157,6 +189,25 @@ QueryResult RunParallel(Database& db, const std::string& sql, const RunSettings&
     options.memory_limit = settings.memory_limit;
     options.spill_everything = settings.spill_everything;
     return db.ExecuteSQL(sql, options);
+}
+
+// What a run gave: its rows, or the text it threw.
+struct RunOutcome {
+    QueryResult result;
+    std::string error;
+    bool threw{false};
+};
+
+// Runs sql like RunParallel, catching what it throws.
+RunOutcome OutcomeOf(Database& db, const std::string& sql, const RunSettings& settings) {
+    RunOutcome out;
+    try {
+        out.result = RunParallel(db, sql, settings);
+    } catch (const std::exception& e) {
+        out.threw = true;
+        out.error = e.what();
+    }
+    return out;
 }
 
 // The temp directory has no entries, or doesn't exist; false if either can't be told.
@@ -296,6 +347,74 @@ TEST_P(ParallelSpillTest, TinyBudgetMatches) {
         RecordProperty(q.tag + "_no_keep_spill_bytes_written", std::to_string(no_keep_stats.spill_bytes_written));
     }
     EXPECT_TRUE(TempDirEmpty(*db_));
+}
+
+// Random queries over tables a tenth NULL: spilling everything changes no byte or flag.
+// Queries reading DOUBLEs and unordered LIMITs, which may legitimately differ, are left out.
+TEST_F(ParallelSpillTest, NullTablesSpillByteIdentical) {
+    constexpr int kSeeds = 12;
+    constexpr int kQueriesPerSeed = 8;
+    const std::string base = base_ + "_nulls";
+    int failures = 0;
+    int compared = 0;
+    int spilled = 0;
+    int null_cells = 0;
+    for (int seed = 1; seed <= kSeeds; ++seed) {
+        test::Rng rng = test::SeedRng(seed);
+        const std::vector<test::TableData> tables = test::SeedTables(rng, seed, true, true);
+        std::filesystem::remove(base + ".db");
+        {
+            Database db(base + ".db", kPoolPages);
+            db.SetTempDirectory(base + "_spill");
+            LoadOptions options;
+            options.threads = 4;
+            options.null_text = test::kNullText;
+            for (const test::TableData& t : tables) {
+                const std::string path = base + "_" + t.name + ".tbl";
+                test::WriteTable(t, path);
+                db.LoadTable(t.name, test::SchemaOf(t), path, options);
+                std::filesystem::remove(path);
+            }
+            test::QueryGen gen(rng, tables);
+            for (int n = 0; n < kQueriesPerSeed; ++n) {
+                const test::GeneratedQuery q = gen.Next();
+                if (q.uses_double || (q.keys.empty() && q.limit >= 0)) continue;
+                const std::string sql = q.Sql();
+                for (const unsigned threads : {1u, 4u}) {
+                    RunSettings settings;
+                    settings.threads = threads;
+                    const RunOutcome want = OutcomeOf(db, sql, settings);
+                    settings.spill_everything = true;
+                    const RunOutcome got = OutcomeOf(db, sql, settings);
+                    if (!got.threw) spilled += db.LastParallelStats().spill_files > 0 ? 1 : 0;
+                    // Both runs throw the same text, or neither does; a throwing query is left out.
+                    std::string why;
+                    if (want.threw != got.threw) {
+                        why = want.threw ? "only the unspilled run threw: " + want.error : "only the spilled run threw: " + got.error;
+                    } else if (want.threw) {
+                        if (got.error != want.error) why = "threw '" + got.error + "' spilled, '" + want.error + "' not";
+                    } else {
+                        why = RowsDifference(got.result, want.result, !q.keys.empty());
+                        for (const Tuple& t : want.result.tuples) {
+                            for (uint32_t c = 0; c < want.result.schema.GetColumnCount(); ++c) null_cells += t.IsNull(c) ? 1 : 0;
+                        }
+                        ++compared;
+                    }
+                    if (!why.empty() && ++failures <= 20) ADD_FAILURE() << "seed " << seed << ", query " << n << ", " << threads << " threads: " << sql << "\n  " << why;
+                }
+            }
+            EXPECT_TRUE(TempDirEmpty(db));
+        }
+        std::filesystem::remove(base + ".db");
+        std::filesystem::remove_all(base + "_spill");
+    }
+    EXPECT_EQ(failures, 0);
+    EXPECT_GT(compared, 0);
+    EXPECT_GT(spilled, 0) << "some runs spill";
+    EXPECT_GT(null_cells, 0) << "NULLs reach the answers";
+    RecordProperty("compared", compared);
+    RecordProperty("spilled", spilled);
+    RecordProperty("null_cells", null_cells);
 }
 
 // After a failed spill: the pool's mode off, no page pinned, the pool drops,

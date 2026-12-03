@@ -243,4 +243,49 @@ TEST_F(ParallelTpchSqliteTest, Q19MatchesSqlite) {
         "AND l_shipinstruct = 'DELIVER IN PERSON'))");
 }
 
+// ── The answer rule and NULL cells ──────────────────────────────────
+
+// A NULL result cell agrees only with an expected \N, never with its placeholder.
+// Hand-made results, so no TPC-H data is needed.
+TEST(TpchSqliteAnswersTest, NullResultCellFails) {
+    const Schema schema({Column("total", TypeId::DECIMAL), Column("name", TypeId::VARCHAR), Column("count", TypeId::BIGINT),
+                         Column("day", TypeId::DATE)});
+    // One row: the cells given, Value() for each NULL.
+    const auto result = [&](std::vector<Value> cells) {
+        QueryResult r{schema, {}, {}};
+        r.tuples.emplace_back(std::move(cells), schema);
+        return r;
+    };
+    const auto csv = [](std::vector<std::string> row) {
+        test::CsvTable t;
+        t.header = {"total", "name", "count", "day"};
+        t.rows.push_back(std::move(row));
+        return t;
+    };
+    const Value day = Value(std::string("1995-03-15")).CastTo(TypeId::DATE);
+    const QueryResult filled = result({Value(0.0), Value(std::string("")), Value(int64_t{0}), day});
+    EXPECT_EQ(test::AnswerDifference(filled, csv({"0.00", "", "0", "1995-03-15"}), {}, false), "");
+
+    // Each NULL cell against its placeholder's text fails; against \N it agrees.
+    const std::vector<std::string> placeholders = {"0.00", "", "0", "1995-03-15"};
+    for (size_t c = 0; c < 4; ++c) {
+        std::vector<Value> cells = {Value(0.0), Value(std::string("")), Value(int64_t{0}), day};
+        cells[c] = Value();
+        const QueryResult got = result(cells);
+        ASSERT_TRUE(got.tuples[0].IsNull(static_cast<uint32_t>(c)));
+        EXPECT_NE(test::AnswerDifference(got, csv(placeholders), {}, false), "") << "column " << c;
+        std::vector<std::string> want = placeholders;
+        want[c] = "\\N";
+        EXPECT_EQ(test::AnswerDifference(got, csv(want), {}, false), "") << "column " << c;
+        // A value never agrees with an expected \N.
+        EXPECT_NE(test::AnswerDifference(filled, csv(want), {}, false), "") << "column " << c;
+    }
+
+    // Through the committed answer: a NULL in Q6's one cell fails.
+    const Schema q6({Column("revenue", TypeId::DECIMAL)});
+    QueryResult null_q6{q6, {}, {}};
+    null_q6.tuples.emplace_back(std::vector<Value>{Value()}, q6);
+    EXPECT_NE(test::SqliteAnswerDifference("Q6", null_q6), "");
+}
+
 }  // namespace shilmandb

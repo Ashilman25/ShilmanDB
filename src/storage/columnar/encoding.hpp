@@ -117,16 +117,17 @@ void DecodeValue(const ChunkMeta& meta, ChunkPages& pages, uint32_t row, ColumnV
 [[nodiscard]] const char* PhysicalKindWords(PhysicalKind kind);
 
 // Writes rows into out[0..n): rows lists ascending positions, or nullptr means rows 0..n-1.
-// Pins each page holding a row once. A NULL row or a wrong-kind type throws.
-void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, int64_t* out);
-void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, __int128* out);
-void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, double* out);
+// Pins pages once. NULL rows throw, or with nulls get flag 1 and a placeholder.
+void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, int64_t* out, uint8_t* nulls = nullptr);
+void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, __int128* out, uint8_t* nulls = nullptr);
+void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, double* out, uint8_t* nulls = nullptr);
 
 // Strings are copied into arena, so they stay valid after the pages are unpinned.
-void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, StringRef* out, StringArena& arena);
+void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, StringRef* out, StringArena& arena, uint8_t* nulls = nullptr);
 
 // The dictionary codes of the listed rows, for any DICTIONARY chunk.
-void DecodeCodes(const ChunkMeta& meta, ChunkPages& pages, const uint32_t* rows, uint32_t n, uint32_t* out);
+// A NULL row throws, or with nulls gets flag 1 and code 0.
+void DecodeCodes(const ChunkMeta& meta, ChunkPages& pages, const uint32_t* rows, uint32_t n, uint32_t* out, uint8_t* nulls = nullptr);
 
 // Replaces out with every dictionary entry, copied into arena. DICTIONARY string chunks only.
 void DecodeDictionary(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, std::vector<StringRef>& out, StringArena& arena);

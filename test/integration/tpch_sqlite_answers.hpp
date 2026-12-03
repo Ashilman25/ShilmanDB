@@ -162,10 +162,15 @@ inline constexpr double kMoneyTolerance = 0.005;
 // tpch::SameResult's relative tolerance for doubles.
 inline constexpr double kDoubleTolerance = 1e-6;
 
+// How an answer file writes a NULL cell.
+inline const std::string kAnswerNull = "\\N";
+
 // One cell: exact cells as text, numbers as a double and as shown.
+// NULL equals only NULL.
 struct AnswerCell {
     std::string text;
     double number{0.0};
+    bool null{false};
 };
 
 // Strict decimal integer text, like "-42": no spaces, nothing after it.
@@ -192,6 +197,7 @@ struct AnswerCell {
 
 // True when two cells of this kind agree under the answer rule.
 [[nodiscard]] inline bool CellsAgree(AnswerKind kind, const AnswerCell& a, const AnswerCell& b) {
+    if (a.null || b.null) return a.null && b.null;
     switch (kind) {
         case AnswerKind::kMoney:
             return std::abs(a.number - b.number) <= kMoneyTolerance;
@@ -240,7 +246,11 @@ struct AnswerCell {
         for (uint32_t c = 0; c < cols; ++c) {
             const Value v = got.tuples[r].GetValue(got.schema, c);
             AnswerCell& cell = x[r][c];
-            if (numeric(c)) {
+            // A NULL cell agrees only with an answer of \N, never with its placeholder.
+            if (got.tuples[r].IsNull(c)) {
+                cell.null = true;
+                cell.text = kAnswerNull;
+            } else if (numeric(c)) {
                 char buf[40];
                 std::snprintf(buf, sizeof(buf), "%.17g", v.decimal_);
                 cell = {buf, v.decimal_};
@@ -254,7 +264,10 @@ struct AnswerCell {
             const std::string& text = want.rows[r][c];
             AnswerCell& cell = y[r][c];
             const std::string where = "answer row " + std::to_string(r) + " column " + std::to_string(c);
-            if (numeric(c)) {
+            if (text == kAnswerNull) {
+                cell.null = true;
+                cell.text = text;
+            } else if (numeric(c)) {
                 if (!ParseAnswerNumber(text, &cell.number)) return where + ": '" + text + "' isn't a number";
                 cell.text = text;
             } else if (kinds[c] == AnswerKind::kInteger) {
@@ -268,13 +281,15 @@ struct AnswerCell {
     }
 
     // Unordered rows sort by their exact cells first, so numbers only break ties.
+    // NULL sorts last.
     if (!ordered) {
         const auto before = [&](const Row& a, const Row& b) {
             for (uint32_t c = 0; c < cols; ++c) {
+                if (a[c].null != b[c].null) return b[c].null;
                 if (!numeric(c) && a[c].text != b[c].text) return a[c].text < b[c].text;
             }
             for (uint32_t c = 0; c < cols; ++c) {
-                if (numeric(c) && a[c].number != b[c].number) return a[c].number < b[c].number;
+                if (numeric(c) && !a[c].null && a[c].number != b[c].number) return a[c].number < b[c].number;
             }
             return false;
         };

@@ -302,7 +302,6 @@ private:
 
     // Slot k holds needed[k]; NUMERIC slots carry their precision so sums can stay narrow.
     // A fused predicate's columns are read inside the scan and never handed up.
-    // NULLs are refused in every column the plan lists, even one never read.
     ScanSpec SpecFor(const std::string& table_name, const Schema& schema, const std::optional<std::vector<uint32_t>>& read_columns, const Expression* predicate, const std::vector<uint32_t>& needed) {
         const TableInfo& info = *ctx_.catalog->GetTable(table_name);
         const ColumnarTable* table = info.columnar.get();
@@ -313,7 +312,7 @@ private:
         ScanSpec spec;
         spec.table = table_name;
         spec.columns = needed;
-        spec.refuse_nulls = ColumnarReadColumns(info, read_columns);
+        (void)ColumnarReadColumns(info, read_columns);  // checks the plan's listed columns exist
         if (predicate != nullptr) AddConjuncts(spec, *table, *predicate);
 #ifndef NDEBUG
         // An index key may be unlisted when its predicate was used up; it isn't read.

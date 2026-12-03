@@ -129,7 +129,12 @@ struct TableData {
     std::vector<ColumnInfo> cols;
     std::vector<std::vector<std::string>> text;  // per column: each field as written
     std::vector<std::vector<int64_t>> num;       // per column: integers, NUMERIC and DOUBLE in millionths, days
+    bool nullable{false};                        // every column declared nullable
+    std::vector<std::vector<uint8_t>> nulls;     // per column: 1 = NULL; empty without NULLs
 };
+
+// How a NULL field is written in a .tbl file; load with it as null_text.
+inline const std::string kNullText = "\\N";
 
 // The column order every table shares; names get the table's letter in front.
 enum ColumnId { kK, kG, kS, kB, kN, kW, kD, kDt, kTs, kV, kTx, kColumnCount };
@@ -275,7 +280,7 @@ inline void WriteTable(const TableData& t, const std::string& path) {
     out.reserve(t.rows * 120);
     for (size_t r = 0; r < t.rows; ++r) {
         for (int c = 0; c < kColumnCount; ++c) {
-            out += t.text[c][r];
+            out += !t.nulls.empty() && t.nulls[c][r] != 0 ? kNullText : t.text[c][r];
             out += '|';
         }
         out += '\n';
@@ -283,10 +288,10 @@ inline void WriteTable(const TableData& t, const std::string& path) {
     std::ofstream(path, std::ios::binary) << out;
 }
 
-// The table's columns with their storage types.
+// The table's columns with their storage types, nullable when the table is.
 inline Schema SchemaOf(const TableData& t) {
     std::vector<Column> cols;
-    for (const auto& c : t.cols) cols.emplace_back(c.name, c.storage);
+    for (const auto& c : t.cols) cols.emplace_back(c.name, c.storage, t.nullable);
     return Schema(cols);
 }
 
@@ -1043,17 +1048,32 @@ private:
     mutable bool double_seen_{false};  // this query made a DOUBLE expression; never drawn from rng_
 };
 
+// Declares every column nullable and makes about a tenth of the cells NULL.
+// Draws from its own generator, never rng, so the seed's queries don't change.
+inline void AddNulls(std::vector<TableData>& tables, int seed) {
+    Rng nulls(static_cast<uint64_t>(seed) * 0xD1B54A32D192ED03ULL + 0x632BE59BD9B4E019ULL);
+    // text and num keep values under a NULL, so the generator reads the same data.
+    for (TableData& t : tables) {
+        t.nullable = true;
+        t.nulls.assign(kColumnCount, std::vector<uint8_t>(t.rows, 0));
+        for (int c = 0; c < kColumnCount; ++c) {
+            for (size_t r = 0; r < t.rows; ++r) t.nulls[c][r] = Chance(nulls, 0.1) ? 1 : 0;
+        }
+    }
+}
+
 // One seed's three tables, drawn from rng right after it is seeded.
 // Every tenth seed of a shard has one table of two or three row groups,
 // so shards take about the same time; the rest keep to one group each.
 // With every_seed_big, every seed gets such a table, so scans run several workers.
-inline std::vector<TableData> SeedTables(Rng& rng, int seed, bool every_seed_big = false) {
+inline std::vector<TableData> SeedTables(Rng& rng, int seed, bool every_seed_big = false, bool with_nulls = false) {
     const SharedShape shape = MakeShape(rng);
     const bool has_big = every_seed_big || (seed - 1) / kSeedShards % 10 == 0;
     const int big = has_big ? static_cast<int>(Pick(rng, 3)) : -1;
     const size_t big_groups = Chance(rng, 1.0 / 3) ? 3 : 2;
     std::vector<TableData> tables;
     for (int i = 0; i < 3; ++i) tables.push_back(MakeTable(rng, static_cast<char>('a' + i), shape, i == big ? big_groups : 1));
+    if (with_nulls) AddNulls(tables, seed);  // draws nothing from rng
     return tables;
 }
 
