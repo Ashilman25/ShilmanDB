@@ -368,6 +368,28 @@ TEST(TupleTest, NullCellsReadAsNullValue) {
     ASSERT_EQ(row.GetLength(), zeros.GetLength());
     EXPECT_EQ(std::memcmp(row.GetData(), zeros.GetData(), zeros.GetLength()), 0);
     for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) EXPECT_FALSE(zeros.IsNull(i));
+
+    // Junk INTEGER, DECIMAL and DATE NULLs read as NULL too, their bytes zeros.
+    Value junk_integer(int32_t{41});
+    junk_integer.type_ = TypeId::INVALID;
+    Value junk_decimal(3.75);
+    junk_decimal.type_ = TypeId::INVALID;
+    Value junk_date = Value::MakeDate(12345);
+    junk_date.type_ = TypeId::INVALID;
+    const Tuple fixed({junk_integer, Value(int64_t{5}), junk_decimal, junk_date, Value(std::string("q")), Value()}, schema);
+    const std::vector<bool> fixed_null = {true, false, true, true, false, true};
+    for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) {
+        EXPECT_EQ(fixed.IsNull(i), fixed_null[i]) << "column " << i;
+        EXPECT_EQ(fixed.GetValue(schema, i).IsNull(), fixed_null[i]) << "column " << i;
+    }
+    EXPECT_EQ(fixed.GetValue(schema, 1), Value(int64_t{5}));
+    EXPECT_EQ(fixed.GetValue(schema, 4).varchar_, "q");
+
+    const Tuple fixed_zeros({Value(int32_t{0}), Value(int64_t{5}), Value(0.0), Value::MakeDate(0), Value(std::string("q")),
+                             Value(std::string())},
+                            schema);
+    ASSERT_EQ(fixed.GetLength(), fixed_zeros.GetLength());
+    EXPECT_EQ(std::memcmp(fixed.GetData(), fixed_zeros.GetData(), fixed_zeros.GetLength()), 0);
 }
 
 TEST(TupleTest, ConcatCarriesNullFlags) {

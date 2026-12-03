@@ -140,9 +140,8 @@ uint64_t RowPayloadBytes(const std::vector<const ColumnBuffer*>& columns, const 
     return bytes;
 }
 
-// The value bytes of the rows WriteRowsUpTo keeps: each row whose payload alone,
-// NULL section included, is at most max_row_bytes. Once one is left out,
-// kept_rows lists the kept ones and all turns false.
+// The value bytes of rows WriteRowsUpTo keeps: each fits max_row_bytes alone, NULLs included.
+// Once one is left out, kept_rows lists the kept ones and all turns false.
 template <bool kNulls>
 uint64_t KeptRowBytes(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n, uint64_t max_row_bytes, std::vector<uint32_t>& kept_rows, bool& all) {
     uint64_t payload = 0;

@@ -75,9 +75,6 @@ void PartitionedWriter::Add(size_t partition, const std::vector<const ColumnBuff
         AddRows<true>(partition, columns, rows, n);
         return;
     }
-
-    std::fill(row_nulls_.begin(), row_nulls_.end(), 0);
-    row_null_cells_ = 0;
     AddRows<false>(partition, columns, rows, n);
 }
 
@@ -260,9 +257,8 @@ void PartitionedWriter::WriteRowAlone(size_t partition, const std::vector<const 
     Record(partition, at, 1);
 }
 
-// The rest of a call, refused room: oversized rows alone, the others gathered straight from
-// the columns into blocks of at most a buffer's payload. Rows already buffered stay buffered.
-// With kNulls, a block's payload counts its NULL section, from the NULL columns it holds.
+// A refused call's rest: oversized rows alone, others in blocks of at most a buffer.
+// Buffered rows stay buffered; with kNulls a block's payload counts its NULL section.
 template <bool kNulls>
 void PartitionedWriter::WriteRest(size_t partition, const std::vector<const ColumnBuffer*>& columns, const uint32_t* rows, size_t n) {
     size_t first = 0;         // where the block being gathered starts

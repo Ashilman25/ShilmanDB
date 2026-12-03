@@ -18,6 +18,71 @@ Tuple::Tuple(std::vector<Value> values, const Schema& schema) {
         if (nulls_.empty()) nulls_.assign(schema.GetColumnCount(), 0);
         nulls_[i] = 1;
     }
+    if (!nulls_.empty()) {
+        WriteCellsWithNulls(values, schema);
+        return;
+    }
+
+    // total size = fixed prefix + variable region
+    uint32_t total_size = schema.GetFixedLength();
+    for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) {
+        if (schema.GetColumn(i).type == TypeId::VARCHAR) {
+            total_size += 2 + static_cast<uint32_t>(values[i].varchar_.size());
+        }
+    }
+
+    data_.resize(total_size);
+
+    //fixed length prefix
+    uint32_t var_offset = schema.GetFixedLength();
+    for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) {
+        const auto& col = schema.GetColumn(i);
+        uint32_t offset = schema.GetOffset(i);
+
+        switch (col.type) {
+            case TypeId::INTEGER:
+                std::memcpy(data_.data() + offset, &values[i].integer_, 4);
+                break;
+            case TypeId::BIGINT:
+                std::memcpy(data_.data() + offset, &values[i].bigint_, 8);
+                break;
+            case TypeId::DECIMAL:
+                std::memcpy(data_.data() + offset, &values[i].decimal_, 8);
+                break;
+            case TypeId::DATE:
+                std::memcpy(data_.data() + offset, &values[i].date_, 4);
+                break;
+            case TypeId::VARCHAR: {
+                std::memcpy(data_.data() + offset, &var_offset, 4);
+                var_offset += 2 + static_cast<uint32_t>(values[i].varchar_.size());
+                break;
+            }
+            default:
+                throw DatabaseException("Unsupported type in Tuple constructor");
+        }
+    }
+
+    uint32_t write_pos = schema.GetFixedLength();
+    for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) {
+        if (schema.GetColumn(i).type == TypeId::VARCHAR) {
+            if (values[i].varchar_.size() > std::numeric_limits<uint16_t>::max()) {
+                throw DatabaseException("VARCHAR exceeds maximum length of 65535 bytes");
+            }
+
+            auto len = static_cast<uint16_t>(values[i].varchar_.size());
+            std::memcpy(data_.data() + write_pos, &len, 2);
+            write_pos += 2;
+            
+            if (len > 0) {
+                std::memcpy(data_.data() + write_pos, values[i].varchar_.data(), len);
+                write_pos += len;
+            }
+        }
+    }
+}
+
+// Writes cells when some are NULL; a NULL gets zero bytes or an empty string.
+void Tuple::WriteCellsWithNulls(const std::vector<Value>& values, const Schema& schema) {
     // A NULL string is stored empty, whatever its Value holds.
     const auto text_size = [&](uint32_t i) { return IsNull(i) ? size_t{0} : values[i].varchar_.size(); };
 
@@ -31,7 +96,7 @@ Tuple::Tuple(std::vector<Value> values, const Schema& schema) {
 
     data_.resize(total_size);
 
-    // fixed length prefix; a NULL cell gets zero bytes, not its Value's leftovers
+    // fixed length prefix; a NULL cell gets zero bytes
     uint32_t var_offset = schema.GetFixedLength();
     for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) {
         const auto& col = schema.GetColumn(i);

@@ -414,9 +414,13 @@ void ScanSource::Decode(Local& l, uint32_t column) const {
             if (type.id == ColumnTypeId::TIMESTAMP) {
                 table_->ReadRows(l.group, column, rows, count, Room(l.micros, count), flags);
                 StringRef* text = Room(col.str, n);
-                for (uint32_t i = 0; i < n; ++i) {
-                    const uint32_t at = gather ? l.rows[i] : i;
-                    text[i] = flags != nullptr && flags[at] != 0 ? StringRef{"", 0} : l.arena.Copy(FormatTimestamp(l.micros[at]));
+                if (flags == nullptr) {
+                    for (uint32_t i = 0; i < n; ++i) text[i] = l.arena.Copy(FormatTimestamp(l.micros[gather ? l.rows[i] : i]));
+                } else {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const uint32_t at = gather ? l.rows[i] : i;
+                        text[i] = flags[at] != 0 ? StringRef{"", 0} : l.arena.Copy(FormatTimestamp(l.micros[at]));
+                    }
                 }
             } else {
                 fill(col.i64, l.whole.i64, [&](int64_t* out) { table_->ReadRows(l.group, column, rows, count, out, flags); });
@@ -497,9 +501,22 @@ bool ScanSource::NextBatch(LocalState& local, Batch& out) const {
 }
 
 // A batch ends once its string bytes pass the cap, keeping the row that
-// passed it, so it always holds at least one row.
+// passed it, so it always holds at least one row. NULLs count nothing.
 uint32_t ScanSource::RowsWithinCap(const Local& l, uint32_t n) const {
+    const bool nulls = std::any_of(string_slots_.begin(), string_slots_.end(), [&](uint32_t c) { return l.columns[c].has_nulls; });
     uint64_t bytes = 0;
+    if (!nulls) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t row = l.cursor + i;
+            for (uint32_t c : string_slots_) {
+                const ColumnValues& col = l.columns[c];
+                bytes += col.coded ? col.entries[col.codes[row]].size : col.str[row].size;
+            }
+            if (bytes > byte_cap_) return i + 1;
+        }
+        return n;
+    }
+    
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t row = l.cursor + i;
         for (uint32_t c : string_slots_) {

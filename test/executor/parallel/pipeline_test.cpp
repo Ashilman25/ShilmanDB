@@ -1040,17 +1040,27 @@ TEST(ParallelResultSinkTest, NullCellsBecomeNullValues) {
     sink.Consume(batch, *second);
     sink.Combine(std::move(second));
 
+    // Worker 2: NULLs again after a part with none.
+    auto third = sink.MakeLocal();
+    ShapeBatch(batch, types);
+    batch.Reset(2);
+    FillRow(batch, 0, 8, {0}, arena);
+    FillRow(batch, 1, 9, {}, arena);
+    sink.Consume(batch, *third);
+    sink.Combine(std::move(third));
+
     QueryContext ctx = NoDatabase();
     sink.Finalize(ctx);
     const std::vector<Tuple> rows = sink.TakeTuples();
-    ASSERT_EQ(rows.size(), 7u);
+    ASSERT_EQ(rows.size(), 9u);
 
-    // Rows 1..7 in order: row 4 NULL everywhere, row 5 only in its text.
-    for (int k = 1; k <= 7; ++k) {
+    // Rows 1..9 in order: row 4 NULL everywhere,
+    // row 5 only in its text, row 8 only in its first column.
+    for (int k = 1; k <= 9; ++k) {
         const Tuple& row = rows[static_cast<size_t>(k - 1)];
         const std::vector<Value> want = ExpectedRow(k);
         for (uint32_t c = 0; c < types.size(); ++c) {
-            const bool is_null = k == 4 || (k == 5 && c == 6);
+            const bool is_null = k == 4 || (k == 5 && c == 6) || (k == 8 && c == 0);
             const Value got = row.GetValue(schema, c);
             EXPECT_EQ(row.IsNull(c), is_null) << "row " << k << " column " << c;
             EXPECT_EQ(got.IsNull(), is_null) << "row " << k << " column " << c;

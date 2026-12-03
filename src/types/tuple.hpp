@@ -30,6 +30,9 @@ public:
     bool IsEmpty() const;
 
 private:
+    // The constructor's cell writing when some cell is NULL.
+    void WriteCellsWithNulls(const std::vector<Value>& values, const Schema& schema);
+
     std::vector<char> data_;
     std::vector<uint8_t> nulls_;  // empty when no cell is NULL, else one flag per column
 };

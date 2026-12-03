@@ -213,6 +213,13 @@ std::unique_ptr<BTreeIndex> Catalog::BuildColumnarIndex(const ColumnarTable& tab
     for (size_t group = 0; group < table.RowGroupCount(); ++group) {
         chunk.Clear();
         table.ReadChunk(group, col_idx, chunk);
+        if (chunk.NullCount() == 0) {
+            for (size_t row = 0; row < chunk.Size(); ++row) {
+                const RowPosition pos{static_cast<uint32_t>(group), static_cast<uint16_t>(row)};
+                btree->Insert(ToExecutorValue(chunk, row), ToRid(pos));
+            }
+            continue;
+        }
         for (size_t row = 0; row < chunk.Size(); ++row) {
             if (chunk.IsNull(row)) continue;
             const RowPosition pos{static_cast<uint32_t>(group), static_cast<uint16_t>(row)};

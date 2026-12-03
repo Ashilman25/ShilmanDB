@@ -116,7 +116,7 @@ void DecodeValue(const ChunkMeta& meta, ChunkPages& pages, uint32_t row, ColumnV
 // A few words for a physical kind, like "64-bit integers", for error messages.
 [[nodiscard]] const char* PhysicalKindWords(PhysicalKind kind);
 
-// Writes rows into out[0..n): rows lists ascending positions, or nullptr means rows 0..n-1.
+// Writes the listed rows (ascending; nullptr means 0..n-1) into out[0..n). A wrong-kind type throws.
 // Pins pages once. NULL rows throw, or with nulls get flag 1 and a placeholder.
 void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, int64_t* out, uint8_t* nulls = nullptr);
 void DecodeRows(const ChunkMeta& meta, ChunkPages& pages, const ColumnType& type, const uint32_t* rows, uint32_t n, __int128* out, uint8_t* nulls = nullptr);

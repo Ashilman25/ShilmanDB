@@ -259,9 +259,8 @@ struct NullBlockCounts {
     std::array<size_t, kSpillPartitions> plain_in{};
 };
 
-// Checks every block: the flag only with a NULL among its rows,
-// the payload exactly its values plus NULL section, at most a buffer unless alone.
-// Reads each partition back too.
+// Checks each block: flagged only with a NULL, payload its values plus NULL section,
+// at most a buffer unless alone. Reads each partition back too.
 NullBlockCounts CheckNullBlocks(const SpillFile& file, const SecondDescriptorScope& second, NullPartitionRows& got) {
     NullBlockCounts counts;
     for (size_t p = 0; p < kSpillPartitions; ++p) {

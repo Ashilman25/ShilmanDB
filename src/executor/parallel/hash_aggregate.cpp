@@ -96,6 +96,7 @@ bool KeepsCount(const AggInfo& info) {
 struct GroupShape {
     std::vector<VType> keys;
     std::vector<uint8_t> key_nullable;  // per key: it may be NULL
+    bool any_key_nullable{false};       // some key may be NULL
     std::vector<size_t> double_keys;    // indexes of the DOUBLE keys
     std::vector<AggInfo> aggs;
     bool global{false};
@@ -255,7 +256,9 @@ void PushZero(ColumnBuffer& buf, const VType& t) {
     }
 }
 
-// Appends from's value g and its NULL flag; strings keep pointing where from's do.
+// Appends from's value g; strings keep pointing where from's do.
+// With kNulls, also its NULL flag.
+template <bool kNulls>
 void PushCell(ColumnBuffer& to, const ColumnBuffer& from, uint32_t g, const VType& t) {
     switch (ArrayOf(t)) {
         case ValueArray::I64: to.i64.push_back(from.i64[g]); break;
@@ -263,24 +266,38 @@ void PushCell(ColumnBuffer& to, const ColumnBuffer& from, uint32_t g, const VTyp
         case ValueArray::F64: to.f64.push_back(from.f64[g]); break;
         case ValueArray::STR: to.str.push_back(from.str[g]); break;
     }
-    if (BufferHasNulls(from) || BufferHasNulls(to)) PushNullFlag(to, t, NullCell(from, g));
+    if constexpr (kNulls) {
+        if (BufferHasNulls(from) || BufferHasNulls(to)) PushNullFlag(to, t, NullCell(from, g));
+    } else {
+        assert(!BufferHasNulls(from) && "a NULL flag where none can be");
+    }
 }
 
-// Appends a vector's row, strings copied into arena. A NULL row appends
-// its type's placeholder and its flag, whatever value its slot holds.
-void PushRow(ColumnBuffer& to, const Vector& v, uint32_t row, StringArena& arena) {
-    const bool null = v.IsNullAt(row);
-    if (null) {
-        PushZero(to, v.Type());
-    } else {
-        switch (ArrayOf(v.Type())) {
-            case ValueArray::I64: to.i64.push_back(v.I64()[row]); break;
-            case ValueArray::I128: to.i128.push_back(v.I128()[row]); break;
-            case ValueArray::F64: to.f64.push_back(v.F64()[row]); break;
-            case ValueArray::STR: to.str.push_back(arena.Copy(View(v.StrAt(row)))); break;
-        }
+// Appends a vector's row, strings copied into arena.
+void PushValue(ColumnBuffer& to, const Vector& v, uint32_t row, StringArena& arena) {
+    switch (ArrayOf(v.Type())) {
+        case ValueArray::I64: to.i64.push_back(v.I64()[row]); break;
+        case ValueArray::I128: to.i128.push_back(v.I128()[row]); break;
+        case ValueArray::F64: to.f64.push_back(v.F64()[row]); break;
+        case ValueArray::STR: to.str.push_back(arena.Copy(View(v.StrAt(row)))); break;
     }
-    if (null || BufferHasNulls(to)) PushNullFlag(to, v.Type(), null);
+}
+
+// PushValue; with kNulls a NULL row appends its type's placeholder and its flag,
+// whatever value its slot holds.
+template <bool kNulls>
+void PushRow(ColumnBuffer& to, const Vector& v, uint32_t row, StringArena& arena) {
+    if constexpr (kNulls) {
+        const bool null = v.IsNullAt(row);
+        if (null) {
+            PushZero(to, v.Type());
+        } else {
+            PushValue(to, v, row, arena);
+        }
+        if (null || BufferHasNulls(to)) PushNullFlag(to, v.Type(), null);
+    } else {
+        PushValue(to, v, row, arena);
+    }
 }
 
 // MIN / MAX order: Value's < for integers and decimals, a total order for doubles,
@@ -384,7 +401,7 @@ void CopyStates(GroupTable& t, const GroupShape& shape, const GroupTable& from, 
                 break;
             case StateKind::MIN:
             case StateKind::MAX:
-                PushCell(s.extreme, f.extreme, g, shape.aggs[a].arg);
+                PushCell<false>(s.extreme, f.extreme, g, shape.aggs[a].arg);  // extremes hold no flags
                 s.seen.push_back(f.seen[g]);
                 break;
             case StateKind::NOT_NUMERIC: break;
@@ -481,16 +498,20 @@ uint32_t FindOrAdd(GroupTable& t, uint64_t h, Equal equal, Add add, bool& added)
     }
 }
 
-// True when t's group g has a batch row's keys; NULL equals only NULL.
+// True when t's group g has a batch row's keys.
+// With kNulls, NULL equals only NULL.
+template <bool kNulls>
 bool KeysMatchRow(const GroupTable& t, uint32_t g, const std::vector<const Vector*>& keys, uint32_t row) {
     for (size_t k = 0; k < keys.size(); ++k) {
         const ColumnBuffer& b = t.keys[k];
         const Vector& v = *keys[k];
-        if (BufferHasNulls(b) || v.HasNulls()) {
-            const bool group_null = NullCell(b, g);
-            const bool row_null = v.IsNullAt(row);
-            if (group_null != row_null) return false;
-            if (row_null) continue;
+        if constexpr (kNulls) {
+            if (BufferHasNulls(b) || v.HasNulls()) {
+                const bool group_null = NullCell(b, g);
+                const bool row_null = v.IsNullAt(row);
+                if (group_null != row_null) return false;
+                if (row_null) continue;
+            }
         }
         switch (ArrayOf(v.Type())) {
             case ValueArray::I64:
@@ -587,16 +608,20 @@ void DropKeyMismatches(const ColumnBuffer& b, const Vector& v, const Selection& 
     }
 }
 
-// True when t's group g and from's group h share keys; NULL equals only NULL.
+// True when t's group g and from's group h share keys.
+// With kNulls, NULL equals only NULL.
+template <bool kNulls>
 bool KeysMatchGroup(const GroupTable& t, uint32_t g, const GroupTable& from, uint32_t h, const GroupShape& shape) {
     for (size_t k = 0; k < shape.keys.size(); ++k) {
         const ColumnBuffer& a = t.keys[k];
         const ColumnBuffer& b = from.keys[k];
-        if (BufferHasNulls(a) || BufferHasNulls(b)) {
-            const bool a_null = NullCell(a, g);
-            const bool b_null = NullCell(b, h);
-            if (a_null != b_null) return false;
-            if (a_null) continue;
+        if constexpr (kNulls) {
+            if (BufferHasNulls(a) || BufferHasNulls(b)) {
+                const bool a_null = NullCell(a, g);
+                const bool b_null = NullCell(b, h);
+                if (a_null != b_null) return false;
+                if (a_null) continue;
+            }
         }
         switch (ArrayOf(shape.keys[k])) {
             case ValueArray::I64:
@@ -617,18 +642,29 @@ bool KeysMatchGroup(const GroupTable& t, uint32_t g, const GroupTable& from, uin
 }
 
 // Adds from's group g to t: merged into the group with its keys, else copied.
-void MergeGroup(GroupTable& t, const GroupShape& shape, const GroupTable& from, uint32_t g) {
+// kNulls is whether the shape's keys may be NULL.
+template <bool kNulls>
+void MergeGroupOf(GroupTable& t, const GroupShape& shape, const GroupTable& from, uint32_t g) {
     bool added = false;
     const uint32_t into = FindOrAdd(
-        t, from.hashes[g], [&](uint32_t id) { return KeysMatchGroup(t, id, from, g, shape); },
+        t, from.hashes[g], [&](uint32_t id) { return KeysMatchGroup<kNulls>(t, id, from, g, shape); },
         [&] {
-            for (size_t k = 0; k < shape.keys.size(); ++k) PushCell(t.keys[k], from.keys[k], g, shape.keys[k]);
+            for (size_t k = 0; k < shape.keys.size(); ++k) PushCell<kNulls>(t.keys[k], from.keys[k], g, shape.keys[k]);
             CopyStates(t, shape, from, g);
         },
         added);
     if (added) return;
     for (size_t k : shape.double_keys) KeepSmallerKey(t.keys[k].f64[into], from.keys[k].f64[g]);
     MergeStates(t, into, shape, from, g);
+}
+
+// MergeGroupOf, chosen once by whether the shape's keys may be NULL.
+void MergeGroup(GroupTable& t, const GroupShape& shape, const GroupTable& from, uint32_t g) {
+    if (shape.any_key_nullable) {
+        MergeGroupOf<true>(t, shape, from, g);
+    } else {
+        MergeGroupOf<false>(t, shape, from, g);
+    }
 }
 
 // The first of n tables with the most groups; size_of(i) is table i's groups.
@@ -823,7 +859,12 @@ void ShrinkTo(MemoryReservation& r, size_t held, size_t keep) {
 // Strings still point into t's arenas; the writer copies them.
 void AppendSpilledGroup(const GroupTable& t, uint32_t g, const GroupShape& shape, std::vector<ColumnBuffer>& cols) {
     size_t c = 0;
-    for (size_t k = 0; k < shape.keys.size(); ++k) PushCell(cols[c++], t.keys[k], g, shape.keys[k]);
+    if (shape.any_key_nullable) {
+        for (size_t k = 0; k < shape.keys.size(); ++k) PushCell<true>(cols[c++], t.keys[k], g, shape.keys[k]);
+    } else {
+        for (size_t k = 0; k < shape.keys.size(); ++k) PushCell<false>(cols[c++], t.keys[k], g, shape.keys[k]);
+    }
+    
     cols[c++].i64.push_back(static_cast<int64_t>(t.hashes[g]));
     for (size_t a = 0; a < shape.aggs.size(); ++a) {
         const StateColumn& s = t.states[a];
@@ -849,7 +890,7 @@ void AppendSpilledGroup(const GroupTable& t, uint32_t g, const GroupShape& shape
             case StateKind::MAX:
                 // A batch's winning string is copied before Consume returns, so 2 never gets here.
                 assert(s.seen[g] != 2 && "a MIN / MAX string not yet copied");
-                PushCell(cols[c++], s.extreme, g, shape.aggs[a].arg);
+                PushCell<false>(cols[c++], s.extreme, g, shape.aggs[a].arg);  // extremes hold no flags
                 cols[c++].i64.push_back(s.seen[g]);
                 break;
             case StateKind::NOT_NUMERIC: break;
@@ -1387,20 +1428,38 @@ private:
         for (size_t k : shape.double_keys) {
             const double* x = l.key_vectors[k]->F64();
             const uint8_t* nulls = l.key_vectors[k]->Nulls();  // a NULL key's slot holds no value
-            for (uint32_t i = 0; i < n; ++i) {
-                if (group[i] != kNoGroup && (nulls == nullptr || nulls[in.sel[i]] == 0)) KeepSmallerKey(t.keys[k].f64[group[i]], x[in.sel[i]]);
+            if (nulls == nullptr) {
+                for (uint32_t i = 0; i < n; ++i) {
+                    if (group[i] != kNoGroup) KeepSmallerKey(t.keys[k].f64[group[i]], x[in.sel[i]]);
+                }
+            } else {
+                for (uint32_t i = 0; i < n; ++i) {
+                    if (group[i] != kNoGroup && nulls[in.sel[i]] == 0) KeepSmallerKey(t.keys[k].f64[group[i]], x[in.sel[i]]);
+                }
             }
         }
 
+        const uint32_t last_added = shape.any_key_nullable ? AddLeftoverRows<true>(in, l, n) : AddLeftoverRows<false>(in, l, n);
+        // A later row's FindOrAdd would grow the index after the last add.
+        if (last_added + 1 < n && (t.size + 1) * 2 > t.index.size()) Reserve(t, t.size + 1);
+    }
+
+    // Finds or adds each groupless row's group; returns the last row added, else n.
+    // kNulls is whether the shape's keys may be NULL.
+    template <bool kNulls>
+    uint32_t AddLeftoverRows(const Batch& in, AggLocal& l, uint32_t n) const {
+        GroupTable& t = l.table;
+        const GroupShape& shape = *shape_;
+        uint32_t* group = l.group_of.data();
         uint32_t last_added = n;  // n while nothing was added
         for (uint32_t i = 0; i < n; ++i) {
             if (group[i] != kNoGroup) continue;
             const uint32_t row = in.sel[i];
             bool added = false;
             group[i] = FindOrAdd(
-                t, l.hashes[i], [&](uint32_t g) { return KeysMatchRow(t, g, l.key_vectors, row); },
+                t, l.hashes[i], [&](uint32_t g) { return KeysMatchRow<kNulls>(t, g, l.key_vectors, row); },
                 [&] {
-                    for (size_t k = 0; k < l.key_vectors.size(); ++k) PushRow(t.keys[k], *l.key_vectors[k], row, t.arena);
+                    for (size_t k = 0; k < l.key_vectors.size(); ++k) PushRow<kNulls>(t.keys[k], *l.key_vectors[k], row, t.arena);
                     AddFreshStates(t, shape);
                 },
                 added);
@@ -1409,11 +1468,10 @@ private:
                 continue;
             }
             for (size_t k : shape.double_keys) {
-                if (!l.key_vectors[k]->IsNullAt(row)) KeepSmallerKey(t.keys[k].f64[group[i]], l.key_vectors[k]->F64()[row]);
+                if (!kNulls || !l.key_vectors[k]->IsNullAt(row)) KeepSmallerKey(t.keys[k].f64[group[i]], l.key_vectors[k]->F64()[row]);
             }
         }
-        // A later row's FindOrAdd would grow the index after the last add.
-        if (last_added + 1 < n && (t.size + 1) * 2 > t.index.size()) Reserve(t, t.size + 1);
+        return last_added;
     }
 
     // Folds one batch into aggregate a's states. Rows whose argument is NULL go first,
@@ -1943,6 +2001,7 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeHashAggregate(Aggr
     for (size_t k = 0; k < spec.keys.size(); ++k) {
         shape->keys.push_back(spec.keys[k]->Type());
         shape->key_nullable.push_back(nullable(spec.key_nullable, k, spec.keys[k].get()) ? 1 : 0);
+        if (shape->key_nullable.back() != 0) shape->any_key_nullable = true;
         if (spec.out_types[k] != shape->keys.back()) throw DatabaseException("the parallel executor's aggregate key types don't match");
         if (ArrayOf(shape->keys.back()) == ValueArray::F64) shape->double_keys.push_back(k);
     }
