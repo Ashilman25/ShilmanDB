@@ -67,6 +67,12 @@ uint8_t PrecisionOf(const Expression* expr, const InputLayout& in) {
     return in.slot_precision[static_cast<size_t>(slot)];
 }
 
+// Slot k holds columns[k] of schema, and may be NULL when the schema says so.
+void MarkNullable(InputLayout& layout, const Schema& schema, const std::vector<uint32_t>& columns) {
+    layout.slot_nullable.assign(columns.size(), 0);
+    for (size_t k = 0; k < columns.size(); ++k) layout.slot_nullable[k] = schema.GetColumn(columns[k]).nullable ? 1 : 0;
+}
+
 // A child's layout from its join's side: column c is child column c - offset.
 InputLayout ShiftLayout(const InputLayout& child, uint32_t offset, uint32_t join_columns) {
     InputLayout out = child;
@@ -145,6 +151,7 @@ void AddSlot(InputLayout& out, uint32_t c, const InputLayout& from, uint32_t slo
     out.slot_of_column[c] = static_cast<int>(out.slot_types.size());
     out.slot_types.push_back(from.slot_types[slot]);
     out.slot_precision.push_back(slot < from.slot_precision.size() ? from.slot_precision[slot] : 0);
+    out.slot_nullable.push_back(slot < from.slot_nullable.size() ? from.slot_nullable[slot] : 0);
 }
 
 // A join's columns read above it or by its predicate, split by side.
@@ -309,7 +316,9 @@ private:
         ScanSpec spec = SpecFor(scan.table_name, scan.output_schema, scan.read_columns, PredicateOf(filter), needed);
         for (const auto& conj : scan.skip_conjuncts) spec.skip_conjuncts.push_back(conj.get());
         SetSource(MakeScanSource(std::move(spec)), &scan, filter);
-        return ScanLayout(*ctx_.catalog->GetTable(scan.table_name)->columnar, needed);
+        InputLayout layout = ScanLayout(*ctx_.catalog->GetTable(scan.table_name)->columnar, needed);
+        MarkNullable(layout, scan.output_schema, needed);
+        return layout;
     }
 
     // The same scan over the index's matches, [low, high] inclusive.
@@ -318,7 +327,9 @@ private:
         if (ctx_.catalog->GetIndex(scan.index_name) == nullptr) throw DatabaseException("IndexScanExecutor: index not found: " + scan.index_name);
         ScanSpec spec = SpecFor(scan.table_name, scan.output_schema, scan.read_columns, PredicateOf(filter), needed);
         SetSource(MakeIndexScanSource(std::move(spec), scan.index_name, scan.low_key, scan.high_key), &scan, filter);
-        return ScanLayout(*ctx_.catalog->GetTable(scan.table_name)->columnar, needed);
+        InputLayout layout = ScanLayout(*ctx_.catalog->GetTable(scan.table_name)->columnar, needed);
+        MarkNullable(layout, scan.output_schema, needed);
+        return layout;
     }
 
     // The batch passes through, so the filter's layout is its child's.
@@ -332,18 +343,23 @@ private:
         return layout;
     }
 
-    // Computes only the needed outputs; slot k holds needed[k].
+    // Computes only the needed outputs; slot k holds needed[k]. A slot may be NULL
+    // when the plan says so or its compiled expression may give NULL.
     InputLayout Projection(const ProjectionPlanNode& projection, const std::vector<uint32_t>& needed) {
         assert(projection.expressions.size() == projection.output_schema.GetColumnCount());
         std::vector<uint32_t> child_needed;
         for (uint32_t c : needed) CollectColumns(*projection.expressions[c], child_needed);
         const InputLayout in = Build(*projection.children[0], child_needed);
 
+        InputLayout out;
+        MarkNullable(out, projection.output_schema, needed);
         std::vector<std::unique_ptr<CompiledExpr>> expressions;
-        for (uint32_t c : needed) expressions.push_back(CompiledExpr::Compile(*projection.expressions[c], in));
+        for (uint32_t c : needed) {
+            expressions.push_back(CompiledExpr::Compile(*projection.expressions[c], in));
+            if (expressions.back()->MayBeNull()) out.slot_nullable[expressions.size() - 1] = 1;
+        }
         auto op = std::make_unique<ProjectionOperator>(std::move(expressions));
 
-        InputLayout out;
         out.slot_of_column.assign(projection.output_schema.GetColumnCount(), -1);
         for (size_t k = 0; k < needed.size(); ++k) out.slot_of_column[needed[k]] = static_cast<int>(k);
         out.slot_types = op->OutputTypes();
@@ -431,6 +447,9 @@ private:
         out.slot_of_column.resize(key_count + agg_count);
         std::iota(out.slot_of_column.begin(), out.slot_of_column.end(), 0);
         out.slot_types = spec.out_types;
+        std::vector<uint32_t> all(key_count + agg_count);
+        std::iota(all.begin(), all.end(), 0u);
+        MarkNullable(out, agg.output_schema, all);
 
         auto parts = MakeHashAggregate(std::move(spec));
         const size_t grouped = Close(Own(std::move(parts.first)), &agg);
