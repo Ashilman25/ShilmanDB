@@ -514,6 +514,34 @@ TEST(ParserTest, IsNullBindsLooserThanComparison) {
     EXPECT_EQ(WhereText("a IS NULL AND b = 1"), "((a@? IS NULL) AND (b@? = INTEGER:1))");
 }
 
+TEST(ParserTest, NotAfterAnOperatorTakesTheRest) {
+    EXPECT_EQ(WhereText("a = NOT b"), "(a@? = NOT(b@?))");
+    EXPECT_EQ(WhereText("a = NOT b AND c"), "((a@? = NOT(b@?)) AND c@?)");
+    EXPECT_EQ(WhereText("a = NOT (b = c)"), "(a@? = NOT((b@? = c@?)))");
+    EXPECT_EQ(WhereText("a = NOT b = c"), "(a@? = NOT((b@? = c@?)))");
+
+    // A BETWEEN bound and an IN item may start with NOT.
+    EXPECT_EQ(WhereText("a BETWEEN NOT b AND c"), "((a@? >= NOT(b@?)) AND (a@? <= c@?))");
+    EXPECT_EQ(WhereText("a BETWEEN b AND NOT c"), "((a@? >= b@?) AND (a@? <= NOT(c@?)))");
+    EXPECT_EQ(WhereText("a IN (NOT b, c)"), "((a@? = NOT(b@?)) OR (a@? = c@?))");
+
+    // A leading NOT still takes the whole comparison.
+    EXPECT_EQ(WhereText("NOT a = 1"), "NOT((a@? = INTEGER:1))");
+}
+
+TEST(ParserTest, NullTestCanBeCompared) {
+    auto stmt = ParseWhere("x IS NULL = y");
+    const auto* eq = As<BinaryOp>(stmt->where_clause.get());
+    ASSERT_NE(eq, nullptr);
+    EXPECT_EQ(eq->op, BinaryOp::Op::EQ);
+    ASSERT_NE(As<NullTest>(eq->left.get()), nullptr);
+    ASSERT_NE(As<ColumnRef>(eq->right.get()), nullptr);
+
+    EXPECT_EQ(WhereText("x IS NULL = y"), "((x@? IS NULL) = y@?)");
+    EXPECT_EQ(WhereText("x IS NOT NULL <> y AND z = 1"), "(((x@? IS NOT NULL) <> y@?) AND (z@? = INTEGER:1))");
+    EXPECT_EQ(WhereText("x = 1 IS NULL = y"), "(((x@? = INTEGER:1) IS NULL) = y@?)");
+}
+
 TEST(ParserTest, NotLikeAndNotInStillParse) {
     EXPECT_EQ(WhereText("a NOT LIKE 'x%'"), "NOT((a@? LIKE VARCHAR:'x%'))");
     EXPECT_EQ(WhereText("NOT a LIKE 'x%'"), "NOT((a@? LIKE VARCHAR:'x%'))");

@@ -217,7 +217,8 @@ std::unique_ptr<Expression> Parser::ParseAndExpr() {
     return left;
 }
 
-// NOT binds looser than IS NULL and comparisons: NOT a = 1 is NOT (a = 1)
+// NOT binds looser than IS NULL and comparisons,
+// so NOT a = 1 is NOT (a = 1)
 std::unique_ptr<Expression> Parser::ParseNot() {
     if (current_token_.type != TokenType::NOT) return ParseIsNull();
     Advance();
@@ -228,7 +229,7 @@ std::unique_ptr<Expression> Parser::ParseNot() {
     return node;
 }
 
-// A comparison followed by any number of IS [NOT] NULL tests
+// A comparison followed by IS [NOT] NULL tests, each of which may be compared again
 std::unique_ptr<Expression> Parser::ParseIsNull() {
     auto expr = ParseComparison();
 
@@ -237,7 +238,7 @@ std::unique_ptr<Expression> Parser::ParseIsNull() {
         node->negated = Match(TokenType::NOT);
         Expect(TokenType::NULL_LITERAL);
         node->operand = std::move(expr);
-        expr = std::move(node);
+        expr = ParseComparisonTail(std::move(node));
     }
 
     return expr;
@@ -245,8 +246,11 @@ std::unique_ptr<Expression> Parser::ParseIsNull() {
 
 //comparisons like <, >, =, <=, >=, !=
 std::unique_ptr<Expression> Parser::ParseComparison() {
-    auto left = ParseAddSub();
+    return ParseComparisonTail(ParseAddSub());
+}
 
+// The comparison, BETWEEN, IN or LIKE that may follow a left operand
+std::unique_ptr<Expression> Parser::ParseComparisonTail(std::unique_ptr<Expression> left) {
     if (current_token_.type == TokenType::NOT) {
         Token peek = lexer_.PeekToken();
         if (peek.type == TokenType::BETWEEN) {
@@ -361,8 +365,17 @@ std::unique_ptr<Expression> Parser::ParseMulDiv() {
     return left;
 }
 
-//parse unary minus; NOT is parsed further up, in ParseNot
+//parse unary minus, and a NOT after an operator, as in a = NOT b
 std::unique_ptr<Expression> Parser::ParseUnary() {
+    if (current_token_.type == TokenType::NOT) {
+        Advance();
+
+        auto node = std::make_unique<UnaryOp>();
+        node->op = UnaryOp::Op::NOT;
+        node->operand = ParseNot();
+        return node;
+    }
+
     if (current_token_.type == TokenType::MINUS) {
         Advance();
 
