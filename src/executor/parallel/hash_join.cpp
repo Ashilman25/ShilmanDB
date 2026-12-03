@@ -101,12 +101,14 @@ struct BatchKeys {
     std::vector<double> f64;
     std::vector<StringRef> str;
     std::vector<uint64_t> hashes;
-    std::vector<uint8_t> valid;  // 0: the key equals nothing (a NaN, or past 38 digits once rescaled)
+    std::vector<uint8_t> valid;  // 0: the key equals nothing (NULL, a NaN, or past 38 digits once rescaled)
     bool all_valid{true};
+    std::vector<uint8_t> diverted;  // 1: the row went to disk for the spill phase
+    bool any_diverted{false};
     std::vector<uint64_t> entry_hashes;  // a string key's dictionary entries, hashed
 
     // Room for a batch in the form's array.
-    explicit BatchKeys(KeyForm form) : hashes(kBatchSize), valid(kBatchSize, 1) {
+    explicit BatchKeys(KeyForm form) : hashes(kBatchSize), valid(kBatchSize, 1), diverted(kBatchSize, 0) {
         switch (form) {
             case KeyForm::I64: i64.resize(kBatchSize); break;
             case KeyForm::I128: i128.resize(kBatchSize); break;
@@ -117,6 +119,9 @@ struct BatchKeys {
 
     // True when active row k's key can match.
     [[nodiscard]] bool Valid(uint32_t k) const { return all_valid || valid[k] != 0; }
+
+    // True when active row k went to disk, so the in-memory walk skips it.
+    [[nodiscard]] bool Diverted(uint32_t k) const { return any_diverted && diverted[k] != 0; }
 };
 
 // Row i of v as a double, the way the columnar scan shows a decimal.
@@ -128,14 +133,38 @@ double AsDouble(const Vector& v, uint32_t i) {
     }
 }
 
+// The hash a NULL key gets; never looked up, as a NULL key matches nothing.
+constexpr uint64_t kNullKeyHash = 0;
+
+// A NULL string key's placeholder.
+constexpr StringRef kNullKey{"", 0};
+
 // Moves v's active rows into the rule's form, hashed; position k is active row k.
-// A small dictionary's entries are hashed once each.
-void Normalize(const Vector& v, const Selection& sel, uint32_t n, const KeyRule& rule, BatchKeys& out) {
+// A small dictionary's entries are hashed once each. With kNulls, a NULL row gets a
+// placeholder and kNullKeyHash and is marked not valid; its value is never read.
+template <bool kNulls>
+void NormalizeRows(const Vector& v, const uint8_t* nulls, const Selection& sel, uint32_t n, const KeyRule& rule, BatchKeys& out) {
     out.all_valid = true;
+    if constexpr (kNulls) {
+        for (uint32_t k = 0; k < n; ++k) {
+            out.valid[k] = nulls[sel[k]] != 0 ? 0 : 1;
+            out.all_valid = out.all_valid && out.valid[k] != 0;
+        }
+    }
+    // True for a NULL row, after writing its placeholder hash; called only with kNulls.
+    const auto null_row = [&out](uint32_t k) {
+        if (out.valid[k] != 0) return false;
+        out.hashes[k] = kNullKeyHash;
+        return true;
+    };
     switch (rule.form) {
         case KeyForm::I64: {
             const int64_t* a = v.I64();
             for (uint32_t k = 0; k < n; ++k) {
+                if (kNulls && null_row(k)) {
+                    out.i64[k] = 0;
+                    continue;
+                }
                 out.i64[k] = a[sel[k]];
                 out.hashes[k] = FoldKey(0, static_cast<uint64_t>(out.i64[k]));
             }
@@ -145,6 +174,10 @@ void Normalize(const Vector& v, const Selection& sel, uint32_t n, const KeyRule&
             const __int128 factor = Pow10(static_cast<uint8_t>(rule.scale - ScaleOf(rule.from)));
             const bool wide = ArrayOf(rule.from) == ValueArray::I128;
             for (uint32_t k = 0; k < n; ++k) {
+                if (kNulls && null_row(k)) {
+                    out.i128[k] = 0;
+                    continue;
+                }
                 const __int128 x = wide ? v.I128()[sel[k]] : v.I64()[sel[k]];
                 __int128 y = 0;
                 const bool fits = !detail::MulOverflow128(x, factor, &y) && detail::FitsDecimal(y);
@@ -157,6 +190,10 @@ void Normalize(const Vector& v, const Selection& sel, uint32_t n, const KeyRule&
         }
         case KeyForm::F64:
             for (uint32_t k = 0; k < n; ++k) {
+                if (kNulls && null_row(k)) {
+                    out.f64[k] = 0.0;
+                    continue;
+                }
                 const double d = AsDouble(v, sel[k]);
                 const bool number = !std::isnan(d);
                 out.f64[k] = d;
@@ -166,20 +203,41 @@ void Normalize(const Vector& v, const Selection& sel, uint32_t n, const KeyRule&
             }
             break;
         case KeyForm::STR:
+            // A coded NULL's code 0 is a real entry, so it's never looked up.
             if (detail::HashEntries(v, n, out.entry_hashes)) {
                 for (uint64_t& h : out.entry_hashes) h = FoldKey(0, h);
                 const uint32_t* codes = v.Codes();
                 for (uint32_t k = 0; k < n; ++k) {
+                    if (kNulls && null_row(k)) {
+                        out.str[k] = kNullKey;
+                        continue;
+                    }
                     out.str[k] = v.StrAt(sel[k]);
                     out.hashes[k] = out.entry_hashes[codes[sel[k]]];
                 }
                 break;
             }
             for (uint32_t k = 0; k < n; ++k) {
+                if (kNulls && null_row(k)) {
+                    out.str[k] = kNullKey;
+                    continue;
+                }
                 out.str[k] = v.StrAt(sel[k]);
                 out.hashes[k] = FoldKey(0, HashBytes(View(out.str[k])));
             }
             break;
+    }
+}
+
+// The same, with the NULL-aware loops only while v's NULL array is in use.
+// Decided once per batch; a new batch has no diverted rows yet.
+void Normalize(const Vector& v, const Selection& sel, uint32_t n, const KeyRule& rule, BatchKeys& out) {
+    out.any_diverted = false;
+    const uint8_t* nulls = v.Nulls();
+    if (nulls == nullptr) {
+        NormalizeRows<false>(v, nullptr, sel, n, rule, out);
+    } else {
+        NormalizeRows<true>(v, nulls, sel, n, rule, out);
     }
 }
 
@@ -487,6 +545,7 @@ public:
             counted_rows.push_back(pooled_rows);
             t.reservations.push_back(std::move(*pooled));
         }
+        // Zero flags padded for parts without NULL arrays aren't counted (a byte a row).
         AbsorbAll(t.store, arrays_, stores);
         parts_.clear();
         // A marked partition with no rows on disk has nothing to join: not spilled.
@@ -542,7 +601,7 @@ private:
         }
         for (size_t p = 0; p < payload_.size(); ++p) Append(in.slots[payload_[p]], *keep, s.columns[kFirstKept + p], s.arena);
         s.rows += keep->Size();
-        l.held = s.rows * row_bytes_ + s.arena.BytesHeld();
+        l.held = Bytes(s);
     }
 
     // Sorts the rows held into one store per spill partition, keeping arrival order within each.
@@ -617,8 +676,8 @@ private:
         }
     }
 
-    // A store's estimated bytes: its rows, and the blocks its arena holds.
-    [[nodiscard]] size_t Bytes(const ColumnStore& s) const { return s.rows * row_bytes_ + s.arena.BytesHeld(); }
+    // A store's estimated bytes: its rows, the blocks its arena holds, and any NULL flags.
+    [[nodiscard]] size_t Bytes(const ColumnStore& s) const { return s.rows * row_bytes_ + s.arena.BytesHeld() + NullFlagBytes(s.columns); }
 
     // Appends the batch's rows at key positions rows[0..n) to store: key, hash, then payload.
     void AppendAt(const Batch& in, BuildLocal& l, const uint32_t* rows, uint32_t n, ColumnStore& store) const {
@@ -877,7 +936,7 @@ struct ProbeLocal : LocalState {
     const std::string* temp_dir{nullptr};
     SpillCounters* counters{nullptr};
     unsigned worker{0};
-    ColumnStore diverted;          // a batch's rows of spilled partitions, on their way to disk
+    ColumnStore diverted_rows;     // a batch's rows of spilled partitions, on their way to disk
     std::vector<uint8_t> part_of;  // per diverted row: its spill partition
     std::vector<uint32_t> order;   // the diverted rows' batch positions
     Selection pick;
@@ -901,7 +960,7 @@ struct ProbeLocal : LocalState {
     std::vector<ColumnBuffer> moving;  // a block on its way to a split
     StringArena moving_arena;
 
-    ProbeLocal(VType key_type, KeyForm form, size_t columns) : key_values(key_type), keys(form), probe_rows(kBatchSize), build_rows(kBatchSize), diverted(columns), part_of(kBatchSize), order(kBatchSize) {}
+    ProbeLocal(VType key_type, KeyForm form, size_t columns) : key_values(key_type), keys(form), probe_rows(kBatchSize), build_rows(kBatchSize), diverted_rows(columns), part_of(kBatchSize), order(kBatchSize) {}
 };
 
 // Pairs probe rows with matching build rows, up to a batch per call. Rows of
@@ -946,6 +1005,7 @@ public:
             Normalize(ValuesFor(*key_, in, l.key_values, l.scratch), in.sel, active, rule_, l.keys);
             if (t.spilled_mask != 0) Divert(in, active, l);
             if (t.store.rows == 0) {
+                CountInvalid(l.keys, active);
                 out.Reset(0);
                 return OpResult::NEED_INPUT;
             }
@@ -958,6 +1018,7 @@ public:
         EmitPairs([&](size_t s) -> const Vector& { return in.slots[probe_slots_[s]]; }, table_->store.columns, out, l, n);
         if (l.next_active < active) return OpResult::HAVE_MORE_OUTPUT;
         l.pending = false;
+        CountInvalid(l.keys, active);
         return OpResult::NEED_INPUT;
     }
 
@@ -1047,6 +1108,8 @@ public:
         info.chunked_pieces = chunked_pieces_.load(std::memory_order_relaxed);
         info.loads = loads_.load(std::memory_order_relaxed);
         info.deepest_level = deepest_level_.load(std::memory_order_relaxed);
+        info.probe_rows_diverted = probe_rows_diverted_.load(std::memory_order_relaxed);
+        info.probe_rows_invalid = probe_rows_invalid_.load(std::memory_order_relaxed);
         return info;
     }
 
@@ -1083,10 +1146,12 @@ private:
     uint32_t Walk(const Selection& sel, uint32_t active, ProbeLocal& l, Equal equal) const {
         const BuildTable& t = *table_;
         const BatchKeys& keys = l.keys;
+        // Most batches skip no row, so one flag test a row decides it.
+        const bool every_row = keys.all_valid && !keys.any_diverted;
         uint32_t n = 0;
         for (; l.next_active < active; ++l.next_active) {
             const uint32_t k = l.next_active;
-            if (!keys.Valid(k)) continue;
+            if (!every_row && (!keys.Valid(k) || keys.Diverted(k))) continue;
             const uint64_t h = keys.hashes[k];
             const Partition& p = t.partitions[PartitionOf(h, t.bits)];
             uint32_t entry = l.resume != 0 ? l.resume : p.chains.buckets[h & p.chains.mask];
@@ -1119,8 +1184,15 @@ private:
         if (residual_ != nullptr && n > 0) residual_->Select(out, out.sel, l.scratch);
     }
 
+    // Tests: counts the batch's rows whose key can match nothing, once its walk is done.
+    void CountInvalid(const BatchKeys& keys, uint32_t active) const {
+        if (keys.all_valid) return;
+        const auto n = std::count(keys.valid.begin(), keys.valid.begin() + active, uint8_t{0});
+        if (n > 0) probe_rows_invalid_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+    }
+
     // Writes the batch's rows of spilled partitions to disk (key, hash, probe slots),
-    // then marks them so the walk skips them.
+    // then marks them diverted so the walk skips them. Rows that can't match never go.
     void Divert(const Batch& in, uint32_t active, ProbeLocal& l) const {
         const uint64_t mask = table_->spilled_mask;
         BatchKeys& keys = l.keys;
@@ -1136,7 +1208,7 @@ private:
         }
         if (n == 0) return;
 
-        ColumnStore& d = l.diverted;
+        ColumnStore& d = l.diverted_rows;
         ClearStore(d);
         AppendKeysAt(keys, rule_.form, l.order.data(), n, d.columns[kKeyColumn], d.arena);
 
@@ -1147,11 +1219,11 @@ private:
         d.rows = n;
         if (!l.writer) l.writer = std::make_unique<PartitionedWriter>(probe_arrays_, SpillDirectory(l.temp_dir), l.counters, &l.reservation);
         l.writer->AddByPartition(ColumnsOf(d.columns), l.part_of.data(), n);
+        probe_rows_diverted_.fetch_add(n, std::memory_order_relaxed);
 
-        // Normalize leaves valid[] alone when every key is valid, so it's filled first.
-        if (keys.all_valid) std::fill(keys.valid.begin(), keys.valid.begin() + active, 1);
-        keys.all_valid = false;
-        for (uint32_t i = 0; i < n; ++i) keys.valid[l.order[i]] = 0;
+        std::fill(keys.diverted.begin(), keys.diverted.begin() + active, 0);
+        keys.any_diverted = true;
+        for (uint32_t i = 0; i < n; ++i) keys.diverted[l.order[i]] = 1;
     }
 
     // The next recorded block of one partition across
@@ -1205,6 +1277,7 @@ private:
         }
         const size_t cap = table_->load_rows;
         const bool over_cap = cap != 0 && rows > cap;
+        // Spilled bytes include the blocks' NULL flags; zeros padded while loading aren't counted.
         const size_t estimate = bytes + rows * loaded_string_extra_;
         bool fits = false;
 
@@ -1246,7 +1319,7 @@ private:
         while (NextBlock(l.piece.build, l.piece.partition, l.next_build) != nullptr) {
             ReadNext(l.piece.build, l.piece.partition, l.next_build, l.table, l.table_arena);
             const size_t rows = l.table[kHashColumn].i64.size();
-            const size_t held = rows * loaded_row_bytes_ + l.table_arena.BytesHeld();
+            const size_t held = rows * loaded_row_bytes_ + l.table_arena.BytesHeld() + NullFlagBytes(l.table);
             if (held > l.counted) {
                 if (!l.reservation.Grow(held - l.counted)) break;
                 l.counted = held;
@@ -1412,6 +1485,8 @@ private:
     mutable std::atomic<size_t> chunked_pieces_{0};
     mutable std::atomic<size_t> loads_{0};
     mutable std::atomic<int> deepest_level_{0};
+    mutable std::atomic<uint64_t> probe_rows_diverted_{0};
+    mutable std::atomic<uint64_t> probe_rows_invalid_{0};
 };
 
 }  // namespace

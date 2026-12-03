@@ -42,6 +42,13 @@ struct ColumnBuffer {
     return !b.nulls.empty();
 }
 
+// Bytes the columns' NULL flags take: a byte a row per column keeping them.
+[[nodiscard]] inline size_t NullFlagBytes(const std::vector<ColumnBuffer>& columns) {
+    size_t bytes = 0;
+    for (const ColumnBuffer& c : columns) bytes += c.nulls.size();
+    return bytes;
+}
+
 // Bytes one value takes in its array; a string counts its reference, not its bytes.
 [[nodiscard]] constexpr size_t ArrayWidth(ValueArray a) {
     switch (a) {

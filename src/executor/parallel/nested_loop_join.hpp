@@ -20,8 +20,9 @@ struct NestedLoopSpec {
     std::vector<VType> types;                 // one per candidate slot
 };
 
-// The sink keeps the whole right side, strings in its own arenas. Once it's
-// finalized, the operator pairs each left batch with it, one block per call.
+// The sink keeps the whole right side, strings and NULL flags in its own buffers.
+// Once it's finalized, the operator pairs each left batch with it, one block per
+// call, keeping the pairs whose predicate is TRUE (never NULL).
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeNestedLoopJoin(NestedLoopSpec spec);
 
 }  // namespace shilmandb::parallel

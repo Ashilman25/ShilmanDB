@@ -31,6 +31,7 @@ struct JoinSpec {
 // table by hash partition. The operator pairs probe rows with matching build rows.
 // Keys compare by value: integers and decimals exactly, doubles as doubles. Other mixes
 // throw "the parallel executor can't join keys of types <left> and <right>".
+// A NULL key matches nothing, so its build rows aren't kept; NULL payloads come along.
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeHashJoin(JoinSpec spec);
 
 // Partitions for this many build rows: 1 up to kJoinRowsPerPartition, else a power of two.
@@ -50,6 +51,8 @@ struct HashJoinInfo {
     size_t chunked_pieces{0};      // pieces whose build rows loaded in chunks
     size_t loads{0};               // build tables the spill phase loaded: one per piece or chunk
     int deepest_level{0};          // the deepest split level a piece of the spill phase reached
+    uint64_t probe_rows_diverted{0};  // probe rows sent to disk for the spill phase
+    uint64_t probe_rows_invalid{0};   // probe rows whose key matches nothing: NULL, NaN, too wide once rescaled
 };
 
 // For tests: a hash join probe operator's info; nullopt for any other operator.

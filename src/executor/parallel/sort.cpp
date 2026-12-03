@@ -50,8 +50,23 @@ int OrderDoubles(double a, double b) {
     return std::isnan(a) || std::isnan(b) ? TotalOrder(a, b) : Order(a, b);
 }
 
+// True when x's row a or y's row b is NULL, their order in c:
+// NULL ties NULL and comes after every value, NaN included.
+bool EitherNull(const ColumnBuffer& x, uint32_t a, const ColumnBuffer& y, uint32_t b, int& c) {
+    const bool x_null = BufferHasNulls(x) && x.nulls[a] != 0;
+    const bool y_null = BufferHasNulls(y) && y.nulls[b] != 0;
+    c = static_cast<int>(x_null) - static_cast<int>(y_null);
+    return x_null || y_null;
+}
+
 // Row a of x against row b of y, as Value compares them.
+// With kNulls, NULL comes after every value; without, no flag is read.
+template <bool kNulls>
 int CompareAt(const ColumnBuffer& x, uint32_t a, const ColumnBuffer& y, uint32_t b, const VType& t) {
+    if constexpr (kNulls) {
+        int c = 0;
+        if (EitherNull(x, a, y, b, c)) return c;
+    }
     switch (t.kind) {
         case Kind::STRING: {
             const int c = View(x.str[a]).compare(View(y.str[b]));  // unsigned bytes, then shorter first
@@ -69,8 +84,14 @@ int CompareAt(const ColumnBuffer& x, uint32_t a, const ColumnBuffer& y, uint32_t
 }
 
 // CompareAt for breaking ties: doubles in a total order, so ties never keep input order.
+template <bool kNulls>
 int TieCompareAt(const ColumnBuffer& x, uint32_t a, const ColumnBuffer& y, uint32_t b, const VType& t) {
-    return t.kind == Kind::DOUBLE ? TotalOrder(x.f64[a], y.f64[b]) : CompareAt(x, a, y, b, t);
+    if (t.kind != Kind::DOUBLE) return CompareAt<kNulls>(x, a, y, b, t);
+    if constexpr (kNulls) {
+        int c = 0;
+        if (EitherNull(x, a, y, b, c)) return c;
+    }
+    return TotalOrder(x.f64[a], y.f64[b]);
 }
 
 // to = from's listed rows, in that order; strings still point where from's do.
@@ -137,8 +158,7 @@ void MoveRows(ColumnStore& to, ColumnStore& from) {
         std::vector<uint8_t>& to_nulls = to.columns[c].nulls;
         std::vector<uint8_t>& from_nulls = from.columns[c].nulls;
         if (!to_nulls.empty() || !from_nulls.empty()) {
-            assert((to_nulls.empty() || to_nulls.size() == to.rows) && (from_nulls.empty() || from_nulls.size() == from.rows) &&
-                   "NULL flags out of line with the rows");
+            assert((to_nulls.empty() || to_nulls.size() == to.rows) && (from_nulls.empty() || from_nulls.size() == from.rows) && "NULL flags out of line with the rows");
             to_nulls.resize(to.rows, 0);
             from_nulls.resize(from.rows, 0);
             MoveAndFree(to_nulls, from_nulls);
@@ -193,29 +213,39 @@ struct SortLayout {
     }
 
     // True when row a of x sorts first: keys as Value orders them, NaN last,
-    // then kept columns ascending. The in-memory sort and the merge both use it.
+    // then kept columns ascending. With kNulls, NULL after every value, NaN included:
+    // last ascending, first descending. The in-memory sort and the merge both use it.
+    template <bool kNulls>
     [[nodiscard]] bool Before(const SortColumns& x, uint32_t a, const SortColumns& y, uint32_t b) const {
         for (size_t i = 0; i < key_types.size(); ++i) {
-            const int c = CompareAt(x.keys[i], a, y.keys[i], b, key_types[i]);
+            const int c = CompareAt<kNulls>(x.keys[i], a, y.keys[i], b, key_types[i]);
             if (c != 0) return ascending[i] ? c < 0 : c > 0;
         }
         for (size_t k = 0; k < kept_types.size(); ++k) {
-            const int c = TieCompareAt(x.kept[k], a, y.kept[k], b, kept_types[k]);
+            const int c = TieCompareAt<kNulls>(x.kept[k], a, y.kept[k], b, kept_types[k]);
             if (c != 0) return c < 0;
         }
         return false;
     }
 
-    // One row's estimated bytes.
-    [[nodiscard]] size_t RowBytes(const SortColumns& cols, uint32_t row) const {
-        size_t bytes = row_bytes;
+    // How many columns keep NULL flags; each adds a byte a row to the estimates.
+    // Comparisons need the NULL-aware order only when it's above 0.
+    [[nodiscard]] size_t NullColumns(const SortColumns& cols) const {
+        size_t n = 0;
+        for (size_t c = 0; c < arrays.size(); ++c) n += BufferHasNulls(cols[c]) ? 1 : 0;
+        return n;
+    }
+
+    // One row's estimated bytes, with a byte for each of null_columns.
+    [[nodiscard]] size_t RowBytes(const SortColumns& cols, uint32_t row, size_t null_columns) const {
+        size_t bytes = row_bytes + null_columns;
         for (const size_t c : string_columns) bytes += cols[c].str[row].size;
         return bytes;
     }
 
     // A run block's estimated bytes, as a merge holds it once loaded.
     [[nodiscard]] size_t BlockBytes(const std::vector<ColumnBuffer>& block, size_t rows) const {
-        size_t bytes = rows * row_bytes;
+        size_t bytes = rows * row_bytes + NullFlagBytes(block);
         for (const size_t c : string_columns) {
             for (const StringRef& s : block[c].str) bytes += s.size;
         }
@@ -233,18 +263,27 @@ struct SortLayout {
     }
 };
 
-// Row numbers in output order, cut at the limit; partial_sort for a top n.
+// Sorts order by before, cut at the limit; partial_sort for a top n.
+template <typename Before>
+void SortRows(std::vector<uint32_t>& order, const std::optional<size_t>& limit, Before before) {
+    if (limit && *limit < order.size()) {
+        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(*limit), order.end(), before);
+        order.resize(*limit);
+    } else {
+        std::stable_sort(order.begin(), order.end(), before);
+    }
+}
+
+// Row numbers in output order, cut at the limit. NULL flags are read
+// only when some column keeps them, decided once per call.
 std::vector<uint32_t> SortedOrder(const SortLayout& layout, const SortColumns& cols, size_t rows) {
     if (rows > std::numeric_limits<uint32_t>::max()) throw DatabaseException("the parallel executor can't sort more than 4294967295 rows");
     std::vector<uint32_t> order(rows);
     std::iota(order.begin(), order.end(), 0u);
-    const auto before = [&](uint32_t a, uint32_t b) { return layout.Before(cols, a, cols, b); };
-
-    if (layout.limit && *layout.limit < rows) {
-        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(*layout.limit), order.end(), before);
-        order.resize(*layout.limit);
+    if (layout.NullColumns(cols) > 0) {
+        SortRows(order, layout.limit, [&](uint32_t a, uint32_t b) { return layout.Before<true>(cols, a, cols, b); });
     } else {
-        std::stable_sort(order.begin(), order.end(), before);
+        SortRows(order, layout.limit, [&](uint32_t a, uint32_t b) { return layout.Before<false>(cols, a, cols, b); });
     }
     return order;
 }
@@ -292,12 +331,13 @@ Run WriteRunBlocks(const SortLayout& layout, const SortColumns& cols, const std:
     for (const ColumnBuffer& b : block) parts.push_back(&b);
     Run run;
     run.file = &file;
+    const size_t null_columns = layout.NullColumns(cols);
 
     for (size_t at = 0; at < order.size();) {
         size_t end = at;
         size_t bytes = 0;
         for (; end < order.size(); ++end) {
-            const size_t row = layout.RowBytes(cols, order[end]);
+            const size_t row = layout.RowBytes(cols, order[end], null_columns);
             if (end > at && bytes + row > kRunBlockBytes) break;
             bytes += row;
         }
@@ -338,7 +378,7 @@ public:
             Load(c);
             heap_.push_back(static_cast<uint32_t>(i));
         }
-        std::make_heap(heap_.begin(), heap_.end(), [this](uint32_t a, uint32_t b) { return After(a, b); });
+        WithOrder([this](auto after) { std::make_heap(heap_.begin(), heap_.end(), after); });
         Report();
     }
 
@@ -350,27 +390,8 @@ public:
     void Next(size_t max_rows, size_t max_bytes, std::vector<Pick>& picks) {
         Refill();
         picks.clear();
-        const auto after = [this](uint32_t a, uint32_t b) { return After(a, b); };
-        size_t bytes = 0;
-        while (picks.size() < max_rows && !heap_.empty()) {
-            Cursor& c = cursors_[heap_.front()];
-            if (max_bytes != kNoByteLimit) {
-                const size_t row = layout_.RowBytes(layout_.Columns(c.block), c.row);
-                if (!picks.empty() && bytes + row > max_bytes) break;
-                bytes += row;
-            }
-
-            std::pop_heap(heap_.begin(), heap_.end(), after);
-            const uint32_t id = heap_.back();
-            picks.push_back(Pick{id, c.row});
-            if (++c.row < c.rows) {
-                std::push_heap(heap_.begin(), heap_.end(), after);
-                continue;
-            }
-            heap_.pop_back();
-            exhausted_.push_back(id);
-            break;
-        }
+        // Nothing loads or drops inside the loop, so one order holds for the whole call.
+        WithOrder([&](auto after) { NextWith(max_rows, max_bytes, picks, after); });
     }
 
     // Column c (keys, then kept) of a cursor's loaded block.
@@ -396,7 +417,8 @@ private:
         StringArena arena;                // the block's strings
         uint32_t row{0};
         uint32_t rows{0};
-        size_t bytes{0};  // the loaded block's bytes by the row estimate
+        size_t bytes{0};         // the loaded block's bytes by the row estimate
+        size_t null_columns{0};  // the loaded block's columns holding NULL flags
     };
 
     // Reads the cursor's next block over its last one.
@@ -413,8 +435,9 @@ private:
         }
         c.row = 0;
         c.rows = block.rows;
-        c.bytes = c.rows * layout_.row_bytes + c.arena.BytesUsed();
+        c.bytes = c.rows * layout_.row_bytes + c.arena.BytesUsed() + NullFlagBytes(c.block);
         loaded_ += c.bytes;
+        SetNullColumns(c, layout_.NullColumns(layout_.Columns(c.block)));
     }
 
     // Frees a cursor's block.
@@ -422,6 +445,39 @@ private:
         c.block = std::vector<ColumnBuffer>();
         c.arena = StringArena();
         loaded_ -= std::exchange(c.bytes, 0);
+        SetNullColumns(c, 0);
+    }
+
+    // Records the cursor's NULL columns and how many cursors hold any.
+    void SetNullColumns(Cursor& c, size_t n) {
+        null_cursors_ -= c.null_columns > 0 ? 1 : 0;
+        c.null_columns = n;
+        null_cursors_ += n > 0 ? 1 : 0;
+    }
+
+    // Next's loop under one heap order: picks until a limit or a block's end.
+    template <typename After>
+    void NextWith(size_t max_rows, size_t max_bytes, std::vector<Pick>& picks, After after) {
+        size_t bytes = 0;
+        while (picks.size() < max_rows && !heap_.empty()) {
+            Cursor& c = cursors_[heap_.front()];
+            if (max_bytes != kNoByteLimit) {
+                const size_t row = layout_.RowBytes(layout_.Columns(c.block), c.row, c.null_columns);
+                if (!picks.empty() && bytes + row > max_bytes) break;
+                bytes += row;
+            }
+
+            std::pop_heap(heap_.begin(), heap_.end(), after);
+            const uint32_t id = heap_.back();
+            picks.push_back(Pick{id, c.row});
+            if (++c.row < c.rows) {
+                std::push_heap(heap_.begin(), heap_.end(), after);
+                continue;
+            }
+            heap_.pop_back();
+            exhausted_.push_back(id);
+            break;
+        }
     }
 
     // Loads the next block of each cursor emptied on the last call, or drops it.
@@ -434,7 +490,7 @@ private:
             }
             Load(c);
             heap_.push_back(id);
-            std::push_heap(heap_.begin(), heap_.end(), [this](uint32_t a, uint32_t b) { return After(a, b); });
+            WithOrder([this](auto after) { std::push_heap(heap_.begin(), heap_.end(), after); });
         }
         exhausted_.clear();
         Report();
@@ -447,10 +503,22 @@ private:
     }
 
     // The heap's order: true when cursor a's row comes after cursor b's.
+    template <bool kNulls>
     [[nodiscard]] bool After(uint32_t a, uint32_t b) const {
         const Cursor& x = cursors_[a];
         const Cursor& y = cursors_[b];
-        return layout_.Before(layout_.Columns(y.block), y.row, layout_.Columns(x.block), x.row);
+        return layout_.Before<kNulls>(layout_.Columns(y.block), y.row, layout_.Columns(x.block), x.row);
+    }
+
+    // Calls fn with the heap's order: NULL-aware while a loaded block keeps flags.
+    // Both agree on rows without flags, so the heap stays valid as blocks change.
+    template <typename Fn>
+    void WithOrder(Fn fn) {
+        if (null_cursors_ > 0) {
+            fn([this](uint32_t a, uint32_t b) { return After<true>(a, b); });
+        } else {
+            fn([this](uint32_t a, uint32_t b) { return After<false>(a, b); });
+        }
     }
 
     const SortLayout& layout_;
@@ -459,6 +527,7 @@ private:
     std::vector<uint32_t> exhausted_;  // cursors whose block ran out on the last call
     size_t counted_;                   // what the budget holds for the blocks
     size_t loaded_{0};                 // every loaded block's bytes by the row estimate
+    size_t null_cursors_{0};           // cursors whose loaded block keeps NULL flags
 };
 
 // out's rows 0..n-1 = column c of each pick; strings stay in the merge's blocks.
@@ -650,9 +719,9 @@ private:
         return MemoryReservation::KeepOnFloors(parts);
     }
 
-    // The worker's rows by the row estimate: fixed bytes per row plus every string's bytes.
+    // The worker's rows by the row estimate: fixed bytes a row, strings and NULL flags.
     [[nodiscard]] size_t HeldBytes(const SortLocal& l) const {
-        return l.kept.rows * layout_->row_bytes + l.keys.arena.BytesUsed() + l.kept.arena.BytesUsed();
+        return l.kept.rows * layout_->row_bytes + l.keys.arena.BytesUsed() + l.kept.arena.BytesUsed() + NullFlagBytes(l.keys.columns) + NullFlagBytes(l.kept.columns);
     }
 
     // Brings the reservation to what the worker holds; false when the budget refuses.
@@ -685,8 +754,9 @@ private:
     [[nodiscard]] bool Trim(SortLocal& l) const {
         const SortColumns cols = layout_->Columns(l.keys, l.kept);
         const std::vector<uint32_t> keep = SortedOrder(*layout_, cols, l.kept.rows);
+        const size_t null_columns = layout_->NullColumns(cols);
         size_t bytes = 0;
-        for (const uint32_t row : keep) bytes += layout_->RowBytes(cols, row);
+        for (const uint32_t row : keep) bytes += layout_->RowBytes(cols, row, null_columns);
         if (!l.reservation.Grow(bytes)) return false;
 
         // The old rows' count goes back in the caller's Recount.
@@ -725,7 +795,7 @@ private:
             ColumnStore keys = SizedStore(layout_->arrays.data(), key_count, rows);
             for (size_t i = 0; i < parts_.size(); ++i) {
                 SortLocal& p = Part(i);
-                const size_t bytes = p.keys.rows * layout_->key_bytes + p.keys.arena.BytesUsed();
+                const size_t bytes = p.keys.rows * layout_->key_bytes + p.keys.arena.BytesUsed() + NullFlagBytes(p.keys.columns);
                 key_bytes.push_back(p.pooled ? 0 : bytes);
                 if (p.pooled) pooled_keys += bytes;
                 MoveRows(keys, p.keys);
