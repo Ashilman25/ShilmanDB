@@ -57,6 +57,11 @@ bool AllPlaced(const std::unordered_set<int>& tables) {
     return std::none_of(tables.begin(), tables.end(), [](int t) { return t < 0; });
 }
 
+// True when some table is in `among`.
+bool AnyOf(const std::unordered_set<int>& tables, const std::unordered_set<int>& among) {
+    return std::any_of(tables.begin(), tables.end(), [&](int t) { return among.find(t) != among.end(); });
+}
+
 bool Contains(const Parts& parts, const Expression& expr) {
     return std::any_of(parts.begin(), parts.end(), [&](const Expression* p) { return SameExpression(*p, expr); });
 }
@@ -75,7 +80,8 @@ std::unique_ptr<Expression> Chain(std::vector<std::unique_ptr<Expression>> parts
 }
 
 // What `conj` implies, passed to add: shared conjuncts, then one OR per table.
-void AddImplied(const Expression& conj, const TablesOf& tables_of, const std::function<void(std::unique_ptr<Expression>)>& add) {
+// Nothing reading an unfiltered table is added.
+void AddImplied(const Expression& conj, const TablesOf& tables_of, const std::unordered_set<int>& unfiltered, const std::function<void(std::unique_ptr<Expression>)>& add) {
     Parts roots;
     Flatten(&conj, BinaryOp::Op::OR, roots);
     std::vector<Parts> branches(roots.size());
@@ -87,7 +93,7 @@ void AddImplied(const Expression& conj, const TablesOf& tables_of, const std::fu
     for (const Expression* part : branches.front()) {
         if (Contains(shared, *part) || HoldsCase(part)) continue;
         const auto tables = tables_of(*part);
-        if (tables.empty() || !AllPlaced(tables)) continue;
+        if (tables.empty() || !AllPlaced(tables) || AnyOf(tables, unfiltered)) continue;
         const bool everywhere = std::all_of(branches.begin() + 1, branches.end(), [&](const Parts& branch) { return Contains(branch, *part); });
         if (!everywhere) continue;
         shared.push_back(part);
@@ -102,7 +108,7 @@ void AddImplied(const Expression& conj, const TablesOf& tables_of, const std::fu
     const auto table_of = [&](const Expression& part) {
         if (Contains(shared, part) || HoldsCase(&part)) return -1;
         const auto tables = tables_of(part);
-        return tables.size() == 1 && *tables.begin() >= 0 ? *tables.begin() : -1;
+        return tables.size() == 1 && *tables.begin() >= 0 && !AnyOf(tables, unfiltered) ? *tables.begin() : -1;
     };
 
     std::vector<int> candidates;
@@ -182,7 +188,8 @@ bool SameExpression(const Expression& a, const Expression& b) {
     return false;
 }
 
-std::vector<std::unique_ptr<Expression>> FactorOrConjuncts(std::vector<std::unique_ptr<Expression>> conjuncts, const TablesOf& tables_of) {
+std::vector<std::unique_ptr<Expression>> FactorOrConjuncts(std::vector<std::unique_ptr<Expression>> conjuncts, const TablesOf& tables_of,
+                                                         const std::unordered_set<int>& unfiltered) {
     // Every original conjunct and every addition so far, so nothing is added twice.
     Parts seen;
     for (const auto& conj : conjuncts) {
@@ -197,7 +204,7 @@ std::vector<std::unique_ptr<Expression>> FactorOrConjuncts(std::vector<std::uniq
         out.push_back(std::move(expr));
     };
     for (auto& conj : conjuncts) {
-        if (IsOp(conj.get(), BinaryOp::Op::OR)) AddImplied(*conj, tables_of, add);
+        if (IsOp(conj.get(), BinaryOp::Op::OR)) AddImplied(*conj, tables_of, unfiltered, add);
         out.push_back(std::move(conj));
     }
     return out;

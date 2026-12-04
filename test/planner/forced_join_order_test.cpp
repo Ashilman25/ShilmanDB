@@ -211,6 +211,44 @@ TEST_F(ForcedJoinOrderTest, ClassicalDecisionRecorded) {
     EXPECT_EQ(planner.GetScanNodes().size(), 3u);
 }
 
+TEST_F(ForcedJoinOrderTest, ForcedOrderMustBeWrittenWithLeftJoin) {
+    auto bundle = MakeBPM(test_file_);
+    Catalog catalog(bundle.bpm.get());
+    CreateTables(catalog);
+    const std::string sql = "SELECT a.a_id FROM a JOIN b ON a.a_id = b.b_a LEFT JOIN c ON b.b_id = c.c_b";
+
+    // The written order runs, and counts as written, not forced.
+    Planner same(&catalog);
+    same.SetParallelPlanning(true);
+    same.SetForcedJoinOrder({0, 1, 2});
+    auto plan = PlanSql(same, sql);
+    EXPECT_EQ(LeafTables(plan.get()), (std::vector<std::string>{"a", "b", "c"}));
+    EXPECT_EQ(same.GetJoinOrderInfo().source, JoinOrderSource::WRITTEN);
+    EXPECT_EQ(same.GetJoinOrderInfo().order, (std::vector<int>{0, 1, 2}));
+
+    // Any other order is refused, connected or not, even one of the wrong length.
+    for (const auto& order : {std::vector<int>{1, 0, 2}, std::vector<int>{2, 1, 0}, std::vector<int>{0, 2, 1},
+                              std::vector<int>{0, 1}, std::vector<int>{0, 1, 2, 3}}) {
+        Planner planner(&catalog);
+        planner.SetParallelPlanning(true);
+        planner.SetForcedJoinOrder(order);
+        try {
+            (void)PlanSql(planner, sql);
+            ADD_FAILURE() << "order " << ::testing::PrintToString(order) << " did not throw";
+        } catch (const DatabaseException& e) {
+            EXPECT_STREQ(e.what(), "a query with LEFT JOIN keeps its written join order");
+        }
+    }
+
+    // The written order skips the cross-product check: a x c, then the LEFT join.
+    Planner cross(&catalog);
+    cross.SetParallelPlanning(true);
+    cross.SetForcedJoinOrder({0, 1, 2});
+    auto cross_plan = PlanSql(cross, "SELECT a.a_id FROM a, c LEFT JOIN b ON a.a_id = b.b_a");
+    EXPECT_EQ(LeafTables(cross_plan.get()), (std::vector<std::string>{"a", "c", "b"}));
+    EXPECT_EQ(cross.GetJoinOrderInfo().source, JoinOrderSource::WRITTEN);
+}
+
 TEST_F(ForcedJoinOrderTest, SingleTableDecisionRecorded) {
     auto bundle = MakeBPM(test_file_);
     Catalog catalog(bundle.bpm.get());

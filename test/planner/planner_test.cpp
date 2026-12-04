@@ -15,6 +15,8 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <numeric>
+#include <utility>
 #include <vector>
 
 namespace shilmandb {
@@ -939,36 +941,130 @@ TEST_F(PlannerTest, SelectNullIsVarchar) {
     EXPECT_FALSE(plan->output_schema.GetColumn(2).nullable);
 }
 
-TEST_F(PlannerTest, LeftJoinIsRefusedForNow) {
+namespace {
+
+// The message a DatabaseException carries, or "no error".
+std::string ErrorOf(const std::function<void()>& fn) {
+    try {
+        fn();
+    } catch (const DatabaseException& e) {
+        return e.what();
+    }
+    return "no error";
+}
+
+}  // namespace
+
+// The database's planner plans LEFT JOIN in written order; the executor still refuses it.
+TEST_F(PlannerTest, DatabasePlannerPlansLeftJoin) {
     Database db(test_file_);
-    ASSERT_NE(db.GetCatalog()->CreateTable("a", Schema({Column("k", TypeId::INTEGER)})), nullptr);
-    ASSERT_NE(db.GetCatalog()->CreateTable("b", Schema({Column("j", TypeId::INTEGER)})), nullptr);
-    ASSERT_NE(db.GetCatalog()->CreateTable("c", Schema({Column("m", TypeId::INTEGER)})), nullptr);
+    test::LoadColumnarInts(db, "a", Schema({Column("k", TypeId::INTEGER)}), {{1}, {2}});
+    test::LoadColumnarInts(db, "b", Schema({Column("j", TypeId::INTEGER)}), {{1}});
+    test::LoadColumnarInts(db, "c", Schema({Column("m", TypeId::INTEGER)}), {{2}});
 
-    const auto error_of = [](const std::function<void()>& fn) -> std::string {
-        try {
-            fn();
-        } catch (const DatabaseException& e) {
-            return e.what();
-        }
-        return "no error";
+    const std::string refused = "LEFT JOIN isn't supported yet";
+    const std::vector<std::pair<std::string, std::vector<int>>> cases = {
+        {"SELECT * FROM a LEFT JOIN b ON a.k = b.j", {0, 1}},
+        {"SELECT k FROM a LEFT OUTER JOIN b ON k = j", {0, 1}},
+        {"SELECT k FROM a JOIN b ON k = j LEFT JOIN c ON k = m", {0, 1, 2}},
     };
+    for (const auto& c : cases) {
+        const std::string& sql = c.first;
+        const std::vector<int>& written = c.second;
+        const JoinOrderInfo info = db.ExplainJoinOrder(sql);
+        EXPECT_EQ(info.source, JoinOrderSource::WRITTEN) << sql;
+        EXPECT_EQ(info.order, written) << sql;
 
-    const std::string want = "LEFT JOIN isn't supported yet";
+        // The frozen reference never meets one, and the executor can't run one yet.
+        EXPECT_EQ(ErrorOf([&] { (void)reference::Plan(db, sql); }), refused) << sql;
+        EXPECT_EQ(ErrorOf([&] { (void)db.ExecuteSQL(sql); }), refused) << sql;
+
+        QueryOptions forced;
+        forced.forced_join_order = written;
+        EXPECT_EQ(db.ExplainJoinOrder(sql, forced).source, JoinOrderSource::WRITTEN) << sql;
+    }
+    EXPECT_STREQ(ToString(JoinOrderSource::WRITTEN), "written");
+
+    // An inner join still plans and runs.
+    EXPECT_EQ(db.ExplainJoinOrder("SELECT * FROM a JOIN b ON a.k = b.j").order.size(), 2u);
+    EXPECT_EQ(db.ExecuteSQL("SELECT * FROM a JOIN b ON a.k = b.j").tuples.size(), 1u);
+}
+
+// A planner without parallel planning, the reference's, refuses LEFT JOIN before anything.
+TEST_F(PlannerTest, BarePlannerStillRefusesLeftJoin) {
+    auto bundle = MakeBPM(test_file_);
+    Catalog catalog(bundle.bpm.get());
+    (void)catalog.CreateTable("a", Schema({Column("k", TypeId::INTEGER)}));
+    (void)catalog.CreateTable("b", Schema({Column("j", TypeId::INTEGER)}));
+    (void)catalog.CreateTable("c", Schema({Column("m", TypeId::INTEGER)}));
+
+    const std::string refused = "LEFT JOIN isn't supported yet";
     for (const std::string sql : {"SELECT * FROM a LEFT JOIN b ON a.k = b.j",
                                   "SELECT k FROM a LEFT OUTER JOIN b ON k = j",
                                   "SELECT k FROM a JOIN b ON k = j LEFT JOIN c ON k = m"}) {
-        EXPECT_EQ(error_of([&] { (void)db.ExecuteSQL(sql); }), want) << sql;
-        EXPECT_EQ(error_of([&] { (void)db.ExplainJoinOrder(sql); }), want) << sql;
-        EXPECT_EQ(error_of([&] { (void)reference::Plan(db, sql); }), want) << sql;
+        Planner bare(&catalog);
+        EXPECT_EQ(ErrorOf([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
 
-        QueryOptions forced;
-        forced.forced_join_order = std::vector<int>{0, 1};
-        EXPECT_EQ(error_of([&] { (void)db.ExplainJoinOrder(sql, forced); }), want) << sql;
+        Planner forced(&catalog);
+        forced.SetForcedJoinOrder({1, 0});
+        EXPECT_EQ(ErrorOf([&] { (void)forced.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
+
+        Planner parallel(&catalog);
+        parallel.SetParallelPlanning(true);
+        EXPECT_EQ(ErrorOf([&] { (void)parallel.Plan(std::move(*Parser(sql).Parse())); }), "no error") << sql;
+    }
+}
+
+// With a LEFT join anywhere the joins run as written: no search, no model.
+TEST_F(PlannerTest, LeftJoinKeepsWrittenOrder) {
+    auto bundle = MakeBPM(test_file_);
+    Catalog catalog(bundle.bpm.get());
+    auto* big = catalog.CreateTable("big", Schema({Column("bk", TypeId::INTEGER), Column("bx", TypeId::INTEGER)}));
+    auto* mid = catalog.CreateTable("mid", Schema({Column("mk", TypeId::INTEGER), Column("mx", TypeId::INTEGER)}));
+    auto* tiny = catalog.CreateTable("tiny", Schema({Column("tk", TypeId::INTEGER)}));
+    ASSERT_NE(big, nullptr);
+    ASSERT_NE(mid, nullptr);
+    ASSERT_NE(tiny, nullptr);
+    big->stats.row_count = 10000;
+    big->stats.distinct_counts["bk"] = 10000;
+    mid->stats.row_count = 500;
+    mid->stats.distinct_counts["mk"] = 500;
+    mid->stats.distinct_counts["mx"] = 10;
+    tiny->stats.row_count = 10;
+    tiny->stats.distinct_counts["tk"] = 10;
+
+    const auto plan_info = [&](const std::string& sql) {
+        Planner planner(&catalog);
+        planner.SetParallelPlanning(true);
+        auto plan = planner.Plan(std::move(*Parser(sql).Parse()));
+        EXPECT_NE(plan, nullptr) << sql;
+        return planner.GetJoinOrderInfo();
+    };
+
+    // Inner joins only: the search starts from the small tables.
+    const auto inner = plan_info("SELECT * FROM big JOIN mid ON big.bk = mid.mk JOIN tiny ON mid.mx = tiny.tk");
+    EXPECT_EQ(inner.source, JoinOrderSource::CLASSICAL);
+    EXPECT_NE(inner.order, (std::vector<int>{0, 1, 2}));
+
+    // A LEFT join after an inner join, and before one, with its step number.
+    const std::vector<std::pair<std::string, size_t>> cases = {
+        {"SELECT * FROM big JOIN mid ON big.bk = mid.mk LEFT JOIN tiny ON mid.mx = tiny.tk", 2},
+        {"SELECT * FROM big LEFT JOIN mid ON big.bk = mid.mk JOIN tiny ON mid.mx = tiny.tk", 1},
+    };
+    for (const auto& [sql, left_step] : cases) {
+        const auto info = plan_info(sql);
+        EXPECT_EQ(info.source, JoinOrderSource::WRITTEN) << sql;
+        EXPECT_EQ(info.order, (std::vector<int>{0, 1, 2})) << sql;
+        EXPECT_TRUE(info.model_order.empty()) << sql;
+        ASSERT_EQ(info.est_step_rows.size(), 3u) << sql;
+        EXPECT_EQ(info.est_cost, std::accumulate(info.est_step_rows.begin(), info.est_step_rows.end(), 0.0)) << sql;
+        EXPECT_GE(info.est_step_rows[left_step], info.est_step_rows[left_step - 1]) << sql;
     }
 
-    // An inner join still plans.
-    EXPECT_EQ(db.ExplainJoinOrder("SELECT * FROM a JOIN b ON a.k = b.j").order.size(), 2u);
+    // A LEFT step keeps every row before it: the inner estimate would be 10 rows.
+    const auto left = plan_info("SELECT * FROM big LEFT JOIN tiny ON big.bk = tiny.tk");
+    EXPECT_EQ(left.est_step_rows, (std::vector<double>{10000.0, 10000.0}));
+    EXPECT_EQ(left.est_scan_rows, (std::vector<double>{10000.0, 10.0}));
 }
 
 // The database's planner and the reference's, over the 8 TPC-H queries: only a global

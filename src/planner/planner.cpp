@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <initializer_list>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -269,7 +270,8 @@ auto CombinePredicates(std::vector<std::unique_ptr<Expression>>& preds) -> std::
 }
 
 
-auto BuildJoinSchema(const Schema& left, const Schema& right) -> Schema {
+// Left columns, then right ones; a LEFT join's right columns may be NULL.
+auto BuildJoinSchema(const Schema& left, const Schema& right, bool right_nullable = false) -> Schema {
     std::vector<Column> columns;
     columns.reserve(left.GetColumnCount() + right.GetColumnCount());
 
@@ -279,8 +281,47 @@ auto BuildJoinSchema(const Schema& left, const Schema& right) -> Schema {
 
     for (uint32_t i = 0; i < right.GetColumnCount(); ++i) {
         columns.push_back(right.GetColumn(i));
+        if (right_nullable) columns.back().nullable = true;
     }
     return Schema(std::move(columns));
+}
+
+// The first column in expr naming a slot after `last`, CASE branches included; else nullptr.
+auto ColumnAfter(const Expression* expr, int last, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) -> const ColumnRef* {
+    if (!expr) return nullptr;
+    const auto first_of = [&](std::initializer_list<const Expression*> parts) -> const ColumnRef* {
+        for (const Expression* part : parts) {
+            if (const ColumnRef* col = ColumnAfter(part, last, tables, table_infos)) return col;
+        }
+        return nullptr;
+    };
+    switch (expr->type) {
+        case ExprType::COLUMN_REF: {
+            const auto* col = static_cast<const ColumnRef*>(expr);
+            return SlotOf(*col, tables, table_infos) > last ? col : nullptr;
+        }
+        case ExprType::BINARY_OP: {
+            const auto* bin = static_cast<const BinaryOp*>(expr);
+            return first_of({bin->left.get(), bin->right.get()});
+        }
+        case ExprType::UNARY_OP:
+            return first_of({static_cast<const UnaryOp*>(expr)->operand.get()});
+        case ExprType::IS_NULL:
+            return first_of({static_cast<const NullTest*>(expr)->operand.get()});
+        case ExprType::AGGREGATE:
+            return first_of({static_cast<const Aggregate*>(expr)->arg.get()});
+        case ExprType::CASE: {
+            const auto* ce = static_cast<const CaseExpression*>(expr);
+            for (const auto& [cond, result] : ce->when_clauses) {
+                if (const ColumnRef* col = first_of({cond.get(), result.get()})) return col;
+            }
+            return first_of({ce->else_clause.get()});
+        }
+        case ExprType::LITERAL:
+        case ExprType::STAR:
+            return nullptr;
+    }
+    return nullptr;
 }
 
 
@@ -706,10 +747,9 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     step_nodes_.clear();
     scan_nodes_.clear();
 
-    // Outer joins can't run yet, so I refuse them before any planning.
-    for (const auto& join : stmt.joins) {
-        if (join.join_type == JoinType::LEFT) throw DatabaseException("LEFT JOIN isn't supported yet");
-    }
+    // Only parallel planning places outer joins; without it I refuse them before any planning.
+    const bool has_left_join = std::any_of(stmt.joins.begin(), stmt.joins.end(), [](const JoinClause& join) { return join.join_type == JoinType::LEFT; });
+    if (has_left_join && !parallel_planning_) throw DatabaseException("LEFT JOIN isn't supported yet");
 
     std::vector<TableRef> tables;
     std::vector<TableInfo*> table_infos;
@@ -741,6 +781,19 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     for (const auto& tref : tables) {
         info.tables.push_back(tref.table_name);
     }
+
+    // Nothing filters a LEFT join's right table below that join: it may come out NULL.
+    std::vector<bool> nullable_slot(tables.size(), false);
+    std::unordered_set<int> nullable_tables;
+    for (size_t j = 0; j < stmt.joins.size(); ++j) {
+        if (stmt.joins[j].join_type != JoinType::LEFT) continue;
+        const size_t slot = stmt.from_clause.size() + j;
+        nullable_slot[slot] = true;
+        nullable_tables.insert(static_cast<int>(slot));
+    }
+    const auto reads_nullable = [&](const std::unordered_set<int>& refs) {
+        return std::any_of(refs.begin(), refs.end(), [&](int r) { return nullable_slot[static_cast<size_t>(r)]; });
+    };
 
     // Explicit edges come from JOIN ... ON only. The full edges in info.edges also count
     // WHERE predicates on exactly two tables. One on three or more tables only gets
@@ -783,6 +836,24 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     std::vector<std::vector<std::unique_ptr<Expression>>> table_predicates(tables.size());
     std::vector<std::unique_ptr<Expression>> residual_predicates;
 
+    // Each LEFT join's ON stays its own: terms on its right table alone filter that
+    // table's scan, the rest decide a match inside the join (left_join_terms, by right slot).
+    std::vector<std::vector<std::unique_ptr<Expression>>> left_join_terms(tables.size());
+    for (size_t j = 0; j < stmt.joins.size(); ++j) {
+        if (stmt.joins[j].join_type != JoinType::LEFT) continue;
+        const int right = static_cast<int>(stmt.from_clause.size() + j);
+        for (auto& term : SplitConjuncts(std::move(stmt.joins[j].on_condition))) {
+            // A table joined later isn't there yet.
+            if (const ColumnRef* later = ColumnAfter(term.get(), right, tables, table_infos)) {
+                throw DatabaseException("column '" + later->column_name + "' is not bound");
+            }
+            std::unordered_set<int> refs;
+            CollectTableIndices(term.get(), tables, table_infos, refs);
+            auto& home = refs.size() == 1 && *refs.begin() == right ? table_predicates[right] : left_join_terms[right];
+            home.push_back(std::move(term));
+        }
+    }
+
     if (stmt.where_clause) {
         auto conjuncts = SplitConjuncts(std::move(stmt.where_clause));
         // Parallel planning also pushes filters implied by an OR below the joins.
@@ -793,14 +864,15 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
                 if (HasUnplacedColumn(&expr, tables, table_infos)) refs.insert(-1);  // never factored
                 return refs;
             };
-            conjuncts = FactorOrConjuncts(std::move(conjuncts), tables_of);
+            conjuncts = FactorOrConjuncts(std::move(conjuncts), tables_of, nullable_tables);
         }
 
         for (auto& conj : conjuncts) {
             std::unordered_set<int> refs;
             CollectTableIndices(conj.get(), tables, table_infos, refs);
 
-            if (refs.size() == 1) {
+            // A term reading a nullable table waits above its LEFT join, with the multi-table ones.
+            if (refs.size() == 1 && !reads_nullable(refs)) {
                 table_predicates[*refs.begin()].push_back(std::move(conj));
             } else {
                 if (refs.size() == 2) {
@@ -822,8 +894,16 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     std::sort(info.edges.begin(), info.edges.end());
     info.edges.erase(std::unique(info.edges.begin(), info.edges.end()), info.edges.end());
 
+    // FROM tables, then each JOIN: the order a query with a LEFT join keeps.
+    std::vector<int> written(tables.size());
+    std::iota(written.begin(), written.end(), 0);
+
     if (forced_order_) {
-        ValidateForcedOrder(*forced_order_, tables.size(), info.edges);
+        if (has_left_join) {
+            if (*forced_order_ != written) throw DatabaseException("a query with LEFT JOIN keeps its written join order");
+        } else {
+            ValidateForcedOrder(*forced_order_, tables.size(), info.edges);
+        }
     }
 
     // Rows each table keeps after its own filters. Worked out now, before the scans use up the predicates.
@@ -889,7 +969,11 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
 
         std::vector<int> order;
 
-        if (forced_order_) {
+        if (has_left_join) {
+            // A LEFT join's answer depends on what comes before it: no search, no model.
+            order = written;
+            info.source = JoinOrderSource::WRITTEN;
+        } else if (forced_order_) {
             order = *forced_order_;
             info.source = JoinOrderSource::FORCED;
 #ifdef SHILMANDB_HAS_LIBTORCH
@@ -927,7 +1011,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
 
         // Record the estimates now: the loop below moves the ON conditions out of stmt.joins.
         info.order = order;
-        info.est_step_rows = JoinOrderOptimizer::EstimateStepRows(order, tables, order_joins, stats);
+        info.est_step_rows = JoinOrderOptimizer::EstimateStepRows(order, tables, order_joins, stats, nullable_slot);
         info.est_cost = std::accumulate(info.est_step_rows.begin(), info.est_step_rows.end(), 0.0);
         assert(info.est_step_rows.size() == order.size() && "one row estimate per join step");
 
@@ -953,8 +1037,79 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
             return refs_new && refs_joined && refs_only_joined_or_new;
         };
 
+        // True for `column = column` with one side on new_idx and the other already joined.
+        const auto is_key = [&](const Expression* term, int new_idx) {
+            const auto* bin = dynamic_cast<const BinaryOp*>(term);
+            if (!bin || bin->op != BinaryOp::Op::EQ) return false;
+            const auto* left = dynamic_cast<const ColumnRef*>(bin->left.get());
+            const auto* right = dynamic_cast<const ColumnRef*>(bin->right.get());
+            if (!left || !right) return false;
+            const int left_slot = SlotOf(*left, tables, table_infos);
+            const int right_slot = SlotOf(*right, tables, table_infos);
+            const auto joined = [&](int slot) { return joined_set.find(slot) != joined_set.end(); };
+            return (right_slot == new_idx && joined(left_slot)) || (left_slot == new_idx && joined(right_slot));
+        };
+
+        // True when pred reads a nullable table and every table it reads is joined.
+        const auto ready_above = [&](const Expression* pred) {
+            std::unordered_set<int> refs;
+            CollectTableIndices(pred, tables, table_infos, refs);
+            return reads_nullable(refs) && std::all_of(refs.begin(), refs.end(), [&](int r) { return joined_set.find(r) != joined_set.end(); });
+        };
+
         for (size_t k = 1; k < order.size(); ++k) {
             const int new_idx = order[k];
+
+            if (nullable_slot[static_cast<size_t>(new_idx)]) {
+                // A LEFT join matches on its own ON alone. Key equalities go first,
+                // so the executor takes one as the hash key and the rest as the residual.
+                auto& terms = left_join_terms[static_cast<size_t>(new_idx)];
+                const auto keys_end = std::stable_partition(terms.begin(), terms.end(), [&](const auto& term) { return is_key(term.get(), new_idx); });
+                const bool has_key = keys_end != terms.begin();
+                auto match = CombinePredicates(terms);
+                auto join_schema = BuildJoinSchema(current->output_schema, scans[new_idx]->output_schema, true);
+
+                std::unique_ptr<PlanNode> join_node;
+                if (has_key) {
+                    auto hash_join = std::make_unique<HashJoinPlanNode>(std::move(join_schema), std::move(match));
+                    hash_join->join_type = JoinType::LEFT;
+                    hash_join->est_left_rows = info.est_step_rows[k - 1];
+                    hash_join->est_right_rows = info.est_scan_rows[static_cast<size_t>(new_idx)];
+                    join_node = std::move(hash_join);
+                } else {
+                    auto loop_join = std::make_unique<NestedLoopJoinPlanNode>(std::move(join_schema), std::move(match));
+                    loop_join->join_type = JoinType::LEFT;
+                    loop_join->est_left_rows = info.est_step_rows[k - 1];
+                    loop_join->est_right_rows = info.est_scan_rows[static_cast<size_t>(new_idx)];
+                    join_node = std::move(loop_join);
+                }
+                join_node->children.push_back(std::move(current));
+                join_node->children.push_back(std::move(scans[new_idx]));
+                current = std::move(join_node);
+                joined_set.insert(new_idx);
+
+                // WHERE terms and inner ONs reading a nullable table filter above the join,
+                // once every table they read is in.
+                std::vector<std::unique_ptr<Expression>> above;
+                for (auto& join : stmt.joins) {
+                    if (join.on_condition && ready_above(join.on_condition.get())) above.push_back(std::move(join.on_condition));
+                }
+                for (auto it = residual_predicates.begin(); it != residual_predicates.end();) {
+                    if (ready_above(it->get())) {
+                        above.push_back(std::move(*it));
+                        it = residual_predicates.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (!above.empty()) {
+                    auto filter = std::make_unique<FilterPlanNode>(current->output_schema, CombinePredicates(above));
+                    filter->children.push_back(std::move(current));
+                    current = std::move(filter);
+                }
+                step_nodes_.push_back(current.get());
+                continue;
+            }
 
             // Take every ON that belongs here: a table can be tied in by more than one.
             std::vector<std::unique_ptr<Expression>> join_preds;

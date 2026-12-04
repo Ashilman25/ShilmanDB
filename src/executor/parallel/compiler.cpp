@@ -498,6 +498,8 @@ private:
     // The right side runs first, into the join's sink; left batches stream through
     // the join. Candidate slots: the needed and predicate columns, left ones first.
     InputLayout NestedLoopJoin(const NestedLoopJoinPlanNode& join, const std::vector<uint32_t>& needed) {
+        // Outer joins can't run here yet.
+        if (join.join_type == JoinType::LEFT) throw DatabaseException("LEFT JOIN isn't supported yet");
         const PlanNode& left = *join.children[0];
         const PlanNode& right = *join.children[1];
         const uint32_t left_count = left.output_schema.GetColumnCount();
@@ -533,6 +535,8 @@ private:
     // the join. The smaller known estimate builds; a tie or an unknown builds the right.
     // Output slots: the needed and residual columns, left ones first.
     InputLayout HashJoin(const HashJoinPlanNode& join, const std::vector<uint32_t>& needed) {
+        // Outer joins can't run here yet.
+        if (join.join_type == JoinType::LEFT) throw DatabaseException("LEFT JOIN isn't supported yet");
         const PlanNode& left = *join.children[0];
         const PlanNode& right = *join.children[1];
         const uint32_t left_count = left.output_schema.GetColumnCount();
