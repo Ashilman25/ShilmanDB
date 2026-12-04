@@ -446,7 +446,8 @@ private:
         if (rows == 0 || rows > kMaxJoinRows) return false;
         scope_ = {a, b};
         if (Chance(rng_, 0.5)) {
-            from = tables_[a].name + " JOIN " + tables_[b].name + " ON " + Eq(a, ca, b, cb) + ExtraCondition(a, b, where, true);
+            const bool left = WantsLeft() && LeftRows(a, ca, b, cb) <= kMaxJoinRows;
+            from = tables_[a].name + JoinWords(left) + tables_[b].name + " ON " + Eq(a, ca, b, cb) + ExtraCondition(a, b, where, true);
         } else {
             from = tables_[a].name + ", " + tables_[b].name;
             where.push_back(Eq(a, ca, b, cb));
@@ -481,8 +482,14 @@ private:
         if (rows == 0 || std::max({rows, with_left, with_right}) > kMaxJoinRows) return false;
         scope_ = {l, m, r};
         if (Chance(rng_, 0.5)) {
-            from = tables_[l].name + " JOIN " + tables_[m].name + " ON " + Eq(l, cl, m, cml);
-            from += " JOIN " + tables_[r].name + " ON " + Eq(m, cmr, r, cr);
+            // Over nullable tables either join may be LEFT; the second keys on m.
+            const bool wants_left = WantsLeft();
+            const size_t lefts = wants_left ? Pick(rng_, 4) : 0;
+            const bool first_left = (lefts & 1) != 0;
+            const bool second_left = (lefts & 2) != 0;
+            const bool fits = lefts == 0 || ChainRows(l, cl, m, cml, cmr, r, cr, first_left, second_left) <= kMaxJoinRows;
+            from = tables_[l].name + JoinWords(fits && first_left) + tables_[m].name + " ON " + Eq(l, cl, m, cml);
+            from += JoinWords(fits && second_left) + tables_[r].name + " ON " + Eq(m, cmr, r, cr);
             (void)ExtraCondition(m, r, where, false);
         } else {
             from = tables_[l].name + ", " + tables_[m].name + ", " + tables_[r].name;
@@ -500,7 +507,8 @@ private:
         if (static_cast<uint64_t>(tables_[a].rows) * tables_[b].rows > kMaxLoopPairs) return false;
         scope_ = {a, b};
         if (Chance(rng_, 0.7)) {
-            from = tables_[a].name + " JOIN " + tables_[b].name + " ON " + ColumnPair(a, b);
+            const bool left = WantsLeft();
+            from = tables_[a].name + JoinWords(left) + tables_[b].name + " ON " + ColumnPair(a, b);
         } else {
             from = tables_[a].name + ", " + tables_[b].name;
         }
@@ -515,6 +523,52 @@ private:
         const auto& p = kPairs[Pick(rng_, 7)];
         static const char* const kOps[] = {"<", ">", "<=", ">=", "<>"};
         return tables_[t1].cols[p[0]].name + " " + kOps[Pick(rng_, 5)] + " " + tables_[t2].cols[p[1]].name;
+    }
+
+    // Over nullable tables a join is LEFT three times in four. Over NOT NULL ones
+    // this draws nothing, so the queries the reference checks stay the same.
+    bool WantsLeft() { return tables_[0].nullable && Chance(rng_, 0.75); }
+
+    // " LEFT JOIN " or " JOIN ".
+    static const char* JoinWords(bool left) { return left ? " LEFT JOIN " : " JOIN "; }
+
+    // Rows a LEFT join of t1 to t2 on these columns gives: each t1 row once at least.
+    uint64_t LeftRows(int t1, int c1, int t2, int c2) const {
+        const auto right = Counts(t2, c2);
+        uint64_t rows = 0;
+        for (size_t r = 0; r < tables_[t1].rows; ++r) {
+            const auto it = right.find(KeyOf(t1, c1, r));
+            rows += it == right.end() ? 1 : it->second;
+        }
+        return rows;
+    }
+
+    // Rows of the chain l, m, r with either join LEFT, or of its first join if more.
+    // NULL keys count as their placeholders, which only adds rows.
+    uint64_t ChainRows(int l, int cl, int m, int cml, int cmr, int r, int cr, bool first_left, bool second_left) const {
+        const auto right = Counts(r, cr);
+        // By m's key toward l: how many m rows, and the rows they give once r joins.
+        std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> by_key;
+        for (size_t i = 0; i < tables_[m].rows; ++i) {
+            const auto it = right.find(KeyOf(m, cmr, i));
+            const uint64_t matches = it == right.end() ? 0 : it->second;
+            auto& entry = by_key[KeyOf(m, cml, i)];
+            entry.first += 1;
+            entry.second += second_left ? std::max<uint64_t>(matches, 1) : matches;
+        }
+        uint64_t first = 0;
+        uint64_t rows = 0;
+        for (size_t i = 0; i < tables_[l].rows; ++i) {
+            const auto it = by_key.find(KeyOf(l, cl, i));
+            if (it != by_key.end()) {
+                first += it->second.first;
+                rows += it->second.second;
+            } else if (first_left) {
+                first += 1;
+                rows += second_left ? 1 : 0;
+            }
+        }
+        return std::max(first, rows);
     }
 
     // ---- Columns and literals ----

@@ -359,6 +359,7 @@ TEST_F(ParallelSpillTest, NullTablesSpillByteIdentical) {
     int compared = 0;
     int spilled = 0;
     int null_cells = 0;
+    int left_joins = 0;  // queries run here that have a LEFT join
     for (int seed = 1; seed <= kSeeds; ++seed) {
         test::Rng rng = test::SeedRng(seed);
         const std::vector<test::TableData> tables = test::SeedTables(rng, seed, true, true);
@@ -380,6 +381,7 @@ TEST_F(ParallelSpillTest, NullTablesSpillByteIdentical) {
                 const test::GeneratedQuery q = gen.Next();
                 if (q.uses_double || (q.keys.empty() && q.limit >= 0)) continue;
                 const std::string sql = q.Sql();
+                if (sql.find(" LEFT JOIN ") != std::string::npos) ++left_joins;
                 for (const unsigned threads : {1u, 4u}) {
                     RunSettings settings;
                     settings.threads = threads;
@@ -412,9 +414,11 @@ TEST_F(ParallelSpillTest, NullTablesSpillByteIdentical) {
     EXPECT_GT(compared, 0);
     EXPECT_GT(spilled, 0) << "some runs spill";
     EXPECT_GT(null_cells, 0) << "NULLs reach the answers";
+    EXPECT_GT(left_joins, 0) << "some queries have a LEFT join";
     RecordProperty("compared", compared);
     RecordProperty("spilled", spilled);
     RecordProperty("null_cells", null_cells);
+    RecordProperty("left_joins", left_joins);
 }
 
 // After a failed spill: the pool's mode off, no page pinned, the pool drops,

@@ -497,6 +497,7 @@ void ParallelThreadsTest::RandomShard(int shard, bool with_nulls) {
     int tiny_no_keep[2] = {0, 0};  // tiny runs that keep nothing on the floors, and those that spilled
     int tiny_default_spilled = 0;  // tiny runs at the default kept cap, not spilling everything, that spilled
     int null_cells = 0;            // NULL cells in the 1-thread answers
+    int left_joins = 0;            // queries with a LEFT join, written only over nullable tables
     for (int seed = 1 + shard; seed <= kRandomSeeds; seed += kRandomShards) {
         test::Rng rng = test::SeedRng(seed);
         // Each seed gets a table of 2 or 3 row groups, so 4 threads use several workers.
@@ -518,6 +519,7 @@ void ParallelThreadsTest::RandomShard(int shard, bool with_nulls) {
             for (int n = 0; n < kRandomQueriesPerSeed; ++n) {
                 const test::GeneratedQuery q = gen.Next();
                 const std::string sql = q.Sql();
+                if (sql.find(" LEFT JOIN ") != std::string::npos) ++left_joins;
                 const Outcome one = RunCaught(db, sql, 1);
                 const Outcome four = RunCaught(db, sql, 4);
                 for (const Tuple& t : one.result.tuples) {
@@ -578,7 +580,10 @@ void ParallelThreadsTest::RandomShard(int shard, bool with_nulls) {
     EXPECT_GT(tiny_spilled[0], 0) << "some tiny-budget runs spill on their own";
     EXPECT_GT(tiny_no_keep[1], 0) << "runs that keep nothing on the floors spill as before";
     if (with_nulls) EXPECT_GT(null_cells, 0) << "NULLs reach the answers";
+    if (with_nulls) EXPECT_GT(left_joins, 0) << "some queries over nullable tables have a LEFT join";
+    if (!with_nulls) EXPECT_EQ(left_joins, 0) << "queries over NOT NULL tables have no LEFT join";
     RecordProperty("null_cells", null_cells);
+    RecordProperty("left_joins", left_joins);
     RecordProperty("compared", compared);
     RecordProperty("exact", exact);
     RecordProperty("tiny_runs", tiny_runs[0]);
