@@ -172,6 +172,7 @@ struct Pipeline {
 };
 
 // Gives batch one slot per type, rebuilding the slots only when they differ.
+// Every slot comes out with no NULLs.
 void ShapeBatch(Batch& batch, const std::vector<VType>& types);
 
 // Runs one pipeline: morsels through the operators into the sink, then each spilled operator's

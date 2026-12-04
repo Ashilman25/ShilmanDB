@@ -8,6 +8,7 @@
 #include "executor/parallel/nested_loop_join.hpp"
 #include "executor/parallel/scan_source.hpp"
 #include "executor/parallel/sort.hpp"
+#include "planner/nullability.hpp"
 #include <algorithm>
 #include <cassert>
 #include <numeric>
@@ -66,6 +67,31 @@ uint8_t PrecisionOf(const Expression* expr, const InputLayout& in) {
     if (slot < 0 || static_cast<size_t>(slot) >= in.slot_precision.size()) return 0;
     return in.slot_precision[static_cast<size_t>(slot)];
 }
+
+// Slot k holds columns[k] of schema, and may be NULL when the schema says so.
+void MarkNullable(InputLayout& layout, const Schema& schema, const std::vector<uint32_t>& columns) {
+    layout.slot_nullable.assign(columns.size(), 0);
+    for (size_t k = 0; k < columns.size(); ++k) layout.slot_nullable[k] = schema.GetColumn(columns[k]).nullable ? 1 : 0;
+}
+
+#ifndef NDEBUG
+// Debug: a COUNT argument left out may not be NULL under the layout either,
+// whenever the layout holds every column it reads.
+void AssertCountArgumentNotNull(const Expression& arg, const InputLayout& in) {
+    std::vector<uint32_t> read;
+    CollectColumns(arg, read);
+    for (uint32_t c : read) {
+        if (c >= in.slot_of_column.size() || in.slot_of_column[c] < 0) return;
+    }
+    std::unique_ptr<CompiledExpr> compiled;
+    try {
+        compiled = CompiledExpr::Compile(arg, in);
+    } catch (const std::exception&) {
+        return;  // refused for another reason; COUNT never evaluates it
+    }
+    assert(!compiled->MayBeNull() && "COUNT left out an argument that may be NULL");
+}
+#endif
 
 // A child's layout from its join's side: column c is child column c - offset.
 InputLayout ShiftLayout(const InputLayout& child, uint32_t offset, uint32_t join_columns) {
@@ -145,6 +171,7 @@ void AddSlot(InputLayout& out, uint32_t c, const InputLayout& from, uint32_t slo
     out.slot_of_column[c] = static_cast<int>(out.slot_types.size());
     out.slot_types.push_back(from.slot_types[slot]);
     out.slot_precision.push_back(slot < from.slot_precision.size() ? from.slot_precision[slot] : 0);
+    out.slot_nullable.push_back(slot < from.slot_nullable.size() ? from.slot_nullable[slot] : 0);
 }
 
 // A join's columns read above it or by its predicate, split by side.
@@ -275,7 +302,6 @@ private:
 
     // Slot k holds needed[k]; NUMERIC slots carry their precision so sums can stay narrow.
     // A fused predicate's columns are read inside the scan and never handed up.
-    // NULLs are refused in every column the plan lists, even one never read.
     ScanSpec SpecFor(const std::string& table_name, const Schema& schema, const std::optional<std::vector<uint32_t>>& read_columns, const Expression* predicate, const std::vector<uint32_t>& needed) {
         const TableInfo& info = *ctx_.catalog->GetTable(table_name);
         const ColumnarTable* table = info.columnar.get();
@@ -286,7 +312,7 @@ private:
         ScanSpec spec;
         spec.table = table_name;
         spec.columns = needed;
-        spec.refuse_nulls = ColumnarReadColumns(info, read_columns);
+        (void)ColumnarReadColumns(info, read_columns);  // checks the plan's listed columns exist
         if (predicate != nullptr) AddConjuncts(spec, *table, *predicate);
 #ifndef NDEBUG
         // An index key may be unlisted when its predicate was used up; it isn't read.
@@ -309,7 +335,9 @@ private:
         ScanSpec spec = SpecFor(scan.table_name, scan.output_schema, scan.read_columns, PredicateOf(filter), needed);
         for (const auto& conj : scan.skip_conjuncts) spec.skip_conjuncts.push_back(conj.get());
         SetSource(MakeScanSource(std::move(spec)), &scan, filter);
-        return ScanLayout(*ctx_.catalog->GetTable(scan.table_name)->columnar, needed);
+        InputLayout layout = ScanLayout(*ctx_.catalog->GetTable(scan.table_name)->columnar, needed);
+        MarkNullable(layout, scan.output_schema, needed);
+        return layout;
     }
 
     // The same scan over the index's matches, [low, high] inclusive.
@@ -318,7 +346,9 @@ private:
         if (ctx_.catalog->GetIndex(scan.index_name) == nullptr) throw DatabaseException("IndexScanExecutor: index not found: " + scan.index_name);
         ScanSpec spec = SpecFor(scan.table_name, scan.output_schema, scan.read_columns, PredicateOf(filter), needed);
         SetSource(MakeIndexScanSource(std::move(spec), scan.index_name, scan.low_key, scan.high_key), &scan, filter);
-        return ScanLayout(*ctx_.catalog->GetTable(scan.table_name)->columnar, needed);
+        InputLayout layout = ScanLayout(*ctx_.catalog->GetTable(scan.table_name)->columnar, needed);
+        MarkNullable(layout, scan.output_schema, needed);
+        return layout;
     }
 
     // The batch passes through, so the filter's layout is its child's.
@@ -332,18 +362,23 @@ private:
         return layout;
     }
 
-    // Computes only the needed outputs; slot k holds needed[k].
+    // Computes only the needed outputs; slot k holds needed[k]. A slot may be NULL
+    // when the plan says so or its compiled expression may give NULL.
     InputLayout Projection(const ProjectionPlanNode& projection, const std::vector<uint32_t>& needed) {
         assert(projection.expressions.size() == projection.output_schema.GetColumnCount());
         std::vector<uint32_t> child_needed;
         for (uint32_t c : needed) CollectColumns(*projection.expressions[c], child_needed);
         const InputLayout in = Build(*projection.children[0], child_needed);
 
+        InputLayout out;
+        MarkNullable(out, projection.output_schema, needed);
         std::vector<std::unique_ptr<CompiledExpr>> expressions;
-        for (uint32_t c : needed) expressions.push_back(CompiledExpr::Compile(*projection.expressions[c], in));
+        for (uint32_t c : needed) {
+            expressions.push_back(CompiledExpr::Compile(*projection.expressions[c], in));
+            if (expressions.back()->MayBeNull()) out.slot_nullable[expressions.size() - 1] = 1;
+        }
         auto op = std::make_unique<ProjectionOperator>(std::move(expressions));
 
-        InputLayout out;
         out.slot_of_column.assign(projection.output_schema.GetColumnCount(), -1);
         for (size_t k = 0; k < needed.size(); ++k) out.slot_of_column[needed[k]] = static_cast<int>(k);
         out.slot_types = op->OutputTypes();
@@ -393,7 +428,7 @@ private:
 
     // A breaker: the child's pipeline ends in the aggregate's sink, and the next
     // pipeline starts from its source, which emits output column c as slot c.
-    // COUNT never reads its argument, so its columns aren't asked for.
+    // COUNT reads its argument only when it may be NULL; else it counts rows.
     InputLayout HashAggregate(const AggregatePlanNode& agg) {
         const size_t key_count = agg.group_by_exprs.size();
         const size_t agg_count = agg.aggregate_funcs.size();
@@ -401,7 +436,11 @@ private:
             throw DatabaseException("the parallel executor groups only by plain columns");
         }
 
-        const auto reads_arg = [&](size_t i) { return agg.aggregate_funcs[i] != Aggregate::Func::COUNT && agg.aggregate_exprs[i] != nullptr; };
+        const auto reads_arg = [&](size_t i) {
+            const Expression* arg = agg.aggregate_exprs[i].get();
+            if (arg == nullptr) return false;
+            return agg.aggregate_funcs[i] != Aggregate::Func::COUNT || MayBeNull(*arg, agg.children[0]->output_schema);
+        };
         std::vector<uint32_t> child_needed;
         for (const auto& key : agg.group_by_exprs) CollectColumns(*key, child_needed);
         for (size_t i = 0; i < agg_count; ++i) {
@@ -415,13 +454,22 @@ private:
         for (const auto& key : agg.group_by_exprs) {
             spec.keys.push_back(CompiledExpr::Compile(*key, in));
             spec.out_types.push_back(spec.keys.back()->Type());
+            spec.key_nullable.push_back(spec.keys.back()->MayBeNull() ? 1 : 0);
             out.slot_precision.push_back(PrecisionOf(key.get(), in));
         }
 
+        // A COUNT argument that compiles to one that can't be NULL is dropped: COUNT(*).
         for (size_t i = 0; i < agg_count; ++i) {
             const Aggregate::Func func = agg.aggregate_funcs[i];
             spec.funcs.push_back(func);
             spec.args.push_back(reads_arg(i) ? CompiledExpr::Compile(*agg.aggregate_exprs[i], in) : nullptr);
+            if (func == Aggregate::Func::COUNT && spec.args.back() && !spec.args.back()->MayBeNull()) spec.args.back().reset();
+#ifndef NDEBUG
+            if (func == Aggregate::Func::COUNT && !spec.args.back() && agg.aggregate_exprs[i] && agg.aggregate_exprs[i]->type != ExprType::STAR) {
+                AssertCountArgumentNotNull(*agg.aggregate_exprs[i], in);
+            }
+#endif
+            spec.arg_nullable.push_back(spec.args.back() && spec.args.back()->MayBeNull() ? 1 : 0);
             spec.out_types.push_back(AggregateOutputType(func, spec.args.back().get()));
             const bool extreme = func == Aggregate::Func::MIN || func == Aggregate::Func::MAX;
             out.slot_precision.push_back(extreme ? PrecisionOf(agg.aggregate_exprs[i].get(), in) : 0);
@@ -431,6 +479,14 @@ private:
         out.slot_of_column.resize(key_count + agg_count);
         std::iota(out.slot_of_column.begin(), out.slot_of_column.end(), 0);
         out.slot_types = spec.out_types;
+        std::vector<uint32_t> all(key_count + agg_count);
+        std::iota(all.begin(), all.end(), 0u);
+        MarkNullable(out, agg.output_schema, all);
+        // What the aggregate may emit as NULL, beside what the plan says.
+        for (size_t k = 0; k < key_count; ++k) out.slot_nullable[k] |= spec.key_nullable[k];
+        for (size_t i = 0; i < agg_count; ++i) {
+            if (agg.aggregate_funcs[i] != Aggregate::Func::COUNT && (spec.global || spec.arg_nullable[i] != 0)) out.slot_nullable[key_count + i] = 1;
+        }
 
         auto parts = MakeHashAggregate(std::move(spec));
         const size_t grouped = Close(Own(std::move(parts.first)), &agg);

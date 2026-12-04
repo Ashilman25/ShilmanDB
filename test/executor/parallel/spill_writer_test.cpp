@@ -53,6 +53,13 @@ struct SecondDescriptorScope {
         b = static_cast<unsigned char>(~b);
         return ::pwrite(fd, &b, 1, static_cast<off_t>(offset)) == 1;
     }
+
+    // The block header at offset, as it is on disk.
+    [[nodiscard]] TempBlockHeader HeaderAt(uint64_t offset) const {
+        TempBlockHeader h{};
+        EXPECT_EQ(::pread(fd, &h, sizeof(h), static_cast<off_t>(offset)), static_cast<ssize_t>(sizeof(h)));
+        return h;
+    }
 };
 
 // A budget with nothing left for the writer: another reservation holds the one worker's floor.
@@ -181,6 +188,113 @@ void ExpectBlocksCapped(const SpillFile& file) {
             if (rows.size() > 1) EXPECT_LE(payload, PartitionedWriter::kPartitionBufferBytes) << "partition " << p;
         }
     }
+}
+
+using NullRow = std::pair<std::optional<int64_t>, std::optional<std::string>>;
+
+// Rows of an integer and a string that may be NULL, each with its partition.
+// A NULL holds a placeholder; flags start at a column's first NULL, or with keep_flags.
+struct NullRowSet {
+    ColumnBuffer ids, texts;
+    StringArena arena;
+    std::vector<uint8_t> parts;
+    std::vector<NullRow> rows;
+    bool keep_flags{false};
+
+    // Adds a row; nullopt is a NULL.
+    void Add(std::optional<int64_t> id, std::optional<std::string> text, size_t part) {
+        const size_t before = rows.size();
+        ids.i64.push_back(id.value_or(0));
+        texts.str.push_back(arena.Copy(text.value_or("")));
+        Flag(ids.nulls, before, !id);
+        Flag(texts.nulls, before, !text);
+        parts.push_back(static_cast<uint8_t>(part));
+        rows.emplace_back(std::move(id), std::move(text));
+    }
+    // Notes a value's NULL flag, starting the column's flags if this is its first NULL.
+    void Flag(std::vector<uint8_t>& nulls, size_t before, bool is_null) const {
+        if (nulls.empty() && !is_null && !keep_flags) return;
+        nulls.resize(before, 0);
+        nulls.push_back(is_null ? 1 : 0);
+    }
+    // The columns, for Add calls.
+    [[nodiscard]] std::vector<const ColumnBuffer*> Columns() const { return {&ids, &texts}; }
+    // How many rows the set holds.
+    [[nodiscard]] size_t Size() const { return rows.size(); }
+};
+
+using NullPartitionRows = std::array<std::vector<NullRow>, kSpillPartitions>;
+
+// Rows read back, NULL as nullopt; checks each column's flags cover all rows or none.
+std::vector<NullRow> NullRowsOf(const std::vector<ColumnBuffer>& out) {
+    const size_t n = out[0].i64.size();
+    EXPECT_TRUE(out[0].nulls.empty() || out[0].nulls.size() == n);
+    EXPECT_TRUE(out[1].nulls.empty() || out[1].nulls.size() == n);
+    std::vector<NullRow> rows;
+    for (size_t r = 0; r < n; ++r) {
+        const bool null_id = !out[0].nulls.empty() && out[0].nulls[r] != 0;
+        const bool null_text = !out[1].nulls.empty() && out[1].nulls[r] != 0;
+        rows.emplace_back(null_id ? std::nullopt : std::optional<int64_t>(out[0].i64[r]),
+                          null_text ? std::nullopt : std::optional<std::string>(std::string(View(out[1].str[r]))));
+    }
+    return rows;
+}
+
+// Each partition's rows from the batches written, sorted.
+NullPartitionRows ExpectedNull(const std::vector<const NullRowSet*>& batches) {
+    NullPartitionRows want;
+    for (const NullRowSet* b : batches) {
+        for (size_t i = 0; i < b->Size(); ++i) want[b->parts[i]].push_back(b->rows[i]);
+    }
+    for (auto& rows : want) std::sort(rows.begin(), rows.end());
+    return want;
+}
+
+// What a file's blocks look like, from their headers and rows.
+struct NullBlockCounts {
+    size_t flagged{0};  // blocks with a NULL section
+    size_t plain{0};    // blocks in today's format
+    size_t big_flagged{0};  // flagged blocks of several rows, over half a buffer
+    std::array<size_t, kSpillPartitions> flagged_in{};
+    std::array<size_t, kSpillPartitions> plain_in{};
+};
+
+// Checks each block: flagged only with a NULL, payload its values plus NULL section,
+// at most a buffer unless alone. Reads each partition back too.
+NullBlockCounts CheckNullBlocks(const SpillFile& file, const SecondDescriptorScope& second, NullPartitionRows& got) {
+    NullBlockCounts counts;
+    for (size_t p = 0; p < kSpillPartitions; ++p) {
+        for (const uint64_t at : file.blocks[p]) {
+            StringArena arena;
+            std::vector<ColumnBuffer> out;
+            file.ReadBlockAt(at, out, arena);
+            const std::vector<NullRow> rows = NullRowsOf(out);
+            uint64_t values = 0;
+            for (const StringRef& s : out[1].str) values += sizeof(int64_t) + sizeof(uint32_t) + s.size;
+            const size_t null_columns = (out[0].nulls.empty() ? 0 : 1) + (out[1].nulls.empty() ? 0 : 1);
+            const TempBlockHeader h = second.HeaderAt(at);
+            EXPECT_EQ(h.rows, rows.size());
+            EXPECT_EQ(h.columns, null_columns > 0 ? 2u | kBlockHasNulls : 2u) << "partition " << p;
+            EXPECT_EQ(h.payload_bytes, values + NullSectionBytes(2, null_columns, rows.size())) << "partition " << p;
+            if (rows.size() > 1) EXPECT_LE(h.payload_bytes, PartitionedWriter::kPartitionBufferBytes) << "partition " << p;
+            const bool flagged = null_columns > 0;
+            (flagged ? counts.flagged : counts.plain) += 1;
+            (flagged ? counts.flagged_in : counts.plain_in)[p] += 1;
+            if (flagged && rows.size() > 1 && h.payload_bytes > PartitionedWriter::kPartitionBufferBytes / 2) ++counts.big_flagged;
+            got[p].insert(got[p].end(), rows.begin(), rows.end());
+        }
+        EXPECT_EQ(file.rows[p], got[p].size()) << p;
+        std::sort(got[p].begin(), got[p].end());
+
+        // The whole partition read at once: flags line up across blocks with and without them.
+        StringArena arena;
+        std::vector<ColumnBuffer> out;
+        file.ReadPartition(p, out, arena);
+        std::vector<NullRow> whole = NullRowsOf(out);
+        std::sort(whole.begin(), whole.end());
+        EXPECT_EQ(whole, got[p]) << p;
+    }
+    return counts;
 }
 
 }  // namespace
@@ -630,6 +744,127 @@ TEST_F(ParallelSpillWriterTest, FailedFlushWithSomeRoomGivesTheRoomBack) {
     }
     EXPECT_NE(got, "");
     EXPECT_EQ(reservation.Bytes(), held);
+}
+
+TEST_F(ParallelSpillWriterTest, PartitionNullStreamsRoundTrip) {
+    // Eight batches over four partitions. Partition 1's ids are NULL in half of one batch;
+    // partition 2's texts are NULL now and then in the first three;
+    // partitions 0 and 3 never hold a NULL, though one batch keeps all-zero flags.
+    std::vector<NullRowSet> batches(8);
+    batches[4].keep_flags = true;
+    for (size_t call = 0; call < batches.size(); ++call) {
+        for (size_t j = 0; j < 8192; ++j) {
+            const auto id = static_cast<int64_t>(call * 8192 + j);
+            const size_t part = j % 4;
+            const bool null_id = part == 1 && call == 1 && j >= 4000;
+            const bool null_text = part == 2 && call < 3 && j % 10 == 2;
+            batches[call].Add(null_id ? std::nullopt : std::optional<int64_t>(id),
+                              null_text ? std::nullopt : std::optional<std::string>(TextOf(id, j % 9)), part);
+        }
+    }
+    // Partition 6: one row oversized only by its NULL section, so alone;
+    // its twin without a NULL, which fits a buffer; small NULL rows around them.
+    const size_t edge_text = PartitionedWriter::kPartitionBufferBytes - 2 - sizeof(int64_t) - sizeof(uint32_t);
+    NullRowSet edge;
+    for (int64_t i = 0; i < 30; ++i) edge.Add(i, std::nullopt, 6);
+    edge.Add(std::nullopt, TextOf(30, edge_text), 6);
+    edge.Add(31, TextOf(31, edge_text), 6);
+    for (int64_t i = 32; i < 60; ++i) edge.Add(i % 2 == 0 ? std::nullopt : std::optional<int64_t>(i), TextOf(i, 5), 6);
+    // Partition 7: one call of 10,000 rows, NULLs in both columns, more than a buffer.
+    NullRowSet dense;
+    for (int64_t i = 0; i < 10'000; ++i) {
+        dense.Add(i % 3 == 0 ? std::nullopt : std::optional<int64_t>(i), i % 4 == 0 ? std::nullopt : std::optional<std::string>(TextOf(i, 1 + i % 8)), 7);
+    }
+    std::vector<const NullRowSet*> all;
+    for (const NullRowSet& b : batches) all.push_back(&b);
+    all.push_back(&edge);
+    all.push_back(&dense);
+
+    // With room, refused, and with 2 KiB, where buffered rows meet a refused rest.
+    for (const size_t room : {kWorkerMinimumBytes, size_t{0}, size_t{2048}}) {
+        SCOPED_TRACE(room);
+        MemoryBudget budget(kWorkerMinimumBytes, 1);
+        MemoryReservation hog(&budget, 0);
+        ASSERT_TRUE(hog.Grow(kWorkerMinimumBytes - room));
+        MemoryReservation reservation(&budget, 0);
+        SecondDescriptorScope second;
+        std::optional<SpillFile> file;
+        {
+            PartitionedWriter writer(kArrays, dir_, &counters_, &reservation);
+            for (const NullRowSet& b : batches) writer.AddByPartition(b.Columns(), b.parts.data(), b.Size());
+            std::vector<uint32_t> rows(edge.Size());
+            for (uint32_t i = 0; i < rows.size(); ++i) rows[i] = i;
+            writer.Add(6, edge.Columns(), rows.data(), rows.size());
+            writer.AddByPartition(dense.Columns(), dense.parts.data(), dense.Size());
+            EXPECT_LE(reservation.Bytes(), std::min(room, kSpillPartitions * PartitionedWriter::kPartitionBufferBytes + TempFile::kWriteBufferBytes));
+            file = writer.TakeFile();
+        }
+        ASSERT_TRUE(file);
+        ASSERT_GE(second.fd, 0);
+        EXPECT_EQ(reservation.Bytes(), 0u);
+
+        NullPartitionRows got;
+        const NullBlockCounts counts = CheckNullBlocks(*file, second, got);
+        EXPECT_EQ(got, ExpectedNull(all));
+        EXPECT_EQ(counts.flagged_in[0], 0u) << "all-zero flags are never written";
+        EXPECT_EQ(counts.flagged_in[3], 0u);
+        EXPECT_GT(counts.plain_in[0], 1u);
+        EXPECT_GT(counts.flagged_in[1], 0u);
+        EXPECT_GT(counts.plain_in[1], 0u) << "a buffer after the NULLs starts without a NULL stream";
+        EXPECT_GT(counts.flagged_in[2], 0u);
+        EXPECT_GT(counts.plain_in[2], 0u);
+        if (room == kWorkerMinimumBytes) EXPECT_GT(counts.big_flagged, 0u) << "rows with NULLs are buffered, not written one by one";
+
+        // The row oversized only by its NULL section is written alone.
+        size_t alone_null = 0;
+        for (const uint64_t at : file->blocks[6]) {
+            StringArena arena;
+            std::vector<ColumnBuffer> out;
+            file->ReadBlockAt(at, out, arena);
+            const std::vector<NullRow> rows = NullRowsOf(out);
+            if (rows.size() == 1 && !rows[0].first && rows[0].second && rows[0].second->size() == edge_text) ++alone_null;
+        }
+        EXPECT_EQ(alone_null, 1u);
+
+        // Refused, the dense call is cut by exact payload, NULL section included:
+        // every block but the last fills to within one row of a buffer.
+        if (room == 0) {
+            const size_t row_most = sizeof(int64_t) + sizeof(uint32_t) + 8 + 2;
+            ASSERT_GT(file->blocks[7].size(), 2u);
+            for (size_t k = 0; k + 1 < file->blocks[7].size(); ++k) {
+                EXPECT_GT(second.HeaderAt(file->blocks[7][k]).payload_bytes + row_most, PartitionedWriter::kPartitionBufferBytes) << "block " << k;
+            }
+        }
+    }
+
+    // A call with no flags at all, into a buffer whose NULL stream has started:
+    // its rows still get their zeros, so the block's flags line up.
+    NullRowSet with_null;
+    NullRowSet without;
+    for (int64_t i = 0; i < 10; ++i) {
+        with_null.Add(i == 4 ? std::nullopt : std::optional<int64_t>(i), TextOf(i, 6), 9);
+        without.Add(100 + i, TextOf(100 + i, 6), 9);
+    }
+    ASSERT_TRUE(without.ids.nulls.empty() && without.texts.nulls.empty());
+    SecondDescriptorScope second;
+    std::optional<SpillFile> file;
+    {
+        PartitionedWriter writer(kArrays, dir_, &counters_, nullptr);
+        writer.AddByPartition(with_null.Columns(), with_null.parts.data(), with_null.Size());
+        writer.AddByPartition(without.Columns(), without.parts.data(), without.Size());
+        file = writer.TakeFile();
+    }
+    ASSERT_TRUE(file);
+    ASSERT_EQ(file->blocks[9].size(), 1u);
+    EXPECT_EQ(second.HeaderAt(file->blocks[9][0]).columns, 2u | kBlockHasNulls);
+    StringArena arena;
+    std::vector<ColumnBuffer> out;
+    file->ReadPartition(9, out, arena);
+    std::vector<uint8_t> want(20, 0);
+    want[4] = 1;
+    EXPECT_EQ(out[0].nulls, want);
+    EXPECT_TRUE(out[1].nulls.empty());
+    EXPECT_EQ(NullRowsOf(out).size(), 20u);
 }
 
 }  // namespace shilmandb::parallel

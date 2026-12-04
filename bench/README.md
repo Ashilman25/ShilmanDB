@@ -58,6 +58,11 @@ bench/
 │   ├── analyze_analyst_check.py the verdict against the fixed bars (report.md, cells.csv); the dev model choice (dev_report.md)
 │   ├── run_analyst_check.py     one command: prepare, describe, probe, key, generate, analyze in order; --dry-run prints them
 │   └── tests/                   (fake_bridge.py stands in for the bridge in client tests)
+├── null_check/        the NULL oracle: small tables with NULLs, queries, Postgres 17's answers (Python)
+│   ├── cases.py                 the 5 tables and the hand-written cases
+│   ├── generate.py              the seeded query generator (400 queries for seed 1)
+│   ├── record_postgres.py       records the answers into test/integration/data/null_oracle/; --check diffs them
+│   └── tests/                   (no Postgres needed)
 └── vector_check/      vector search check: pgvector strategy grid and learned stopping (Python)
     ├── vc_common.py             shared paths, text rules, distances, top-k, recall@10
     ├── questions.csv            the 210 written questions used as queries

@@ -35,7 +35,6 @@ struct ScanSpec {
     std::vector<std::unique_ptr<CompiledExpr>> multi;    // conjuncts reading several columns, or none
     std::vector<std::vector<uint32_t>> multi_columns;    // the columns each one reads, sorted
     std::vector<const Expression*> skip_conjuncts;       // from the plan, which must outlive the scan
-    std::vector<uint32_t> refuse_nulls;                  // columns whose NULLs are refused even if never read
     double dense_fraction{kDenseFraction};
 };
 
@@ -51,10 +50,8 @@ struct ScanCounters {
 // Throws DatabaseException for a column past the end or a table never loaded.
 [[nodiscard]] std::vector<uint32_t> ColumnarReadColumns(const TableInfo& table, const std::optional<std::vector<uint32_t>>& listed);
 
-// The error for reading a column that holds NULLs.
-[[nodiscard]] std::string ColumnarNullError(const std::string& column);
-
-// Slot k holds table column columns[k]; NUMERIC slots carry their precision.
+// Slot k holds table column columns[k]; NUMERIC slots carry their precision,
+// and a nullable column's slot may hold NULLs.
 [[nodiscard]] InputLayout ScanLayout(const ColumnarTable& table, const std::vector<uint32_t>& columns);
 
 // Splits a filter's AND tree, left first, and compiles each part into the spec.
@@ -86,7 +83,7 @@ public:
     // Needs Prepare first, which finds the table.
     [[nodiscard]] std::unique_ptr<LocalState> MakeLocal() const override;
 
-    // Refuses NULLs from chunk metadata, then filters the row group and decodes what's handed up.
+    // Filters the row group, keeping TRUE rows, then decodes what's handed up.
     void StartMorsel(size_t morsel, LocalState& local) const override;
 
     // Hands up the next kBatchSize survivors, every row active.
@@ -121,7 +118,7 @@ private:
     std::vector<VType> types_;       // per table column
     std::vector<VType> slot_types_;  // per handed-up slot
     std::vector<uint32_t> read_;     // every column the scan reads, sorted
-    std::vector<uint32_t> refused_;  // refuse_nulls in its order, then any other column read
+    std::vector<bool> nullable_;     // per table column: declared nullable
     std::vector<bool> handed_;       // per table column: handed up
     std::vector<size_t> last_use_;   // per table column: the last conjunct step reading it, 0 for none
     std::vector<size_t> groups_;     // the row groups to read, one per morsel

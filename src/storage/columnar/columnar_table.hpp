@@ -46,14 +46,15 @@ public:
     void ReadValue(RowPosition pos, uint32_t column, ColumnVector& out) const;
 
     // One chunk's rows into a typed array, as DecodeRows does; rows null means 0..n-1.
-    // The array must match the column's physical kind.
-    void ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, int64_t* out) const;
-    void ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, __int128* out) const;
-    void ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, double* out) const;
-    void ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, StringRef* out, StringArena& arena) const;
+    // The array matches the column's kind; nulls is written only for a chunk with NULLs.
+    void ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, int64_t* out, uint8_t* nulls = nullptr) const;
+    void ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, __int128* out, uint8_t* nulls = nullptr) const;
+    void ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, double* out, uint8_t* nulls = nullptr) const;
+    void ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, StringRef* out, StringArena& arena, uint8_t* nulls = nullptr) const;
 
     // A DICTIONARY chunk's codes for the listed rows, and its entries.
-    void ReadCodes(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, uint32_t* out) const;
+    // nulls works as in ReadRows; a NULL row's code is 0.
+    void ReadCodes(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, uint32_t* out, uint8_t* nulls = nullptr) const;
     void ReadDictionary(size_t group, uint32_t column, std::vector<StringRef>& out, StringArena& arena) const;
 
     // The chunk at group and column, after checking both.

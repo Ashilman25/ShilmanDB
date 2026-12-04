@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,7 @@
 #include "executor/parallel/nested_loop_join.hpp"
 #include "executor/parallel/pipeline.hpp"
 #include "executor/parallel/worker_pool.hpp"
+#include "parser/ast.hpp"
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
 #include "reference/reference.hpp"
@@ -694,6 +696,213 @@ TEST_F(ParallelNestedLoopJoinTest, OnlyANestedLoopJoinOrSpillingEverythingStopsK
     EXPECT_FALSE(compiled(loop, false).MayKeepOnFloors());
     EXPECT_TRUE(compiled(both, false).nested_loop_join);
     EXPECT_FALSE(compiled(both, false).MayKeepOnFloors());
+}
+
+// A column reference bound to candidate column c.
+std::unique_ptr<Expression> RefTo(uint32_t c) {
+    auto ref = std::make_unique<ColumnRef>();
+    ref->column_name = "c" + std::to_string(c);
+    ref->bound_index = c;
+    return ref;
+}
+
+// left < right.
+std::unique_ptr<Expression> Less(std::unique_ptr<Expression> left, std::unique_ptr<Expression> right) {
+    auto e = std::make_unique<BinaryOp>();
+    e->op = BinaryOp::Op::LT;
+    e->left = std::move(left);
+    e->right = std::move(right);
+    return e;
+}
+
+TEST_F(ParallelNestedLoopJoinTest, NullPredicateDoesNotPair) {
+    // Hand-fed: left x, one NULL with 1 behind it. Right rows k, v and s,
+    // v and s NULL in turn, values behind the flags that would pass if read.
+    // Candidates: x, k, v, s.
+    struct Right {
+        int64_t k;
+        std::optional<int64_t> v;
+        int64_t v_behind;
+        std::optional<std::string> s;
+    };
+    const std::vector<Right> right = {{0, 4, 0, "a"},  {1, std::nullopt, 100, "b"}, {2, -1, 0, std::nullopt}, {3, std::nullopt, -100, "d"},
+                                      {4, 2, 0, "e"},  {5, 6, 0, std::nullopt},     {6, std::nullopt, 7, "g"},  {7, 0, 0, "h"}};
+    const std::vector<std::optional<int64_t>> left = {0, 1, std::nullopt, 3, 5};
+    const std::string junk = "junk";
+
+    InputLayout cand;
+    cand.slot_of_column = {0, 1, 2, 3};
+    cand.slot_types = {kInt, kInt, kInt, kStr};
+    cand.slot_precision = {0, 0, 0, 0};
+    cand.slot_nullable = {1, 1, 1, 1};
+
+    // A candidate pair as (x, k, v or NULL, s or NULL).
+    using Pair = std::tuple<std::optional<int64_t>, int64_t, std::optional<int64_t>, std::optional<std::string>>;
+    const auto run = [&](std::unique_ptr<Expression> predicate) {
+        NestedLoopSpec spec;
+        spec.left_slots = {0};
+        spec.right_slots = {0, 1, 2};
+        spec.types = {kInt, kInt, kInt, kStr};
+        spec.predicate = CompiledExpr::Compile(*predicate, cand);
+        auto made = MakeNestedLoopJoin(std::move(spec));
+        QueryContext ctx{nullptr, nullptr};
+        Batch r;
+        ShapeBatch(r, {kInt, kInt, kStr});
+        r.Reset(static_cast<uint32_t>(right.size()));
+        uint8_t* v_nulls = r.slots[1].MutableNulls();
+        uint8_t* s_nulls = r.slots[2].MutableNulls();
+        for (size_t i = 0; i < right.size(); ++i) {
+            r.slots[0].I64()[i] = right[i].k;
+            r.slots[1].I64()[i] = right[i].v.value_or(right[i].v_behind);
+            v_nulls[i] = right[i].v ? 0 : 1;
+            const std::string& s = right[i].s ? *right[i].s : junk;
+            r.slots[2].Str()[i] = StringRef{s.data(), static_cast<uint32_t>(s.size())};
+            s_nulls[i] = right[i].s ? 0 : 1;
+        }
+        auto sink_local = made.first->MakeLocal();
+        made.first->Consume(r, *sink_local);
+        made.first->Combine(std::move(sink_local));
+        made.first->Finalize(ctx);
+
+        Batch l;
+        ShapeBatch(l, {kInt});
+        l.Reset(static_cast<uint32_t>(left.size()));
+        uint8_t* x_nulls = l.slots[0].MutableNulls();
+        for (size_t i = 0; i < left.size(); ++i) {
+            l.slots[0].I64()[i] = left[i].value_or(1);
+            x_nulls[i] = left[i] ? 0 : 1;
+        }
+        auto local = made.second->MakeLocal();
+        std::vector<Pair> got;
+        Batch out;
+        for (OpResult result = OpResult::HAVE_MORE_OUTPUT; result == OpResult::HAVE_MORE_OUTPUT;) {
+            result = made.second->Execute(l, out, local.get());
+            for (uint32_t k = 0; k < out.Active(); ++k) {
+                const uint32_t i = out.sel[k];
+                const auto value = [&](size_t slot) {
+                    return out.slots[slot].IsNullAt(i) ? std::nullopt : std::optional<int64_t>(out.slots[slot].I64()[i]);
+                };
+                const std::optional<std::string> s =
+                    out.slots[3].IsNullAt(i) ? std::nullopt : std::optional<std::string>(std::string(View(out.slots[3].StrAt(i))));
+                got.emplace_back(value(0), out.slots[1].I64()[i], value(2), s);
+            }
+        }
+        std::sort(got.begin(), got.end());
+        return got;
+    };
+    // Every pair whose test is TRUE, written by hand; NULL is never TRUE.
+    const auto pairs = [&](const std::function<std::optional<bool>(const std::optional<int64_t>&, const Right&)>& test) {
+        std::vector<Pair> want;
+        for (const auto& x : left) {
+            for (const Right& r : right) {
+                if (test(x, r) == std::optional<bool>(true)) want.emplace_back(x, r.k, r.v, r.s);
+            }
+        }
+        std::sort(want.begin(), want.end());
+        return want;
+    };
+    const auto less = [](const std::optional<int64_t>& a, const std::optional<int64_t>& b) -> std::optional<bool> {
+        if (!a || !b) return std::nullopt;
+        return *a < *b;
+    };
+
+    // x < v: a NULL on either side never pairs.
+    const auto x_below_v = pairs([&](const std::optional<int64_t>& x, const Right& r) { return less(x, r.v); });
+    EXPECT_EQ(run(Less(RefTo(0), RefTo(2))), x_below_v);
+    EXPECT_FALSE(x_below_v.empty());
+
+    // NOT (x < v): still NULL, so still no pair, whatever sits behind the flags.
+    auto negated = std::make_unique<UnaryOp>();
+    negated->op = UnaryOp::Op::NOT;
+    negated->operand = Less(RefTo(0), RefTo(2));
+    const auto not_below = pairs([&](const std::optional<int64_t>& x, const Right& r) -> std::optional<bool> {
+        const std::optional<bool> b = less(x, r.v);
+        if (!b) return std::nullopt;
+        return !*b;
+    });
+    EXPECT_EQ(run(std::move(negated)), not_below);
+    EXPECT_EQ(x_below_v.size() + not_below.size(), 4u * 5u) << "only the 4 non-NULL x times the 5 non-NULL v pair either way";
+
+    // v IS NULL pairs exactly the NULL rows; their flags come through the right store.
+    auto is_null = std::make_unique<NullTest>();
+    is_null->operand = RefTo(2);
+    EXPECT_EQ(run(std::move(is_null)), pairs([](const std::optional<int64_t>&, const Right& r) { return std::optional<bool>(!r.v); }));
+
+    // x < k reads no NULL, and the right side's NULLs come out unchanged.
+    const auto x_below_k = pairs([&](const std::optional<int64_t>& x, const Right& r) { return less(x, r.k); });
+    EXPECT_EQ(run(Less(RefTo(0), RefTo(1))), x_below_k);
+    EXPECT_TRUE(std::any_of(x_below_k.begin(), x_below_k.end(), [](const Pair& p) { return !std::get<3>(p); }));
+
+    // Through SQL at 1 and 18 threads, in both join orders. With a NULL beside
+    // the test a pair is TRUE, FALSE or NULL; only TRUE pairs.
+    std::vector<std::pair<int64_t, int64_t>> below;
+    std::vector<std::pair<int64_t, int64_t>> not_below_sql;
+    for (uint32_t ra = 0; ra < 300; ++ra) {
+        for (uint32_t rb = 0; rb < 200; ++rb) {
+            const int64_t x = (ra * 37) % 500;
+            const int64_t y = (rb * 53) % 400;
+            (x < y ? below : not_below_sql).emplace_back(x, y);
+        }
+    }
+    std::sort(below.begin(), below.end());
+    std::sort(not_below_sql.begin(), not_below_sql.end());
+    const std::vector<std::pair<int64_t, int64_t>> none;
+    const std::vector<std::pair<std::string, const std::vector<std::pair<int64_t, int64_t>>*>> queries = {
+        {"SELECT a_x, b_y FROM a JOIN b ON (a_x < b_y) OR NULL", &below},
+        {"SELECT a_x, b_y FROM a JOIN b ON NOT ((a_x < b_y) OR NULL)", &none},
+        {"SELECT a_x, b_y FROM a JOIN b ON NOT ((a_x < b_y) AND NULL)", &not_below_sql},
+        {"SELECT a_x, b_y FROM a, b WHERE NOT ((a_x < b_y) AND NULL)", &not_below_sql},
+    };
+    for (const auto& [sql, want] : queries) {
+        for (const unsigned threads : {1u, 18u}) {
+            for (const std::vector<int>& order : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
+                QueryOptions options;
+                options.threads = threads;
+                options.forced_join_order = order;
+                const QueryResult got = db_->ExecuteSQL(sql, options);
+                std::vector<std::pair<int64_t, int64_t>> rows;
+                for (const Tuple& t : got.tuples) rows.emplace_back(t.GetValue(got.schema, 0).integer_, t.GetValue(got.schema, 1).integer_);
+                std::sort(rows.begin(), rows.end());
+                EXPECT_EQ(rows, *want) << sql << ", " << threads << " threads, order " << order[0];
+            }
+        }
+    }
+
+    // The right rows' NULL flags count against the budget, a byte a row per column
+    // keeping them. 500,000 rows of two integers take 8,000,000 bytes, inside one
+    // 8 MiB floor; with flags, 8,500,000.
+    for (const bool with_nulls : {false, true}) {
+        MemoryBudget budget(kWorkerMinimumBytes, 1);
+        std::string error;
+        {
+            NestedLoopSpec spec;
+            spec.left_slots = {0};
+            spec.right_slots = {0, 1};
+            spec.types = {kInt, kInt, kInt};
+            auto made = MakeNestedLoopJoin(std::move(spec));
+            QueryContext ctx{nullptr, nullptr};
+            ctx.budget = &budget;
+            auto local = made.first->MakeWorkerLocal(ctx, 0);
+            Batch b;
+            ShapeBatch(b, {kInt, kInt});
+            try {
+                for (uint32_t at = 0; at < 500000; at += kBatchSize) {
+                    const uint32_t n = std::min<uint32_t>(kBatchSize, 500000 - at);
+                    b.Reset(n);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        b.slots[0].I64()[i] = at + i;
+                        b.slots[1].I64()[i] = at + i;
+                    }
+                    if (with_nulls) b.slots[1].MutableNulls()[0] = 1;
+                    made.first->Consume(b, *local);
+                }
+            } catch (const std::exception& e) {
+                error = e.what();
+            }
+        }
+        EXPECT_EQ(error, with_nulls ? "the nested-loop join's right side needs more than the memory limit (" + std::to_string(kWorkerMinimumBytes) + " bytes)" : "");
+        EXPECT_EQ(budget.HeldBytes(), 0u);
+    }
 }
 
 }  // namespace

@@ -5,6 +5,7 @@
 #include "planner/expression_binder.hpp"
 #include "planner/column_usage.hpp"
 #include "planner/or_factoring.hpp"
+#include "planner/nullability.hpp"
 #include "common/exception.hpp"
 #include "types/value.hpp"
 #include <algorithm>
@@ -87,6 +88,9 @@ void CollectTableIndices(const Expression* expr, const std::vector<TableRef>& ta
     } else if (const auto* un = dynamic_cast<const UnaryOp*>(expr)) {
         CollectTableIndices(un->operand.get(), tables, table_infos, indices);
 
+    } else if (const auto* test = dynamic_cast<const NullTest*>(expr)) {
+        CollectTableIndices(test->operand.get(), tables, table_infos, indices);
+
     } else if (const auto* agg = dynamic_cast<const Aggregate*>(expr)) {
         CollectTableIndices(agg->arg.get(), tables, table_infos, indices);
     }
@@ -112,6 +116,8 @@ bool HasUnplacedColumn(const Expression* expr, const std::vector<TableRef>& tabl
         }
         case ExprType::UNARY_OP:
             return HasUnplacedColumn(static_cast<const UnaryOp*>(expr)->operand.get(), tables, table_infos);
+        case ExprType::IS_NULL:
+            return HasUnplacedColumn(static_cast<const NullTest*>(expr)->operand.get(), tables, table_infos);
         case ExprType::AGGREGATE:
             return HasUnplacedColumn(static_cast<const Aggregate*>(expr)->arg.get(), tables, table_infos);
         case ExprType::CASE: {
@@ -152,6 +158,9 @@ public:
             }
             case ExprType::UNARY_OP:
                 Add(static_cast<const UnaryOp*>(expr)->operand.get());
+                return;
+            case ExprType::IS_NULL:
+                Add(static_cast<const NullTest*>(expr)->operand.get());
                 return;
             case ExprType::AGGREGATE: {
                 // COUNT(*) reads no column.
@@ -373,6 +382,8 @@ bool ExpressionEquals(const Expression* a, const Expression* b) {
         case ExprType::LITERAL: {
             const auto* al = static_cast<const Literal*>(a);
             const auto* bl = static_cast<const Literal*>(b);
+            // NULL equals only NULL here; Value's == throws on a NULL beside a typed value.
+            if (al->value.IsNull() || bl->value.IsNull()) return al->value.IsNull() && bl->value.IsNull();
             return al->value == bl->value;
         }
         case ExprType::BINARY_OP: {
@@ -384,6 +395,11 @@ bool ExpressionEquals(const Expression* a, const Expression* b) {
             const auto* au = static_cast<const UnaryOp*>(a);
             const auto* bu = static_cast<const UnaryOp*>(b);
             return au->op == bu->op && ExpressionEquals(au->operand.get(), bu->operand.get()); 
+        }
+        case ExprType::IS_NULL: {
+            const auto* an = static_cast<const NullTest*>(a);
+            const auto* bn = static_cast<const NullTest*>(b);
+            return an->negated == bn->negated && ExpressionEquals(an->operand.get(), bn->operand.get());
         }
         case ExprType::AGGREGATE: {
             const auto* aa = static_cast<const Aggregate*>(a);
@@ -417,6 +433,9 @@ bool HasAggregate(const Expression* expr) {
     }
     if (const auto* un = dynamic_cast<const UnaryOp*>(expr)) {
         return HasAggregate(un->operand.get());
+    }
+    if (const auto* test = dynamic_cast<const NullTest*>(expr)) {
+        return HasAggregate(test->operand.get());
     }
     if (const auto* ce = dynamic_cast<const CaseExpression*>(expr)) {
         for (const auto& [cond, result] : ce->when_clauses) {
@@ -489,6 +508,10 @@ void ExtractAggregates(std::unique_ptr<Expression>& expr, std::vector<std::uniqu
         ExtractAggregates(un->operand, agg_exprs, agg_funcs, agg_out_names);
         return;
     }
+    if (auto* test = dynamic_cast<NullTest*>(expr.get())) {
+        ExtractAggregates(test->operand, agg_exprs, agg_funcs, agg_out_names);
+        return;
+    }
     if (auto* ce = dynamic_cast<CaseExpression*>(expr.get())) {
         for (auto& [cond, result] : ce->when_clauses) {
             ExtractAggregates(cond, agg_exprs, agg_funcs, agg_out_names);
@@ -499,8 +522,9 @@ void ExtractAggregates(std::unique_ptr<Expression>& expr, std::vector<std::uniqu
     }
 }
 
-// An expression's result type. COUNT gives count_type: BIGINT in parallel plans, else INTEGER.
-auto ResolveExprType(const Expression* expr, const Schema& schema, TypeId count_type = TypeId::INTEGER) -> TypeId {
+// An expression's result type, or INVALID when only NULL literals decide it.
+// COUNT gives count_type: BIGINT in parallel plans, else INTEGER.
+auto ResolveTypeOrUnknown(const Expression* expr, const Schema& schema, TypeId count_type) -> TypeId {
     if (const auto* col = dynamic_cast<const ColumnRef*>(expr)) {
         for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) {
             if (schema.GetColumn(i).name == col->column_name) {
@@ -511,7 +535,7 @@ auto ResolveExprType(const Expression* expr, const Schema& schema, TypeId count_
     }
     
     if (const auto* lit = dynamic_cast<const Literal*>(expr)) {
-        return lit->value.type_;
+        return lit->value.type_;  // INVALID for NULL
     }
     if (const auto* agg = dynamic_cast<const Aggregate*>(expr)) {
         switch (agg->func) {
@@ -523,27 +547,35 @@ auto ResolveExprType(const Expression* expr, const Schema& schema, TypeId count_
                 return TypeId::DECIMAL;
             case Aggregate::Func::MIN:
             case Aggregate::Func::MAX:
-                return agg->arg ? ResolveExprType(agg->arg.get(), schema, count_type) : TypeId::INTEGER;
+                return agg->arg ? ResolveTypeOrUnknown(agg->arg.get(), schema, count_type) : TypeId::INTEGER;
         }
     }
     if (const auto* ce = dynamic_cast<const CaseExpression*>(expr)) {
         if (ce->when_clauses.empty()) return TypeId::INTEGER;  // guarded by parser
 
-        TypeId resolved = ResolveExprType(ce->when_clauses[0].second.get(), schema, count_type);
-        for (size_t i = 1; i < ce->when_clauses.size(); ++i) {
-            auto t = ResolveExprType(ce->when_clauses[i].second.get(), schema, count_type);
-            auto merged = CommonType(resolved, t);
-
-            if (merged == TypeId::INVALID) {
-                return ResolveExprType(ce->when_clauses[0].second.get(), schema, count_type);
+        // A NULL branch takes the other branches' type.
+        TypeId resolved = TypeId::INVALID;
+        TypeId first = TypeId::INVALID;
+        for (const auto& branch : ce->when_clauses) {
+            const TypeId t = ResolveTypeOrUnknown(branch.second.get(), schema, count_type);
+            if (t == TypeId::INVALID) continue;
+            if (resolved == TypeId::INVALID) {
+                resolved = first = t;
+                continue;
             }
+            const TypeId merged = CommonType(resolved, t);
+            if (merged == TypeId::INVALID) return first;
             resolved = merged;
         }
 
         if (ce->else_clause) {
-            auto t = ResolveExprType(ce->else_clause.get(), schema, count_type);
-            auto merged = CommonType(resolved, t);
-            if (merged != TypeId::INVALID) resolved = merged;
+            const TypeId t = ResolveTypeOrUnknown(ce->else_clause.get(), schema, count_type);
+            if (resolved == TypeId::INVALID) {
+                resolved = t;
+            } else if (t != TypeId::INVALID) {
+                const TypeId merged = CommonType(resolved, t);
+                if (merged != TypeId::INVALID) resolved = merged;
+            }
         }
         return resolved;
     }
@@ -555,8 +587,10 @@ auto ResolveExprType(const Expression* expr, const Schema& schema, TypeId count_
             case Op::LIKE:
                 return TypeId::INTEGER;  // boolean result
             case Op::ADD: case Op::SUB: case Op::MUL: case Op::DIV: {
-                auto lt = ResolveExprType(bin->left.get(), schema, count_type);
-                auto rt = ResolveExprType(bin->right.get(), schema, count_type);
+                auto lt = ResolveTypeOrUnknown(bin->left.get(), schema, count_type);
+                auto rt = ResolveTypeOrUnknown(bin->right.get(), schema, count_type);
+                if (lt == TypeId::INVALID) return rt;
+                if (rt == TypeId::INVALID) return lt;
                 auto merged = CommonType(lt, rt);
                 return merged == TypeId::INVALID ? lt : merged;
             }
@@ -564,9 +598,19 @@ auto ResolveExprType(const Expression* expr, const Schema& schema, TypeId count_
     }
     if (const auto* un = dynamic_cast<const UnaryOp*>(expr)) {
         if (un->op == UnaryOp::Op::NOT) return TypeId::INTEGER;
-        return ResolveExprType(un->operand.get(), schema, count_type);
+        return ResolveTypeOrUnknown(un->operand.get(), schema, count_type);
+    }
+    if (dynamic_cast<const NullTest*>(expr) != nullptr) {
+        return TypeId::INTEGER;  // boolean result
     }
     return TypeId::INTEGER;
+}
+
+// An expression's result type. When only NULL literals set it, it's VARCHAR,
+// as Postgres reads an unknown type as text.
+auto ResolveExprType(const Expression* expr, const Schema& schema, TypeId count_type = TypeId::INTEGER) -> TypeId {
+    const TypeId type = ResolveTypeOrUnknown(expr, schema, count_type);
+    return type == TypeId::INVALID ? TypeId::VARCHAR : type;
 }
 
 // Adds every column name the expression reads; an unknown kind reads every column.
@@ -586,6 +630,9 @@ void CollectReadNames(const Expression* expr, std::unordered_set<std::string>& n
         }
         case ExprType::UNARY_OP:
             CollectReadNames(static_cast<const UnaryOp*>(expr)->operand.get(), names, reads_all);
+            return;
+        case ExprType::IS_NULL:
+            CollectReadNames(static_cast<const NullTest*>(expr)->operand.get(), names, reads_all);
             return;
         case ExprType::AGGREGATE: {
             // COUNT(*) reads no column.
@@ -658,6 +705,11 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     join_info_ = JoinOrderInfo{};
     step_nodes_.clear();
     scan_nodes_.clear();
+
+    // Outer joins can't run yet, so I refuse them before any planning.
+    for (const auto& join : stmt.joins) {
+        if (join.join_type == JoinType::LEFT) throw DatabaseException("LEFT JOIN isn't supported yet");
+    }
 
     std::vector<TableRef> tables;
     std::vector<TableInfo*> table_infos;
@@ -969,13 +1021,17 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
             }
             step_nodes_.push_back(current.get());
         }
+    }
 
-        if (!residual_predicates.empty()) {
-            auto residual = CombinePredicates(residual_predicates);
-            auto filter = std::make_unique<FilterPlanNode>(current->output_schema, std::move(residual));
-            filter->children.push_back(std::move(current));
-            current = std::move(filter);
-        }
+    // The terms no scan or join step took filter the whole result here.
+    // On one table those are terms I can't place: no column, CASE-only columns,
+    // a name no table has (binding then fails it), or a qualifier naming no table
+    // (WHERE t2.a = 5 over FROM t), which binds by its bare name.
+    if (!residual_predicates.empty()) {
+        auto residual = CombinePredicates(residual_predicates);
+        auto filter = std::make_unique<FilterPlanNode>(current->output_schema, std::move(residual));
+        filter->children.push_back(std::move(current));
+        current = std::move(filter);
     }
 
     // Parallel planning types COUNT as BIGINT; planning without it keeps INTEGER.
@@ -995,6 +1051,8 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     };
 
     if (!stmt.group_by.empty() || has_aggregate_in_select() || has_aggregate_in_order_by()) {
+        // With no GROUP BY, empty input gives one row of NULL SUM, AVG, MIN, MAX.
+        const bool global = stmt.group_by.empty();
         std::vector<std::unique_ptr<Expression>> agg_exprs;
         std::vector<Aggregate::Func> agg_funcs;
         std::vector<std::string> agg_out_names;
@@ -1040,7 +1098,8 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
                         : TypeId::INTEGER;
                     break;
             }
-            agg_columns.emplace_back(agg_out_names[i], col_type);
+            const bool nullable = AggregateMayBeNull(agg_funcs[i], agg_exprs[i].get(), current->output_schema, global);
+            agg_columns.emplace_back(agg_out_names[i], col_type, nullable);
         }
 
         Schema agg_schema(std::move(agg_columns));
@@ -1081,7 +1140,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
                     : DeriveColumnName(item.expr.get());
                 auto col_type = ResolveExprType(item.expr.get(), current->output_schema, count_type);
 
-                proj_columns.emplace_back(col_name, col_type);
+                proj_columns.emplace_back(col_name, col_type, MayBeNull(*item.expr, current->output_schema));
                 proj_exprs.push_back(std::move(item.expr));
             }
         }

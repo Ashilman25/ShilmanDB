@@ -46,9 +46,19 @@ def test_compare_rows_row_count_mismatch() -> None:
 
 
 # sqlite_cells
-def test_sqlite_cells_null_is_zero() -> None:
-    assert mod.sqlite_cells((None, 3, 1.5, "x")) == ["0", "3", "1.5", "x"]
-    assert mod.compare_rows([mod.sqlite_cells((0, None))], [["0", "0.000000"]]) is None
+def test_null_matches_null(tmp_path: Path) -> None:
+    assert mod.sqlite_cells((None, 3, 1.5, "x")) == ["NULL", "3", "1.5", "x"]
+    assert mod.compare_rows([mod.sqlite_cells((None, 0))], [["NULL", "0.000000"]]) is None
+    assert mod.compare_rows([mod.sqlite_cells((None,))], [["0"]]) is not None
+    assert mod.compare_rows([mod.sqlite_cells((0,))], [["NULL"]]) is not None
+
+    # load_tpch writes a NULL cell as NULL; a 0 where SQLite has NULL fails.
+    for name, cell in (("null", "NULL"), ("zero", "0")):
+        write_folder(tmp_path / name, ["SELECT SUM(a) FROM t WHERE a < 0"])
+        (tmp_path / name / "stream_results.csv").write_text(RESULTS_HEADER + f"0,0,0,{cell}\n")
+    rows = mod.check_folders("0.01", [tmp_path / "null", tmp_path / "zero"], lambda sql: [(None,)])
+    assert [(row.config, row.status) for row in rows] == [("null", "PASS"), ("zero", "FAIL")]
+    assert "NULL" in rows[1].detail
 
 
 # load_items

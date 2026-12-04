@@ -471,21 +471,68 @@ TEST_F(ParallelIndexScanSourceTest, EachPageAtMostOncePerColumn) {
     }
 }
 
-TEST_F(ParallelIndexScanSourceTest, NullsRefusedOnlyInGroupsWithMatches) {
-    // nul's one NULL sits in group 15; the clean range reads only group 1.
+// nul's one NULL sits in group 15. Index scans hand it up, count around it
+// and filter it three-valued, in groups with and without it.
+TEST_F(ParallelIndexScanSourceTest, ReadsNullsInListedColumns) {
     Database& db = Db();
     const std::string clean = "SELECT k, nul FROM ix WHERE k >= 70000 AND k <= 70500";
-    const QueryResult want = Reference(db, clean);
-    EXPECT_EQ(want.tuples.size(), 501u);
-    const std::string today = "column 'nul' holds NULLs, which queries can't read yet";
     const std::string hit = "SELECT k, nul FROM ix WHERE k >= 983100 AND k <= 983200";
-    EXPECT_EQ(ErrorOf([&] { (void)Reference(db, hit); }), today);
+    const std::string many = "SELECT COUNT(nul), COUNT(*), SUM(nul) FROM ix WHERE p >= 380000 AND p <= 420000";
+    for (const std::string& sql : {clean, hit, many}) ASSERT_NE(FindNode(*ParallelPlan(db, sql), PlanNodeType::INDEX_SCAN), nullptr) << sql;
+
+    // What the range over p holds: its rows, how many have nul, and their sum.
+    int64_t rows_in_p = 0;
+    int64_t values_in_p = 0;
+    int64_t sum_in_p = 0;
+    for (uint32_t r = 0; r < kRows; ++r) {
+        if (P(r) < 380000 || P(r) > 420000) continue;
+        ++rows_in_p;
+        if (r == kNullRow) continue;
+        ++values_in_p;
+        sum_in_p += r % 100;
+    }
+    ASSERT_GE(P(kNullRow), 380000u) << "the NULL's row is in the range";
+    ASSERT_LE(P(kNullRow), 420000u) << "the NULL's row is in the range";
+
+    const QueryResult want_clean = Reference(db, clean);
+    EXPECT_EQ(want_clean.tuples.size(), 501u);
     for (unsigned threads : kThreads) {
         SCOPED_TRACE(threads);
-        EXPECT_EQ(Difference(Run(db, clean, ExecutionMode::PARALLEL, threads), want), "");
-        EXPECT_EQ(ErrorOf([&] { (void)Run(db, hit, ExecutionMode::PARALLEL, threads); }), today);
-        // Matches across many groups, one of them the NULL's, on several workers.
-        EXPECT_EQ(ErrorOf([&] { (void)Run(db, "SELECT nul FROM ix WHERE p >= 1000 AND p <= 41000", ExecutionMode::PARALLEL, threads); }), today);
+        EXPECT_EQ(Difference(Run(db, clean, ExecutionMode::PARALLEL, threads), want_clean), "");
+
+        const QueryResult got = Run(db, hit, ExecutionMode::PARALLEL, threads);
+        ASSERT_EQ(got.tuples.size(), 101u);
+        for (const Tuple& t : got.tuples) {
+            const auto k = static_cast<uint32_t>(t.GetValue(got.schema, 0).integer_);
+            const Value nul = t.GetValue(got.schema, 1);
+            EXPECT_EQ(nul.IsNull(), k == kNullRow) << "k " << k;
+            if (!nul.IsNull()) EXPECT_EQ(nul.integer_, static_cast<int32_t>(k % 100)) << "k " << k;
+        }
+
+        const QueryResult counted = Run(db, many, ExecutionMode::PARALLEL, threads);
+        ASSERT_EQ(counted.tuples.size(), 1u);
+        EXPECT_EQ(counted.tuples[0].GetValue(counted.schema, 0).bigint_, values_in_p);
+        EXPECT_EQ(counted.tuples[0].GetValue(counted.schema, 1).bigint_, rows_in_p);
+        EXPECT_DOUBLE_EQ(counted.tuples[0].GetValue(counted.schema, 2).decimal_, static_cast<double>(sum_in_p));
+
+        // A filter fused into the index scan: the NULL row passes only IS NULL.
+        struct Case {
+            std::string where;
+            size_t rows;
+        };
+        size_t below = 0;
+        size_t not_above = 0;
+        for (uint32_t k = 983100; k <= 983200; ++k) {
+            if (k == kNullRow) continue;
+            below += k % 100 < 50 ? 1 : 0;
+            not_above += k % 100 <= 50 ? 1 : 0;
+        }
+        const Case cases[] = {{"nul < 50", below}, {"NOT (nul > 50)", not_above}, {"nul IS NULL", 1}, {"nul IS NOT NULL", 100}};
+        for (const Case& c : cases) {
+            const std::string sql = "SELECT k FROM ix WHERE k >= 983100 AND k <= 983200 AND " + c.where;
+            ASSERT_NE(FindNode(*ParallelPlan(db, sql), PlanNodeType::INDEX_SCAN), nullptr) << sql;
+            EXPECT_EQ(Run(db, sql, ExecutionMode::PARALLEL, threads).tuples.size(), c.rows) << sql;
+        }
 
         BufferPoolManager* bpm = db.GetBufferPoolManager();
         for (size_t f = 0; f < bpm->GetPoolSize(); ++f) {
@@ -493,7 +540,6 @@ TEST_F(ParallelIndexScanSourceTest, NullsRefusedOnlyInGroupsWithMatches) {
         }
         EXPECT_FALSE(bpm->IsConcurrent());
         EXPECT_NO_THROW(bpm->DropAllPages());
-        EXPECT_EQ(Run(db, "SELECT k FROM ix WHERE k <= 9", ExecutionMode::PARALLEL, threads).tuples.size(), 10u);
     }
 }
 

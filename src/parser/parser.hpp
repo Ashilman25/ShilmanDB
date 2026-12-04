@@ -29,7 +29,10 @@ private:
     [[nodiscard]] std::unique_ptr<Expression> ParseWhereClause();
     [[nodiscard]] std::unique_ptr<Expression> ParseExpression();
     [[nodiscard]] std::unique_ptr<Expression> ParseAndExpr();
+    [[nodiscard]] std::unique_ptr<Expression> ParseNot();
+    [[nodiscard]] std::unique_ptr<Expression> ParseIsNull();
     [[nodiscard]] std::unique_ptr<Expression> ParseComparison();
+    [[nodiscard]] std::unique_ptr<Expression> ParseComparisonTail(std::unique_ptr<Expression> left);
     [[nodiscard]] std::unique_ptr<Expression> ParseBetweenTail(std::unique_ptr<Expression> lhs, bool negated);
     [[nodiscard]] std::unique_ptr<Expression> ParseInTail(std::unique_ptr<Expression> lhs, bool negated);
     [[nodiscard]] std::unique_ptr<Expression> ParseLikeTail(std::unique_ptr<Expression> lhs, bool negated);

@@ -4,6 +4,7 @@
 #include "executor/parallel/memory_budget.hpp"
 #include "executor/parallel/spill_partitions.hpp"
 #include "executor/parallel/temp_file.hpp"
+#include "storage/columnar/crc32c.hpp"
 #include "storage/columnar/string_arena.hpp"
 #include <fcntl.h>
 #include <unistd.h>
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -589,6 +591,361 @@ TEST_F(ParallelTempFileTest, PartitionedWriterFlushesWhenRefused) {
         }
     }
     EXPECT_EQ(budget.HeldBytes(), 0u);
+}
+
+namespace {
+
+// FixedColumns' first three rows as one block, from the writer before NULL sections existed.
+constexpr const char* kTodaysBlockHex =
+    "fba81c9d04000000030000000000000073000000000000002a00000000000000f9ffffffffffffff07ca9a3b00000000984fc3dae74212ed4200000000000000fbffffffffffffffffffffffffffffff00000000000000000000000000000000000000000000f83f0000000000000080000000046bf414420200000000000000050000006162636166c3a9";
+
+// Two hex digits per byte.
+std::string HexOf(const std::vector<char>& bytes) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string hex;
+    for (const char ch : bytes) {
+        const auto b = static_cast<unsigned char>(ch);
+        hex += kDigits[b >> 4];
+        hex += kDigits[b & 15];
+    }
+    return hex;
+}
+
+// A block header read from a file's bytes at offset.
+TempBlockHeader HeaderAt(const std::vector<char>& bytes, uint64_t offset) {
+    TempBlockHeader h{};
+    std::memcpy(&h, bytes.data() + offset, sizeof(h));
+    return h;
+}
+
+const std::vector<ValueArray> kEveryArray = {ValueArray::I64, ValueArray::I128, ValueArray::F64, ValueArray::STR};
+
+// Five rows of every array kind; the writers write the first three.
+struct FixedColumns {
+    StringArena arena;
+    ColumnBuffer c0, c1, c2, c3;
+    FixedColumns() {
+        c0.i64 = {42, -7, 1'000'000'007, 5, 6};
+        c1.i128 = {static_cast<__int128>(1234567890123LL) * 1'000'000'007 + 11, -5, 0, 8, 9};
+        c2.f64 = {1.5, -0.0, 2.25e10, 3.0, 4.0};
+        for (const char* s : {"ab", "", "caf\xc3\xa9", "d", "e"}) c3.str.push_back(arena.Copy(s));
+    }
+    [[nodiscard]] std::vector<const ColumnBuffer*> Columns() const { return {&c0, &c1, &c2, &c3}; }
+    // Gives every column these NULL flags.
+    void SetNulls(const std::vector<uint8_t>& flags) {
+        for (ColumnBuffer* c : {&c0, &c1, &c2, &c3}) c->nulls = flags;
+    }
+};
+
+// A budget whose only worker's floor another reservation holds, so the writer is refused.
+struct Refused {
+    MemoryBudget budget{kWorkerMinimumBytes, 1};
+    MemoryReservation hog{&budget, 0};
+    MemoryReservation room{&budget, 0};
+    Refused() { EXPECT_TRUE(hog.Grow(kWorkerMinimumBytes)); }
+};
+
+// Overwrites a block's bytes from offset 0 with block, its CRC recomputed when asked.
+void PatchBlock(int fd, std::vector<char> block, bool fix_crc) {
+    if (fix_crc) {
+        const TempBlockHeader h = HeaderAt(block, 0);
+        const uint32_t crc = Crc32c(block.data() + sizeof(h.crc), sizeof(TempBlockHeader) - sizeof(h.crc) + h.payload_bytes);
+        std::memcpy(block.data(), &crc, sizeof(crc));
+    }
+    ASSERT_EQ(::pwrite(fd, block.data(), block.size(), 0), static_cast<ssize_t>(block.size()));
+}
+
+}  // namespace
+
+TEST_F(ParallelTempFileTest, NoNullBlockIsTodaysBytes) {
+    // Every writer's file for the first three rows: one block, today's bytes.
+    const auto files = [this](const FixedColumns& t) {
+        const std::vector<uint32_t> rows = {0, 1, 2};
+        std::vector<std::vector<char>> out;
+        {
+            SecondDescriptorScope second;
+            TempFile f(dir_, nullptr);
+            (void)f.WriteBlock(t.Columns(), kEveryArray, 0, 3);
+            f.FinishWriting();
+            out.push_back(second.Contents(f.Bytes()));
+        }
+        {
+            SecondDescriptorScope second;
+            TempFile f(dir_, nullptr);
+            (void)f.WriteRows(t.Columns(), kEveryArray, rows.data(), rows.size());
+            f.FinishWriting();
+            out.push_back(second.Contents(f.Bytes()));
+        }
+        for (const bool refused : {false, true}) {
+            SecondDescriptorScope second;
+            Refused budget;
+            PartitionedWriter writer(kEveryArray, dir_, nullptr, refused ? &budget.room : nullptr);
+            writer.Add(5, t.Columns(), rows.data(), rows.size());
+            std::optional<SpillFile> spilled = writer.TakeFile();
+            EXPECT_TRUE(spilled.has_value());
+            if (spilled) out.push_back(second.Contents(spilled->file.Bytes()));
+        }
+        return out;
+    };
+
+    FixedColumns plain;
+    FixedColumns zeros;
+    zeros.SetNulls({0, 0, 0, 0, 0});
+    FixedColumns elsewhere;  // NULLs only in rows no writer writes
+    elsewhere.SetNulls({0, 0, 0, 1, 1});
+    for (const FixedColumns* t : {&plain, &zeros, &elsewhere}) {
+        SCOPED_TRACE(t == &plain ? "no NULL arrays" : (t == &zeros ? "all-zero arrays" : "NULLs in other rows"));
+        const std::vector<std::vector<char>> got = files(*t);
+        ASSERT_EQ(got.size(), 4u);
+        for (size_t w = 0; w < got.size(); ++w) {
+            SCOPED_TRACE(w);
+            EXPECT_EQ(HexOf(got[w]), kTodaysBlockHex);
+            ASSERT_GE(got[w].size(), sizeof(TempBlockHeader));
+            const TempBlockHeader h = HeaderAt(got[w], 0);
+            EXPECT_EQ(h.columns, 4u) << "no NULL, so no flag";
+            EXPECT_EQ(h.crc, HeaderAt(got[0], 0).crc);
+        }
+    }
+
+    // Many blocks over every partition: zero arrays move no block cut, count or byte.
+    const RandomTable table(20'000, 3, 5'000);
+    ColumnBuffer ids = table.ids;
+    ColumnBuffer texts = table.texts;
+    ColumnBuffer doubles = table.doubles;
+    for (ColumnBuffer* c : {&ids, &texts, &doubles}) c->nulls.assign(table.rows.size(), 0);
+    std::vector<uint8_t> parts(table.rows.size());
+    for (size_t i = 0; i < parts.size(); ++i) parts[i] = static_cast<uint8_t>(table.PartitionOfRow(i));
+    // The file the writer makes from these columns; writes gets its pwrite calls.
+    const auto file_of = [&](const std::vector<const ColumnBuffer*>& cols, size_t room, uint64_t& writes) {
+        const uint64_t before = TempFile::WriteCallsForTest();
+        MemoryBudget budget(kWorkerMinimumBytes, 1);
+        MemoryReservation reservation(&budget, 0);
+        EXPECT_TRUE(reservation.Grow(kWorkerMinimumBytes - room));
+        SecondDescriptorScope second;
+        PartitionedWriter writer(kRowArrays, dir_, nullptr, &reservation);
+        for (size_t at = 0; at < parts.size(); at += 2048) {
+            std::vector<ColumnBuffer> slice(cols.size());
+            std::vector<uint32_t> rows;
+            for (size_t i = at; i < std::min(parts.size(), at + 2048); ++i) rows.push_back(static_cast<uint32_t>(i));
+            std::vector<const ColumnBuffer*> slice_cols;
+            for (size_t c = 0; c < cols.size(); ++c) {
+                const ColumnBuffer& from = *cols[c];
+                for (const uint32_t r : rows) {
+                    if (!from.i64.empty()) slice[c].i64.push_back(from.i64[r]);
+                    if (!from.f64.empty()) slice[c].f64.push_back(from.f64[r]);
+                    if (!from.str.empty()) slice[c].str.push_back(from.str[r]);
+                    if (!from.nulls.empty()) slice[c].nulls.push_back(from.nulls[r]);
+                }
+                slice_cols.push_back(&slice[c]);
+            }
+            writer.AddByPartition(slice_cols, parts.data() + at, rows.size());
+        }
+        std::optional<SpillFile> spilled = writer.TakeFile();
+        EXPECT_TRUE(spilled.has_value());
+        writes = TempFile::WriteCallsForTest() - before;
+        return spilled ? second.Contents(spilled->file.Bytes()) : std::vector<char>{};
+    };
+    for (const size_t room : {kWorkerMinimumBytes, size_t{100} << 10, size_t{0}}) {
+        SCOPED_TRACE(room);
+        uint64_t plain_writes = 0;
+        uint64_t zeros_writes = 0;
+        const std::vector<char> plain_file = file_of(table.Columns(), room, plain_writes);
+        const std::vector<char> zeros_file = file_of({&ids, &texts, &doubles}, room, zeros_writes);
+        EXPECT_GT(plain_file.size(), size_t{1} << 20);
+        EXPECT_TRUE(plain_file == zeros_file) << plain_file.size() << " bytes against " << zeros_file.size();
+        EXPECT_GT(plain_writes, 0u);
+        EXPECT_EQ(plain_writes, zeros_writes) << "the same pwrite calls";
+    }
+}
+
+TEST_F(ParallelTempFileTest, NullBlockRoundTrips) {
+    // Every kind: I64 keeps all-zero flags, I128 and STR have NULLs, F64 no flags.
+    // Rows 700-799 hold no NULL; rows 800-899 have NULLs only in the strings.
+    constexpr size_t kRows = 3000;
+    std::mt19937_64 rng(9);
+    StringArena src;
+    ColumnBuffer c0, c1, c2, c3;
+    for (size_t i = 0; i < kRows; ++i) {
+        const bool quiet = i >= 700 && i < 800;
+        const bool null1 = !quiet && !(i >= 800 && i < 900) && i % 7 == 3;
+        const bool null3 = !quiet && (i % 5 == 1 || i == 2999);
+        c0.i64.push_back(static_cast<int64_t>(rng()));
+        c1.i128.push_back(null1 ? 0 : static_cast<__int128>(static_cast<int64_t>(rng())) * 1'000'000'007);
+        c2.f64.push_back(static_cast<double>(static_cast<int64_t>(rng())) / 3);
+        std::string s = null3 ? "" : std::string(i % 500 == 0 ? 9000 : rng() % 30, static_cast<char>('a' + i % 26));
+        c3.str.push_back(src.Copy(s));
+        c0.nulls.push_back(0);
+        c1.nulls.push_back(null1);
+        c3.nulls.push_back(null3 ? (i % 3 == 0 ? 2 : 1) : 0);  // any nonzero flag is a NULL
+    }
+    const std::vector<const ColumnBuffer*> cols = {&c0, &c1, &c2, &c3};
+    std::vector<uint32_t> gathered;
+    for (int i = 0; i < 2500; ++i) gathered.push_back(static_cast<uint32_t>(rng() % kRows));
+
+    // 100,000 integers, NULL every third: their flags alone pass a write buffer.
+    ColumnBuffer wide;
+    for (int64_t i = 0; i < 100'000; ++i) {
+        wide.i64.push_back(i % 3 == 0 ? 0 : i);
+        wide.nulls.push_back(i % 3 == 0);
+    }
+
+    TempFile g(dir_, nullptr);
+    (void)g.WriteBlock({&wide}, {ValueArray::I64}, 0, wide.i64.size());
+    g.FinishWriting();
+
+    SpillCounters counters;
+    SecondDescriptorScope second;
+    TempFile f(dir_, &counters);
+    ASSERT_GE(second.fd, 0);
+    std::vector<uint64_t> at;
+    at.push_back(f.WriteBlock(cols, kEveryArray, 0, 700));        // NULLs in two columns
+    at.push_back(f.WriteBlock(cols, kEveryArray, 700, 100));      // no NULL
+    at.push_back(f.WriteBlock(cols, kEveryArray, 800, 100));      // NULLs in the strings only
+    at.push_back(f.WriteRows(cols, kEveryArray, gathered.data(), gathered.size()));
+    at.push_back(f.WriteBlock(cols, kEveryArray, 900, kRows - 900));  // past a write buffer
+    f.FinishWriting();
+    const std::vector<char> bytes = second.Contents(f.Bytes());
+    EXPECT_EQ(counters.bytes_written.load(), f.Bytes());
+
+    // The first block's layout: the flag, then the columns' values, then the NULL section.
+    {
+        const TempBlockHeader h = HeaderAt(bytes, 0);
+        EXPECT_EQ(h.columns, 4u | kBlockHasNulls);
+        EXPECT_EQ(h.rows, 700u);
+        uint64_t values = 700 * (sizeof(int64_t) + sizeof(__int128) + sizeof(double) + sizeof(uint32_t));
+        for (size_t r = 0; r < 700; ++r) values += c3.str[r].size;
+        EXPECT_EQ(NullSectionBytes(4, 2, 700), 4u + 2 * 700);
+        ASSERT_EQ(h.payload_bytes, values + NullSectionBytes(4, 2, 700));
+        const char* section = bytes.data() + sizeof(TempBlockHeader) + values;
+        EXPECT_EQ(std::vector<char>(section, section + 4), (std::vector<char>{0, 1, 0, 1}));
+        EXPECT_TRUE(std::equal(c1.nulls.begin(), c1.nulls.begin() + 700, section + 4));
+        EXPECT_TRUE(std::equal(c3.nulls.begin(), c3.nulls.begin() + 700, section + 4 + 700)) << "flags go out as they are";
+        EXPECT_EQ(HeaderAt(bytes, at[1]).columns, 4u) << "a block with no NULL has no flag";
+        EXPECT_EQ(HeaderAt(bytes, at[2]).columns, 4u | kBlockHasNulls);
+    }
+
+    // The expected rows, in block order.
+    std::vector<uint32_t> order;
+    for (uint32_t r = 0; r < 900; ++r) order.push_back(r);
+    order.insert(order.end(), gathered.begin(), gathered.end());
+    for (uint32_t r = 900; r < kRows; ++r) order.push_back(r);
+
+    StringArena arena;
+    std::vector<ColumnBuffer> out;
+    EXPECT_EQ(ReadAll(f, out, kEveryArray, arena), 5u);
+    ASSERT_EQ(out.size(), 4u);
+    ASSERT_EQ(out[0].i64.size(), order.size());
+    EXPECT_TRUE(out[0].nulls.empty()) << "all-zero flags are never written";
+    EXPECT_TRUE(out[2].nulls.empty());
+    ASSERT_EQ(out[1].nulls.size(), order.size());
+    ASSERT_EQ(out[3].nulls.size(), order.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        const uint32_t r = order[i];
+        ASSERT_EQ(out[0].i64[i], c0.i64[r]) << i;
+        ASSERT_TRUE(out[1].i128[i] == c1.i128[r]) << i;
+        ASSERT_EQ(BitsOf(out[2].f64[i]), BitsOf(c2.f64[r])) << i;
+        ASSERT_TRUE(View(out[3].str[i]) == View(c3.str[r])) << i;
+        ASSERT_EQ(out[1].nulls[i], c1.nulls[r]) << i;
+        ASSERT_EQ(out[3].nulls[i], c3.nulls[r] != 0 ? 1 : 0) << i << ": restored flags are 0 or 1";
+    }
+    EXPECT_EQ(counters.bytes_read.load(), f.Bytes());
+
+    // Read alone, a block keeps flags only for its columns that hold a NULL.
+    std::vector<ColumnBuffer> quiet;
+    uint64_t offset = at[1];
+    ASSERT_TRUE(f.ReadBlock(&offset, quiet, kEveryArray, arena));
+    for (const ColumnBuffer& c : quiet) EXPECT_TRUE(c.nulls.empty());
+    std::vector<ColumnBuffer> strings_only;
+    offset = at[2];
+    ASSERT_TRUE(f.ReadBlock(&offset, strings_only, kEveryArray, arena));
+    EXPECT_TRUE(strings_only[1].nulls.empty());
+    for (size_t r = 0; r < 100; ++r) ASSERT_EQ(strings_only[3].nulls[r], c3.nulls[800 + r] != 0 ? 1 : 0) << r;
+
+    // Appended after rows without flags, a block's flags line up behind zeros.
+    offset = at[0];
+    ASSERT_TRUE(f.ReadBlock(&offset, quiet, kEveryArray, arena));
+    ASSERT_EQ(quiet[1].nulls.size(), 800u);
+    EXPECT_EQ(std::count(quiet[1].nulls.begin(), quiet[1].nulls.begin() + 100, 1), 0);
+    EXPECT_TRUE(std::equal(quiet[1].nulls.begin() + 100, quiet[1].nulls.end(), c1.nulls.begin()));
+
+    std::vector<ColumnBuffer> big;
+    offset = 0;
+    ASSERT_TRUE(g.ReadBlock(&offset, big, {ValueArray::I64}, arena));
+    EXPECT_EQ(big[0].i64, wide.i64);
+    EXPECT_EQ(big[0].nulls, wide.nulls);
+}
+
+TEST_F(ParallelTempFileTest, DamagedNullSectionIsRefused) {
+    // Ten rows: the integers NULL at row 2, the strings never NULL and without flags.
+    const std::vector<ValueArray> arrays = {ValueArray::I64, ValueArray::STR};
+    StringArena src;
+    ColumnBuffer ids, texts;
+    for (int i = 0; i < 10; ++i) {
+        ids.i64.push_back(i == 2 ? 0 : i);
+        ids.nulls.push_back(i == 2);
+        texts.str.push_back(src.Copy("row " + std::to_string(i)));
+    }
+    uint64_t values = 10 * (sizeof(int64_t) + sizeof(uint32_t));
+    for (const StringRef& s : texts.str) values += s.size;
+    const uint64_t flags_at = sizeof(TempBlockHeader) + values;  // the integers' flag byte
+
+    // Each case changes the block's bytes, with or without a matching CRC.
+    struct Case {
+        const char* what;
+        bool fix_crc;
+        std::function<void(std::vector<char>&)> change;
+        const char* error;
+    };
+    const auto set_header = [](std::vector<char>& b, uint32_t columns, uint64_t payload) {
+        std::memcpy(b.data() + offsetof(TempBlockHeader, columns), &columns, sizeof(columns));
+        std::memcpy(b.data() + offsetof(TempBlockHeader, payload_bytes), &payload, sizeof(payload));
+    };
+    const uint64_t payload = values + NullSectionBytes(2, 1, 10);
+    const std::vector<Case> cases = {
+        {"flag byte, CRC left", false, [&](std::vector<char>& b) { b[flags_at] = static_cast<char>(~b[flags_at]); }, "damaged temp file: checksum mismatch"},
+        {"flag byte flipped", true, [&](std::vector<char>& b) { b[flags_at] = static_cast<char>(~b[flags_at]); }, "damaged temp file: bad NULL flag for column 0"},
+        {"flag byte 2", true, [&](std::vector<char>& b) { b[flags_at + 1] = 2; }, "damaged temp file: bad NULL flag for column 1"},
+        {"a flag with no array", true, [&](std::vector<char>& b) { b[flags_at + 1] = 1; }, "damaged temp file: NULL array past the block"},
+        {"short array", true, [&](std::vector<char>& b) { set_header(b, 2 | kBlockHasNulls, payload - 3); }, "damaged temp file: NULL array past the block"},
+        {"no room for the flags", true, [&](std::vector<char>& b) { set_header(b, 2 | kBlockHasNulls, values + 1); }, "damaged temp file: NULL flags past the block"},
+        {"flag cleared", true, [&](std::vector<char>& b) { set_header(b, 2, payload); }, "damaged temp file: block has extra bytes"},
+        {"wrong count beside the flag", true, [&](std::vector<char>& b) { set_header(b, 3 | kBlockHasNulls, payload); }, "damaged temp file: block has 3 columns, expected 2"},
+    };
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.what);
+        SecondDescriptorScope second;
+        TempFile f(dir_, nullptr);
+        ASSERT_GE(second.fd, 0);
+        ASSERT_EQ(f.WriteBlock({&ids, &texts}, arrays, 0, 10), 0u);
+        f.FinishWriting();
+        std::vector<char> block = second.Contents(f.Bytes());
+        ASSERT_EQ(HeaderAt(block, 0).payload_bytes, payload);
+        ASSERT_EQ(HeaderAt(block, 0).columns, 2u | kBlockHasNulls);
+        c.change(block);
+        PatchBlock(second.fd, block, c.fix_crc);
+        StringArena arena;
+        std::vector<ColumnBuffer> out;
+        uint64_t offset = 0;
+        EXPECT_EQ(ErrorOf([&] { (void)f.ReadBlock(&offset, out, arrays, arena); }), c.error);
+        EXPECT_TRUE(out.empty()) << "a bad block appends nothing";
+    }
+
+    // A block with no NULL given the flag, CRC fixed: no room for its flags.
+    SecondDescriptorScope second;
+    TempFile f(dir_, nullptr);
+    ASSERT_GE(second.fd, 0);
+    ColumnBuffer plain_ids = ids;
+    plain_ids.nulls.clear();
+    (void)f.WriteBlock({&plain_ids, &texts}, arrays, 0, 10);
+    f.FinishWriting();
+    std::vector<char> block = second.Contents(f.Bytes());
+    ASSERT_EQ(HeaderAt(block, 0).columns, 2u);
+    set_header(block, 2 | kBlockHasNulls, values);
+    PatchBlock(second.fd, block, true);
+    StringArena arena;
+    std::vector<ColumnBuffer> out;
+    uint64_t offset = 0;
+    EXPECT_EQ(ErrorOf([&] { (void)f.ReadBlock(&offset, out, arrays, arena); }), "damaged temp file: NULL flags past the block");
 }
 
 }  // namespace shilmandb::parallel

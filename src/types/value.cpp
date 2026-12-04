@@ -399,7 +399,4 @@ uint32_t Value::GetFixedLength() const {
     }
 }
 
-
-bool Value::IsNull() const { return type_ == TypeId::INVALID; }
-
 }  // namespace shilmandb

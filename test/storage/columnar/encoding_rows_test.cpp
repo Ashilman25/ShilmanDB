@@ -1069,7 +1069,8 @@ TEST(EncodingRowsTest, BigValuesDecodeRows) {
               "damaged column chunk: row 1 is NULL");
 }
 
-TEST(EncodingRowsTest, NullSlotThrows) {
+// Given no NULL array, a NULL row still throws: no caller drops NULLs by accident.
+TEST(EncodingRowsTest, NoArrayStillThrows) {
     std::mt19937_64 rng(3);
     for (const ColumnType& type : {ColumnType::BigInt(), ColumnType::Date(), ColumnType::Numeric(38, 6), ColumnType::Double(), ColumnType::Text()}) {
         const ColumnVector values = MakeVector(type, 5000, Shape::FEW, rng);
@@ -1126,6 +1127,253 @@ TEST(EncodingRowsTest, NullSlotThrows) {
         EXPECT_EQ(ThrownText([&] { (void)DecodeRowsToVector(*chunk, type, nullptr, 100, pages, arena); }),
                   "damaged column chunk: row 0 is NULL");
         EXPECT_EQ(ThrownText([&] { (void)DecodeRowsToVector(*chunk, type, nullptr, 0, pages, arena); }), "");
+    }
+}
+
+// What DecodeRows wrote with a NULL array: each row's flag and raw value as text.
+struct DecodedWithNulls {
+    std::vector<uint8_t> flags;
+    std::vector<std::string> values;  // integers in decimal, doubles as bits, strings as bytes
+};
+
+// A wide integer as text.
+std::string WideText(__int128 x) {
+    return std::to_string(static_cast<int64_t>(x >> 64)) + ":" + std::to_string(static_cast<uint64_t>(x));
+}
+
+// A double's bits as text.
+std::string BitsText(double x) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return std::to_string(bits);
+}
+
+// Runs DecodeRows with a NULL array. Both arrays start as junk,
+// so a slot left unwritten shows.
+DecodedWithNulls DecodeRowsWithNulls(const ChunkMeta& meta, const ColumnType& type, const uint32_t* rows, uint32_t n, ChunkPages& pages,
+                                     StringArena& arena) {
+    DecodedWithNulls out;
+    out.flags.assign(n, 0xAB);
+    switch (PhysicalKindOf(type)) {
+        case PhysicalKind::INT64: {
+            std::vector<int64_t> v(n, 0x5A5A5A5A5ALL);
+            DecodeRows(meta, pages, type, rows, n, v.data(), out.flags.data());
+            for (int64_t x : v) out.values.push_back(std::to_string(x));
+            break;
+        }
+        case PhysicalKind::INT128: {
+            std::vector<__int128> v(n, static_cast<__int128>(0x5A5A5A5A5ALL) << 70);
+            DecodeRows(meta, pages, type, rows, n, v.data(), out.flags.data());
+            for (__int128 x : v) out.values.push_back(WideText(x));
+            break;
+        }
+        case PhysicalKind::DOUBLE: {
+            std::vector<double> v(n, -77.25);
+            DecodeRows(meta, pages, type, rows, n, v.data(), out.flags.data());
+            for (double x : v) out.values.push_back(BitsText(x));
+            break;
+        }
+        case PhysicalKind::STRING: {
+            std::vector<StringRef> v(n, StringRef{"junk", 4});
+            DecodeRows(meta, pages, type, rows, n, v.data(), arena, out.flags.data());
+            for (StringRef s : v) {
+                EXPECT_NE(s.data, nullptr) << "a string slot points at nothing";
+                out.values.push_back(std::string(View(s)));
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+// Row r of v as DecodeRowsWithNulls shows it.
+// A NULL row's placeholder is 0, 0.0 or empty.
+std::string ExpectedText(const ColumnVector& v, size_t r) {
+    switch (v.Kind()) {
+        case PhysicalKind::INT64:  return v.IsNull(r) ? "0" : std::to_string(v.GetInt(r));
+        case PhysicalKind::INT128: return WideText(v.IsNull(r) ? 0 : v.GetWide(r));
+        case PhysicalKind::DOUBLE: return BitsText(v.IsNull(r) ? 0.0 : v.GetDouble(r));
+        case PhysicalKind::STRING: return v.IsNull(r) ? std::string() : std::string(v.GetString(r));
+    }
+    return {};
+}
+
+// Flags and placeholders match v at the listed rows (nullptr: rows 0..n-1).
+void ExpectNullDecode(const DecodedWithNulls& got, const ColumnVector& v, const uint32_t* rows, uint32_t n, const std::string& what) {
+    ASSERT_EQ(got.flags.size(), n) << what;
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t r = rows != nullptr ? rows[k] : k;
+        ASSERT_EQ(got.flags[k], v.IsNull(r) ? 1 : 0) << what << ", row " << r;
+        ASSERT_EQ(got.values[k], ExpectedText(v, r)) << what << ", row " << r;
+    }
+}
+
+// A test chunk's NULL rows: row 0, every seventh row, and the last.
+bool NullRow(uint32_t r, uint32_t n) { return r == 0 || r % 7 == 3 || r + 1 == n; }
+
+// n rows of the type, NULLs as NullRow says. Integers sit far from zero (BITPACK
+// frames aren't 0), and the first non-NULL string becomes dictionary entry 0.
+ColumnVector NullTestVector(const ColumnType& type, uint32_t n) {
+    static const char* const kWords[] = {"alpha", "zeta", "", "mid word", "\xC3\xA9p\xC3\xA9\x65"};
+    ColumnVector v(type);
+    for (uint32_t r = 0; r < n; ++r) {
+        if (NullRow(r, n)) {
+            v.AppendNull();
+            continue;
+        }
+        switch (PhysicalKindOf(type)) {
+            case PhysicalKind::INT64:  v.AppendInt(type.id == ColumnTypeId::DATE ? 9000 + r % 37 : 5000 + static_cast<int64_t>(r % 41)); break;
+            case PhysicalKind::INT128: v.AppendWide(-Pow10(30) + static_cast<__int128>(r % 43)); break;
+            case PhysicalKind::DOUBLE: v.AppendDouble(static_cast<double>(r % 29) * 0.5 - 3.0); break;
+            case PhysicalKind::STRING: v.AppendString(kWords[r % 5]); break;
+        }
+    }
+    return v;
+}
+
+// Overwrites every PLAIN fixed-width NULL slot's bytes, so only a real placeholder reads 0.
+void ForgeNullSlots(EncodedChunk& chunk, uint32_t width) {
+    const ChunkMeta& meta = chunk.meta;
+    for (size_t p = 0; p < meta.page_first_rows.size(); ++p) {
+        char* page = chunk.pages.data() + (meta.dict_page_count + p) * PAGE_SIZE;
+        ColumnarPageHeader h;
+        std::memcpy(&h, page, sizeof(h));
+        ASSERT_NE(h.flags & kPageHasNulls, 0) << "page " << p << " stores NULL bits";
+        const auto* bits = reinterpret_cast<const uint8_t*>(page + kPageHeaderSize);
+        char* data = page + kPageHeaderSize + (h.value_count + 7) / 8;
+        for (uint32_t i = 0; i < h.value_count; ++i) {
+            if (((bits[i >> 3] >> (i & 7)) & 1) != 0) std::memset(data + static_cast<size_t>(i) * width, 0x42, width);
+        }
+    }
+}
+
+// With a NULL array, each encoding writes a flag per row, a placeholder per NULL.
+// A BITPACK NULL's frame value and a DICTIONARY NULL's real entry 0 never show.
+TEST(EncodingRowsTest, NullArrayForEveryEncoding) {
+    constexpr uint32_t kN = 5000;
+    std::mt19937_64 rng(31);
+    for (const ColumnType& type : {ColumnType::BigInt(), ColumnType::Integer(), ColumnType::Date(), ColumnType::Timestamp(),
+                                   ColumnType::Numeric(15, 2), ColumnType::Numeric(38, 6), ColumnType::Double(), ColumnType::Text()}) {
+        const ColumnVector v = NullTestVector(type, kN);
+        const bool integer = PhysicalKindOf(type) == PhysicalKind::INT64 || PhysicalKindOf(type) == PhysicalKind::INT128;
+        for (Encoding e : {Encoding::PLAIN, Encoding::BITPACK, Encoding::DICTIONARY}) {
+            std::optional<EncodedChunk> chunk = TryEncodeChunk(v, e);
+            if (e == Encoding::BITPACK && !integer) continue;
+            ASSERT_TRUE(chunk.has_value()) << ColumnTypeName(type) << " encoding " << static_cast<int>(e);
+            SCOPED_TRACE(ColumnTypeName(type) + " encoding " + std::to_string(static_cast<int>(e)));
+            ASSERT_EQ(chunk->meta.null_count, v.NullCount());
+            if (e == Encoding::BITPACK) {
+                // The frame is the page minimum, far from zero.
+                const ColumnarPageHeader h = HeaderOf(*chunk, 0);
+                int64_t low = 0;
+                std::memcpy(&low, h.fields, sizeof(low));
+                EXPECT_NE(low, 0) << "the frame value is nonzero";
+            }
+            if (e == Encoding::PLAIN && PhysicalKindOf(type) != PhysicalKind::STRING) ForgeNullSlots(*chunk, PlainWidth(type));
+            if (e == Encoding::DICTIONARY && PhysicalKindOf(type) == PhysicalKind::STRING) {
+                CountingPages dict_pages(*chunk);
+                StringArena dict_arena;
+                std::vector<StringRef> entries;
+                DecodeDictionary(chunk->meta, dict_pages, type, entries, dict_arena);
+                ASSERT_FALSE(entries.empty());
+                EXPECT_EQ(View(entries[0]), "zeta") << "entry 0 is a real value";
+            }
+
+            StringArena arena;
+            CountingPages pages(*chunk, true);
+            ExpectNullDecode(DecodeRowsWithNulls(chunk->meta, type, nullptr, kN, pages, arena), v, nullptr, kN, "every row");
+            EXPECT_LE(pages.MaxPins(), 1u);
+            ExpectNullDecode(DecodeRowsWithNulls(chunk->meta, type, nullptr, 2501, pages, arena), v, nullptr, 2501, "a prefix");
+            for (double rate : {0.01, 0.3}) {
+                const std::vector<uint32_t> rows = RandomSubset(kN, rate, rng);
+                const auto n = static_cast<uint32_t>(rows.size());
+                ExpectNullDecode(DecodeRowsWithNulls(chunk->meta, type, rows.data(), n, pages, arena), v, rows.data(), n,
+                                 "rate " + std::to_string(rate));
+            }
+            // Only NULL rows: a dictionary chunk reads no entry for them.
+            const std::vector<uint32_t> only_nulls = {0, 3, 10, 17, kN - 1};
+            pages.ResetPins();
+            ExpectNullDecode(DecodeRowsWithNulls(chunk->meta, type, only_nulls.data(), 5, pages, arena), v, only_nulls.data(), 5, "only NULLs");
+            for (uint32_t d = 0; d < chunk->meta.dict_page_count; ++d) EXPECT_EQ(pages.Pins()[d], 0u) << "dictionary page " << d;
+
+            if (e == Encoding::DICTIONARY) {
+                // Codes: a NULL slot holds code 0; the rest point at their values.
+                std::vector<uint32_t> codes(kN, 0xABCDu);
+                std::vector<uint8_t> flags(kN, 0xAB);
+                DecodeCodes(chunk->meta, pages, nullptr, kN, codes.data(), flags.data());
+                const std::vector<uint32_t> rows = RandomSubset(kN, 0.2, rng);
+                const auto n = static_cast<uint32_t>(rows.size());
+                std::vector<uint32_t> some(n, 0xABCDu);
+                std::vector<uint8_t> some_flags(n, 0xAB);
+                DecodeCodes(chunk->meta, pages, rows.data(), n, some.data(), some_flags.data());
+                const ColumnVector all = DecodeWhole(*chunk, type);
+                for (uint32_t r = 0; r < kN; ++r) {
+                    ASSERT_EQ(flags[r], v.IsNull(r) ? 1 : 0) << "row " << r;
+                    if (v.IsNull(r)) ASSERT_EQ(codes[r], 0u) << "row " << r;
+                    ASSERT_LT(codes[r], chunk->meta.dict_size) << "row " << r;
+                }
+                for (uint32_t k = 0; k < n; ++k) {
+                    ASSERT_EQ(some_flags[k], flags[rows[k]]) << "row " << rows[k];
+                    ASSERT_EQ(some[k], codes[rows[k]]) << "row " << rows[k];
+                }
+                ASSERT_TRUE(SameValues(all, v));
+            }
+        }
+
+        // Every page of a chunk holding a NULL stores NULL bits, even pages without one;
+        // a stored chunk with no NULL has none, so its flags come from MarkNulls' clearing.
+        constexpr uint32_t kFew = 40000;  // several data pages in every encoding
+        for (const bool one_null : {true, false}) {
+            ColumnVector few(type);
+            for (uint32_t r = 0; r < kFew; ++r) {
+                if (one_null && r == 0) {
+                    few.AppendNull();
+                } else {
+                    AppendRow(v, NullRow(r % kN, kN) ? 1 : r % kN, few);
+                }
+            }
+            for (Encoding e : {Encoding::PLAIN, Encoding::BITPACK, Encoding::DICTIONARY}) {
+                if (e == Encoding::BITPACK && !integer) continue;
+                const std::optional<EncodedChunk> chunk = TryEncodeChunk(few, e);
+                ASSERT_TRUE(chunk.has_value());
+                ASSERT_GT(chunk->meta.page_first_rows.size(), 1u);
+                const std::string what = std::string(one_null ? "one NULL" : "no NULL") + ", encoding " + std::to_string(static_cast<int>(e));
+                const uint8_t page_flags = HeaderOf(*chunk, chunk->meta.dict_page_count + 1).flags;
+                EXPECT_EQ((page_flags & kPageHasNulls) != 0, one_null) << what << ": the second data page's NULL bits";
+                StringArena arena;
+                CountingPages pages(*chunk);
+                ExpectNullDecode(DecodeRowsWithNulls(chunk->meta, type, nullptr, kFew, pages, arena), few, nullptr, kFew, what);
+                const std::vector<uint32_t> rows = RandomSubset(kFew, 0.05, rng);
+                const auto n = static_cast<uint32_t>(rows.size());
+                ExpectNullDecode(DecodeRowsWithNulls(chunk->meta, type, rows.data(), n, pages, arena), few, rows.data(), n, what + ", sparse");
+                if (e == Encoding::DICTIONARY) {
+                    std::vector<uint32_t> codes(kFew, 0xABCDu);
+                    std::vector<uint8_t> flags(kFew, 0xAB);
+                    DecodeCodes(chunk->meta, pages, nullptr, kFew, codes.data(), flags.data());
+                    for (uint32_t r = 0; r < kFew; ++r) ASSERT_EQ(flags[r], few.IsNull(r) ? 1 : 0) << what << ", row " << r;
+                }
+            }
+        }
+
+        // An all-NULL chunk is CONSTANT with no value: every flag set, every slot a placeholder.
+        ColumnVector nulls(type);
+        for (int i = 0; i < 100; ++i) nulls.AppendNull();
+        const auto constant = TryEncodeChunk(nulls, Encoding::CONSTANT);
+        ASSERT_TRUE(constant.has_value());
+        ASSERT_FALSE(constant->meta.constant.has_value());
+        StringArena arena;
+        CountingPages pages(*constant);
+        ExpectNullDecode(DecodeRowsWithNulls(constant->meta, type, nullptr, 100, pages, arena), nulls, nullptr, 100, "all NULL");
+        const uint32_t two[] = {7, 8};
+        ExpectNullDecode(DecodeRowsWithNulls(constant->meta, type, two, 2, pages, arena), nulls, two, 2, "all NULL, two rows");
+
+        // A chunk with no NULL given an array: every flag cleared.
+        ColumnVector same(type);
+        for (int i = 0; i < 100; ++i) AppendRow(v, 1, same);
+        const auto filled = TryEncodeChunk(same, Encoding::CONSTANT);
+        ASSERT_TRUE(filled.has_value());
+        CountingPages filled_pages(*filled);
+        ExpectNullDecode(DecodeRowsWithNulls(filled->meta, type, nullptr, 100, filled_pages, arena), same, nullptr, 100, "no NULLs");
     }
 }
 

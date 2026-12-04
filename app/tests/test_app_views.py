@@ -166,6 +166,25 @@ def test_chart_number_for_one_value():
     assert chart_for([DECIMAL], [[1234.5]]) == {"kind": "number", "value": 0, "number": 1234.5, "text": "1,234.50"}
 
 
+# A NULL reads NULL in the grid; CSV keeps it empty.
+def test_null_cells_read_null():
+    text = {"name": "r_name", "type": "VARCHAR"}
+    for column in (DECIMAL, text, {"name": "o_orderdate", "type": "DATE"}, {"name": "total", "type": "BIGINT"}):
+        assert format_cell(None, column) == "NULL", column
+    reply = _reply([DECIMAL, text], [[None, None], [1.5, ""]])
+    assert display_rows(reply) == [["NULL", "NULL"], ["1.50", ""]]
+    assert list(csv.reader(io.StringIO(csv_text(reply))))[1:] == [["", ""], ["1.5", ""]]
+
+
+# A lone NULL measure has no figure: the page's reader takes only finite numbers,
+# so the one-cell answer goes to the grid, which reads NULL.
+def test_lone_null_measure_shows_in_the_grid():
+    assert chart_for([DECIMAL], [[None]]) == {"kind": "none"}
+    view = answer_view(_reply([DECIMAL], [[None]]), "SELECT SUM(x) AS revenue FROM t WHERE 1 = 0")
+    assert view["chart"] == {"kind": "none"}
+    assert view["rows"] == [["NULL"]]
+
+
 def test_chart_none():
     reply = _region_reply()
     many = [[f"NATION {i}", float(i)] for i in range(51)]

@@ -53,7 +53,7 @@ struct Batch {
     // How many rows are active.
     [[nodiscard]] uint32_t Active() const { return sel.Size(); }
 
-    // rows = n, every row active, and every slot back to plain form.
+    // rows = n, every row active, every slot plain and with no NULLs.
     void Reset(uint32_t n);
 };
 

@@ -9,6 +9,9 @@ endmacro()
 # SQLite's committed TPC-H answers at SF=0.01, for the tests that check against them
 set(TPCH_SQLITE_ANSWERS_DIR "${CMAKE_SOURCE_DIR}/test/integration/data/tpch_sqlite_sf0.01")
 
+# The NULL oracle: small tables, queries and Postgres's committed answers
+set(NULL_ORACLE_DIR "${CMAKE_SOURCE_DIR}/test/integration/data/null_oracle")
+
 # The parallel executor's reference in tests: a frozen copy of the old tuple executor.
 # Its objects go into each test that links it.
 add_library(shilmandb_reference OBJECT
@@ -35,6 +38,8 @@ else()
     target_link_libraries(shilmandb_reference PRIVATE $<COMPILE_ONLY:shilmandb_core>)
 endif()
 target_include_directories(shilmandb_reference PUBLIC ${CMAKE_SOURCE_DIR}/test)
+# The frozen evaluator's switch has no case for newer expression kinds; it throws on them
+target_compile_options(shilmandb_reference PRIVATE -Wno-switch)
 
 # Uncomment each line as you create the corresponding test file:
 
@@ -97,6 +102,7 @@ shilmandb_add_test(like_test parser/like_test.cpp)
 shilmandb_add_test(join_order_optimizer_test planner/join_order_optimizer_test.cpp)
 shilmandb_add_test(join_graph_test planner/join_graph_test.cpp)
 shilmandb_add_test(planner_test planner/planner_test.cpp)
+target_include_directories(planner_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 shilmandb_add_test(forced_join_order_test planner/forced_join_order_test.cpp)
 shilmandb_add_test(expression_binder_test planner/expression_binder_test.cpp)
 shilmandb_add_test(column_usage_test planner/column_usage_test.cpp)
@@ -113,6 +119,7 @@ shilmandb_add_test(or_factoring_test planner/or_factoring_test.cpp)
 target_include_directories(or_factoring_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 target_compile_definitions(or_factoring_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
 shilmandb_add_test(columnar_scan_cost_test planner/columnar_scan_cost_test.cpp)
+shilmandb_add_test(nullability_test planner/nullability_test.cpp)
 
 # Parallel executor tests
 shilmandb_add_test(parallel_vector_test executor/parallel/vector_test.cpp)
@@ -174,6 +181,10 @@ shilmandb_add_test(parallel_spill_test integration/parallel_spill_test.cpp)
 target_include_directories(parallel_spill_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 shilmandb_add_test(page_owners_test integration/page_owners_test.cpp)
 target_include_directories(page_owners_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+shilmandb_add_test(null_oracle_reader_test integration/null_oracle_reader_test.cpp)
+target_compile_definitions(null_oracle_reader_test PRIVATE NULL_ORACLE_DIR="${NULL_ORACLE_DIR}")
+shilmandb_add_test(parallel_null_oracle_test integration/parallel_null_oracle_test.cpp)
+target_compile_definitions(parallel_null_oracle_test PRIVATE NULL_ORACLE_DIR="${NULL_ORACLE_DIR}")
 shilmandb_add_test(eviction_sim_test integration/eviction_sim_test.cpp)
 target_include_directories(eviction_sim_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 if(APPLE)

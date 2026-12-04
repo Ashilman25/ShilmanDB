@@ -186,6 +186,12 @@ private:
     page_id_t big_{INVALID_PAGE_ID};  // the big-value page pinned now, if any
 };
 
+// The NULL array a decode gets: only a chunk holding a NULL gets one,
+// so every other chunk reads as before.
+uint8_t* NullsFor(const ChunkMeta& chunk, uint8_t* nulls) {
+    return chunk.null_count > 0 ? nulls : nullptr;
+}
+
 }  // namespace
 
 // Turns a stored min or max into an executor value, as a cell is read.
@@ -279,34 +285,34 @@ const ChunkMeta& ColumnarTable::DictionaryChunk(size_t group, uint32_t column, c
     return chunk;
 }
 
-void ColumnarTable::ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, int64_t* out) const {
+void ColumnarTable::ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, int64_t* out, uint8_t* nulls) const {
     const ChunkMeta& chunk = ChunkOfKind(group, column, PhysicalKind::INT64);
     BatchPoolPages pages(bpm_, chunk, meta_.name);
-    DecodeRows(chunk, pages, meta_.columns[column].type, rows, n, out);
+    DecodeRows(chunk, pages, meta_.columns[column].type, rows, n, out, NullsFor(chunk, nulls));
 }
 
-void ColumnarTable::ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, __int128* out) const {
+void ColumnarTable::ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, __int128* out, uint8_t* nulls) const {
     const ChunkMeta& chunk = ChunkOfKind(group, column, PhysicalKind::INT128);
     BatchPoolPages pages(bpm_, chunk, meta_.name);
-    DecodeRows(chunk, pages, meta_.columns[column].type, rows, n, out);
+    DecodeRows(chunk, pages, meta_.columns[column].type, rows, n, out, NullsFor(chunk, nulls));
 }
 
-void ColumnarTable::ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, double* out) const {
+void ColumnarTable::ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, double* out, uint8_t* nulls) const {
     const ChunkMeta& chunk = ChunkOfKind(group, column, PhysicalKind::DOUBLE);
     BatchPoolPages pages(bpm_, chunk, meta_.name);
-    DecodeRows(chunk, pages, meta_.columns[column].type, rows, n, out);
+    DecodeRows(chunk, pages, meta_.columns[column].type, rows, n, out, NullsFor(chunk, nulls));
 }
 
-void ColumnarTable::ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, StringRef* out, StringArena& arena) const {
+void ColumnarTable::ReadRows(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, StringRef* out, StringArena& arena, uint8_t* nulls) const {
     const ChunkMeta& chunk = ChunkOfKind(group, column, PhysicalKind::STRING);
     BatchPoolPages pages(bpm_, chunk, meta_.name);
-    DecodeRows(chunk, pages, meta_.columns[column].type, rows, n, out, arena);
+    DecodeRows(chunk, pages, meta_.columns[column].type, rows, n, out, arena, NullsFor(chunk, nulls));
 }
 
-void ColumnarTable::ReadCodes(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, uint32_t* out) const {
+void ColumnarTable::ReadCodes(size_t group, uint32_t column, const uint32_t* rows, uint32_t n, uint32_t* out, uint8_t* nulls) const {
     const ChunkMeta& chunk = DictionaryChunk(group, column, ChunkAt(group, column));
     BatchPoolPages pages(bpm_, chunk, meta_.name);
-    DecodeCodes(chunk, pages, rows, n, out);
+    DecodeCodes(chunk, pages, rows, n, out, NullsFor(chunk, nulls));
 }
 
 void ColumnarTable::ReadDictionary(size_t group, uint32_t column, std::vector<StringRef>& out, StringArena& arena) const {

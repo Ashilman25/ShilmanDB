@@ -70,6 +70,7 @@ private:
     IndexInfo* CreateColumnarIndex(const std::string& index_name, const TableInfo& table, uint32_t col_idx);
 
     // Builds a new tree over one column, in row order, on fresh pages. Commits nothing.
+    // NULL rows get no entry.
     [[nodiscard]] std::unique_ptr<BTreeIndex> BuildColumnarIndex(const ColumnarTable& table, uint32_t col_idx) const;
 
     BufferPoolManager* bpm_;

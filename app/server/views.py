@@ -15,6 +15,7 @@ NUMBER_TYPES = (*WHOLE_TYPES, "DECIMAL")
 TEXT_TYPES = ("VARCHAR", "DATE")
 PLAIN_ENDINGS = ("key", "_id", "year", "month")  # whole numbers shown without separators
 PERIOD_ENDINGS = ("year", "month")        # whole numbers that can label bars
+NULL_TEXT = "NULL"                        # how a NULL cell reads in the grid
 MIN_BARS, MAX_BARS = 2, 50
 
 
@@ -38,10 +39,10 @@ def _finite(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-# One cell as the table shows it.
+# One cell as the table shows it; a NULL reads NULL.
 def format_cell(value, column: dict) -> str:
     if value is None:
-        return ""
+        return NULL_TEXT
     
     if isinstance(value, str):  # text, dates, and nan / inf / -inf in a number column
         return _cut(value)
@@ -69,6 +70,7 @@ def _value_columns(columns: list[dict]) -> list[int]:
 
 
 # The chart for a result: one large number, bars, or none.
+# A lone NULL gets none, so the grid shows it.
 def chart_for(columns: list[dict], rows: list[list]) -> dict:
     values = _value_columns(columns)
 

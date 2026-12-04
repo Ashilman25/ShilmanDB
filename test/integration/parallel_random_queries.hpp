@@ -129,7 +129,12 @@ struct TableData {
     std::vector<ColumnInfo> cols;
     std::vector<std::vector<std::string>> text;  // per column: each field as written
     std::vector<std::vector<int64_t>> num;       // per column: integers, NUMERIC and DOUBLE in millionths, days
+    bool nullable{false};                        // every column declared nullable
+    std::vector<std::vector<uint8_t>> nulls;     // per column: 1 = NULL; empty without NULLs
 };
+
+// How a NULL field is written in a .tbl file; load with it as null_text.
+inline const std::string kNullText = "\\N";
 
 // The column order every table shares; names get the table's letter in front.
 enum ColumnId { kK, kG, kS, kB, kN, kW, kD, kDt, kTs, kV, kTx, kColumnCount };
@@ -275,7 +280,7 @@ inline void WriteTable(const TableData& t, const std::string& path) {
     out.reserve(t.rows * 120);
     for (size_t r = 0; r < t.rows; ++r) {
         for (int c = 0; c < kColumnCount; ++c) {
-            out += t.text[c][r];
+            out += !t.nulls.empty() && t.nulls[c][r] != 0 ? kNullText : t.text[c][r];
             out += '|';
         }
         out += '\n';
@@ -283,10 +288,10 @@ inline void WriteTable(const TableData& t, const std::string& path) {
     std::ofstream(path, std::ios::binary) << out;
 }
 
-// The table's columns with their storage types.
+// The table's columns with their storage types, nullable when the table is.
 inline Schema SchemaOf(const TableData& t) {
     std::vector<Column> cols;
-    for (const auto& c : t.cols) cols.emplace_back(c.name, c.storage);
+    for (const auto& c : t.cols) cols.emplace_back(c.name, c.storage, t.nullable);
     return Schema(cols);
 }
 
@@ -300,19 +305,22 @@ struct Expr {
     double mag{0};      // |value| is at most this
     bool noisy{false};  // decimal arithmetic: today's doubles may differ in the last bits
     int muls{0};        // decimal multiplications inside
-    bool empty_unsafe{false};  // a MIN / MAX of BIGINT or DECIMAL: undefined today on empty input
+    bool null_on_empty{false};  // reads a SUM, AVG, MIN or MAX: NULL over empty input
+    bool wide_extreme{false};   // a MIN / MAX of BIGINT, DECIMAL or DOUBLE
 };
 
 // A query, its output column names, and how it orders and limits.
 struct GeneratedQuery {
     std::string body;                            // SELECT ... up to ORDER BY
+    std::string from_where;                      // its " FROM ... WHERE ..." text, kept as written
     std::vector<std::string> outputs;            // output column names, in order
     std::vector<std::pair<size_t, bool>> keys;   // ORDER BY: output column, ascending
     int64_t limit{-1};
     std::string shape;                           // for the coverage counts
     bool star{false};                            // SELECT * over a join: columns matched by name
-    std::vector<size_t> empty_unsafe;            // outputs not compared when the input is empty
+    std::vector<size_t> null_on_empty;           // outputs that must be NULL when the input is empty
     int count_column{-1};                        // the COUNT(*) output that says so
+    bool count_unordered{false};                 // that COUNT(*) stays out of ORDER BY
     bool uses_double{false};                     // some expression reads a DOUBLE value
 
     // The full text, with or without the LIMIT.
@@ -355,7 +363,7 @@ public:
             Global(q, from, where);
         }
         if (ordered_) {
-            std::vector<size_t> order(q.outputs.size());
+            std::vector<size_t> order(q.outputs.size() - (q.count_unordered ? 1 : 0));
             for (size_t i = 0; i < order.size(); ++i) order[i] = i;
             Shuffle(order, rng_);
             for (size_t i : order) q.keys.emplace_back(i, Chance(rng_, 0.6));
@@ -679,7 +687,7 @@ private:
     std::string Bool(int depth) {
         if (depth <= 0 || Chance(rng_, 0.45)) return BoolLeaf();
         const size_t roll = Pick(rng_, 6);
-        if (roll == 5) return "(NOT (" + Bool(depth - 1) + "))";  // NOT binds tighter than LIKE and comparisons
+        if (roll == 5) return "(NOT (" + Bool(depth - 1) + "))";  // parenthesized, so the text means the same under any NOT precedence
         const std::string left = Bool(depth - 1);
         const std::string right = Bool(depth - 1);
         return "(" + left + (roll < 3 ? " AND " : " OR ") + right + ")";
@@ -873,7 +881,8 @@ private:
     void Select(GeneratedQuery& q, const std::string& from, const std::vector<std::string>& where) {
         q.shape += "/select";
         if (Chance(rng_, 0.1)) {
-            q.body = "SELECT * FROM " + from + Where(where);
+            q.from_where = " FROM " + from + Where(where);
+            q.body = "SELECT *" + q.from_where;
             for (int t : scope_) {
                 for (const auto& c : tables_[t].cols) q.outputs.push_back(c.name);
             }
@@ -887,11 +896,12 @@ private:
             list += (i ? ", " : "") + SelectValue().sql + " AS " + name;
             q.outputs.push_back(name);
         }
-        q.body = "SELECT " + list + " FROM " + from + Where(where);
+        q.from_where = " FROM " + from + Where(where);
+        q.body = "SELECT " + list + q.from_where;
     }
 
-    // One aggregate and its result type. A MIN / MAX of BIGINT or DECIMAL is
-    // marked, since today's empty-input row leaves it undefined.
+    // One aggregate and its result type. SUM, AVG, MIN and MAX are marked:
+    // over empty input they're NULL. Marking draws nothing.
     Expr AggregateCall() {
         const size_t roll = Pick(rng_, 12);
         Expr out;
@@ -905,6 +915,7 @@ private:
             return out;
         }
         out.type = T::NUM;
+        out.null_on_empty = true;
         if (roll < 6) {
             out.sql = "SUM(" + Num(2).sql + ")";
             return out;
@@ -933,7 +944,8 @@ private:
                 }
             }
             e.sql = func + e.sql + ")";
-            e.empty_unsafe = e.type == T::BIG || e.type == T::NUM || e.type == T::DBL;
+            e.null_on_empty = true;
+            e.wide_extreme = e.type == T::BIG || e.type == T::NUM || e.type == T::DBL;
             return e;
         }
     }
@@ -961,7 +973,8 @@ private:
         for (int64_t i = 0; i < aggs; ++i) add(AggregateValue().sql);
         std::string group_by;
         for (size_t i = 0; i < keys.size(); ++i) group_by += (i ? ", " : "") + tables_[keys[i].first].cols[keys[i].second].name;
-        q.body = "SELECT " + list + " FROM " + from + Where(where) + " GROUP BY " + group_by;
+        q.from_where = " FROM " + from + Where(where);
+        q.body = "SELECT " + list + q.from_where + " GROUP BY " + group_by;
         if (Chance(rng_, 0.3)) q.body += " HAVING " + KeyCondition(keys);
     }
 
@@ -970,6 +983,7 @@ private:
         const size_t roll = Pick(rng_, 10);
         if (roll == 1 && division_ok_) {
             Expr e;
+            e.null_on_empty = true;  // both read a SUM or a MIN
             const size_t kind = Pick(rng_, 3);
             if (kind == 0) {
                 e.sql = "(SUM(" + Num(1).sql + ") / COUNT(*))";
@@ -1008,20 +1022,26 @@ private:
         q.shape += "/global";
         const int64_t aggs = Between(rng_, 1, 4);
         std::string list;
+        bool wide_extreme = false;
         for (int64_t i = 0; i < aggs; ++i) {
             const std::string name = "o" + std::to_string(i);
             const Expr agg = AggregateValue();
-            if (agg.empty_unsafe) q.empty_unsafe.push_back(static_cast<size_t>(i));
+            if (agg.null_on_empty) q.null_on_empty.push_back(static_cast<size_t>(i));
+            wide_extreme = wide_extreme || agg.wide_extreme;
             list += (i ? ", " : "") + agg.sql + " AS " + name;
             q.outputs.push_back(name);
         }
-        // A COUNT(*) beside them says whether the input was empty.
-        if (!q.empty_unsafe.empty()) {
+        // A COUNT(*) beside them says whether the input was empty. It joins ORDER BY,
+        // and so the draws, only beside a wide MIN / MAX, which keeps each seed's
+        // queries fixed. One row has no order for it to change.
+        if (!q.null_on_empty.empty()) {
             q.count_column = static_cast<int>(aggs);
+            q.count_unordered = !wide_extreme;
             q.outputs.push_back("o" + std::to_string(aggs));
             list += ", COUNT(*) AS " + q.outputs.back();
         }
-        q.body = "SELECT " + list + " FROM " + from + Where(where);
+        q.from_where = " FROM " + from + Where(where);
+        q.body = "SELECT " + list + q.from_where;
     }
 
     Rng& rng_;
@@ -1033,17 +1053,32 @@ private:
     mutable bool double_seen_{false};  // this query made a DOUBLE expression; never drawn from rng_
 };
 
+// Declares every column nullable and makes about a tenth of the cells NULL.
+// Draws from its own generator, never rng, so the seed's queries don't change.
+inline void AddNulls(std::vector<TableData>& tables, int seed) {
+    Rng nulls(static_cast<uint64_t>(seed) * 0xD1B54A32D192ED03ULL + 0x632BE59BD9B4E019ULL);
+    // text and num keep values under a NULL, so the generator reads the same data.
+    for (TableData& t : tables) {
+        t.nullable = true;
+        t.nulls.assign(kColumnCount, std::vector<uint8_t>(t.rows, 0));
+        for (int c = 0; c < kColumnCount; ++c) {
+            for (size_t r = 0; r < t.rows; ++r) t.nulls[c][r] = Chance(nulls, 0.1) ? 1 : 0;
+        }
+    }
+}
+
 // One seed's three tables, drawn from rng right after it is seeded.
 // Every tenth seed of a shard has one table of two or three row groups,
 // so shards take about the same time; the rest keep to one group each.
 // With every_seed_big, every seed gets such a table, so scans run several workers.
-inline std::vector<TableData> SeedTables(Rng& rng, int seed, bool every_seed_big = false) {
+inline std::vector<TableData> SeedTables(Rng& rng, int seed, bool every_seed_big = false, bool with_nulls = false) {
     const SharedShape shape = MakeShape(rng);
     const bool has_big = every_seed_big || (seed - 1) / kSeedShards % 10 == 0;
     const int big = has_big ? static_cast<int>(Pick(rng, 3)) : -1;
     const size_t big_groups = Chance(rng, 1.0 / 3) ? 3 : 2;
     std::vector<TableData> tables;
     for (int i = 0; i < 3; ++i) tables.push_back(MakeTable(rng, static_cast<char>('a' + i), shape, i == big ? big_groups : 1));
+    if (with_nulls) AddNulls(tables, seed);  // draws nothing from rng
     return tables;
 }
 

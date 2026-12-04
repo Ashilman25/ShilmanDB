@@ -75,16 +75,36 @@ void ResultSink::Combine(std::unique_ptr<LocalState> local) {
 }
 
 // Builds every Tuple here, on the calling thread, then frees the buffers.
+// A NULL cell becomes Value(); a part with no flags never reads any.
 void ResultSink::Finalize(QueryContext&) {
     size_t total = 0;
     for (const auto& part : parts_) total += static_cast<const ResultLocal&>(*part).rows;
     tuples_.reserve(tuples_.size() + total);
+    std::vector<const uint8_t*> nulls(types_.size());
     for (const auto& part : parts_) {
         const auto& p = static_cast<const ResultLocal&>(*part);
+        bool any_nulls = false;
+        for (size_t c = 0; c < types_.size(); ++c) {
+            nulls[c] = BufferHasNulls(p.columns[c]) ? p.columns[c].nulls.data() : nullptr;
+            any_nulls = any_nulls || nulls[c] != nullptr;
+        }
+        if (!any_nulls) {
+            for (size_t r = 0; r < p.rows; ++r) {
+                std::vector<Value> values;
+                values.reserve(types_.size());
+                for (size_t c = 0; c < types_.size(); ++c) values.push_back(MakeValue(types_[c], p.columns[c], r));
+                tuples_.emplace_back(std::move(values), schema_);
+            }
+            continue;
+        }
+        
         for (size_t r = 0; r < p.rows; ++r) {
             std::vector<Value> values;
             values.reserve(types_.size());
-            for (size_t c = 0; c < types_.size(); ++c) values.push_back(MakeValue(types_[c], p.columns[c], r));
+            for (size_t c = 0; c < types_.size(); ++c) {
+                const bool is_null = nulls[c] != nullptr && nulls[c][r] != 0;
+                values.push_back(is_null ? Value() : MakeValue(types_[c], p.columns[c], r));
+            }
             tuples_.emplace_back(std::move(values), schema_);
         }
     }

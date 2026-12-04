@@ -57,11 +57,12 @@ public:
     }
 
     // Rows count even with no slots kept, so a cross product still has its size.
+    // NULL flags travel with the rows and count too.
     void Consume(Batch& in, LocalState& local) const override {
         auto& l = static_cast<RightLocal&>(local);
         for (size_t k = 0; k < slots_.size(); ++k) Append(in.slots[slots_[k]], in.sel, l.store.columns[k], l.store.arena);
         l.store.rows += in.Active();
-        const size_t held = l.store.rows * row_bytes_ + l.store.arena.BytesUsed();
+        const size_t held = l.store.rows * row_bytes_ + l.store.arena.BytesUsed() + NullFlagBytes(l.store.columns);
         if (held > l.reservation.Bytes() && !l.reservation.Grow(held - l.reservation.Bytes())) {
             throw DatabaseException("the nested-loop join's right side needs more than the memory limit (" + std::to_string(l.limit) + " bytes)");
         }
@@ -84,6 +85,7 @@ public:
         }
         for (auto& part : parts_) {
             auto& p = static_cast<RightLocal&>(*part);
+            // Zero flags padded for parts without NULL arrays aren't counted (a byte a row).
             out.store.Absorb(std::move(p.store));
             out.reservations.push_back(std::move(p.reservation));
         }

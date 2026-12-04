@@ -115,6 +115,10 @@ inline std::string ExprText(const Expression* expr) {
             if (ce->else_clause) out += " ELSE " + ExprText(ce->else_clause.get());
             return out + " END";
         }
+        case ExprType::IS_NULL: {
+            const auto* null_test = static_cast<const NullTest*>(expr);
+            return "(" + ExprText(null_test->operand.get()) + (null_test->negated ? " IS NOT NULL)" : " IS NULL)");
+        }
     }
     return "?";
 }
@@ -246,7 +250,7 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
 }
 
 // The type a parallel plan gives expr over schema, whose counts columns are BIGINT there.
-// Mirrors the planner's ResolveExprType, early returns included.
+// Mirrors the planner's ResolveExprType, early returns included, but leaves an all-NULL type INVALID.
 [[nodiscard]] inline TypeId ParallelExprType(const Expression* expr, const Schema& schema, const std::vector<bool>& counts) {
     if (const auto* col = dynamic_cast<const ColumnRef*>(expr)) {
         for (uint32_t c = 0; c < schema.GetColumnCount(); ++c) {
@@ -267,16 +271,24 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
     }
     if (const auto* ce = dynamic_cast<const CaseExpression*>(expr)) {
         if (ce->when_clauses.empty()) return TypeId::INTEGER;
-        // A branch that can't merge gives the first branch's type, ELSE unread.
-        const TypeId first = ParallelExprType(ce->when_clauses[0].second.get(), schema, counts);
-        TypeId resolved = first;
-        for (size_t i = 1; i < ce->when_clauses.size(); ++i) {
-            const TypeId merged = CommonType(resolved, ParallelExprType(ce->when_clauses[i].second.get(), schema, counts));
+        // NULL branches take the others' type. A branch that can't merge
+        // gives the first typed branch's type, ELSE unread.
+        TypeId first = TypeId::INVALID;
+        TypeId resolved = TypeId::INVALID;
+        for (const auto& branch : ce->when_clauses) {
+            const TypeId t = ParallelExprType(branch.second.get(), schema, counts);
+            if (t == TypeId::INVALID) continue;
+            if (resolved == TypeId::INVALID) {
+                first = resolved = t;
+                continue;
+            }
+            const TypeId merged = CommonType(resolved, t);
             if (merged == TypeId::INVALID) return first;
             resolved = merged;
         }
         if (ce->else_clause) {
-            const TypeId merged = CommonType(resolved, ParallelExprType(ce->else_clause.get(), schema, counts));
+            const TypeId t = ParallelExprType(ce->else_clause.get(), schema, counts);
+            const TypeId merged = resolved == TypeId::INVALID ? t : CommonType(resolved, t);
             if (merged != TypeId::INVALID) resolved = merged;
         }
         return resolved;
@@ -290,7 +302,9 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
                 return TypeId::INTEGER;
             case Op::ADD: case Op::SUB: case Op::MUL: case Op::DIV: {
                 const TypeId lt = ParallelExprType(bin->left.get(), schema, counts);
-                const TypeId merged = CommonType(lt, ParallelExprType(bin->right.get(), schema, counts));
+                const TypeId rt = ParallelExprType(bin->right.get(), schema, counts);
+                if (lt == TypeId::INVALID || rt == TypeId::INVALID) return lt == TypeId::INVALID ? rt : lt;
+                const TypeId merged = CommonType(lt, rt);
                 return merged == TypeId::INVALID ? lt : merged;
             }
         }

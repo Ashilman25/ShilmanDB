@@ -271,4 +271,73 @@ TEST(SelectivityTest, FilteredRowsScalesAndFloors) {
     EXPECT_DOUBLE_EQ(CostModel::EstimateFilteredRows({}, s), 1000.0);
 }
 
+// IS NULL keeps a flat tenth of the rows, IS NOT NULL nine tenths.
+TEST(SelectivityTest, IsNullSelectivity) {
+    const TableStats s = XStats(0, 999);
+    const auto test = [](ExprPtr operand, bool negated) {
+        auto n = std::make_unique<NullTest>();
+        n->operand = std::move(operand);
+        n->negated = negated;
+        return ExprPtr(std::move(n));
+    };
+    auto is_null = test(Col("x"), false);
+    auto not_null = test(Col("x"), true);
+    auto y_null = test(Col("y"), false);
+    EXPECT_DOUBLE_EQ(Sel(s, {is_null.get()}), 0.1);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_null.get()}), 0.9);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_null.get(), y_null.get()}), 0.09);
+
+    // Pricing one column's index counts only that column's tests.
+    EXPECT_DOUBLE_EQ(Sel(s, {not_null.get(), y_null.get()}, "x"), 0.9);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_null.get(), y_null.get()}, "z"), 1.0);
+
+    // Beside a range on the same column, both count.
+    auto lt = Bin(Op::LT, Col("x"), Int(100));
+    EXPECT_NEAR(Sel(s, {lt.get(), not_null.get()}), 0.09, 1e-12);
+
+    // NOT flips the test: NOT (x IS NULL) is IS NOT NULL, and back.
+    const auto negate = [](ExprPtr operand) {
+        auto n = std::make_unique<UnaryOp>();
+        n->op = UnaryOp::Op::NOT;
+        n->operand = std::move(operand);
+        return ExprPtr(std::move(n));
+    };
+    auto not_is_null = negate(test(Col("x"), false));
+    auto not_not_null = negate(test(Col("x"), true));
+    auto not_not_is_null = negate(negate(test(Col("x"), false)));
+    EXPECT_DOUBLE_EQ(Sel(s, {not_is_null.get()}), 0.9);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_not_null.get()}), 0.1);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_not_is_null.get()}), 0.1);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_is_null.get()}, "x"), 0.9);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_is_null.get()}, "z"), 1.0);
+}
+
+// A comparison with a NULL literal is never true: it keeps no rows, the floor.
+TEST(SelectivityTest, ComparisonWithNullKeepsNoRows) {
+    TableStats s = XStats(0, 999);
+    s.distinct_counts["x"] = 100;
+    const double floor = CostModel::kMinSelectivity;
+    for (const Op op : {Op::EQ, Op::NEQ, Op::LT, Op::GT, Op::LTE, Op::GTE}) {
+        auto col_first = Bin(op, Col("x"), LitOf(Value()));
+        auto null_first = Bin(op, LitOf(Value()), Col("x"));
+        EXPECT_DOUBLE_EQ(Sel(s, {col_first.get()}), floor) << static_cast<int>(op);
+        EXPECT_DOUBLE_EQ(Sel(s, {null_first.get()}), floor) << static_cast<int>(op);
+    }
+
+    // x IN (NULL, NULL) and x NOT IN (NULL) keep nothing;
+    // x IN (5, NULL) keeps what x = 5 does.
+    auto in_nulls = Bin(Op::OR, Bin(Op::EQ, Col("x"), LitOf(Value())), Bin(Op::EQ, Col("x"), LitOf(Value())));
+    auto not_in_null = Bin(Op::NEQ, Col("x"), LitOf(Value()));
+    auto in_five_null = Bin(Op::OR, Bin(Op::EQ, Col("x"), Int(5)), Bin(Op::EQ, Col("x"), LitOf(Value())));
+    EXPECT_DOUBLE_EQ(Sel(s, {in_nulls.get()}), floor);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_in_null.get()}), floor);
+    EXPECT_NEAR(Sel(s, {in_five_null.get()}), 0.01 + floor - 0.01 * floor, 1e-12);
+
+    // Beside other terms the whole AND keeps nothing; another column's index ignores it.
+    auto lt = Bin(Op::LT, Col("x"), Int(500));
+    EXPECT_DOUBLE_EQ(Sel(s, {lt.get(), not_in_null.get()}), floor);
+    EXPECT_DOUBLE_EQ(Sel(s, {lt.get(), not_in_null.get()}, "x"), floor);
+    EXPECT_DOUBLE_EQ(Sel(s, {not_in_null.get()}, "y"), 1.0);
+}
+
 }  // namespace shilmandb

@@ -34,7 +34,20 @@ struct ColumnBuffer {
     std::vector<__int128> i128;  // wide DECIMAL
     std::vector<double> f64;     // DOUBLE
     std::vector<StringRef> str;  // STRING
+    std::vector<uint8_t> nulls;  // empty: no NULL; else one flag per row, 1 = NULL (may all be 0)
 };
+
+// True when the buffer keeps NULL flags, so a row may be NULL.
+[[nodiscard]] inline bool BufferHasNulls(const ColumnBuffer& b) {
+    return !b.nulls.empty();
+}
+
+// Bytes the columns' NULL flags take: a byte a row per column keeping them.
+[[nodiscard]] inline size_t NullFlagBytes(const std::vector<ColumnBuffer>& columns) {
+    size_t bytes = 0;
+    for (const ColumnBuffer& c : columns) bytes += c.nulls.size();
+    return bytes;
+}
 
 // Bytes one value takes in its array; a string counts its reference, not its bytes.
 [[nodiscard]] constexpr size_t ArrayWidth(ValueArray a) {
@@ -52,20 +65,23 @@ void ClearBuffer(ColumnBuffer& b);
 
 // Appends v's active rows to buf. Strings are copied into arena,
 // since a morsel's bytes die when its worker starts the next one.
+// buf gets flags on the first NULL it takes; a NULL string stays empty.
 void Append(const Vector& v, const Selection& sel, ColumnBuffer& buf, StringArena& arena);
 
 // Writes rows[0..n) of buf into out's rows 0..n-1, in that order.
 // out's type picks the array; strings come out plain, pointing into buf's arena.
+// NULL flags come along; out has none when buf has none.
 void Gather(const ColumnBuffer& buf, const uint32_t* rows, uint32_t n, Vector& out);
 
 // The same from a batch's vector: rows index from, plain or dictionary.
-// Strings come out plain, pointing where from's strings point.
+// Strings come out plain, pointing where from's strings point; a NULL one is empty.
 void Gather(const Vector& from, const uint32_t* rows, uint32_t n, Vector& out);
 
-// Moves from's values after to's; strings keep pointing where they did.
+// Moves from's values and NULL flags after to's; strings keep pointing where they did.
 void Extend(ColumnBuffer& to, ColumnBuffer&& from);
 
 // Appends from's rows[0..n), in that order, to `to`; strings are copied into arena.
+// NULL flags come along when either buffer has them.
 void CopyRows(const ColumnBuffer& from, ValueArray a, const uint32_t* rows, size_t n, ColumnBuffer& to, StringArena& arena);
 
 // Room for n values in the array a's values sit in.

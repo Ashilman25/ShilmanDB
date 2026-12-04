@@ -1,7 +1,12 @@
 #include <gtest/gtest.h>
 #include "parser/parser.hpp"
 #include "parser/parse_exception.hpp"
+#include "planner/plan_dump.hpp"
 #include "types/value.hpp"
+
+#include <optional>
+#include <string>
+#include <utility>
 
 namespace shilmandb {
 
@@ -363,6 +368,231 @@ TEST(ParserTest, JoinWithoutOnThrows) {
 TEST(ParserTest, DateWithoutStringThrows) {
     Parser parser("SELECT * FROM t WHERE d = DATE 42");
     EXPECT_THROW((void)parser.Parse(), ParseException);
+}
+
+// -----------------------------------------------------------------------
+// NULL, IS [NOT] NULL, NOT's precedence and the outer-join words
+// -----------------------------------------------------------------------
+
+namespace {
+
+// Parses "SELECT * FROM t WHERE <where>".
+std::unique_ptr<SelectStatement> ParseWhere(const std::string& where) {
+    Parser parser("SELECT * FROM t WHERE " + where);
+    return parser.Parse();
+}
+
+// The parsed WHERE clause as the plan dump prints it.
+std::string WhereText(const std::string& where) {
+    return test::ExprText(ParseWhere(where)->where_clause.get());
+}
+
+// The full parse error text, or "no error".
+std::string ParseErrorWhat(const std::string& sql) {
+    try {
+        Parser parser(sql);
+        (void)parser.Parse();
+    } catch (const ParseException& e) {
+        return e.what();
+    }
+    return "no error";
+}
+
+// The parse error's message, after its "Parse error at line L, column C: " prefix.
+std::string ParseErrorMessage(const std::string& sql) {
+    try {
+        Parser parser(sql);
+        (void)parser.Parse();
+    } catch (const ParseException& e) {
+        const std::string prefix = "Parse error at line " + std::to_string(e.GetLine()) + ", column " + std::to_string(e.GetColumn()) + ": ";
+        const std::string what = e.what();
+        if (what.compare(0, prefix.size(), prefix) != 0) return "unexpected prefix: " + what;
+        return what.substr(prefix.size());
+    }
+    return "no error";
+}
+
+}  // namespace
+
+TEST(ParserTest, NullLiteral) {
+    Parser parser("SELECT NULL, null AS n FROM t");
+    auto stmt = parser.Parse();
+
+    ASSERT_EQ(stmt->select_list.size(), 2u);
+    for (const auto& item : stmt->select_list) {
+        const auto* lit = As<Literal>(item.expr.get());
+        ASSERT_NE(lit, nullptr);
+        EXPECT_TRUE(lit->value.IsNull());
+        EXPECT_FALSE(lit->text.has_value());
+    }
+    EXPECT_FALSE(stmt->select_list[0].alias.has_value());
+    EXPECT_EQ(stmt->select_list[1].alias, std::optional<std::string>("n"));
+
+    // NULL is a value anywhere one fits.
+    EXPECT_EQ(WhereText("v = NULL"), "(v@? = NULL)");
+    EXPECT_EQ(WhereText("v IN (1, NULL)"), "((v@? = INTEGER:1) OR (v@? = NULL))");
+}
+
+TEST(ParserTest, IsNullAndIsNotNull) {
+    auto stmt = ParseWhere("v IS NULL AND w is not null");
+    const auto* conj = As<BinaryOp>(stmt->where_clause.get());
+    ASSERT_NE(conj, nullptr);
+    EXPECT_EQ(conj->op, BinaryOp::Op::AND);
+
+    const auto* is_null = As<NullTest>(conj->left.get());
+    ASSERT_NE(is_null, nullptr);
+    EXPECT_EQ(is_null->type, ExprType::IS_NULL);
+    EXPECT_FALSE(is_null->negated);
+    const auto* v = As<ColumnRef>(is_null->operand.get());
+    ASSERT_NE(v, nullptr);
+    EXPECT_EQ(v->column_name, "v");
+
+    const auto* is_not_null = As<NullTest>(conj->right.get());
+    ASSERT_NE(is_not_null, nullptr);
+    EXPECT_TRUE(is_not_null->negated);
+    const auto* w = As<ColumnRef>(is_not_null->operand.get());
+    ASSERT_NE(w, nullptr);
+    EXPECT_EQ(w->column_name, "w");
+
+    // A clone keeps the flag and copies the operand.
+    const auto clone = is_not_null->Clone();
+    const auto* copy = As<NullTest>(clone.get());
+    ASSERT_NE(copy, nullptr);
+    EXPECT_TRUE(copy->negated);
+    ASSERT_NE(copy->operand, nullptr);
+    EXPECT_NE(copy->operand.get(), is_not_null->operand.get());
+    EXPECT_EQ(test::ExprText(copy), "(w@? IS NOT NULL)");
+
+    EXPECT_EQ(test::ExprText(stmt->where_clause.get()), "((v@? IS NULL) AND (w@? IS NOT NULL))");
+    EXPECT_EQ(WhereText("v IS NULL IS NOT NULL"), "((v@? IS NULL) IS NOT NULL)");
+
+    // Only NULL may follow IS.
+    EXPECT_THROW((void)ParseWhere("v IS 1"), ParseException);
+    EXPECT_THROW((void)ParseWhere("v IS NOT"), ParseException);
+}
+
+TEST(ParserTest, NotBindsLooserThanComparison) {
+    auto stmt = ParseWhere("NOT a = 1");
+    const auto* n = As<UnaryOp>(stmt->where_clause.get());
+    ASSERT_NE(n, nullptr);
+    EXPECT_EQ(n->op, UnaryOp::Op::NOT);
+    const auto* eq = As<BinaryOp>(n->operand.get());
+    ASSERT_NE(eq, nullptr);
+    EXPECT_EQ(eq->op, BinaryOp::Op::EQ);
+
+    // NOT still binds tighter than AND and OR, and it can repeat.
+    EXPECT_EQ(WhereText("NOT NOT a < 1 AND b = 2"), "(NOT(NOT((a@? < INTEGER:1))) AND (b@? = INTEGER:2))");
+    EXPECT_EQ(WhereText("b = 2 OR NOT a + 1 > 3"), "((b@? = INTEGER:2) OR NOT(((a@? + INTEGER:1) > INTEGER:3)))");
+    EXPECT_EQ(WhereText("NOT (a = 1)"), "NOT((a@? = INTEGER:1))");
+
+    // Unary minus still binds tightest.
+    EXPECT_EQ(WhereText("-a * 2 = 1"), "((NEGATE(a@?) * INTEGER:2) = INTEGER:1)");
+}
+
+TEST(ParserTest, NotIsNullIsNotOfTheTest) {
+    auto stmt = ParseWhere("NOT x IS NULL");
+    const auto* n = As<UnaryOp>(stmt->where_clause.get());
+    ASSERT_NE(n, nullptr);
+    EXPECT_EQ(n->op, UnaryOp::Op::NOT);
+    const auto* null_test = As<NullTest>(n->operand.get());
+    ASSERT_NE(null_test, nullptr);
+    EXPECT_FALSE(null_test->negated);
+
+    EXPECT_EQ(WhereText("NOT x IS NOT NULL"), "NOT((x@? IS NOT NULL))");
+}
+
+TEST(ParserTest, IsNullBindsLooserThanComparison) {
+    auto stmt = ParseWhere("a = b IS NULL");
+    const auto* null_test = As<NullTest>(stmt->where_clause.get());
+    ASSERT_NE(null_test, nullptr);
+    EXPECT_FALSE(null_test->negated);
+    const auto* eq = As<BinaryOp>(null_test->operand.get());
+    ASSERT_NE(eq, nullptr);
+    EXPECT_EQ(eq->op, BinaryOp::Op::EQ);
+
+    EXPECT_EQ(WhereText("a + 1 IS NOT NULL"), "((a@? + INTEGER:1) IS NOT NULL)");
+    EXPECT_EQ(WhereText("a IS NULL AND b = 1"), "((a@? IS NULL) AND (b@? = INTEGER:1))");
+}
+
+TEST(ParserTest, NotAfterAnOperatorTakesTheRest) {
+    EXPECT_EQ(WhereText("a = NOT b"), "(a@? = NOT(b@?))");
+    EXPECT_EQ(WhereText("a = NOT b AND c"), "((a@? = NOT(b@?)) AND c@?)");
+    EXPECT_EQ(WhereText("a = NOT (b = c)"), "(a@? = NOT((b@? = c@?)))");
+    EXPECT_EQ(WhereText("a = NOT b = c"), "(a@? = NOT((b@? = c@?)))");
+
+    // A BETWEEN bound and an IN item may start with NOT.
+    EXPECT_EQ(WhereText("a BETWEEN NOT b AND c"), "((a@? >= NOT(b@?)) AND (a@? <= c@?))");
+    EXPECT_EQ(WhereText("a BETWEEN b AND NOT c"), "((a@? >= b@?) AND (a@? <= NOT(c@?)))");
+    EXPECT_EQ(WhereText("a IN (NOT b, c)"), "((a@? = NOT(b@?)) OR (a@? = c@?))");
+
+    // A leading NOT still takes the whole comparison.
+    EXPECT_EQ(WhereText("NOT a = 1"), "NOT((a@? = INTEGER:1))");
+}
+
+TEST(ParserTest, NullTestCanBeCompared) {
+    auto stmt = ParseWhere("x IS NULL = y");
+    const auto* eq = As<BinaryOp>(stmt->where_clause.get());
+    ASSERT_NE(eq, nullptr);
+    EXPECT_EQ(eq->op, BinaryOp::Op::EQ);
+    ASSERT_NE(As<NullTest>(eq->left.get()), nullptr);
+    ASSERT_NE(As<ColumnRef>(eq->right.get()), nullptr);
+
+    EXPECT_EQ(WhereText("x IS NULL = y"), "((x@? IS NULL) = y@?)");
+    EXPECT_EQ(WhereText("x IS NOT NULL <> y AND z = 1"), "(((x@? IS NOT NULL) <> y@?) AND (z@? = INTEGER:1))");
+    EXPECT_EQ(WhereText("x = 1 IS NULL = y"), "(((x@? = INTEGER:1) IS NULL) = y@?)");
+}
+
+TEST(ParserTest, NotLikeAndNotInStillParse) {
+    EXPECT_EQ(WhereText("a NOT LIKE 'x%'"), "NOT((a@? LIKE VARCHAR:'x%'))");
+    EXPECT_EQ(WhereText("NOT a LIKE 'x%'"), "NOT((a@? LIKE VARCHAR:'x%'))");
+    EXPECT_EQ(WhereText("a NOT IN (1, 2)"), "((a@? <> INTEGER:1) AND (a@? <> INTEGER:2))");
+    EXPECT_EQ(WhereText("a NOT BETWEEN 1 AND 2 AND b = 3"),
+              "(NOT(((a@? >= INTEGER:1) AND (a@? <= INTEGER:2))) AND (b@? = INTEGER:3))");
+}
+
+TEST(ParserTest, LeftOuterJoinIsLeft) {
+    for (const std::string join : {"LEFT JOIN", "LEFT OUTER JOIN", "left outer join"}) {
+        Parser parser("SELECT * FROM orders o " + join + " customer c ON o.o_custkey = c.c_custkey");
+        auto stmt = parser.Parse();
+
+        EXPECT_EQ(stmt->from_clause[0].alias, std::optional<std::string>("o")) << join;
+        ASSERT_EQ(stmt->joins.size(), 1u) << join;
+        EXPECT_EQ(stmt->joins[0].join_type, JoinType::LEFT) << join;
+        EXPECT_EQ(stmt->joins[0].right_table.table_name, "customer") << join;
+        EXPECT_EQ(stmt->joins[0].right_table.alias, std::optional<std::string>("c")) << join;
+    }
+
+    // OUTER alone isn't a join.
+    EXPECT_THROW((void)Parser("SELECT * FROM a OUTER JOIN b ON a.k = b.k").Parse(), ParseException);
+}
+
+TEST(ParserTest, RightAndFullJoinAreRefused) {
+    const std::pair<std::string, std::string> cases[] = {
+        {"RIGHT JOIN", "RIGHT JOIN isn't supported yet"},
+        {"RIGHT OUTER JOIN", "RIGHT JOIN isn't supported yet"},
+        {"FULL JOIN", "FULL JOIN isn't supported yet"},
+        {"FULL OUTER JOIN", "FULL JOIN isn't supported yet"},
+        {"right outer join", "RIGHT JOIN isn't supported yet"},
+        {"Full Join", "FULL JOIN isn't supported yet"},
+    };
+    for (const auto& [join, message] : cases) {
+        // RIGHT and FULL are never read as a table alias.
+        EXPECT_EQ(ParseErrorMessage("SELECT * FROM a " + join + " b ON a.k = b.k"), message) << join;
+        EXPECT_EQ(ParseErrorMessage("SELECT * FROM a x " + join + " b y ON x.k = y.k"), message) << join;
+        EXPECT_EQ(ParseErrorMessage("SELECT * FROM a JOIN c ON a.k = c.k " + join + " b ON a.k = b.k"), message) << join;
+    }
+
+    // The error points at the RIGHT keyword.
+    EXPECT_EQ(ParseErrorWhat("SELECT * FROM a RIGHT JOIN b ON a.k = b.k"),
+              "Parse error at line 1, column 17: RIGHT JOIN isn't supported yet");
+}
+
+// New keywords sit at the end of TokenType, so existing errors keep their token numbers.
+TEST(ParserTest, TokenNumbersUnchanged) {
+    EXPECT_EQ(ParseErrorWhat("SELECT * FROM t WHERE (a = 1"),
+              "Parse error at line 1, column 29: Expected token type 49 but got 51 ('')");
+    EXPECT_EQ(ParseErrorWhat("SELECT * FROM a JOIN b"),
+              "Parse error at line 1, column 23: Expected token type 6 but got 51 ('')");
 }
 
 }  // namespace shilmandb

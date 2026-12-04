@@ -323,6 +323,7 @@ struct HandGroup {
     double avg{0.0};
     int64_t min_m{0};
     double max_f{0.0};
+    uint32_t nulls{0};  // bit i set: aggregate i came out NULL
 };
 
 // How a hand-fed batch holds its strings: plain, one dictionary entry per row,
@@ -414,6 +415,7 @@ std::vector<HandGroup> RunHand(const std::vector<uint32_t>& keys, const std::vec
                 g.avg = o.slots[a + 4].F64()[r];
                 g.min_m = o.slots[a + 5].I64()[r];
                 g.max_f = o.slots[a + 6].F64()[r];
+                for (uint32_t j = 0; j < 7; ++j) g.nulls |= (o.slots[a + j].IsNullAt(r) ? 1u : 0u) << j;
                 out.push_back(g);
             }
         }
@@ -492,6 +494,7 @@ std::string HandDifference(const std::vector<HandGroup>& out, const std::map<Han
         if (g.avg != w.avg) return "avg " + std::to_string(g.avg) + " != " + std::to_string(w.avg) + at;
         if (g.min_m != w.min_m) return "min(m) " + std::to_string(g.min_m) + at;
         if (g.max_f != w.max_f) return "max(f) " + std::to_string(g.max_f) + at;
+        if (g.nulls != w.nulls) return "NULL bits " + std::to_string(g.nulls) + " != " + std::to_string(w.nulls) + at;
     }
     if (seen.size() != ref.size()) return std::to_string(seen.size()) + " groups, expected " + std::to_string(ref.size());
     return "";
@@ -785,49 +788,48 @@ TEST_F(ParallelHashAggregateTest, ManyGroups) {
 
 //  Empty input
 
-TEST_F(ParallelHashAggregateTest, EmptyInputGlobalRow) {
+TEST_F(ParallelHashAggregateTest, EmptyInputGlobalRowIsNull) {
     LoadSmall();
     const std::string none = " FROM e WHERE x < -1000000";
 
-    // The row of zero-defaults today's executors emit, through any thread count.
+    // One row: COUNT 0, every other aggregate NULL, through any thread count.
     const std::string first = "SELECT COUNT(*), SUM(x), MIN(x)" + none;
-    const QueryResult want = Reference(first);
-    ASSERT_EQ(want.tuples.size(), 1u);
     for (const unsigned threads : {1u, 3u, 18u}) {
         const QueryResult got = Run(first, ExecutionMode::PARALLEL, threads);
         ASSERT_EQ(got.tuples.size(), 1u);
         EXPECT_EQ(got.schema.GetColumn(0).type, TypeId::BIGINT);
         EXPECT_EQ(got.schema.GetColumn(1).type, TypeId::DECIMAL);
         EXPECT_EQ(got.schema.GetColumn(2).type, TypeId::INTEGER);
+        EXPECT_FALSE(got.tuples[0].IsNull(0));
         EXPECT_EQ(got.tuples[0].GetValue(got.schema, 0).type_, TypeId::BIGINT);
         EXPECT_EQ(got.tuples[0].GetValue(got.schema, 0).bigint_, 0);
-        const double sum = got.tuples[0].GetValue(got.schema, 1).decimal_;
-        EXPECT_EQ(sum, 0.0);
-        EXPECT_FALSE(std::signbit(sum));
-        EXPECT_EQ(got.tuples[0].GetValue(got.schema, 2).integer_, 0);
-        EXPECT_EQ(Difference(got, want, Counts(first)), "");
+        EXPECT_TRUE(got.tuples[0].IsNull(1)) << threads << " threads";
+        EXPECT_TRUE(got.tuples[0].IsNull(2)) << threads << " threads";
+        EXPECT_TRUE(got.tuples[0].GetValue(got.schema, 1).IsNull());
     }
 
-    // Types whose empty MIN / MAX today reads back well defined, SUM and AVG of
-    // every type (non-numeric ones don't throw without rows), and expressions above.
-    for (const std::string& select : {"SELECT MIN(d), MAX(d), MIN(s), MAX(s), MIN(x)", "SELECT AVG(m), SUM(f), AVG(x), SUM(b), AVG(f)",
-                                      "SELECT SUM(d), AVG(s), SUM(s), AVG(d)", "SELECT COUNT(*) + 1, SUM(m) * 2, MAX(x) - 3"}) {
+    // Every type's MIN / MAX, SUM and AVG of every type (non-numeric ones don't throw
+    // without rows), and expressions above: only what reads COUNT alone has a value.
+    const std::vector<std::pair<std::string, std::vector<bool>>> selects = {
+        {"SELECT MIN(d), MAX(d), MIN(s), MAX(s), MIN(x)", {true, true, true, true, true}},
+        {"SELECT AVG(m), SUM(f), AVG(x), SUM(b), AVG(f)", {true, true, true, true, true}},
+        {"SELECT SUM(d), AVG(s), SUM(s), AVG(d)", {true, true, true, true}},
+        {"SELECT MIN(m), MAX(b), MIN(f), MAX(m), MIN(b)", {true, true, true, true, true}},
+        {"SELECT COUNT(*) + 1, SUM(m) * 2, MAX(x) - 3, COUNT(*)", {false, true, true, false}},
+    };
+    for (const auto& [select, nulls] : selects) {
         const std::string sql = select + none;
-        const QueryResult got = Run(sql, ExecutionMode::PARALLEL);
-        ASSERT_EQ(got.tuples.size(), 1u) << sql;
-        EXPECT_EQ(Difference(got, Reference(sql), Counts(sql)), "") << sql;
+        for (const unsigned threads : {1u, 18u}) {
+            const QueryResult got = Run(sql, ExecutionMode::PARALLEL, threads);
+            ASSERT_EQ(got.tuples.size(), 1u) << sql;
+            ASSERT_EQ(got.schema.GetColumnCount(), nulls.size()) << sql;
+            for (uint32_t c = 0; c < nulls.size(); ++c) {
+                EXPECT_EQ(got.tuples[0].IsNull(c), nulls[c]) << sql << ", column " << c << ", " << threads << " threads";
+            }
+        }
     }
-
-    // BIGINT and DECIMAL get their type's zero (today's are indeterminate).
-    const QueryResult zeros = Run("SELECT MIN(m), MAX(b), MIN(f), MAX(m), MIN(b)" + none, ExecutionMode::PARALLEL);
-    ASSERT_EQ(zeros.tuples.size(), 1u);
-    const std::vector<TypeId> types = {TypeId::DECIMAL, TypeId::BIGINT, TypeId::DECIMAL, TypeId::DECIMAL, TypeId::BIGINT};
-    for (uint32_t c = 0; c < types.size(); ++c) {
-        ASSERT_EQ(zeros.schema.GetColumn(c).type, types[c]) << c;
-        const Value v = zeros.tuples[0].GetValue(zeros.schema, c);
-        EXPECT_TRUE(v == Value::DefaultFor(types[c])) << c << ": " << v.ToString();
-        if (types[c] == TypeId::BIGINT) EXPECT_EQ(v.bigint_, 0);
-    }
+    const QueryResult counted = Run("SELECT COUNT(*) + 1, SUM(m) * 2" + none, ExecutionMode::PARALLEL);
+    EXPECT_EQ(counted.tuples[0].GetValue(counted.schema, 0).bigint_, 1);
 
     // With rows, a non-numeric SUM or AVG throws today's error.
     for (const std::string& sql : {"SELECT SUM(d) FROM e", "SELECT AVG(s) FROM e", "SELECT x, SUM(s) FROM e GROUP BY x"}) {
@@ -836,7 +838,8 @@ TEST_F(ParallelHashAggregateTest, EmptyInputGlobalRow) {
         EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::PARALLEL); }), today) << sql;
     }
 
-    // Hand-fed: no locals at all, and workers that saw nothing, still give one row.
+    // Hand-fed: no locals at all, and workers that saw nothing: COUNT 0, the rest NULL
+    // with their placeholders under the flags.
     for (size_t workers : {size_t{0}, size_t{1}, size_t{3}}) {
         const std::vector<std::vector<HandRow>> empty(workers);
         size_t morsels = 0;
@@ -844,6 +847,7 @@ TEST_F(ParallelHashAggregateTest, EmptyInputGlobalRow) {
         ASSERT_EQ(out.size(), 1u) << workers;
         EXPECT_EQ(morsels, 1u);
         EXPECT_EQ(out[0].count, 0);
+        EXPECT_EQ(out[0].nulls, 0x7eu) << "every aggregate but COUNT is NULL";
         EXPECT_EQ(out[0].sum, 0);
         EXPECT_EQ(out[0].min_s, "");
         EXPECT_EQ(out[0].max_s, "");
@@ -876,6 +880,16 @@ TEST_F(ParallelHashAggregateTest, EmptyInputWithGroupByGivesNoRows) {
         EXPECT_TRUE(RunHand({0, 1}, std::vector<std::vector<HandRow>>(workers), 100, false, 1, &morsels).empty());
         EXPECT_EQ(morsels, 0u);
     }
+}
+
+// COUNT never evaluates an argument that can't be NULL, so Debug and Release agree here.
+// Postgres would refuse 'x' as a date; this pins today's behavior, not Postgres's.
+TEST_F(ParallelHashAggregateTest, CountOfANotNullArgumentNeverEvaluatesIt) {
+    Load("cd", Schema({Column("k", TypeId::INTEGER), Column("d", TypeId::DATE)}), "1|2024-01-02\n2|2024-01-02\n3|2024-01-03\n");
+    const QueryResult got = Run("SELECT d, COUNT(d = 'x') FROM cd GROUP BY d ORDER BY d", ExecutionMode::PARALLEL);
+    ASSERT_EQ(got.tuples.size(), 2u);
+    EXPECT_EQ(got.tuples[0].GetValue(got.schema, 1), Value(int64_t{2}));
+    EXPECT_EQ(got.tuples[1].GetValue(got.schema, 1), Value(int64_t{1}));
 }
 
 //  Exact sums
@@ -1769,16 +1783,19 @@ struct AggRow {
     double f{0.0};
     __int128 w{0};
     int64_t d{0};
+    uint8_t nulls{0};  // bit c set: slot c is NULL, its value left as garbage
 };
 
 using AggRowMaker = std::function<AggRow(uint32_t)>;
 
 // Slots: k INTEGER, s VARCHAR, m NUMERIC(15,2), f DOUBLE, w NUMERIC(30,3), d DATE.
-InputLayout AggLayout() {
+// nullable marks every slot as one that may hold NULLs.
+InputLayout AggLayout(bool nullable = false) {
     InputLayout in;
     in.slot_of_column = {0, 1, 2, 3, 4, 5};
     in.slot_types = {kInt, kStr, kMoney, kDouble, kWide3, kDate};
     in.slot_precision = {0, 0, 15, 0, 30, 0};
+    if (nullable) in.slot_nullable.assign(6, 1);
     return in;
 }
 
@@ -1788,11 +1805,12 @@ struct AggCase {
     std::vector<std::pair<Func, int>> aggs;
     std::string label;
     bool computed_args{false};  // each argument behind a CASE that gives it back unchanged
+    bool nullable{false};       // every input slot may hold NULLs
 };
 
 // The case compiled over the input slots; no keys is a global aggregate.
 AggregateSpec SpecOf(const AggCase& c) {
-    const InputLayout in = AggLayout();
+    const InputLayout in = AggLayout(c.nullable);
     AggregateSpec spec;
     for (uint32_t k : c.keys) {
         spec.keys.push_back(Col(k, in));
@@ -1893,6 +1911,15 @@ public:
             out.slots[1].SetDictionary(&l.entries);
             for (uint32_t i = 0; i < n; ++i) out.slots[1].Codes()[i] = l.codes[l.next + i];
         }
+        // A slot gets NULL flags only when some row of the batch is NULL there.
+        for (uint32_t c = 0; c < out.slots.size(); ++c) {
+            const auto null_at = [&](uint32_t i) { return (l.rows[l.next + i].nulls >> c & 1) != 0; };
+            bool any = false;
+            for (uint32_t i = 0; i < n && !any; ++i) any = null_at(i);
+            if (!any) continue;
+            uint8_t* flags = out.slots[c].MutableNulls();
+            for (uint32_t i = 0; i < n; ++i) flags[i] = null_at(i) ? 1 : 0;
+        }
         l.next += n;
         return true;
     }
@@ -1934,8 +1961,15 @@ void AppendRaw(std::string& out, const void* data, size_t n) {
     out.append(static_cast<const char*>(data), n);
 }
 
-// Appends a cell's exact bytes: numbers raw, strings length-prefixed.
+// What a NULL cell shows in a row's exact bytes, in place of a value.
+const std::string kNullCell = "\xff<NULL>";
+
+// Appends a cell's exact bytes: numbers raw, strings length-prefixed, NULL as kNullCell.
 void AppendCell(const Vector& v, uint32_t row, std::string& out) {
+    if (v.IsNullAt(row)) {
+        out += kNullCell;
+        return;
+    }
     switch (ArrayOf(v.Type())) {
         case ValueArray::I64: AppendRaw(out, &v.I64()[row], sizeof(int64_t)); break;
         case ValueArray::I128: AppendRaw(out, &v.I128()[row], sizeof(__int128)); break;
@@ -1966,7 +2000,9 @@ public:
         for (uint32_t i = 0; i < in.Active(); ++i) {
             OutRow row;
             for (size_t c = 0; c < in.slots.size(); ++c) {
-                if (approx_[c]) {
+                if (approx_[c] && in.slots[c].IsNullAt(in.sel[i])) {
+                    row.exact += kNullCell;
+                } else if (approx_[c]) {
                     row.approx.push_back(in.slots[c].F64()[in.sel[i]]);
                 } else {
                     AppendCell(in.slots[c], in.sel[i], row.exact);
@@ -2745,14 +2781,19 @@ TEST_F(ParallelHashAggregateSpillTest, PartitionTooBigRepartitions) {
     }
 }
 
-TEST_F(ParallelHashAggregateSpillTest, EmptyInputKeepsTheZeroRow) {
-    // No rows: global gives today's zero row, grouped gives none, and nothing spills.
+TEST_F(ParallelHashAggregateSpillTest, EmptyInputKeepsTheNullRow) {
+    // No rows: global gives COUNT 0 and NULLs, grouped gives none, nothing spills.
     const std::vector<std::pair<Func, int>> aggs = {{Func::COUNT, -1}, {Func::SUM, 2}, {Func::MIN, 1}, {Func::MAX, 3},
                                                     {Func::AVG, 4},    {Func::MIN, 5}, {Func::SUM, 3}};
     const AggData none{0, [](uint32_t) { return AggRow{}; }};
-    for (const AggCase& c : {AggCase{{}, aggs, "global"}, AggCase{{0, 1}, aggs, "grouped"}}) {
+    OutRow null_row;
+    const int64_t zero = 0;
+    AppendRaw(null_row.exact, &zero, sizeof(zero));
+    for (size_t a = 1; a < aggs.size(); ++a) null_row.exact += kNullCell;
+    for (const AggCase& c : {AggCase{{}, aggs, "global"}, AggCase{{0, 1}, aggs, "grouped"}, AggCase{{}, aggs, "nullable global", false, true}}) {
         const AggSpillResult want = RunAgg(c, none, Unspilled(1));
         ASSERT_EQ(want.rows.size(), c.keys.empty() ? 1u : 0u) << c.label;
+        if (c.keys.empty()) EXPECT_EQ(GroupDifference(want.rows, {null_row}), "") << c.label;
         for (const unsigned threads : {1u, kSpillThreads}) {
             for (const AggSpillConfig& cfg : {Everything(threads), FloorsOnly(threads, kWorkerMinimumBytes), Everything(threads, kWorkerMinimumBytes)}) {
                 const AggSpillResult got = RunAgg(c, none, cfg);
@@ -3718,7 +3759,7 @@ struct CountSumRef {
         return want;
     }
 
-    // The global row as the aggregate's bytes: count, sum.
+    // The global row as the aggregate's bytes: count, sum (NULL with no rows).
     [[nodiscard]] std::vector<OutRow> Global() const {
         int64_t count = 0;
         __int128 sum = 0;
@@ -3728,7 +3769,11 @@ struct CountSumRef {
         }
         std::vector<OutRow> want(1);
         AppendRaw(want[0].exact, &count, sizeof(count));
-        AppendRaw(want[0].exact, &sum, sizeof(sum));
+        if (count == 0) {
+            want[0].exact += kNullCell;
+        } else {
+            AppendRaw(want[0].exact, &sum, sizeof(sum));
+        }
         return want;
     }
 };
@@ -4056,10 +4101,11 @@ TEST_F(ParallelAggregateSpillTest, KeptWriterFlushFailsInFinalize) {
     EXPECT_EQ(OpenDescriptors(), descriptors);
 }
 
-TEST_F(ParallelAggregateSpillTest, EmptyGlobalUnderARefusingBudgetGivesOneRow) {
-    // No rows, every grant refused (each floor held, nothing shared): one row, COUNT 0.
+TEST_F(ParallelAggregateSpillTest, EmptyGlobalUnderARefusingBudgetGivesNulls) {
+    // No rows, every grant refused (floors held, nothing shared): COUNT 0, SUM NULL.
     const AggCase c{{}, {{Func::COUNT, -1}, {Func::SUM, 2}}, "empty global"};
     const std::vector<OutRow> want = CountSumRef{}.Global();
+    ASSERT_EQ(want[0].exact.substr(sizeof(int64_t)), kNullCell);
     const AggData none{0, [](uint32_t) { return AggRow{}; }};
     for (const unsigned threads : {1u, kSpillThreads}) {
         for (const AggSpillConfig& cfg : {FloorsOnly(threads, kWorkerMinimumBytes), Everything(threads, kWorkerMinimumBytes)}) {
@@ -4108,6 +4154,584 @@ TEST_F(ParallelAggregateSpillTest, LimitAboveASpilledAggregate) {
             EXPECT_TRUE(TempDirEmpty()) << where;
         }
     }
+}
+
+//  NULLs
+
+// Every state kind over the nullable input: COUNT(*), COUNT(m), SUM of m, w and f,
+// AVG of m and f, MIN / MAX of s, MIN(d), MAX(k), MIN(f), MAX(w).
+const std::vector<std::pair<Func, int>> kNullAggs = {{Func::COUNT, -1}, {Func::COUNT, 2}, {Func::SUM, 2}, {Func::SUM, 4}, {Func::SUM, 3},
+                                                     {Func::AVG, 2},    {Func::AVG, 3},   {Func::MIN, 1}, {Func::MAX, 1}, {Func::MIN, 5},
+                                                     {Func::MAX, 0},    {Func::MIN, 3},   {Func::MAX, 4}};
+
+// True when slot c of r is NULL.
+bool NullAt(const AggRow& r, int c) {
+    return (r.nulls >> c & 1) != 0;
+}
+
+// kNullAggs by the standard, grouped by key slots: k 0, s 1, f 3.
+// NULL keys form one group, NULL arguments are skipped, no value left gives NULL.
+// No keys is one global row, even with no rows.
+std::vector<OutRow> NullAggsReference(const std::vector<AggRow>& rows, const std::vector<uint32_t>& keys) {
+    struct State {
+        int64_t count{0}, count_m{0}, count_w{0}, count_f{0}, count_s{0}, count_d{0}, count_k{0};
+        __int128 sum_m{0}, sum_w{0}, max_w{0};
+        double sum_f{0.0}, min_f{0.0};
+        std::string min_s, max_s;
+        int64_t min_d{0}, max_k{0};
+    };
+    std::map<std::string, State> groups;
+    if (keys.empty()) groups.try_emplace("");
+    for (const AggRow& r : rows) {
+        std::string key;
+        for (const uint32_t k : keys) {
+            if (NullAt(r, static_cast<int>(k))) {
+                key += kNullCell;
+            } else if (k == 0) {
+                AppendRaw(key, &r.k, sizeof(r.k));
+            } else if (k == 1) {
+                AppendString(key, r.s);
+            } else {
+                AppendRaw(key, &r.f, sizeof(r.f));
+            }
+        }
+        State& g = groups[key];
+        ++g.count;
+        if (!NullAt(r, 2)) {
+            ++g.count_m;
+            g.sum_m += r.cents;
+        }
+        if (!NullAt(r, 4)) {
+            g.max_w = g.count_w++ == 0 ? r.w : std::max(g.max_w, r.w);
+            g.sum_w += r.w;
+        }
+        if (!NullAt(r, 3)) {
+            g.min_f = g.count_f++ == 0 || TotalOrder(r.f, g.min_f) < 0 ? r.f : g.min_f;
+            g.sum_f += r.f;
+        }
+        if (!NullAt(r, 1)) {
+            g.min_s = g.count_s == 0 ? r.s : std::min(g.min_s, r.s);
+            g.max_s = g.count_s++ == 0 ? r.s : std::max(g.max_s, r.s);
+        }
+        if (!NullAt(r, 5)) g.min_d = g.count_d++ == 0 ? r.d : std::min(g.min_d, r.d);
+        if (!NullAt(r, 0)) g.max_k = g.count_k++ == 0 ? r.k : std::max(g.max_k, r.k);
+    }
+    std::vector<OutRow> want;
+    for (const auto& [key, g] : groups) {
+        OutRow row;
+        row.exact = key;
+        // A value when the aggregate saw one, else kNullCell.
+        const auto raw = [&row](bool seen, const auto& v) {
+            if (seen) {
+                AppendRaw(row.exact, &v, sizeof(v));
+            } else {
+                row.exact += kNullCell;
+            }
+        };
+        const auto text = [&row](bool seen, const std::string& v) {
+            if (seen) {
+                AppendString(row.exact, v);
+            } else {
+                row.exact += kNullCell;
+            }
+        };
+        const auto approx = [&row](bool seen, double v) {
+            if (seen) {
+                row.approx.push_back(v);
+            } else {
+                row.exact += kNullCell;
+            }
+        };
+        raw(true, g.count);
+        raw(true, g.count_m);
+        raw(g.count_m > 0, g.sum_m);
+        raw(g.count_w > 0, g.sum_w);
+        approx(g.count_f > 0, g.sum_f);
+        raw(g.count_m > 0, g.count_m > 0 ? DecimalToDouble(g.sum_m, 2) / static_cast<double>(g.count_m) : 0.0);
+        approx(g.count_f > 0, g.count_f > 0 ? g.sum_f / static_cast<double>(g.count_f) : 0.0);
+        text(g.count_s > 0, g.min_s);
+        text(g.count_s > 0, g.max_s);
+        raw(g.count_d > 0, g.min_d);
+        raw(g.count_k > 0, g.max_k);
+        raw(g.count_f > 0, g.min_f);
+        raw(g.count_w > 0, g.max_w);
+        want.push_back(std::move(row));
+    }
+    return want;
+}
+
+// Garbage a NULL slot of a wide decimal holds: two of them pass 38 digits.
+const __int128 kWideGarbage = static_cast<__int128>(9000000000000000000LL) * 10000000000000000000ULL;
+
+// Row i of the nullable input, `keys` values of k; every slot is sometimes NULL.
+// A NULL slot keeps garbage: a real key, a dictionary's entry 0 ("!zero", which
+// starts each 1,000-row stretch), values that would win MIN / MAX or overflow a SUM.
+// Rows whose k is all_null_key have every argument NULL.
+AggRow NullableRow(uint32_t i, uint32_t keys, int64_t all_null_key) {
+    AggRow r;
+    r.k = static_cast<int64_t>(i % keys) - static_cast<int64_t>(keys / 2);
+    r.s = i % 1000 == 500 ? "!zero" : std::string(kWords[i % 7]) + std::to_string(i % 13);
+    r.cents = (static_cast<int64_t>(i) * 7919) % 2000001 - 1000000;
+    r.f = static_cast<double>(static_cast<int64_t>(i % 401) - 200) / 4.0;
+    r.w = static_cast<__int128>((static_cast<int64_t>(i) * 104729) % 1000003 - 500000) * 1000000000000LL;
+    r.d = 8000 + (i * 37) % 3000;
+    const bool all_null = r.k == all_null_key;
+    if (i % 11 == 4) {
+        r.nulls |= 1;
+        r.k = i % 2 == 0 ? 7 : 999999;
+    }
+    if (all_null || i % 5 == 1 || i % 1000 == 0) {
+        r.nulls |= 2;
+        r.s = "!zero";
+    }
+    if (all_null || i % 3 == 2) {
+        r.nulls |= 4;
+        r.cents = i % 2 == 0 ? -999999999999LL : 999999999999LL;
+    }
+    if (all_null || i % 4 == 3) {
+        r.nulls |= 8;
+        r.f = i % 2 == 0 ? 0.25 : -1e300;
+    }
+    if (all_null || i % 6 == 5) {
+        r.nulls |= 16;
+        r.w = kWideGarbage;
+    }
+    if (all_null || i % 9 == 7) {
+        r.nulls |= 32;
+        r.d = 0;
+    }
+    return r;
+}
+
+// Rows 0..n-1 of the nullable input.
+std::vector<AggRow> NullableRows(uint32_t n, uint32_t keys, int64_t all_null_key) {
+    std::vector<AggRow> rows;
+    for (uint32_t i = 0; i < n; ++i) rows.push_back(NullableRow(i, keys, all_null_key));
+    return rows;
+}
+
+TEST_F(ParallelHashAggregateSpillTest, NullKeysFormOneGroup) {
+    // NULL keys hold garbage: a real key (7), a dictionary's entry 0 ("!zero", also
+    // a real string), a real double (0.25). They form one group of their own.
+    constexpr uint32_t kRows = 8000;
+    constexpr uint32_t kKeys = 40;
+    const AggData plain{kRows, [](uint32_t i) { return NullableRow(i, kKeys, 1000); }};
+    const AggData coded{kRows, [](uint32_t i) { return NullableRow(i, kKeys, 1000); }, true};
+    const std::vector<AggRow> rows = NullableRows(kRows, kKeys, 1000);
+    for (const std::vector<uint32_t>& keys : {std::vector<uint32_t>{0}, std::vector<uint32_t>{1}, std::vector<uint32_t>{3}, std::vector<uint32_t>{0, 1}}) {
+        const AggCase c{keys, kNullAggs, "keys " + std::to_string(keys[0]) + (keys.size() > 1 ? " and 1" : ""), false, true};
+        const std::vector<OutRow> want = NullAggsReference(rows, keys);
+        size_t null_groups = 0;
+        for (const OutRow& row : want) null_groups += row.exact.compare(0, kNullCell.size(), kNullCell) == 0 ? 1 : 0;
+        EXPECT_GE(null_groups, 1u) << c.label;
+        for (const AggData& data : {plain, coded}) {
+            for (const unsigned threads : {1u, kSpillThreads}) {
+                EXPECT_EQ(GroupDifference(RunAgg(c, data, Unspilled(threads)).rows, want), "") << c.label << ", " << threads << " threads";
+            }
+        }
+    }
+}
+
+TEST_F(ParallelHashAggregateSpillTest, NullGroupMergesAcrossWorkersAndPartitions) {
+    // The NULL group's rows sit in every morsel, so every worker holds part of it.
+    // Merged into one, by partition, spilled, or split by twos: still one NULL group.
+    constexpr uint32_t kRows = 16000;
+    const std::vector<AggRow> rows = NullableRows(kRows, 300, 20);
+    const AggData data{kRows, [](uint32_t i) { return NullableRow(i, 300, 20); }};
+    const AggData coded{kRows, [](uint32_t i) { return NullableRow(i, 300, 20); }, true};
+    for (const std::vector<uint32_t>& keys : {std::vector<uint32_t>{0}, std::vector<uint32_t>{0, 1}, std::vector<uint32_t>{}}) {
+        const AggCase c{keys, kNullAggs, keys.empty() ? "global" : "keys", false, true};
+        const std::vector<OutRow> want = NullAggsReference(rows, keys);
+        for (const unsigned threads : {1u, kSpillThreads}) {
+            for (const AggData& d : {data, coded}) {
+                const std::string at = c.label + ", " + std::to_string(threads) + " threads" + (d.dictionary ? ", coded" : "");
+                EXPECT_EQ(GroupDifference(RunAgg(c, d, Unspilled(threads)).rows, want), "") << at;
+                for (const AggSpillConfig& cfg : {Everything(threads), FloorsOnly(threads, kWorkerMinimumBytes)}) {
+                    for (const size_t cap : {size_t{0}, size_t{2}}) {
+                        const MergeCapScope merge_cap(cap);
+                        const AggSpillResult got = RunAgg(c, d, cfg);
+                        EXPECT_EQ(GroupDifference(got.rows, want), "") << at << ", cap " << cap << ", everything " << cfg.spill_everything;
+                        EXPECT_GT(got.files, 0u) << at;
+                    }
+                }
+            }
+        }
+    }
+
+    // Past kMergeIntoOneMaxGroups the workers' tables merge by partition in memory.
+    constexpr uint32_t kManyRows = 130000;
+    const std::vector<AggRow> many = NullableRows(kManyRows, kManyRows, -1);
+    const AggData many_data{kManyRows, [](uint32_t i) { return NullableRow(i, kManyRows, -1); }};
+    const AggCase by_k{{0}, kNullAggs, "many keys", false, true};
+    const std::vector<OutRow> want = NullAggsReference(many, {0});
+    ASSERT_GT(want.size(), kMergeIntoOneMaxGroups);
+    for (const unsigned threads : {1u, kSpillThreads}) {
+        EXPECT_EQ(GroupDifference(RunAgg(by_k, many_data, Unspilled(threads)).rows, want), "") << threads << " threads";
+    }
+}
+
+TEST_F(ParallelHashAggregateSpillTest, BitpackAndDictionaryPlaceholdersNeverCount) {
+    // Garbage behind every NULL flag: a frame-like 999999 as a key and a MAX,
+    // a dictionary's entry 0, money past either end, wide decimals whose sum passes
+    // 38 digits, -1e300 doubles. No throw, and none of it shows.
+    constexpr uint32_t kRows = 8000;
+    const std::vector<AggRow> rows = NullableRows(kRows, 50, 3);
+    for (const bool dictionary : {false, true}) {
+        const AggData data{kRows, [](uint32_t i) { return NullableRow(i, 50, 3); }, dictionary};
+        for (const std::vector<uint32_t>& keys : {std::vector<uint32_t>{}, std::vector<uint32_t>{0}, std::vector<uint32_t>{1}}) {
+            const AggCase c{keys, kNullAggs, keys.empty() ? "global" : "grouped", false, true};
+            const std::vector<OutRow> want = NullAggsReference(rows, keys);
+            for (const unsigned threads : {1u, kSpillThreads}) {
+                for (const AggSpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
+                    const AggSpillResult got = RunAgg(c, data, cfg);
+                    EXPECT_EQ(got.error, "") << c.label;
+                    EXPECT_EQ(GroupDifference(got.rows, want), "") << c.label << (dictionary ? ", coded, " : ", plain, ") << threads << " threads";
+                }
+            }
+        }
+    }
+    // The garbage would have counted: a wide SUM over the raw values passes 38 digits.
+    // An overflow of the 128-bit sum counts as too wide too.
+    __int128 raw = 0;
+    bool too_wide = false;
+    for (const AggRow& r : rows) {
+        if (__builtin_add_overflow(raw, r.w, &raw) || !detail::FitsDecimal(raw)) {
+            too_wide = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(too_wide);
+}
+
+TEST_F(ParallelHashAggregateSpillTest, AllNullGroupGivesNull) {
+    // Groups whose every argument is NULL: COUNT(*) counts their rows, COUNT(col) gives 0,
+    // the rest NULL. Hand-fed, key 20's rows have every argument NULL.
+    const std::vector<AggRow> rows = NullableRows(6000, 50, 20);
+    const AggCase c{{0}, kNullAggs, "grouped", false, true};
+    const std::vector<OutRow> want = NullAggsReference(rows, {0});
+    OutRow all_null;
+    const int64_t key = 20;
+    AppendRaw(all_null.exact, &key, sizeof(key));
+    const auto found = std::find_if(want.begin(), want.end(), [&](const OutRow& r) { return r.exact.compare(0, sizeof(key), all_null.exact) == 0; });
+    ASSERT_NE(found, want.end());
+    std::string expected = all_null.exact;
+    const int64_t rows_of_20 = std::count_if(rows.begin(), rows.end(), [](const AggRow& r) { return r.k == 20 && !NullAt(r, 0); });
+    const int64_t zero = 0;
+    AppendRaw(expected, &rows_of_20, sizeof(rows_of_20));
+    AppendRaw(expected, &zero, sizeof(zero));
+    for (size_t a = 2; a < kNullAggs.size(); ++a) {
+        if (kNullAggs[a].second == 0) {
+            AppendRaw(expected, &key, sizeof(key));  // MAX(k) reads the key itself
+        } else {
+            expected += kNullCell;
+        }
+    }
+    EXPECT_EQ(found->exact, expected);
+    EXPECT_TRUE(found->approx.empty());
+    const AggData data{6000, [](uint32_t i) { return NullableRow(i, 50, 20); }};
+    for (const unsigned threads : {1u, kSpillThreads}) {
+        for (const AggSpillConfig& cfg : {Unspilled(threads), Everything(threads), FloorsOnly(threads, kWorkerMinimumBytes)}) {
+            EXPECT_EQ(GroupDifference(RunAgg(c, data, cfg).rows, want), "") << threads << " threads, everything " << cfg.spill_everything;
+        }
+    }
+
+    // Through SQL: CASE with no ELSE is NULL where no branch is taken.
+    LoadSmall();
+    const std::string by_x =
+        "SELECT x, COUNT(*), COUNT(CASE WHEN x < 50 THEN m END), SUM(CASE WHEN x < 50 THEN m END), AVG(CASE WHEN x < 50 THEN f END), "
+        "MIN(CASE WHEN x < 50 THEN s END), MAX(CASE WHEN x < 50 THEN d END), SUM(CASE WHEN x < 50 THEN b END), "
+        "SUM(CASE WHEN x < 50 THEN f END) FROM e GROUP BY x";
+    const std::string by_s = "SELECT s, COUNT(*), SUM(CASE WHEN s = 'alpha' THEN m END), MIN(CASE WHEN s = 'alpha' THEN x END), "
+                             "MAX(CASE WHEN s <> 'alpha' THEN NULL ELSE s END) FROM e GROUP BY s";
+    const std::string global = "SELECT COUNT(*), COUNT(CASE WHEN x > 1000 THEN m END), SUM(CASE WHEN x > 1000 THEN m END), "
+                               "SUM(CASE WHEN x > 1000 THEN f END), AVG(CASE WHEN x > 1000 THEN x END), MIN(CASE WHEN x > 1000 THEN s END), "
+                               "MAX(CASE WHEN x > 1000 THEN b END) FROM e";
+    for (const unsigned threads : {1u, 18u}) {
+        for (const bool everything : {false, true}) {
+            const std::string at = std::to_string(threads) + " threads, everything " + std::to_string(everything);
+            const QueryResult x = RunWith(*db_, by_x, threads, everything);
+            ASSERT_EQ(x.tuples.size(), 100u) << at;
+            for (const Tuple& t : x.tuples) {
+                const int32_t v = t.GetValue(x.schema, 0).integer_;
+                EXPECT_EQ(t.GetValue(x.schema, 1).bigint_, 1) << at;
+                EXPECT_EQ(t.GetValue(x.schema, 2).bigint_, v < 50 ? 1 : 0) << at << ", x " << v;
+                for (uint32_t col = 3; col < 9; ++col) EXPECT_EQ(t.IsNull(col), v >= 50) << at << ", x " << v << ", column " << col;
+                if (v >= 50) continue;
+                EXPECT_EQ(t.GetValue(x.schema, 3).decimal_, DecimalToDouble(v * 131 - 5000, 2)) << at;
+                EXPECT_EQ(t.GetValue(x.schema, 4).decimal_, v / 4.0) << at;
+                EXPECT_EQ(t.GetValue(x.schema, 5).varchar_, kWords[v % 7]) << at;
+                EXPECT_EQ(t.GetValue(x.schema, 7).decimal_, static_cast<double>(int64_t{v} * 10000000007LL)) << at;
+                EXPECT_EQ(t.GetValue(x.schema, 8).decimal_, v / 4.0) << at;
+            }
+            const QueryResult s = RunWith(*db_, by_s, threads, everything);
+            ASSERT_EQ(s.tuples.size(), 7u) << at;
+            for (const Tuple& t : s.tuples) {
+                const bool alpha = t.GetValue(s.schema, 0).varchar_ == "alpha";
+                EXPECT_EQ(t.IsNull(2), !alpha) << at;
+                EXPECT_EQ(t.IsNull(3), !alpha) << at;
+                EXPECT_EQ(t.IsNull(4), !alpha) << at;
+                if (!alpha) continue;
+                __int128 sum = 0;
+                for (int v = 0; v < 100; v += 7) sum += v * 131 - 5000;
+                EXPECT_EQ(t.GetValue(s.schema, 1).bigint_, 15) << at;
+                EXPECT_EQ(t.GetValue(s.schema, 2).decimal_, DecimalToDouble(sum, 2)) << at;
+                EXPECT_EQ(t.GetValue(s.schema, 3).integer_, 0) << at;
+                EXPECT_EQ(t.GetValue(s.schema, 4).varchar_, "alpha") << at;
+            }
+            // Rows, but no argument value: COUNT(*) 100, COUNT(col) 0, the rest NULL.
+            const QueryResult g = RunWith(*db_, global, threads, everything);
+            ASSERT_EQ(g.tuples.size(), 1u) << at;
+            EXPECT_EQ(g.tuples[0].GetValue(g.schema, 0).bigint_, 100) << at;
+            EXPECT_EQ(g.tuples[0].GetValue(g.schema, 1).bigint_, 0) << at;
+            EXPECT_FALSE(g.tuples[0].IsNull(1)) << at;
+            for (uint32_t col = 2; col < 7; ++col) EXPECT_TRUE(g.tuples[0].IsNull(col)) << at << ", column " << col;
+
+            // NULLs pass through a sort above: in memory, as a top n, or spilled.
+            for (const std::string limit : {"", " LIMIT 1"}) {
+                const QueryResult sorted = RunWith(*db_, "SELECT COUNT(*) AS o0, (AVG(x) + 8) AS o1, MAX(d) AS o2 FROM e WHERE x < -5 "
+                                                         "ORDER BY o0 DESC, o1 DESC" + limit, threads, everything);
+                ASSERT_EQ(sorted.tuples.size(), 1u) << at << limit;
+                EXPECT_EQ(sorted.tuples[0].GetValue(sorted.schema, 0).bigint_, 0) << at << limit;
+                EXPECT_TRUE(sorted.tuples[0].IsNull(1)) << at << limit;
+                EXPECT_TRUE(sorted.tuples[0].IsNull(2)) << at << limit;
+            }
+            const QueryResult ordered = RunWith(*db_, "SELECT x, SUM(CASE WHEN x < 50 THEN m END) AS sm FROM e GROUP BY x ORDER BY x", threads, everything);
+            ASSERT_EQ(ordered.tuples.size(), 100u) << at;
+            for (size_t i = 0; i < ordered.tuples.size(); ++i) {
+                EXPECT_EQ(ordered.tuples[i].GetValue(ordered.schema, 0).integer_, static_cast<int32_t>(i)) << at;
+                EXPECT_EQ(ordered.tuples[i].IsNull(1), i >= 50) << at << ", x " << i;
+            }
+            EXPECT_TRUE(TempDirEmpty()) << at;
+        }
+    }
+}
+
+TEST_F(ParallelHashAggregateSpillTest, CountColumnSkipsNulls) {
+    // COUNT(col) counts values; COUNT(*) counts rows; on columns that can't be NULL they agree.
+    LoadSmall();
+    const std::string global = "SELECT COUNT(*), COUNT(x), COUNT(s), COUNT(CASE WHEN x < 34 THEN x END), "
+                               "COUNT(CASE WHEN x >= 34 THEN s END), COUNT(NULL), COUNT(CASE WHEN x < 0 THEN m END) FROM e";
+    const std::vector<int64_t> counts = {100, 100, 100, 34, 66, 0, 0};
+    const std::string grouped = "SELECT s, COUNT(*), COUNT(CASE WHEN x < 30 THEN m END), COUNT(s), COUNT(CASE WHEN x < 30 THEN d END) FROM e GROUP BY s";
+    const std::string empty = "SELECT COUNT(CASE WHEN x < 30 THEN m END), COUNT(*), COUNT(x) FROM e WHERE x < -5";
+    for (const unsigned threads : {1u, 18u}) {
+        for (const bool everything : {false, true}) {
+            const std::string at = std::to_string(threads) + " threads, everything " + std::to_string(everything);
+            const QueryResult g = RunWith(*db_, global, threads, everything);
+            ASSERT_EQ(g.tuples.size(), 1u) << at;
+            for (uint32_t c = 0; c < counts.size(); ++c) {
+                EXPECT_FALSE(g.tuples[0].IsNull(c)) << at;
+                EXPECT_EQ(g.tuples[0].GetValue(g.schema, c).bigint_, counts[c]) << at << ", column " << c;
+            }
+            const QueryResult r = RunWith(*db_, grouped, threads, everything);
+            ASSERT_EQ(r.tuples.size(), 7u) << at;
+            for (const Tuple& t : r.tuples) {
+                const std::string word = t.GetValue(r.schema, 0).varchar_;
+                int64_t rows = 0;
+                int64_t under = 0;
+                for (int v = 0; v < 100; ++v) {
+                    if (kWords[v % 7] != word) continue;
+                    ++rows;
+                    under += v < 30 ? 1 : 0;
+                }
+                EXPECT_EQ(t.GetValue(r.schema, 1).bigint_, rows) << at << ", " << word;
+                EXPECT_EQ(t.GetValue(r.schema, 2).bigint_, under) << at << ", " << word;
+                EXPECT_EQ(t.GetValue(r.schema, 3).bigint_, rows) << at << ", " << word;
+                EXPECT_EQ(t.GetValue(r.schema, 4).bigint_, under) << at << ", " << word;
+            }
+            const QueryResult e = RunWith(*db_, empty, threads, everything);
+            ASSERT_EQ(e.tuples.size(), 1u) << at;
+            for (uint32_t c = 0; c < 3; ++c) {
+                EXPECT_FALSE(e.tuples[0].IsNull(c)) << at;
+                EXPECT_EQ(e.tuples[0].GetValue(e.schema, c).bigint_, 0) << at;
+            }
+            EXPECT_TRUE(TempDirEmpty()) << at;
+        }
+    }
+    // Hand-fed: COUNT(m) over a nullable m counts only its values, spilled or not.
+    const std::vector<AggRow> rows = NullableRows(5000, 30, 4);
+    const AggCase c{{0}, {{Func::COUNT, -1}, {Func::COUNT, 2}, {Func::COUNT, 1}}, "counts", false, true};
+    std::map<std::string, std::array<int64_t, 3>> ref;
+    for (const AggRow& r : rows) {
+        std::string key;
+        if (NullAt(r, 0)) {
+            key = kNullCell;
+        } else {
+            AppendRaw(key, &r.k, sizeof(r.k));
+        }
+        auto& e = ref[key];
+        ++e[0];
+        e[1] += NullAt(r, 2) ? 0 : 1;
+        e[2] += NullAt(r, 1) ? 0 : 1;
+    }
+    std::vector<OutRow> want;
+    for (const auto& [key, e] : ref) {
+        OutRow row;
+        row.exact = key;
+        for (const int64_t n : e) AppendRaw(row.exact, &n, sizeof(n));
+        want.push_back(std::move(row));
+    }
+    const AggData data{5000, [](uint32_t i) { return NullableRow(i, 30, 4); }, true};
+    for (const unsigned threads : {1u, kSpillThreads}) {
+        for (const AggSpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
+            EXPECT_EQ(GroupDifference(RunAgg(c, data, cfg).rows, want), "") << threads << " threads";
+        }
+    }
+}
+
+TEST_F(ParallelHashAggregateSpillTest, MinMaxOfAllNullStrings) {
+    // Every s of keys 5 and 6 is NULL, holding a dictionary's entry 0 ("!zero").
+    // Their MIN / MAX are NULL, never the entry or an empty string; globally too.
+    // Each 750-row morsel starts with a NULL s, so "!zero" is its entry 0.
+    const auto make = [](uint32_t i) {
+        AggRow r = NullableRow(i, 20, 1000);
+        r.nulls &= 1;  // only k stays NULL where it was
+        r.s = std::string(kWords[i % 7]) + std::to_string(i % 13);
+        if (i % 750 == 0 || (!NullAt(r, 0) && (r.k == 5 || r.k == 6))) {
+            r.nulls |= 2;
+            r.s = "!zero";
+        }
+        return r;
+    };
+    const auto all_null = [](uint32_t i) {
+        AggRow r = NullableRow(i, 20, 1000);
+        r.nulls = 2;
+        r.s = i % 2 == 0 ? "!zero" : "";
+        return r;
+    };
+    const AggCase grouped{{0}, {{Func::MIN, 1}, {Func::MAX, 1}, {Func::COUNT, 1}}, "grouped", false, true};
+    const AggCase global{{}, {{Func::MIN, 1}, {Func::MAX, 1}, {Func::COUNT, 1}, {Func::COUNT, -1}}, "global", false, true};
+    for (const bool dictionary : {false, true}) {
+        const AggData data{6000, make, dictionary};
+        const AggData nothing{6000, all_null, dictionary};
+        for (const unsigned threads : {1u, kSpillThreads}) {
+            for (const AggSpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
+                const std::string at = std::to_string(threads) + " threads" + (dictionary ? ", coded" : "") + (cfg.spill_everything ? ", spilled" : "");
+                const AggSpillResult got = RunAgg(grouped, data, cfg);
+                size_t null_groups = 0;
+                for (const OutRow& row : got.rows) {
+                    int64_t k = 0;
+                    if (row.exact.compare(0, kNullCell.size(), kNullCell) == 0) continue;
+                    std::memcpy(&k, row.exact.data(), sizeof(k));
+                    const std::string cells = row.exact.substr(sizeof(k));
+                    if (k == 5 || k == 6) {
+                        ++null_groups;
+                        const int64_t zero = 0;
+                        EXPECT_EQ(cells, kNullCell + kNullCell + std::string(reinterpret_cast<const char*>(&zero), sizeof(zero))) << at << ", key " << k;
+                    } else {
+                        EXPECT_NE(cells.compare(0, kNullCell.size(), kNullCell), 0) << at << ", key " << k;
+                        EXPECT_EQ(cells.find("!zero"), std::string::npos) << at << ", key " << k;
+                    }
+                }
+                EXPECT_EQ(null_groups, 2u) << at;
+                const AggSpillResult none = RunAgg(global, nothing, cfg);
+                ASSERT_EQ(none.rows.size(), 1u) << at;
+                const int64_t zero = 0;
+                const int64_t rows = 6000;
+                EXPECT_EQ(none.rows[0].exact, kNullCell + kNullCell + std::string(reinterpret_cast<const char*>(&zero), sizeof(zero)) +
+                                                  std::string(reinterpret_cast<const char*>(&rows), sizeof(rows)))
+                    << at;
+            }
+        }
+    }
+    // Through SQL.
+    LoadSmall();
+    for (const unsigned threads : {1u, 18u}) {
+        const QueryResult r = RunWith(*db_, "SELECT x, MIN(CASE WHEN x < 3 THEN s END), MAX(CASE WHEN x < 3 THEN s END) FROM e GROUP BY x", threads, false);
+        ASSERT_EQ(r.tuples.size(), 100u);
+        for (const Tuple& t : r.tuples) {
+            const int32_t x = t.GetValue(r.schema, 0).integer_;
+            EXPECT_EQ(t.IsNull(1), x >= 3) << x;
+            EXPECT_EQ(t.IsNull(2), x >= 3) << x;
+            if (x < 3) EXPECT_EQ(t.GetValue(r.schema, 1).varchar_, kWords[x % 7]);
+        }
+        const QueryResult g = RunWith(*db_, "SELECT MIN(CASE WHEN x > 1000 THEN s END), MAX(CASE WHEN x > 1000 THEN s END), COUNT(*) FROM e", threads, true);
+        ASSERT_EQ(g.tuples.size(), 1u);
+        EXPECT_TRUE(g.tuples[0].IsNull(0));
+        EXPECT_TRUE(g.tuples[0].IsNull(1));
+        EXPECT_EQ(g.tuples[0].GetValue(g.schema, 2).bigint_, 100);
+    }
+}
+
+TEST_F(ParallelHashAggregateSpillTest, AvgSkipsNulls) {
+    // AVG divides the values' sum by how many there are; no value gives NULL.
+    LoadSmall();
+    const std::string grouped = "SELECT s, AVG(CASE WHEN x < 60 THEN m END), AVG(CASE WHEN x < 60 THEN f END), AVG(CASE WHEN x < 60 THEN x END), "
+                                "AVG(CASE WHEN x < 60 THEN b END), AVG(CASE WHEN x > 95 THEN m END) FROM e GROUP BY s";
+    const std::string global = "SELECT AVG(CASE WHEN x < 10 THEN m END), AVG(CASE WHEN x > 1000 THEN f END), AVG(CASE WHEN x < 10 THEN x END) FROM e";
+    for (const unsigned threads : {1u, 18u}) {
+        for (const bool everything : {false, true}) {
+            const std::string at = std::to_string(threads) + " threads, everything " + std::to_string(everything);
+            const QueryResult r = RunWith(*db_, grouped, threads, everything);
+            ASSERT_EQ(r.tuples.size(), 7u) << at;
+            for (const Tuple& t : r.tuples) {
+                const std::string word = t.GetValue(r.schema, 0).varchar_;
+                __int128 cents = 0;
+                __int128 xs = 0;
+                __int128 bs = 0;
+                double fs = 0.0;
+                int64_t n = 0;
+                bool late = false;
+                for (int v = 0; v < 100; ++v) {
+                    if (kWords[v % 7] != word) continue;
+                    late = late || v > 95;
+                    if (v >= 60) continue;
+                    ++n;
+                    cents += v * 131 - 5000;
+                    xs += v;
+                    bs += int64_t{v} * 10000000007LL;
+                    fs += v / 4.0;
+                }
+                ASSERT_GT(n, 0);
+                EXPECT_EQ(t.GetValue(r.schema, 1).decimal_, DecimalToDouble(cents, 2) / static_cast<double>(n)) << at << ", " << word;
+                EXPECT_TRUE(Near(t.GetValue(r.schema, 2).decimal_, fs / static_cast<double>(n))) << at << ", " << word;
+                EXPECT_EQ(t.GetValue(r.schema, 3).decimal_, DecimalToDouble(xs, 0) / static_cast<double>(n)) << at << ", " << word;
+                EXPECT_EQ(t.GetValue(r.schema, 4).decimal_, DecimalToDouble(bs, 0) / static_cast<double>(n)) << at << ", " << word;
+                EXPECT_EQ(t.IsNull(5), !late) << at << ", " << word;
+            }
+            const QueryResult g = RunWith(*db_, global, threads, everything);
+            ASSERT_EQ(g.tuples.size(), 1u) << at;
+            __int128 cents = 0;
+            for (int v = 0; v < 10; ++v) cents += v * 131 - 5000;
+            EXPECT_EQ(g.tuples[0].GetValue(g.schema, 0).decimal_, DecimalToDouble(cents, 2) / 10.0) << at;
+            EXPECT_TRUE(g.tuples[0].IsNull(1)) << at;
+            EXPECT_EQ(g.tuples[0].GetValue(g.schema, 2).decimal_, 4.5) << at;
+            EXPECT_TRUE(TempDirEmpty()) << at;
+        }
+    }
+    // Hand-fed: kNullAggs (AVG of nullable m and f among them), spilled and split.
+    const std::vector<AggRow> rows = NullableRows(6000, 40, 9);
+    const AggCase c{{0}, kNullAggs, "avg", false, true};
+    const AggData data{6000, [](uint32_t i) { return NullableRow(i, 40, 9); }};
+    const MergeCapScope cap(3);
+    EXPECT_EQ(GroupDifference(RunAgg(c, data, Everything(kSpillThreads)).rows, NullAggsReference(rows, {0})), "");
+}
+
+TEST_F(ParallelAggregateSpillTest, NotNullArgumentsKeepTodaysStates) {
+    // Every state kind over arguments that can't be NULL.
+    const std::vector<std::pair<Func, int>> aggs = {{Func::COUNT, -1}, {Func::SUM, 0}, {Func::SUM, 2}, {Func::SUM, 4}, {Func::SUM, 3}, {Func::AVG, 2},
+                                                    {Func::AVG, 3},    {Func::MIN, 0}, {Func::MAX, 1}, {Func::MIN, 3}, {Func::MAX, 4}, {Func::MIN, 5}};
+    // Today's bytes per group: the key, the hash, then each state as kept:
+    // wide sums 16, AVG sum plus count, MIN / MAX value plus a seen byte.
+    constexpr size_t kTodayGroupBytes = 8 + 8 + 8 + 16 + 16 + 16 + 8 + (16 + 8) + (8 + 8) + (8 + 1) + (16 + 1) + (8 + 1) + (16 + 1) + (8 + 1);
+    constexpr uint64_t kGroups = 1000;
+    size_t slots = 1024;  // the smallest index a grouped table starts with
+    while (kGroups * 2 > slots) slots *= 2;
+    for (const bool nullable : {false, true}) {
+        const AggCase c{{0}, aggs, "every kind", false, nullable};
+        CountSumRef ref;
+        FedAggregate agg(c, 64 << 20, temp_dir_);
+        agg.FeedRows(0, 3 * kGroups, [](uint64_t j) { return static_cast<int64_t>(j % kGroups); }, ref);
+        // A nullable SUM keeps a count of its values beside its sum; nothing else grows.
+        const size_t per_group = kTodayGroupBytes + (nullable ? 4 * sizeof(int64_t) : 0);
+        EXPECT_EQ(agg.Counted(), kGroups * per_group + slots * sizeof(uint32_t)) << "nullable " << nullable;
+        EXPECT_EQ(agg.Finish(c).size(), kGroups);
+    }
+    // Spilled, every block keeps today's layout: this input wrote 1,225,536 bytes
+    // before aggregates read NULLs, and still does.
+    const AggData data{6000, [](uint32_t i) { return KeyRow(i % 1500, i); }};
+    const AggSpillResult got = RunAgg(AggCase{{0}, aggs, "every kind"}, data, Everything(1));
+    EXPECT_EQ(got.written, 1225536u);
 }
 
 }  // namespace

@@ -67,12 +67,152 @@ std::string Line(uint32_t r) {
     return buf;
 }
 
+// nt, a table with NULLs in every type: three row groups like t's.
+// Its columns, by number; only id is NOT NULL.
+constexpr uint32_t kNId = 0, kNX = 1, kNS = 2, kNN = 3, kNF = 4, kNM = 5, kNTs = 6, kNDt = 7, kNColumns = 8;
+constexpr uint32_t kAllNullFrom = 2 * 65536;  // x is NULL in the whole third row group
+
+Schema NullSchema() {
+    return Schema({Column("id", ColumnType::Integer()), Column("x", ColumnType::Integer(), true), Column("s", ColumnType::Varchar(8), true),
+                   Column("n", ColumnType::Text(), true), Column("f", ColumnType::Double(), true),
+                   Column("m", ColumnType::Numeric(15, 2), true), Column("ts", ColumnType::Timestamp(), true),
+                   Column("dt", ColumnType::Date(), true)});
+}
+
+// Whether row r's column is NULL. dt has none in the first row group.
+bool IsNullCell(uint32_t r, uint32_t c) {
+    switch (c) {
+        case kNX: return r % 10 == 3 || r >= kAllNullFrom;
+        case kNS: return r % 7 == 2;
+        case kNN: return r % 11 == 5;
+        case kNF: return r % 13 == 0;
+        case kNM: return r % 17 == 1;
+        case kNTs: return r % 19 == 4;
+        case kNDt: return r >= 65536 && r % 23 == 6;
+        default: return false;
+    }
+}
+
+// Row r's values. x sits far from zero, so a BITPACK frame isn't 0;
+// s's dictionary code 0 is AIR.
+int64_t NX(uint32_t r) { return 1000 + r % 100; }
+std::string NS(uint32_t r) { return kModes[r % 7]; }
+std::string NN(uint32_t r) { return "n" + std::to_string(r); }
+double NF(uint32_t r) { return static_cast<double>(r % 400) / 4.0 - 50.0; }
+uint32_t NCents(uint32_t r) { return (r * 7919u) % 100000u; }
+
+// Row r's timestamp and date as written, canonical, so they read back the same.
+std::string NTs(uint32_t r) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "2001-%02u-%02u %02u:%02u:%02u", 1 + r % 12, 1 + r % 28, r % 24, r % 60, (r / 7) % 60);
+    return buf;
+}
+std::string NDt(uint32_t r) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "1995-%02u-%02u", 1 + r % 12, 1 + r % 28);
+    return buf;
+}
+
+// Row r of nt as a line of the load file, \N for NULL.
+std::string NullLine(uint32_t r) {
+    char buf[32];
+    std::string line = std::to_string(r);
+    for (uint32_t c = 1; c < kNColumns; ++c) {
+        line += '|';
+        if (IsNullCell(r, c)) {
+            line += "\\N";
+            continue;
+        }
+        switch (c) {
+            case kNX: line += std::to_string(NX(r)); break;
+            case kNS: line += NS(r); break;
+            case kNN: line += NN(r); break;
+            case kNF:
+                std::snprintf(buf, sizeof(buf), "%.2f", NF(r));
+                line += buf;
+                break;
+            case kNM:
+                std::snprintf(buf, sizeof(buf), "%u.%02u", NCents(r) / 100, NCents(r) % 100);
+                line += buf;
+                break;
+            case kNTs: line += NTs(r); break;
+            default: line += NDt(r); break;
+        }
+    }
+    return line + "\n";
+}
+
+// Three-valued truth: a comparison with a NULL is NULL.
+enum class Tv { kFalse, kTrue, kNull };
+Tv Of(bool b) { return b ? Tv::kTrue : Tv::kFalse; }
+Tv Not(Tv a) { return a == Tv::kNull ? Tv::kNull : Of(a == Tv::kFalse); }
+Tv And(Tv a, Tv b) {
+    if (a == Tv::kFalse || b == Tv::kFalse) return Tv::kFalse;
+    return a == Tv::kTrue && b == Tv::kTrue ? Tv::kTrue : Tv::kNull;
+}
+Tv Or(Tv a, Tv b) {
+    if (a == Tv::kTrue || b == Tv::kTrue) return Tv::kTrue;
+    return a == Tv::kFalse && b == Tv::kFalse ? Tv::kFalse : Tv::kNull;
+}
+// A comparison on row r's column c: NULL when the cell is.
+template <typename Fn>
+Tv Cmp(uint32_t r, uint32_t c, Fn fn) {
+    return IsNullCell(r, c) ? Tv::kNull : Of(fn());
+}
+Tv IsNull(uint32_t r, uint32_t c) { return Of(IsNullCell(r, c)); }
+
+// A WHERE over nt and its truth per row.
+struct NullCase {
+    std::string where;
+    Tv (*truth)(uint32_t);
+};
+
+// Single-column and multi-column conjuncts, NOT over NULLs, coded strings and every type.
+const NullCase kNullCases[] = {
+    {"x < 1050", [](uint32_t r) { return Cmp(r, kNX, [&] { return NX(r) < 1050; }); }},
+    {"NOT (x > 1050)", [](uint32_t r) { return Not(Cmp(r, kNX, [&] { return NX(r) > 1050; })); }},
+    {"x IS NULL", [](uint32_t r) { return IsNull(r, kNX); }},
+    {"x IS NOT NULL AND x >= 1095", [](uint32_t r) { return And(Not(IsNull(r, kNX)), Cmp(r, kNX, [&] { return NX(r) >= 1095; })); }},
+    {"x NOT BETWEEN 1010 AND 1090", [](uint32_t r) { return Not(Cmp(r, kNX, [&] { return NX(r) >= 1010 && NX(r) <= 1090; })); }},
+    {"NOT (x > 1050 AND f < 0)",
+     [](uint32_t r) { return Not(And(Cmp(r, kNX, [&] { return NX(r) > 1050; }), Cmp(r, kNF, [&] { return NF(r) < 0; }))); }},
+    {"x + id > 60000 OR f IS NULL",
+     [](uint32_t r) { return Or(Cmp(r, kNX, [&] { return NX(r) + r > 60000; }), IsNull(r, kNF)); }},
+    {"NOT (x < 1020 OR s = 'TRUCK')",
+     [](uint32_t r) { return Not(Or(Cmp(r, kNX, [&] { return NX(r) < 1020; }), Cmp(r, kNS, [&] { return NS(r) == "TRUCK"; }))); }},
+    {"s = 'AIR'", [](uint32_t r) { return Cmp(r, kNS, [&] { return NS(r) == "AIR"; }); }},
+    {"NOT (s = 'AIR')", [](uint32_t r) { return Not(Cmp(r, kNS, [&] { return NS(r) == "AIR"; })); }},
+    {"s <> 'AIR'", [](uint32_t r) { return Cmp(r, kNS, [&] { return NS(r) != "AIR"; }); }},
+    {"s LIKE 'A%'", [](uint32_t r) { return Cmp(r, kNS, [&] { return NS(r)[0] == 'A'; }); }},
+    {"s NOT IN ('AIR', 'SHIP')", [](uint32_t r) { return Cmp(r, kNS, [&] { return NS(r) != "AIR" && NS(r) != "SHIP"; }); }},
+    {"s IN ('AIR', 'TRUCK')", [](uint32_t r) { return Cmp(r, kNS, [&] { return NS(r) == "AIR" || NS(r) == "TRUCK"; }); }},
+    {"n LIKE 'n1%'", [](uint32_t r) { return Cmp(r, kNN, [&] { return NN(r).rfind("n1", 0) == 0; }); }},
+    {"NOT (n IS NULL OR m >= 500.00)", [](uint32_t r) { return Not(Or(IsNull(r, kNN), Cmp(r, kNM, [&] { return NCents(r) >= 50000; }))); }},
+    {"m < 50.00", [](uint32_t r) { return Cmp(r, kNM, [&] { return NCents(r) < 5000; }); }},
+    {"dt < '1995-03-01'", [](uint32_t r) { return Cmp(r, kNDt, [&] { return 1 + r % 12 < 3; }); }},
+    {"ts < '2001-04-01 00:00:00'", [](uint32_t r) { return Cmp(r, kNTs, [&] { return 1 + r % 12 < 4; }); }},
+    {"s NOT LIKE 'A%'", [](uint32_t r) { return Cmp(r, kNS, [&] { return NS(r)[0] != 'A'; }); }},
+    {"NOT (n NOT LIKE 'n1%')", [](uint32_t r) { return Cmp(r, kNN, [&] { return NN(r).rfind("n1", 0) == 0; }); }},
+    // Terms whose columns sit only inside a CASE: the planner's residual filter, fused too.
+    {"CASE WHEN x > 1050 THEN 1 WHEN x <= 1050 THEN 0 END = 0", [](uint32_t r) { return Cmp(r, kNX, [&] { return NX(r) <= 1050; }); }},
+    {"NOT (CASE WHEN x > 1050 THEN 1 WHEN x <= 1050 THEN 0 END = 0)", [](uint32_t r) { return Cmp(r, kNX, [&] { return NX(r) > 1050; }); }},
+    // The CASE gives n where s = 'AIR' is TRUE, else NULL;
+    // IS NULL itself is never NULL.
+    {"CASE WHEN s = 'AIR' THEN n END IS NULL",
+     [](uint32_t r) { return Of(!(Cmp(r, kNS, [&] { return NS(r) == "AIR"; }) == Tv::kTrue && !IsNullCell(r, kNN))); }},
+};
+
 // Row r of a batch as text: integers raw, doubles as bits, strings as stored.
+// A NULL slot shows as NULL(placeholder); a coded string's placeholder is its code.
 std::string RowText(const Batch& b, uint32_t r) {
     std::string out;
     for (const Vector& v : b.slots) {
         const VType& t = v.Type();
-        if (t.kind == Kind::STRING) {
+        const bool null = v.IsNullAt(r);
+        if (null) out += "NULL(";
+        if (null && t.kind == Kind::STRING && v.IsDictionary()) {
+            out += "code=" + std::to_string(v.Codes()[r]);
+        } else if (t.kind == Kind::STRING) {
             out += std::string(View(v.StrAt(r)));
         } else if (t.kind == Kind::DOUBLE) {
             uint64_t bits = 0;
@@ -84,6 +224,7 @@ std::string RowText(const Batch& b, uint32_t r) {
         } else {
             out += std::to_string(v.I64()[r]);
         }
+        if (null) out += ')';
         out += '|';
     }
     return out;
@@ -213,6 +354,8 @@ struct ScanRun {
     ScanCounters counters;
     size_t batches{0};
     std::vector<size_t> coded;      // per slot, batches that held it in dictionary form
+    std::vector<size_t> batch_morsels;      // per batch, the morsel it came from
+    std::vector<std::string> batch_arrays;  // per batch, '1' per slot carrying a NULL array
 };
 
 class ParallelScanSourceTest : public ::testing::Test {
@@ -263,6 +406,31 @@ protected:
     // The loaded test table.
     const ColumnarTable& Table() const {
         return *db_->GetCatalog()->GetTable("t")->columnar;
+    }
+
+    // Loads nt, the table with NULLs, and returns it.
+    const ColumnarTable& LoadNullTable() {
+        std::string text;
+        text.reserve(static_cast<size_t>(kRows) * 80);
+        for (uint32_t r = 0; r < kRows; ++r) text += NullLine(r);
+        const std::string tbl = TempPath("_nt.tbl");
+        std::ofstream(tbl, std::ios::binary) << text;
+        extra_files_.push_back(tbl);
+        LoadOptions options;
+        options.storage = StorageKind::COLUMNAR;
+        options.threads = 2;
+        options.null_text = "\\N";
+        db_->LoadTable("nt", NullSchema(), tbl, options);
+        const ColumnarTable& nt = *db_->GetCatalog()->GetTable("nt")->columnar;
+        EXPECT_EQ(nt.RowGroupCount(), 3u);
+        return nt;
+    }
+
+    // Runs sql through the engine on this many threads.
+    QueryResult RunThreads(const std::string& sql, unsigned threads) {
+        QueryOptions options;
+        options.threads = threads;
+        return db_->ExecuteSQL(sql, options);
     }
 
     // Pages of the listed columns of t in row groups [from, to).
@@ -361,9 +529,13 @@ protected:
                 EXPECT_EQ(batch.Active(), batch.rows);
                 ++run.batches;
                 run.coded.resize(batch.slots.size());
+                std::string arrays;
                 for (size_t k = 0; k < batch.slots.size(); ++k) {
                     if (batch.slots[k].Type().kind == Kind::STRING && batch.slots[k].IsDictionary()) ++run.coded[k];
+                    arrays += batch.slots[k].HasNulls() ? '1' : '0';
                 }
+                run.batch_morsels.push_back(m);
+                run.batch_arrays.push_back(arrays);
                 for (uint32_t r = 0; r < batch.rows; ++r) run.rows.push_back(RowText(batch, r));
             }
         }
@@ -711,25 +883,203 @@ TEST_F(ParallelScanSourceTest, ReadColumnsRefusesATableWithNoStorage) {
     EXPECT_EQ(ErrorOf([&] { (void)ColumnarReadColumns(*info, std::vector<uint32_t>{0}); }), never_loaded);
 }
 
-TEST_F(ParallelScanSourceTest, NullInFilterColumnIsRefused) {
-    const std::string tbl = TempPath("_n.tbl");
-    std::ofstream(tbl, std::ios::binary) << "1|5\n|6\n3|7\n";
-    extra_files_.push_back(tbl);
-    LoadOptions options;
-    options.storage = StorageKind::COLUMNAR;
-    options.null_text = "";
-    db_->LoadTable("n", Schema({Column("x", ColumnType::Integer(), true), Column("y", ColumnType::Integer())}), tbl, options);
+// Fused filters run three-valued over one column and several. The scan hands up
+// NULLs with their placeholders, read whole or by row, gathered or not.
+TEST_F(ParallelScanSourceTest, ReadsNullsInFilterColumns) {
+    const ColumnarTable& nt = LoadNullTable();
+    ASSERT_EQ(nt.ChunkAt(0, kNX).encoding, Encoding::BITPACK) << "x's NULL slots hold the frame";
+    ASSERT_EQ(nt.ChunkAt(0, kNS).encoding, Encoding::DICTIONARY) << "s's NULL slots hold code 0";
 
-    // x is only filtered on, never handed up, and still refused with today's text.
-    const std::string sql = "SELECT y FROM n WHERE x > 0";
-    const std::string today = "column 'x' holds NULLs, which queries can't read yet";
-    EXPECT_EQ(ErrorOf([&] { (void)Reference(sql); }), today);
-    EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::PARALLEL); }), today);
-    EXPECT_EQ(Run("SELECT y FROM n WHERE y > 5", ExecutionMode::PARALLEL).tuples.size(), 2u);
+    // Through the engine, at 1 and 4 threads: exactly the rows whose filter is TRUE.
+    // Each filter sits right on the scan in the database's plan, so it runs fused.
+    for (const NullCase& c : kNullCases) {
+        const std::string sql = "SELECT id FROM nt WHERE " + c.where;
+        const std::unique_ptr<PlanNode> plan = db_->MakePlanner(QueryOptions{}).Plan(std::move(*Parser(sql).Parse()));
+        bool fused = false;
+        for (const PlanNode* n = plan.get(); n != nullptr && !n->children.empty(); n = n->children[0].get()) {
+            fused = fused || (n->type == PlanNodeType::FILTER && n->children[0]->type == PlanNodeType::SEQ_SCAN);
+        }
+        EXPECT_TRUE(fused) << c.where;
+        std::vector<int32_t> want;
+        for (uint32_t r = 0; r < kRows; ++r) {
+            if (c.truth(r) == Tv::kTrue) want.push_back(static_cast<int32_t>(r));
+        }
+        ASSERT_FALSE(want.empty()) << c.where;
+        for (unsigned threads : {1u, 4u}) {
+            const QueryResult got = RunThreads(sql, threads);
+            std::vector<int32_t> ids;
+            for (const Tuple& t : got.tuples) ids.push_back(t.GetValue(got.schema, 0).integer_);
+            std::sort(ids.begin(), ids.end());
+            EXPECT_EQ(ids, want) << c.where << " at " << threads << " threads";
+        }
+    }
+
+    // Every type handed up: NULL cells are Value(), the rest read as written.
+    for (unsigned threads : {1u, 4u}) {
+        const QueryResult got = RunThreads("SELECT id, x, s, n, f, m, ts, dt FROM nt WHERE id < 300 OR id >= 149800", threads);
+        ASSERT_EQ(got.tuples.size(), 500u);
+        for (const Tuple& t : got.tuples) {
+            const auto r = static_cast<uint32_t>(t.GetValue(got.schema, 0).integer_);
+            for (uint32_t c = 1; c < kNColumns; ++c) {
+                const Value v = t.GetValue(got.schema, c);
+                ASSERT_EQ(t.IsNull(c), IsNullCell(r, c)) << "row " << r << " column " << c;
+                ASSERT_EQ(v.IsNull(), IsNullCell(r, c)) << "row " << r << " column " << c;
+                if (v.IsNull()) continue;
+                switch (c) {
+                    case kNX: EXPECT_EQ(v.integer_, NX(r)); break;
+                    case kNS: EXPECT_EQ(v.varchar_, NS(r)); break;
+                    case kNN: EXPECT_EQ(v.varchar_, NN(r)); break;
+                    case kNF: EXPECT_EQ(v.decimal_, NF(r)); break;
+                    case kNM: EXPECT_DOUBLE_EQ(v.decimal_, NCents(r) / 100.0); break;
+                    case kNTs: EXPECT_EQ(v.varchar_, NTs(r)); break;
+                    default: EXPECT_EQ(v.ToString(), NDt(r)); break;
+                }
+            }
+        }
+    }
+
+    // The source alone: whole chunks always, rows always and the usual switch agree,
+    // and each NULL slot holds a placeholder (code 0 for a coded string).
+    const std::vector<uint32_t> every = {kNId, kNX, kNS, kNN, kNF, kNM, kNTs, kNDt};
+    for (const std::string where : {"id >= 0", "x < 1050 AND s <> 'AIR'", "x + id > 140000 OR n IS NULL", "s NOT LIKE 'A%'",
+                                    "CASE WHEN s = 'AIR' THEN n END IS NULL"}) {
+        SCOPED_TRACE(where);
+        const PlannedFilter planned = PlanFilter(where, *db_, "nt");
+        const ScanRun dense = Drain(Spec(planned, every, 0.0));
+        const ScanRun sparse = Drain(Spec(planned, every, 1.0));
+        const ScanRun usual = Drain(Spec(planned, every));
+        EXPECT_EQ(dense.rows, sparse.rows);
+        EXPECT_EQ(dense.rows, usual.rows);
+        size_t nulls = 0;
+        for (const std::string& row : dense.rows) {
+            std::vector<std::string> cells;
+            for (size_t from = 0, bar; (bar = row.find('|', from)) != std::string::npos; from = bar + 1) cells.push_back(row.substr(from, bar - from));
+            ASSERT_EQ(cells.size(), kNColumns) << row;
+            const auto r = static_cast<uint32_t>(std::stoul(cells[0]));
+            for (uint32_t c = 1; c < kNColumns; ++c) {
+                if (!IsNullCell(r, c)) {
+                    ASSERT_EQ(cells[c].rfind("NULL(", 0), std::string::npos) << row;
+                    continue;
+                }
+                ++nulls;
+                const bool text = c == kNS || c == kNN || c == kNTs;
+                if (text) {
+                    ASSERT_TRUE(cells[c] == "NULL()" || cells[c] == "NULL(code=0)") << row;
+                } else {
+                    ASSERT_EQ(cells[c], "NULL(0)") << row;
+                }
+            }
+            if (!IsNullCell(r, kNX)) EXPECT_EQ(cells[kNX], std::to_string(NX(r)));
+            if (!IsNullCell(r, kNS)) EXPECT_EQ(cells[kNS], NS(r));
+            if (!IsNullCell(r, kNTs)) EXPECT_EQ(cells[kNTs], NTs(r));
+        }
+        EXPECT_GT(nulls, 0u);
+    }
     EXPECT_NO_THROW(db_->GetBufferPoolManager()->DropAllPages());
 }
 
-TEST_F(ParallelScanSourceTest, CountOfANullColumnIsRefused) {
+// Zone maps hold the non-NULL values only: a row group whose x is all NULL
+// has no min or max, so it's never skipped on them.
+TEST_F(ParallelScanSourceTest, AllNullRowGroupIsKept) {
+    const ColumnarTable& nt = LoadNullTable();
+    const ChunkMeta& all_null = nt.ChunkAt(2, kNX);
+    EXPECT_EQ(all_null.null_count, nt.RowGroupRows(2));
+    EXPECT_EQ(all_null.encoding, Encoding::CONSTANT);
+    EXPECT_FALSE(all_null.min.has_value());
+    EXPECT_FALSE(all_null.max.has_value());
+    EXPECT_EQ(nt.GroupRanges(2).count("x"), 0u);
+    ASSERT_EQ(nt.GroupRanges(0).count("x"), 1u);
+
+    struct Case {
+        std::string where;
+        uint64_t skipped;
+    };
+    // x > 5000 skips the groups whose max is 1099. IS NULL never skips.
+    const Case cases[] = {{"x > 5000", 2}, {"x < 1050", 0}, {"x IS NULL", 0}, {"x > 5000 OR x IS NULL", 0}, {"NOT (x <= 5000)", 0}};
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.where);
+        const PlannedFilter planned = PlanFilter(c.where, *db_, "nt");
+        ASSERT_FALSE(planned.scan->skip_conjuncts.empty());
+        const ScanRun run = Drain(Spec(planned, {kNId}));
+        EXPECT_EQ(run.counters.groups_skipped, c.skipped);
+        uint64_t want = 0;
+        for (uint32_t r = 0; r < kRows; ++r) {
+            const bool null = IsNullCell(r, kNX);
+            const bool pass = c.where == "x < 1050" ? !null && NX(r) < 1050 : (c.where == "x > 5000" || c.where == "NOT (x <= 5000)" ? false : null);
+            want += pass ? 1 : 0;
+        }
+        EXPECT_EQ(run.rows.size(), want);
+        const QueryResult got = RunThreads("SELECT COUNT(*) FROM nt WHERE " + c.where, 4);
+        EXPECT_EQ(got.tuples[0].GetValue(got.schema, 0).bigint_, static_cast<int64_t>(want));
+    }
+}
+
+// A scanned NULL (x's BITPACK frame, s's code 0) never acts as a value
+// in a group key, a join key, MIN / MAX or a division.
+TEST_F(ParallelScanSourceTest, NullSlotsNeverActAsValues) {
+    LoadNullTable();
+    const std::string tbl = TempPath("_kt.tbl");
+    std::ofstream(tbl, std::ios::binary) << "AIR|1\nSHIP|2\n\\N|3\n";
+    extra_files_.push_back(tbl);
+    LoadOptions options;
+    options.storage = StorageKind::COLUMNAR;
+    options.null_text = "\\N";
+    db_->LoadTable("kt", Schema({Column("k_s", ColumnType::Varchar(8), true), Column("k_v", ColumnType::Integer())}), tbl, options);
+
+    int64_t s_nulls = 0;
+    int64_t air = 0;
+    int64_t ship = 0;
+    int64_t x_values = 0;
+    int64_t quotients = 0;
+    for (uint32_t r = 0; r < kRows; ++r) {
+        s_nulls += IsNullCell(r, kNS) ? 1 : 0;
+        air += !IsNullCell(r, kNS) && NS(r) == "AIR" ? 1 : 0;
+        ship += !IsNullCell(r, kNS) && NS(r) == "SHIP" ? 1 : 0;
+        if (IsNullCell(r, kNX)) continue;
+        ++x_values;
+        quotients += 100000 / NX(r);
+    }
+    for (unsigned threads : {1u, 4u}) {
+        SCOPED_TRACE(threads);
+        // One NULL group, last, apart from AIR's code 0.
+        const QueryResult groups = RunThreads("SELECT s, COUNT(*) FROM nt GROUP BY s ORDER BY s", threads);
+        ASSERT_EQ(groups.tuples.size(), 7u);
+        EXPECT_EQ(groups.tuples[0].GetValue(groups.schema, 0).varchar_, "AIR");
+        EXPECT_EQ(groups.tuples[0].GetValue(groups.schema, 1).bigint_, air);
+        EXPECT_TRUE(groups.tuples[6].IsNull(0));
+        EXPECT_EQ(groups.tuples[6].GetValue(groups.schema, 1).bigint_, s_nulls);
+
+        // Only NULL rows: MIN and MAX have no value, COUNT(s) none.
+        const QueryResult extremes = RunThreads("SELECT MIN(s), MAX(s), COUNT(s), COUNT(*), MIN(x), MAX(x) FROM nt WHERE s IS NULL AND x IS NULL", threads);
+        ASSERT_EQ(extremes.tuples.size(), 1u);
+        const Tuple& e = extremes.tuples[0];
+        EXPECT_TRUE(e.IsNull(0));
+        EXPECT_TRUE(e.IsNull(1));
+        EXPECT_EQ(e.GetValue(extremes.schema, 2).bigint_, 0);
+        EXPECT_GT(e.GetValue(extremes.schema, 3).bigint_, 0);
+        EXPECT_TRUE(e.IsNull(4));
+        EXPECT_TRUE(e.IsNull(5));
+
+        // A NULL divisor gives NULL, never Division by zero; x's groups hold no NULL row.
+        const QueryResult divided = RunThreads("SELECT SUM(100000 / x), COUNT(x) FROM nt", threads);
+        EXPECT_DOUBLE_EQ(divided.tuples[0].GetValue(divided.schema, 0).decimal_, static_cast<double>(quotients));
+        EXPECT_EQ(divided.tuples[0].GetValue(divided.schema, 1).bigint_, x_values);
+        const QueryResult by_x = RunThreads("SELECT x, COUNT(*) FROM nt WHERE id < 1000 GROUP BY x ORDER BY x", threads);
+        ASSERT_EQ(by_x.tuples.size(), 91u);
+        for (size_t i = 0; i < 90; ++i) EXPECT_EQ(by_x.tuples[i].GetValue(by_x.schema, 1).bigint_, 10) << "group " << i;
+        EXPECT_TRUE(by_x.tuples[90].IsNull(0));
+        EXPECT_EQ(by_x.tuples[90].GetValue(by_x.schema, 1).bigint_, 100);
+
+        // A NULL join key matches nothing, on either side.
+        const QueryResult joined = RunThreads("SELECT k_v, COUNT(*) FROM nt JOIN kt ON s = k_s GROUP BY k_v ORDER BY k_v", threads);
+        ASSERT_EQ(joined.tuples.size(), 2u);
+        EXPECT_EQ(joined.tuples[0].GetValue(joined.schema, 1).bigint_, air);
+        EXPECT_EQ(joined.tuples[1].GetValue(joined.schema, 1).bigint_, ship);
+    }
+    EXPECT_NO_THROW(db_->GetBufferPoolManager()->DropAllPages());
+}
+
+TEST_F(ParallelScanSourceTest, CountOfANullColumnCountsValues) {
     const std::string tbl = TempPath("_cn.tbl");
     std::ofstream(tbl, std::ios::binary) << "1|5\n|6\n3|7\n";
     extra_files_.push_back(tbl);
@@ -738,52 +1088,74 @@ TEST_F(ParallelScanSourceTest, CountOfANullColumnIsRefused) {
     options.null_text = "";
     db_->LoadTable("cn", Schema({Column("x", ColumnType::Integer(), true), Column("y", ColumnType::Integer())}), tbl, options);
 
-    // COUNT never reads its argument, but the plan lists x, so its NULL is refused.
-    const std::string today = "column 'x' holds NULLs, which queries can't read yet";
-    for (const std::string sql : {"SELECT COUNT(x) FROM cn", "SELECT COUNT(x + 1) FROM cn", "SELECT y, COUNT(x) FROM cn GROUP BY y"}) {
-        EXPECT_EQ(ErrorOf([&] { (void)Reference(sql); }), today) << sql;
-        EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::PARALLEL); }), today) << sql;
+    // COUNT of a column, or of an expression over it, counts its values.
+    for (const std::string sql : {"SELECT COUNT(x) FROM cn", "SELECT COUNT(x + 1) FROM cn"}) {
+        const QueryResult got = Run(sql, ExecutionMode::PARALLEL);
+        ASSERT_EQ(got.tuples.size(), 1u) << sql;
+        EXPECT_EQ(got.tuples[0].GetValue(got.schema, 0).bigint_, 2) << sql;
     }
     const QueryResult all = Run("SELECT COUNT(*) FROM cn", ExecutionMode::PARALLEL);
-    ASSERT_EQ(all.tuples.size(), 1u);
     EXPECT_EQ(all.tuples[0].GetValue(all.schema, 0).bigint_, 3);
+    const QueryResult grouped = Run("SELECT y, COUNT(x) FROM cn GROUP BY y ORDER BY y", ExecutionMode::PARALLEL);
+    ASSERT_EQ(grouped.tuples.size(), 3u);
+    const int64_t counts[] = {1, 0, 1};
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(grouped.tuples[i].GetValue(grouped.schema, 0).integer_, static_cast<int32_t>(5 + i));
+        EXPECT_EQ(grouped.tuples[i].GetValue(grouped.schema, 1).bigint_, counts[i]);
+    }
+
+    // Over three row groups and several workers.
+    LoadNullTable();
+    int64_t want[kNColumns] = {};
+    for (uint32_t r = 0; r < kRows; ++r) {
+        for (uint32_t c = 0; c < kNColumns; ++c) want[c] += IsNullCell(r, c) ? 0 : 1;
+    }
+    for (unsigned threads : {1u, 4u}) {
+        const QueryResult got = RunThreads("SELECT COUNT(id), COUNT(x), COUNT(s), COUNT(n), COUNT(f), COUNT(m), COUNT(ts), COUNT(dt) FROM nt", threads);
+        ASSERT_EQ(got.tuples.size(), 1u);
+        for (uint32_t c = 0; c < kNColumns; ++c) EXPECT_EQ(got.tuples[0].GetValue(got.schema, c).bigint_, want[c]) << "column " << c;
+    }
     EXPECT_NO_THROW(db_->GetBufferPoolManager()->DropAllPages());
 }
 
-TEST_F(ParallelScanSourceTest, IndexScanRefusesNullsInListedColumns) {
-    // y is the row number; x is too, except a NULL at y = 995.
-    std::string text;
-    for (int r = 0; r < 1000; ++r) text += (r == 995 ? std::string() : std::to_string(r)) + "|" + std::to_string(r) + "\n";
-    const std::string tbl = TempPath("_in.tbl");
-    std::ofstream(tbl, std::ios::binary) << text;
-    extra_files_.push_back(tbl);
-    LoadOptions options;
-    options.storage = StorageKind::COLUMNAR;
-    options.null_text = "";
-    db_->LoadTable("ix", Schema({Column("x", ColumnType::Integer(), true), Column("y", ColumnType::Integer())}), tbl, options);
-    (void)db_->GetCatalog()->CreateIndex("ix_y", "ix", "y");
+// A nullable column's chunk without NULLs reads as before: no NULL array
+// in its batches, and ReadRows never writes the array it's given.
+TEST_F(ParallelScanSourceTest, ChunksWithoutNullsUseNoArray) {
+    const ColumnarTable& nt = LoadNullTable();
+    ASSERT_EQ(nt.ChunkAt(0, kNDt).null_count, 0u);
+    ASSERT_GT(nt.ChunkAt(1, kNDt).null_count, 0u);
 
-    const std::string sql = "SELECT COUNT(x) FROM ix WHERE y >= 990";
-    // The reference's plan and the parallel executor's.
-    QueryOptions parallel;
-    parallel.mode = ExecutionMode::PARALLEL;
-    std::vector<std::unique_ptr<PlanNode>> plans;
-    plans.push_back(reference::Plan(*db_, sql).plan);
-    plans.push_back(db_->MakePlanner(parallel).Plan(std::move(*Parser(sql).Parse())));
-    for (const auto& plan : plans) {
-        bool index_scan = false;
-        for (const PlanNode* n = plan.get(); n != nullptr; n = n->children.empty() ? nullptr : n->children[0].get()) {
-            index_scan = index_scan || n->type == PlanNodeType::INDEX_SCAN;
+    // Slots: dt, id, x. id can't be NULL; x has NULLs in every group.
+    for (const double fraction : {0.0, 1.0}) {
+        const ScanRun run = Drain(Spec(PlanFilter("id >= 0", *db_, "nt"), {kNDt, kNId, kNX}, fraction));
+        ASSERT_EQ(run.batch_arrays.size(), run.batches);
+        size_t group0 = 0;
+        size_t later_with_array = 0;
+        for (size_t b = 0; b < run.batches; ++b) {
+            const std::string& arrays = run.batch_arrays[b];
+            EXPECT_EQ(arrays[1], '0') << "id never carries a NULL array";
+            EXPECT_EQ(arrays[2], '1') << "x carries one in every batch";
+            if (run.batch_morsels[b] == 0) {
+                ++group0;
+                EXPECT_EQ(arrays[0], '0') << "dt's first chunk has no NULL";
+            } else if (arrays[0] == '1') {
+                ++later_with_array;
+            }
         }
-        ASSERT_TRUE(index_scan) << "no index scan planned";
+        EXPECT_GT(group0, 0u);
+        EXPECT_GT(later_with_array, 0u);
     }
-    const std::string today = "column 'x' holds NULLs, which queries can't read yet";
-    EXPECT_EQ(ErrorOf([&] { (void)Reference(sql); }), today);
-    EXPECT_EQ(ErrorOf([&] { (void)Run(sql, ExecutionMode::PARALLEL); }), today);
-    const QueryResult all = Run("SELECT COUNT(*) FROM ix WHERE y >= 990", ExecutionMode::PARALLEL);
-    ASSERT_EQ(all.tuples.size(), 1u);
-    EXPECT_EQ(all.tuples[0].GetValue(all.schema, 0).bigint_, 10);
-    EXPECT_NO_THROW(db_->GetBufferPoolManager()->DropAllPages());
+
+    // ReadRows passes the array on only for a chunk holding a NULL.
+    const uint32_t n = nt.RowGroupRows(0);
+    std::vector<int64_t> days(n);
+    std::vector<uint8_t> flags(n, 0xAB);
+    nt.ReadRows(0, kNDt, nullptr, n, days.data(), flags.data());
+    EXPECT_TRUE(std::all_of(flags.begin(), flags.end(), [](uint8_t f) { return f == 0xAB; })) << "the array was written";
+    nt.ReadRows(1, kNDt, nullptr, n, days.data(), flags.data());
+    for (uint32_t i = 0; i < n; ++i) ASSERT_EQ(flags[i], IsNullCell(65536 + i, kNDt) ? 1 : 0) << "row " << i;
+    // Without an array, a NULL row still throws.
+    EXPECT_EQ(ErrorOf([&] { nt.ReadRows(1, kNDt, nullptr, n, days.data()); }), "damaged column chunk: row 20 is NULL");
 }
 
 }  // namespace

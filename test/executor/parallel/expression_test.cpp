@@ -18,8 +18,10 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -59,6 +61,17 @@ ExprPtr Dec(const std::string& text) {
 
 ExprPtr Int(int32_t v) { return Lit(Value(v)); }
 ExprPtr Str(const std::string& s) { return Lit(Value(s)); }
+
+// A NULL literal, as the parser leaves one: Value() with no text.
+ExprPtr Null() { return Lit(Value()); }
+
+// `x IS NULL`, or `x IS NOT NULL` when negated.
+ExprPtr IsNull(ExprPtr x, bool negated = false) {
+    auto n = std::make_unique<NullTest>();
+    n->operand = std::move(x);
+    n->negated = negated;
+    return n;
+}
 
 ExprPtr Bin(Op op, ExprPtr l, ExprPtr r) {
     auto b = std::make_unique<BinaryOp>();
@@ -168,6 +181,19 @@ struct TestBatch {
         return c;
     }
 
+    // Declares column c nullable; no row is NULL yet.
+    void MakeNullable(uint32_t c) {
+        layout.slot_nullable.resize(layout.slot_types.size(), 0);
+        layout.slot_nullable[c] = 1;
+    }
+
+    // Marks rows NULL in column c, which becomes nullable. The values behind stay as written.
+    void SetNull(uint32_t c, const std::vector<uint16_t>& rows) {
+        MakeNullable(c);
+        uint8_t* flags = batch.slots[c].MutableNulls();
+        for (uint16_t r : rows) flags[r] = 1;
+    }
+
     // Sets the row count; every row starts active. Dictionaries stay.
     void Finish(uint32_t rows) {
         batch.rows = rows;
@@ -198,6 +224,25 @@ std::vector<uint16_t> SelectedFrom(const CompiledExpr& e, const TestBatch& t, co
     return std::vector<uint16_t>(sel.Data(), sel.Data() + sel.Size());
 }
 
+// The rows SelectFalse keeps, starting from every row.
+std::vector<uint16_t> SelectedFalse(const CompiledExpr& e, const TestBatch& t) {
+    EvalScratch scratch;
+    Selection sel;
+    sel.SetAll(t.batch.rows);
+    e.SelectFalse(t.batch, sel, scratch);
+    return std::vector<uint16_t>(sel.Data(), sel.Data() + sel.Size());
+}
+
+// The rows SelectFalse keeps, starting from `rows`.
+std::vector<uint16_t> SelectedFalseFrom(const CompiledExpr& e, const TestBatch& t, const std::vector<uint16_t>& rows) {
+    EvalScratch scratch;
+    Selection sel;
+    for (size_t i = 0; i < rows.size(); ++i) sel.Data()[i] = rows[i];
+    sel.Resize(static_cast<uint32_t>(rows.size()));
+    e.SelectFalse(t.batch, sel, scratch);
+    return std::vector<uint16_t>(sel.Data(), sel.Data() + sel.Size());
+}
+
 // Every row's value, in a fresh vector of the expression's type.
 Vector EvaluateAll(const CompiledExpr& e, const TestBatch& t) {
     EvalScratch scratch;
@@ -225,6 +270,53 @@ std::string ErrorOf(Fn fn) {
 }
 
 std::vector<uint16_t> Rows(std::initializer_list<uint16_t> r) { return std::vector<uint16_t>(r); }
+
+// Three-valued truth: TRUE, FALSE and NULL.
+constexpr int T = 1;
+constexpr int F = 0;
+constexpr int N = -1;
+
+// Each row's truth from Evaluate: 1, 0 or NULL.
+std::vector<int> Truth(const CompiledExpr& e, const TestBatch& t) {
+    const Vector v = EvaluateAll(e, t);
+    std::vector<int> out;
+    for (uint32_t r = 0; r < t.batch.rows; ++r) out.push_back(v.IsNullAt(r) ? N : (v.I64()[r] != 0 ? T : F));
+    return out;
+}
+
+// The rows of a truth list that hold `want`.
+std::vector<uint16_t> RowsWith(const std::vector<int>& truth, int want) {
+    std::vector<uint16_t> rows;
+    for (size_t r = 0; r < truth.size(); ++r) {
+        if (truth[r] == want) rows.push_back(static_cast<uint16_t>(r));
+    }
+    return rows;
+}
+
+// Evaluate, Select and SelectFalse all give the expected truths.
+void ExpectTruth(const CompiledExpr& e, const TestBatch& t, const std::vector<int>& want, const std::string& what) {
+    EXPECT_EQ(Truth(e, t), want) << what;
+    EXPECT_EQ(Selected(e, t), RowsWith(want, T)) << what << " (Select)";
+    EXPECT_EQ(SelectedFalse(e, t), RowsWith(want, F)) << what << " (SelectFalse)";
+}
+
+// Each row's NULL flag from Evaluate.
+std::vector<bool> NullFlags(const Vector& v, uint32_t rows) {
+    std::vector<bool> out;
+    for (uint32_t r = 0; r < rows; ++r) out.push_back(v.IsNullAt(r));
+    return out;
+}
+
+// Kleene's AND, OR and NOT over T, F and N.
+int And3(int a, int b) {
+    if (a == F || b == F) return F;
+    return (a == N || b == N) ? N : T;
+}
+int Or3(int a, int b) {
+    if (a == T || b == T) return T;
+    return (a == N || b == N) ? N : F;
+}
+int Not3(int a) { return a == N ? N : (a == T ? F : T); }
 
 }  // namespace
 
@@ -587,8 +679,9 @@ TEST(ParallelExpressionTest, CaseEvaluatesBranchesOnTheirRows) {
     ordered->when_clauses.emplace_back(Bin(Op::EQ, Col("x", x), Int(0)), Int(100));
     ordered->when_clauses.emplace_back(Bin(Op::GT, Bin(Op::DIV, Int(10), Col("x", x)), Int(0)), Int(200));
     const Vector ov = EvaluateAll(*Compile(*ordered, t), t);
-    const std::vector<int64_t> ordered_expected = {100, 200, 0, 100, 200, 0};  // no ELSE: zero
+    const std::vector<int64_t> ordered_expected = {100, 200, 0, 100, 200, 0};  // no ELSE: NULL, placeholder 0
     for (uint32_t i = 0; i < 6; ++i) EXPECT_EQ(ov.I64()[i], ordered_expected[i]) << "row " << i;
+    EXPECT_EQ(NullFlags(ov, 6), (std::vector<bool>{false, false, true, false, false, true}));
 
     // Mixed branch types take the common type: exact decimal at the larger scale.
     auto mixed = std::make_unique<CaseExpression>();
@@ -766,13 +859,15 @@ TEST(ParallelExpressionTest, IntendedDifferencesFromToday) {
     EXPECT_EQ(today.type_, TypeId::INTEGER);
     EXPECT_EQ(today.integer_, 3);
 
-    // No ELSE over text or dates gives '' or day 0 (today an INTEGER 0).
+    // No ELSE over text or dates: NULL, '' or day 0 behind (today INTEGER 0).
     auto text = std::make_unique<CaseExpression>();
     text->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(0)), Str("yes"));
     auto text_c = Compile(*text, t);
     const Vector tv = EvaluateAll(*text_c, t);
     EXPECT_EQ(View(tv.StrAt(0)), "yes");
     EXPECT_EQ(View(tv.StrAt(1)), "");
+    EXPECT_FALSE(tv.IsNullAt(0));
+    EXPECT_TRUE(tv.IsNullAt(1));
     EXPECT_EQ(reference::EvaluateExpression(text.get(), negative, schema).type_, TypeId::INTEGER);
 
     auto day = std::make_unique<CaseExpression>();
@@ -782,6 +877,7 @@ TEST(ParallelExpressionTest, IntendedDifferencesFromToday) {
     const Vector dv = EvaluateAll(*day_c, t);
     EXPECT_EQ(dv.I64()[0], 10);
     EXPECT_EQ(dv.I64()[1], 0);
+    EXPECT_TRUE(dv.IsNullAt(1));
     EXPECT_EQ(reference::EvaluateExpression(day.get(), negative, schema).type_, TypeId::INTEGER);
 }
 
@@ -1119,6 +1215,718 @@ TEST(ParallelExpressionTest, ManyThreadsShareOneTree) {
     }
     for (std::thread& worker : workers) worker.join();
     EXPECT_EQ(mismatches, (std::vector<int>{0, 0, 0, 0}));
+}
+
+
+TEST(ParallelExpressionTest, ComparisonsWithNullAreNull) {
+    // Rows 1 and 3 are NULL in every column; the values behind them would match.
+    TestBatch t;
+    const uint32_t x = t.AddInts(ColumnType::Integer(), {1, 3, 3, 3, 3, 9});
+    const uint32_t n = t.AddDecimals(15, 2, {100, 300, 300, 300, 300, 900});
+    const uint32_t w = t.AddDecimals(38, 2, {100, 300, 300, 300, 300, 900});
+    const uint32_t d = t.AddDoubles({1.0, 3.0, 3.0, 3.0, 3.0, 9.0});
+    const uint32_t dt = t.AddInts(ColumnType::Date(), {1, 3, 3, 3, 3, 9});
+    const uint32_t s = t.AddStrings({"a", "c", "c", "c", "c", "f"});
+    const uint32_t y = t.AddInts(ColumnType::Integer(), {1, 3, 3, 3, 0, 9});
+    for (uint32_t c : {x, n, w, d, dt, s}) t.SetNull(c, {1, 3});
+    t.SetNull(y, {0, 1});
+    t.Finish(6);
+
+    struct Side {
+        uint32_t column;
+        std::function<ExprPtr()> three;
+    };
+    const std::vector<Side> sides = {
+        {x, [] { return Int(3); }}, {n, [] { return Dec("3.00"); }}, {w, [] { return Dec("3.0"); }},
+        {d, [] { return Dec("3.0"); }}, {dt, [] { return Lit(Value::MakeDate(3)); }}, {s, [] { return Str("c"); }},
+    };
+    for (const Side& side : sides) {
+        const std::string what = "column " + std::to_string(side.column);
+        auto eq = Compile(*Bin(Op::EQ, Col("c", side.column), side.three()), t);
+        EXPECT_TRUE(eq->MayBeNull()) << what;
+        ExpectTruth(*eq, t, {F, N, T, N, T, F}, what + " =");
+        ExpectTruth(*Compile(*Bin(Op::NEQ, Col("c", side.column), side.three()), t), t, {T, N, F, N, F, T}, what + " <>");
+        ExpectTruth(*Compile(*Bin(Op::GTE, side.three(), Col("c", side.column)), t), t, {T, N, T, N, T, F}, what + " literal >=");
+    }
+
+    // Two columns: NULL when either side is.
+    ExpectTruth(*Compile(*Bin(Op::EQ, Col("x", x), Col("y", y)), t), t, {N, N, T, N, F, T}, "x = y");
+    ExpectTruth(*Compile(*Bin(Op::LT, Col("y", y), Col("x", x)), t), t, {N, N, F, N, T, F}, "y < x");
+    ExpectTruth(*Compile(*Bin(Op::GT, Col("w", w), Col("n", n)), t), t, {F, N, F, N, F, F}, "w > n");
+
+    // From a partial selection, only those rows are kept.
+    auto eq = Compile(*Bin(Op::EQ, Col("x", x), Int(3)), t);
+    EXPECT_EQ(SelectedFrom(*eq, t, {1, 2, 3, 5}), Rows({2}));
+    EXPECT_EQ(SelectedFalseFrom(*eq, t, {1, 2, 3, 5}), Rows({5}));
+}
+
+TEST(ParallelExpressionTest, KleeneAndOrNot) {
+    // p and q take every pair of TRUE, FALSE and NULL, one row each.
+    // A NULL holds 1 behind its flag, which would read as true if it leaked.
+    const int kVals[3] = {T, F, N};
+    std::vector<int64_t> pv, qv;
+    std::vector<uint16_t> p_nulls, q_nulls;
+    std::vector<int> p_truth, q_truth;
+    for (int pi = 0; pi < 3; ++pi) {
+        for (int qi = 0; qi < 3; ++qi) {
+            const auto row = static_cast<uint16_t>(3 * pi + qi);
+            pv.push_back(kVals[pi] == F ? 0 : 1);
+            qv.push_back(kVals[qi] == F ? 0 : 1);
+            if (kVals[pi] == N) p_nulls.push_back(row);
+            if (kVals[qi] == N) q_nulls.push_back(row);
+            p_truth.push_back(kVals[pi]);
+            q_truth.push_back(kVals[qi]);
+        }
+    }
+    TestBatch t;
+    const uint32_t p = t.AddInts(ColumnType::Integer(), pv);
+    const uint32_t q = t.AddInts(ColumnType::Integer(), qv);
+    t.SetNull(p, p_nulls);
+    t.SetNull(q, q_nulls);
+    t.Finish(9);
+
+    // The same tables through comparisons and through bare columns used as truths.
+    for (const bool bare : {false, true}) {
+        const auto leaf = [&](const char* name, uint32_t c) -> ExprPtr {
+            return bare ? Col(name, c) : Bin(Op::EQ, Col(name, c), Int(1));
+        };
+        std::vector<int> want_and, want_or, want_not_p, want_not_and, want_not_or;
+        for (size_t r = 0; r < 9; ++r) {
+            want_and.push_back(And3(p_truth[r], q_truth[r]));
+            want_or.push_back(Or3(p_truth[r], q_truth[r]));
+            want_not_p.push_back(Not3(p_truth[r]));
+            want_not_and.push_back(Not3(And3(p_truth[r], q_truth[r])));
+            want_not_or.push_back(Not3(Or3(p_truth[r], q_truth[r])));
+        }
+        const std::string kind = bare ? "bare " : "compare ";
+        ExpectTruth(*Compile(*leaf("p", p), t), t, p_truth, kind + "p");
+        ExpectTruth(*Compile(*Bin(Op::AND, leaf("p", p), leaf("q", q)), t), t, want_and, kind + "p AND q");
+        ExpectTruth(*Compile(*Bin(Op::OR, leaf("p", p), leaf("q", q)), t), t, want_or, kind + "p OR q");
+        ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, leaf("p", p)), t), t, want_not_p, kind + "NOT p");
+        ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Bin(Op::AND, leaf("p", p), leaf("q", q))), t), t, want_not_and, kind + "NOT (p AND q)");
+        ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Bin(Op::OR, leaf("p", p), leaf("q", q))), t), t, want_not_or, kind + "NOT (p OR q)");
+        ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Un(UnaryOp::Op::NOT, leaf("p", p))), t), t, p_truth, kind + "NOT NOT p");
+    }
+}
+
+TEST(ParallelExpressionTest, NeverTrueNullableValuesAreFalseUnlessNull) {
+    // BIGINT, DOUBLE and text as truths are never true: FALSE, or NULL where NULL.
+    TestBatch t;
+    const uint32_t b = t.AddInts(ColumnType::BigInt(), {5, 7, 0, 9});
+    const uint32_t f = t.AddDoubles({1.5, 2.5, 0.0, 3.5});
+    const uint32_t s = t.AddStrings({"a", "b", "", "c"});
+    for (const uint32_t c : {b, f, s}) t.SetNull(c, {1, 3});
+    t.Finish(4);
+
+    for (const auto& [name, c] : {std::pair<std::string, uint32_t>{"b", b}, {"f", f}, {"s", s}}) {
+        auto value = Compile(*Col(name, c), t);
+        ASSERT_TRUE(value->MayBeNull()) << name;
+        EXPECT_TRUE(Selected(*value, t).empty()) << name;
+        EXPECT_EQ(SelectedFalse(*value, t), Rows({0, 2})) << name;
+        EXPECT_EQ(SelectedFalseFrom(*value, t, Rows({1, 2, 3})), Rows({2})) << name;
+
+        // WHERE NOT x keeps exactly the rows that aren't NULL.
+        auto negated = Compile(*Un(UnaryOp::Op::NOT, Col(name, c)), t);
+        EXPECT_EQ(Selected(*negated, t), Rows({0, 2})) << name;
+        EXPECT_TRUE(SelectedFalse(*negated, t).empty()) << name;
+        ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Un(UnaryOp::Op::NOT, Col(name, c))), t), t, {F, N, F, N}, "NOT NOT " + name);
+    }
+}
+
+TEST(ParallelExpressionTest, IsNullAndIsNotNull) {
+    TestBatch t;
+    const uint32_t x = t.AddInts(ColumnType::Integer(), {1, 5, 3, 7, 3, 9});
+    const uint32_t y = t.AddInts(ColumnType::Integer(), {1, 2, 3, 4, 5, 6});
+    const uint32_t k = t.AddInts(ColumnType::Integer(), {1, 2, 3, 4, 5, 6});
+    const uint32_t s = t.AddStrings({"a", "b", "a", "b", "a", "b"}, true);
+    t.SetNull(x, {1, 3});
+    t.SetNull(y, {3, 4});
+    t.SetNull(s, {0, 5});
+    t.Finish(6);
+
+    const auto check = [&](ExprPtr e, const std::vector<int>& want, const std::string& what) {
+        auto c = Compile(*e, t);
+        EXPECT_FALSE(c->MayBeNull()) << what;
+        ExpectTruth(*c, t, want, what);
+        EXPECT_FALSE(EvaluateAll(*c, t).HasNulls()) << what;
+    };
+    check(IsNull(Col("x", x)), {F, T, F, T, F, F}, "x IS NULL");
+    check(IsNull(Col("x", x), true), {T, F, T, F, T, T}, "x IS NOT NULL");
+    check(Un(UnaryOp::Op::NOT, IsNull(Col("x", x))), {T, F, T, F, T, T}, "NOT x IS NULL");
+    check(IsNull(Col("k", k)), {F, F, F, F, F, F}, "k IS NULL, k not nullable");
+    check(IsNull(Col("k", k), true), {T, T, T, T, T, T}, "k IS NOT NULL");
+    check(IsNull(Bin(Op::ADD, Col("x", x), Col("y", y))), {F, T, F, T, T, F}, "x + y IS NULL");
+    check(IsNull(Bin(Op::GT, Col("x", x), Int(2))), {F, T, F, T, F, F}, "(x > 2) IS NULL");
+    check(IsNull(Col("s", s)), {T, F, F, F, F, T}, "dictionary s IS NULL");
+    check(IsNull(Null()), {T, T, T, T, T, T}, "NULL IS NULL");
+    check(IsNull(Int(5)), {F, F, F, F, F, F}, "5 IS NULL");
+    check(IsNull(Null(), true), {F, F, F, F, F, F}, "NULL IS NOT NULL");
+
+    // Beside a nullable term the AND may be NULL, but here no row is.
+    auto guarded = Compile(*Bin(Op::AND, IsNull(Col("x", x), true), Bin(Op::GT, Col("x", x), Int(4))), t);
+    ExpectTruth(*guarded, t, {F, F, F, F, F, T}, "x IS NOT NULL AND x > 4");
+    EXPECT_FALSE(EvaluateAll(*guarded, t).HasNulls());
+}
+
+TEST(ParallelExpressionTest, ArithmeticPropagatesNull) {
+    // NULL slots hold values that aren't placeholders; results get placeholders.
+    TestBatch t;
+    const uint32_t x = t.AddInts(ColumnType::Integer(), {1, 5, 3, 7, 3, 9});
+    const uint32_t y = t.AddInts(ColumnType::Integer(), {2, 2, 2, 2, 4, 4});
+    const uint32_t n = t.AddDecimals(15, 2, {150, 250, 350, 450, 550, 650});
+    const uint32_t d = t.AddDoubles({1.5, 2.5, 3.5, 4.5, 5.5, 6.5});
+    const uint32_t k = t.AddInts(ColumnType::Integer(), {1, 2, 3, 4, 5, 6});
+    t.SetNull(x, {1, 3});
+    t.SetNull(y, {3, 4});
+    t.SetNull(n, {0});
+    t.SetNull(d, {5});
+    t.Finish(6);
+
+    const auto ints = [&](ExprPtr e, const std::vector<bool>& nulls, const std::vector<int64_t>& values, const std::string& what) {
+        auto c = Compile(*e, t);
+        EXPECT_TRUE(c->MayBeNull()) << what;
+        const Vector v = EvaluateAll(*c, t);
+        EXPECT_EQ(NullFlags(v, 6), nulls) << what;
+        for (uint32_t r = 0; r < 6; ++r) EXPECT_EQ(v.I64()[r], nulls[r] ? 0 : values[r]) << what << " row " << r;
+    };
+    ints(Bin(Op::ADD, Col("x", x), Col("y", y)), {false, true, false, true, true, false}, {3, 0, 5, 0, 0, 13}, "x + y");
+    ints(Bin(Op::SUB, Col("x", x), Col("k", k)), {false, true, false, true, false, false}, {0, 0, 0, 0, -2, 3}, "x - k");
+    ints(Bin(Op::MUL, Int(2), Col("y", y)), {false, false, false, true, true, false}, {4, 4, 4, 0, 0, 8}, "2 * y");
+    ints(Bin(Op::DIV, Col("x", x), Col("y", y)), {false, true, false, true, true, false}, {0, 0, 1, 0, 0, 2}, "x / y");
+    ints(Un(UnaryOp::Op::NEGATE, Col("x", x)), {false, true, false, true, false, false}, {-1, 0, -3, 0, -3, -9}, "-x");
+
+    // Exact decimals: the integer side is cast, then added.
+    auto sum = Compile(*Bin(Op::ADD, Col("n", n), Col("x", x)), t);
+    EXPECT_EQ(sum->Type().kind, Kind::DECIMAL);
+    const Vector sv = EvaluateAll(*sum, t);
+    EXPECT_EQ(NullFlags(sv, 6), (std::vector<bool>{true, true, false, true, false, false}));
+    const std::vector<int64_t> sums = {0, 0, 650, 0, 850, 1550};
+    for (uint32_t r = 0; r < 6; ++r) EXPECT_TRUE(DecimalAt(sv, r) == sums[r]) << "n + x row " << r;
+
+    // Doubles.
+    auto prod = Compile(*Bin(Op::MUL, Col("d", d), Col("x", x)), t);
+    EXPECT_EQ(prod->Type().kind, Kind::DOUBLE);
+    const Vector pv = EvaluateAll(*prod, t);
+    EXPECT_EQ(NullFlags(pv, 6), (std::vector<bool>{false, true, false, true, false, true}));
+    const std::vector<double> prods = {1.5, 0.0, 10.5, 0.0, 16.5, 0.0};
+    for (uint32_t r = 0; r < 6; ++r) EXPECT_EQ(pv.F64()[r], prods[r]) << "d * x row " << r;
+
+    // A nullable column with no NULL rows in this batch gives no NULL array.
+    TestBatch clean;
+    const uint32_t cx = clean.AddInts(ColumnType::Integer(), {1, 2, 3});
+    clean.MakeNullable(cx);
+    clean.Finish(3);
+    auto plus = Compile(*Bin(Op::ADD, Col("x", cx), Int(1)), clean);
+    EXPECT_TRUE(plus->MayBeNull());
+    const Vector cv = EvaluateAll(*plus, clean);
+    EXPECT_FALSE(cv.HasNulls());
+    EXPECT_EQ(cv.I64()[2], 4);
+}
+
+TEST(ParallelExpressionTest, CaseWithoutElseGivesNull) {
+    TestBatch t;
+    const uint32_t x = t.AddInts(ColumnType::Integer(), {1, 5, 2, 9, 0, 4});
+    const uint32_t y = t.AddInts(ColumnType::Integer(), {7, 8, 9, 10, 11, 12});
+    const uint32_t dt = t.AddInts(ColumnType::Date(), {10, 11, 12, 13, 14, 15});
+    t.SetNull(y, {3, 4});
+    t.Finish(6);
+    const std::vector<bool> untaken = {true, false, true, false, true, false};
+
+    // Rows no WHEN takes are NULL, with the placeholder 0 behind.
+    auto c = std::make_unique<CaseExpression>();
+    c->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(3)), Bin(Op::SUB, Col("x", x), Int(5)));
+    auto compiled = Compile(*c, t);
+    EXPECT_TRUE(compiled->MayBeNull());
+    const Vector v = EvaluateAll(*compiled, t);
+    EXPECT_EQ(NullFlags(v, 6), untaken);
+    const std::vector<int64_t> values = {0, 0, 0, 4, 0, -1};
+    for (uint32_t r = 0; r < 6; ++r) EXPECT_EQ(v.I64()[r], values[r]) << "row " << r;
+    // As a truth: NULL rows are neither true nor false.
+    EXPECT_EQ(Selected(*compiled, t), Rows({3, 5}));
+    EXPECT_EQ(SelectedFalse(*compiled, t), Rows({1}));
+
+    // An explicit ELSE NULL is the same.
+    auto else_null = std::make_unique<CaseExpression>();
+    else_null->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(3)), Int(1));
+    else_null->else_clause = Null();
+    const Vector en = EvaluateAll(*Compile(*else_null, t), t);
+    EXPECT_EQ(NullFlags(en, 6), untaken);
+
+    // Text and dates: the placeholder is '' or day 0.
+    auto text = std::make_unique<CaseExpression>();
+    text->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(3)), Str("yes"));
+    auto text_c = Compile(*text, t);  // string results may point into the tree's constants
+    const Vector tv = EvaluateAll(*text_c, t);
+    EXPECT_EQ(NullFlags(tv, 6), untaken);
+    EXPECT_EQ(View(tv.StrAt(0)), "");
+    EXPECT_EQ(View(tv.StrAt(1)), "yes");
+    auto day = std::make_unique<CaseExpression>();
+    day->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(3)), Col("dt", dt));
+    const Vector dv = EvaluateAll(*Compile(*day, t), t);
+    EXPECT_EQ(NullFlags(dv, 6), untaken);
+    EXPECT_EQ(dv.I64()[2], 0);
+    EXPECT_EQ(dv.I64()[3], 13);
+
+    // A nullable branch keeps its NULLs though a later branch can't be NULL.
+    auto mixed = std::make_unique<CaseExpression>();
+    mixed->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(3)), Col("y", y));
+    mixed->else_clause = Int(0);
+    const Vector mv = EvaluateAll(*Compile(*mixed, t), t);
+    EXPECT_EQ(NullFlags(mv, 6), (std::vector<bool>{false, false, false, true, false, false}));
+    const std::vector<int64_t> mixed_values = {0, 8, 0, 0, 0, 12};
+    for (uint32_t r = 0; r < 6; ++r) EXPECT_EQ(mv.I64()[r], mixed_values[r]) << "row " << r;
+
+    // With an ELSE that can't be NULL, nothing is.
+    auto full = std::make_unique<CaseExpression>();
+    full->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(3)), Int(1));
+    full->else_clause = Int(2);
+    auto full_c = Compile(*full, t);
+    EXPECT_FALSE(full_c->MayBeNull());
+    EXPECT_FALSE(EvaluateAll(*full_c, t).HasNulls());
+}
+
+TEST(ParallelExpressionTest, CaseWhenNullIsNotTaken) {
+    // p's NULL rows hold 1, so a mask that leaks would take the first branch.
+    TestBatch t;
+    const uint32_t p = t.AddInts(ColumnType::Integer(), {1, 1, 0, 1, 0, 1});
+    t.SetNull(p, {1, 3});
+    t.Finish(6);
+
+    auto c = std::make_unique<CaseExpression>();
+    c->when_clauses.emplace_back(Bin(Op::EQ, Col("p", p), Int(1)), Int(10));
+    c->else_clause = Int(20);
+    const Vector v = EvaluateAll(*Compile(*c, t), t);
+    EXPECT_FALSE(v.HasNulls());
+    const std::vector<int64_t> want = {10, 20, 20, 20, 20, 10};
+    for (uint32_t r = 0; r < 6; ++r) EXPECT_EQ(v.I64()[r], want[r]) << "row " << r;
+
+    // A NULL row moves on to the next WHEN.
+    auto two = std::make_unique<CaseExpression>();
+    two->when_clauses.emplace_back(Bin(Op::EQ, Col("p", p), Int(1)), Int(10));
+    two->when_clauses.emplace_back(IsNull(Col("p", p)), Int(30));
+    two->else_clause = Int(20);
+    const Vector tv = EvaluateAll(*Compile(*two, t), t);
+    const std::vector<int64_t> want_two = {10, 30, 20, 30, 20, 10};
+    for (uint32_t r = 0; r < 6; ++r) EXPECT_EQ(tv.I64()[r], want_two[r]) << "row " << r;
+
+    // A bare column as the condition: its NULL rows aren't taken either.
+    auto bare = std::make_unique<CaseExpression>();
+    bare->when_clauses.emplace_back(Col("p", p), Int(10));
+    bare->else_clause = Int(20);
+    const Vector bv = EvaluateAll(*Compile(*bare, t), t);
+    for (uint32_t r = 0; r < 6; ++r) EXPECT_EQ(bv.I64()[r], want[r]) << "row " << r;
+
+    // WHEN NULL never takes a row.
+    auto never = std::make_unique<CaseExpression>();
+    never->when_clauses.emplace_back(Null(), Int(1));
+    never->else_clause = Int(2);
+    auto nc = Compile(*never, t);
+    EXPECT_FALSE(nc->MayBeNull());
+    const Vector nv = EvaluateAll(*nc, t);
+    for (uint32_t r = 0; r < 6; ++r) EXPECT_EQ(nv.I64()[r], 2) << "row " << r;
+}
+
+TEST(ParallelExpressionTest, InListWithNull) {
+    TestBatch t;
+    const uint32_t x = t.AddInts(ColumnType::Integer(), {1, 2, 3, 1, 5, 2});
+    const uint32_t v = t.AddInts(ColumnType::Integer(), {1, 2, 3, 1, 5, 2});
+    const uint32_t s = t.AddStrings({"a", "b", "c", "a", "e", "b"});
+    const uint32_t d = t.AddDoubles({1.5, 2.5, 3.5, 1.5, 5.5, 2.5});
+    t.SetNull(v, {0, 4});
+    t.Finish(6);
+
+    const auto in = [](const Expression& lhs, std::vector<ExprPtr> values, std::optional<uint32_t> column) {
+        auto e = In(lhs, std::move(values));
+        if (column) Rebind(*e, *column);
+        return e;
+    };
+    const auto list = [](ExprPtr a, ExprPtr b) {
+        std::vector<ExprPtr> values;
+        values.push_back(std::move(a));
+        values.push_back(std::move(b));
+        return values;
+    };
+
+    // 1 IN (2, NULL) is NULL; NOT of it is NULL too.
+    auto one = in(*Int(1), list(Int(2), Null()), std::nullopt);
+    ExpectTruth(*Compile(*one, t), t, {N, N, N, N, N, N}, "1 IN (2, NULL)");
+    ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, std::move(one)), t), t, {N, N, N, N, N, N}, "1 NOT IN (2, NULL)");
+    ExpectTruth(*Compile(*in(*Int(1), list(Int(1), Null()), std::nullopt), t), t, {T, T, T, T, T, T}, "1 IN (1, NULL)");
+
+    // x IN (1, NULL): TRUE where x is 1, else NULL; NOT IN keeps nothing.
+    auto xin = in(*Col("x", x), list(Int(1), Null()), x);
+    ExpectTruth(*Compile(*xin, t), t, {T, N, N, T, N, N}, "x IN (1, NULL)");
+    auto xnot = Compile(*Un(UnaryOp::Op::NOT, std::move(xin)), t);
+    EXPECT_TRUE(Selected(*xnot, t).empty());
+    ExpectTruth(*xnot, t, {F, N, N, F, N, N}, "x NOT IN (1, NULL)");
+
+    // A nullable operand's NULL rows are NULL, with or without a listed NULL.
+    ExpectTruth(*Compile(*in(*Col("v", v), list(Int(1), Int(2)), v), t), t, {N, T, F, T, N, T}, "v IN (1, 2)");
+    ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, in(*Col("v", v), list(Int(1), Int(2)), v)), t), t, {N, F, T, F, N, F}, "v NOT IN (1, 2)");
+    ExpectTruth(*Compile(*in(*Col("v", v), list(Int(1), Null()), v), t), t, {N, N, N, T, N, N}, "v IN (1, NULL)");
+
+    // Strings, doubles, and a list of only NULLs.
+    ExpectTruth(*Compile(*in(*Col("s", s), list(Str("a"), Null()), s), t), t, {T, N, N, T, N, N}, "s IN ('a', NULL)");
+    ExpectTruth(*Compile(*in(*Col("d", d), list(Dec("2.5"), Null()), d), t), t, {N, T, N, N, N, T}, "d IN (2.5, NULL)");
+    ExpectTruth(*Compile(*in(*Col("x", x), list(Null(), Null()), x), t), t, {N, N, N, N, N, N}, "x IN (NULL, NULL)");
+}
+
+TEST(ParallelExpressionTest, LikeOnNull) {
+    for (const bool dictionary : {false, true}) {
+        // The NULL rows hold a text that matches.
+        TestBatch t;
+        const uint32_t s = t.AddStrings({"abc", "abc", "xbc", "abd", "a", "b"}, dictionary);
+        const uint32_t p = t.AddStrings({"a%", "a%", "%c", "a%", "_", "%"});
+        t.SetNull(s, {1, 3});
+        t.SetNull(p, {4});
+        t.Finish(6);
+        const std::string mode = dictionary ? " dictionary" : " plain";
+
+        ExpectTruth(*Compile(*Bin(Op::LIKE, Col("s", s), Str("a%")), t), t, {T, N, F, N, T, F}, "s LIKE 'a%'" + mode);
+        ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Bin(Op::LIKE, Col("s", s), Str("a%"))), t), t, {F, N, T, N, F, T}, "NOT LIKE" + mode);
+        ExpectTruth(*Compile(*Bin(Op::LIKE, Col("s", s), Str("%b%")), t), t, {T, N, T, N, F, T}, "s LIKE '%b%'" + mode);
+        ExpectTruth(*Compile(*Bin(Op::LIKE, Col("s", s), Col("p", p)), t), t, {T, N, T, N, N, T}, "s LIKE p" + mode);
+        ExpectTruth(*Compile(*Bin(Op::LIKE, Col("s", s), Null()), t), t, {N, N, N, N, N, N}, "s LIKE NULL" + mode);
+        ExpectTruth(*Compile(*Bin(Op::LIKE, Null(), Str("a%")), t), t, {N, N, N, N, N, N}, "NULL LIKE 'a%'" + mode);
+        // From one row the dictionary outgrows the selection, so rows test one by one.
+        auto like = Compile(*Bin(Op::LIKE, Col("s", s), Str("a%")), t);
+        EXPECT_TRUE(SelectedFrom(*like, t, {1}).empty()) << mode;
+        EXPECT_TRUE(SelectedFalseFrom(*like, t, {1}).empty()) << mode;
+    }
+}
+
+TEST(ParallelExpressionTest, NullConstantFolds) {
+    TestBatch t;
+    const uint32_t x = t.AddInts(ColumnType::Integer(), {1, 5, 0, 7});
+    const uint32_t n = t.AddDecimals(15, 2, {100, 250, 0, 700});
+    const uint32_t dt = t.AddInts(ColumnType::Date(), {1, 2, 3, 4});
+    t.Finish(4);
+    const std::vector<int> all_null = {N, N, N, N};
+    const std::vector<bool> nulls = {true, true, true, true};
+
+    // A NULL takes the type of what it meets; arithmetic with it is NULL.
+    auto plus = Compile(*Bin(Op::ADD, Null(), Int(1)), t);
+    EXPECT_EQ(plus->Type().kind, Kind::INTEGER);
+    EXPECT_EQ(plus->Type().result, TypeId::INTEGER);
+    EXPECT_TRUE(plus->MayBeNull());
+    EXPECT_EQ(NullFlags(EvaluateAll(*plus, t), 4), nulls);
+
+    // x / NULL is NULL: no division, so no error, even over a zero.
+    std::unique_ptr<CompiledExpr> by_null;
+    EXPECT_EQ(ErrorOf([&] { by_null = Compile(*Bin(Op::DIV, Col("x", x), Null()), t); }), "");
+    ASSERT_NE(by_null, nullptr);
+    EXPECT_EQ(by_null->Type().result, TypeId::INTEGER);
+    EXPECT_EQ(ErrorOf([&] { EXPECT_EQ(NullFlags(EvaluateAll(*by_null, t), 4), nulls); }), "");
+    auto dec_by_null = Compile(*Bin(Op::DIV, Col("n", n), Null()), t);
+    EXPECT_EQ(dec_by_null->Type().kind, Kind::DOUBLE);
+    EXPECT_EQ(NullFlags(EvaluateAll(*dec_by_null, t), 4), nulls);
+    auto dec_plus = Compile(*Bin(Op::ADD, Col("n", n), Null()), t);
+    EXPECT_EQ(dec_plus->Type().kind, Kind::DECIMAL);
+    EXPECT_EQ(NullFlags(EvaluateAll(*dec_plus, t), 4), nulls);
+
+    // Comparisons with NULL are NULL, so a filter keeps no row.
+    ExpectTruth(*Compile(*Bin(Op::EQ, Null(), Null()), t), t, all_null, "NULL = NULL");
+    ExpectTruth(*Compile(*Bin(Op::EQ, Col("x", x), Null()), t), t, all_null, "x = NULL");
+    ExpectTruth(*Compile(*Bin(Op::LT, Null(), Col("dt", dt)), t), t, all_null, "NULL < dt");
+    ExpectTruth(*Compile(*Bin(Op::GTE, Col("dt", dt), Null()), t), t, all_null, "dt >= NULL");
+    ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Null()), t), t, all_null, "NOT NULL");
+
+    // AND and OR fold by Kleene's tables, not to NULL blindly.
+    const auto truth = [] { return Bin(Op::EQ, Int(1), Int(1)); };
+    const auto falsity = [] { return Bin(Op::EQ, Int(1), Int(0)); };
+    auto false_and = Compile(*Bin(Op::AND, falsity(), Null()), t);
+    EXPECT_FALSE(false_and->MayBeNull());
+    ExpectTruth(*false_and, t, {F, F, F, F}, "FALSE AND NULL");
+    auto true_or = Compile(*Bin(Op::OR, truth(), Null()), t);
+    EXPECT_FALSE(true_or->MayBeNull());
+    ExpectTruth(*true_or, t, {T, T, T, T}, "TRUE OR NULL");
+    ExpectTruth(*Compile(*Bin(Op::AND, Null(), truth()), t), t, all_null, "NULL AND TRUE");
+    ExpectTruth(*Compile(*Bin(Op::OR, Null(), falsity()), t), t, all_null, "NULL OR FALSE");
+    ExpectTruth(*Compile(*Bin(Op::AND, Null(), falsity()), t), t, {F, F, F, F}, "NULL AND FALSE");
+
+    // A bare NULL is text, as Postgres reads an unknown; negating it keeps it NULL.
+    auto bare = Compile(*Null(), t);
+    EXPECT_EQ(bare->Type().kind, Kind::STRING);
+    EXPECT_EQ(bare->Type().result, TypeId::VARCHAR);
+    const Vector bv = EvaluateAll(*bare, t);
+    EXPECT_EQ(NullFlags(bv, 4), nulls);
+    EXPECT_EQ(View(bv.StrAt(2)), "");
+    EXPECT_EQ(Compile(*Un(UnaryOp::Op::NEGATE, Null()), t)->Type().result, TypeId::VARCHAR);
+    EXPECT_EQ(Compile(*Bin(Op::ADD, Null(), Null()), t)->Type().result, TypeId::VARCHAR);
+    EXPECT_EQ(Compile(*Bin(Op::ADD, Bin(Op::ADD, Null(), Null()), Int(1)), t)->Type().result, TypeId::INTEGER);
+
+    // A NULL branch takes the other branches' type; only NULLs give text.
+    auto branch = std::make_unique<CaseExpression>();
+    branch->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(3)), Null());
+    branch->else_clause = Dec("2.5");
+    auto bc = Compile(*branch, t);
+    EXPECT_EQ(bc->Type().kind, Kind::DECIMAL);
+    EXPECT_EQ(bc->Type().scale, 1);
+    const Vector cv = EvaluateAll(*bc, t);
+    EXPECT_EQ(NullFlags(cv, 4), (std::vector<bool>{false, true, false, true}));
+    EXPECT_TRUE(DecimalAt(cv, 0) == 25);
+    auto only_null = std::make_unique<CaseExpression>();
+    only_null->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(3)), Null());
+    EXPECT_EQ(Compile(*only_null, t)->Type().result, TypeId::VARCHAR);
+    auto date_null = std::make_unique<CaseExpression>();
+    date_null->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(3)), Col("dt", dt));
+    date_null->else_clause = Null();
+    EXPECT_EQ(Compile(*date_null, t)->Type().kind, Kind::DATE);
+}
+
+TEST(ParallelExpressionTest, NullDivisorDoesNotThrow) {
+    // y's NULL row holds 0, the placeholder; x's NULL row meets a real zero.
+    TestBatch t;
+    const uint32_t x = t.AddInts(ColumnType::Integer(), {7, 8, 9, 10});
+    const uint32_t y = t.AddInts(ColumnType::Integer(), {2, 0, 0, 5});
+    const uint32_t n = t.AddDecimals(15, 2, {700, 800, 900, 1000});
+    const uint32_t d = t.AddDoubles({1.0, 0.0, 0.0, 4.0});
+    t.SetNull(x, {2});
+    t.SetNull(y, {1});
+    t.SetNull(d, {1, 2});
+    t.Finish(4);
+    const std::vector<bool> nulls = {false, true, true, false};
+
+    auto int_div = Compile(*Bin(Op::DIV, Col("x", x), Col("y", y)), t);
+    Vector iv(int_div->Type());
+    EXPECT_EQ(ErrorOf([&] { iv = EvaluateAll(*int_div, t); }), "");
+    EXPECT_EQ(NullFlags(iv, 4), nulls);
+    EXPECT_EQ(iv.I64()[0], 3);
+    EXPECT_EQ(iv.I64()[3], 2);
+    EXPECT_EQ(ErrorOf([&] { (void)Selected(*Compile(*Bin(Op::GT, Bin(Op::DIV, Col("x", x), Col("y", y)), Int(0)), t), t); }), "");
+
+    // Doubles: a NULL divisor is NULL, not +infinity.
+    auto dec_div = Compile(*Bin(Op::DIV, Col("n", n), Col("y", y)), t);
+    const Vector dv = EvaluateAll(*dec_div, t);
+    EXPECT_EQ(NullFlags(dv, 4), (std::vector<bool>{false, true, false, false}));
+    EXPECT_EQ(dv.F64()[1], 0.0);
+    auto by_double = Compile(*Bin(Op::DIV, Col("x", x), Col("d", d)), t);
+    const Vector bd = EvaluateAll(*by_double, t);
+    EXPECT_EQ(NullFlags(bd, 4), nulls);
+    EXPECT_EQ(bd.F64()[1], 0.0);
+    EXPECT_EQ(bd.F64()[3], 2.5);
+
+    // A real zero divisor still throws.
+    TestBatch zero;
+    const uint32_t zx = zero.AddInts(ColumnType::Integer(), {7, 8});
+    const uint32_t zy = zero.AddInts(ColumnType::Integer(), {0, 1});
+    zero.MakeNullable(zy);
+    zero.Finish(2);
+    EXPECT_EQ(ErrorOf([&] { (void)EvaluateAll(*Compile(*Bin(Op::DIV, Col("x", zx), Col("y", zy)), zero), zero); }), "Division by zero");
+}
+
+TEST(ParallelExpressionTest, NullInCheckedDecimalDoesNotThrow) {
+    // 38 nines behind a NULL flag: a checked sum, product or rescale would overflow.
+    __int128 nines = 0;
+    for (int k = 0; k < 38; ++k) nines = nines * 10 + 9;
+    TestBatch t;
+    const uint32_t w = t.AddDecimals(38, 2, {100, nines, 300});
+    const uint32_t z = t.AddDecimals(38, 0, {1, nines, 3});
+    const uint32_t m = t.AddDecimals(10, 2, {5, 5, 5});
+    t.SetNull(w, {1});
+    t.SetNull(z, {1});
+    t.Finish(3);
+    const std::vector<bool> nulls = {false, true, false};
+
+    const auto check = [&](ExprPtr e, const std::string& what, __int128 row0) {
+        auto c = Compile(*e, t);
+        ASSERT_TRUE(c->Type().wide) << what;
+        Vector v(c->Type());
+        EXPECT_EQ(ErrorOf([&] { v = EvaluateAll(*c, t); }), "") << what;
+        EXPECT_EQ(NullFlags(v, 3), nulls) << what;
+        EXPECT_TRUE(v.I128()[1] == 0) << what << ": placeholder";
+        EXPECT_TRUE(v.I128()[0] == row0) << what;
+    };
+    check(Bin(Op::MUL, Col("w", w), Col("w", w)), "w * w", 10000);
+    check(Bin(Op::ADD, Col("w", w), Col("w", w)), "w + w", 200);
+    check(Bin(Op::SUB, Col("z", z), Col("m", m)), "z - m, z rescaled", 95);
+
+    // Without the flag the same values throw.
+    TestBatch open;
+    const uint32_t ow = open.AddDecimals(38, 2, {100, nines});
+    open.MakeNullable(ow);
+    open.Finish(2);
+    EXPECT_EQ(ErrorOf([&] { (void)EvaluateAll(*Compile(*Bin(Op::MUL, Col("w", ow), Col("w", ow)), open), open); }), "NUMERIC result is too wide");
+}
+
+TEST(ParallelExpressionTest, DictionaryNullIsNotEntryZero) {
+    // Rows 1 and 3 are NULL and hold code 0, entry "MAIL".
+    TestBatch t;
+    const uint32_t s = t.AddStrings({"MAIL", "SHIP", "MAIL", "SHIP", "MAIL", "SHIP"}, true);
+    t.batch.slots[s].Codes()[1] = 0;
+    t.batch.slots[s].Codes()[3] = 0;
+    t.SetNull(s, {1, 3});
+    t.Finish(6);
+    ASSERT_EQ(View(t.batch.slots[s].Entries()[0]), "MAIL");
+
+    const auto in_list = [&] {
+        auto col = Col("s", s);
+        std::vector<ExprPtr> values;
+        values.push_back(Str("MAIL"));
+        values.push_back(Str("SHIP"));
+        auto in = In(*col, std::move(values));
+        Rebind(*in, s);
+        return in;
+    };
+    ExpectTruth(*Compile(*Bin(Op::EQ, Col("s", s), Str("MAIL")), t), t, {T, N, T, N, T, F}, "s = 'MAIL'");
+    ExpectTruth(*Compile(*Bin(Op::EQ, Str("MAIL"), Col("s", s)), t), t, {T, N, T, N, T, F}, "'MAIL' = s");
+    ExpectTruth(*Compile(*Bin(Op::NEQ, Col("s", s), Str("MAIL")), t), t, {F, N, F, N, F, T}, "s <> 'MAIL'");
+    ExpectTruth(*Compile(*Bin(Op::LT, Col("s", s), Str("SHIP")), t), t, {T, N, T, N, T, F}, "s < 'SHIP'");
+    ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Bin(Op::EQ, Col("s", s), Str("MAIL"))), t), t, {F, N, F, N, F, T}, "NOT s = 'MAIL'");
+    ExpectTruth(*Compile(*Bin(Op::LIKE, Col("s", s), Str("MA%")), t), t, {T, N, T, N, T, F}, "s LIKE 'MA%'");
+    ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Bin(Op::LIKE, Col("s", s), Str("MA%"))), t), t, {F, N, F, N, F, T}, "s NOT LIKE 'MA%'");
+    ExpectTruth(*Compile(*in_list(), t), t, {T, N, T, N, T, T}, "s IN ('MAIL', 'SHIP')");
+    ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, in_list()), t), t, {F, N, F, N, F, F}, "s NOT IN ('MAIL', 'SHIP')");
+    ExpectTruth(*Compile(*Bin(Op::EQ, Col("s", s), Col("s", s)), t), t, {T, N, T, N, T, T}, "s = s");
+
+    // One row at a time the dictionary is bigger than the selection.
+    auto eq = Compile(*Bin(Op::EQ, Col("s", s), Str("MAIL")), t);
+    EXPECT_TRUE(SelectedFrom(*eq, t, {1}).empty());
+    EXPECT_TRUE(SelectedFalseFrom(*eq, t, {3}).empty());
+
+    // Copied out, a NULL row is the empty placeholder, not "MAIL".
+    const Vector v = EvaluateAll(*Compile(*Col("s", s), t), t);
+    EXPECT_FALSE(v.IsDictionary());
+    EXPECT_EQ(NullFlags(v, 6), (std::vector<bool>{false, true, false, true, false, false}));
+    EXPECT_EQ(View(v.StrAt(1)), "");
+    EXPECT_EQ(View(v.StrAt(2)), "MAIL");
+}
+
+TEST(ParallelExpressionTest, ScratchReuseLeavesNoNull) {
+    TestBatch t;
+    const uint32_t x = t.AddInts(ColumnType::Integer(), {1, 5, 3, 7});
+    const uint32_t k = t.AddInts(ColumnType::Integer(), {1, 2, 3, 4});
+    t.SetNull(x, {1, 3});
+    t.Finish(4);
+
+    // One output vector, first written with NULLs, then by expressions that can't be NULL.
+    auto nullable = Compile(*Bin(Op::ADD, Col("x", x), Int(1)), t);
+    std::vector<std::unique_ptr<CompiledExpr>> never_null;
+    never_null.push_back(Compile(*Bin(Op::ADD, Col("k", k), Int(1)), t));
+    never_null.push_back(Compile(*Col("k", k), t));
+    never_null.push_back(Compile(*Int(4), t));
+    never_null.push_back(Compile(*IsNull(Col("x", x)), t));
+    EvalScratch scratch;
+    Selection rows;
+    rows.SetAll(4);
+    Vector out(nullable->Type());
+    for (const auto& e : never_null) {
+        nullable->Evaluate(t.batch, rows, out, scratch);
+        ASSERT_TRUE(out.HasNulls());
+        EXPECT_FALSE(e->MayBeNull());
+        e->Evaluate(t.batch, rows, out, scratch);
+        EXPECT_FALSE(out.HasNulls());
+    }
+
+    // The same tree and scratch over a batch with NULLs, then the same batch without.
+    auto compare = Compile(*Bin(Op::GT, Bin(Op::MUL, Col("x", x), Int(2)), Int(4)), t);
+    Vector truth(compare->Type());
+    compare->Evaluate(t.batch, rows, truth, scratch);
+    EXPECT_EQ(NullFlags(truth, 4), (std::vector<bool>{false, true, false, true}));
+    t.batch.slots[x].ClearNulls();
+    compare->Evaluate(t.batch, rows, truth, scratch);
+    EXPECT_FALSE(truth.HasNulls());
+    EXPECT_EQ(truth.I64()[1], 1);
+    EXPECT_EQ(truth.I64()[3], 1);
+    nullable->Evaluate(t.batch, rows, out, scratch);
+    EXPECT_FALSE(out.HasNulls());
+    EXPECT_EQ(out.I64()[3], 8);
+
+    // ValuesFor into a reused vector: a computed value that can't be NULL clears it.
+    t.SetNull(x, {0});
+    (void)ValuesFor(*nullable, t.batch, out, scratch);
+    ASSERT_TRUE(out.HasNulls());
+    EXPECT_FALSE(ValuesFor(*never_null[0], t.batch, out, scratch).HasNulls());
+}
+
+TEST(ParallelExpressionTest, NotOfAndWithNulls) {
+    // a and b hold values behind NULL flags that would change the answers.
+    TestBatch t;
+    const uint32_t a = t.AddInts(ColumnType::Integer(), {0, 2, 5, 9, 3, 9, 2, 0});
+    const uint32_t b = t.AddInts(ColumnType::Integer(), {1, 3, 0, 0, 1, 0, 0, 5});
+    t.SetNull(a, {3, 5});
+    t.SetNull(b, {2, 5, 6});
+    t.Finish(8);
+    const std::vector<bool> a_null = {false, false, false, true, false, true, false, false};
+    const std::vector<bool> b_null = {false, false, true, false, false, true, true, false};
+    const std::vector<int64_t> av = {0, 2, 5, 9, 3, 9, 2, 0};
+    const std::vector<int64_t> bv = {1, 3, 0, 0, 1, 0, 0, 5};
+    const auto cmp = [](bool null, bool hit) { return null ? N : (hit ? T : F); };
+    std::vector<int> a_gt_1, b_lt_2, a_ge_1, a_le_3;
+    for (size_t r = 0; r < 8; ++r) {
+        a_gt_1.push_back(cmp(a_null[r], av[r] > 1));
+        b_lt_2.push_back(cmp(b_null[r], bv[r] < 2));
+        a_ge_1.push_back(cmp(a_null[r], av[r] >= 1));
+        a_le_3.push_back(cmp(a_null[r], av[r] <= 3));
+    }
+    std::vector<int> not_and, not_or, not_between;
+    for (size_t r = 0; r < 8; ++r) {
+        not_and.push_back(Not3(And3(a_gt_1[r], b_lt_2[r])));
+        not_or.push_back(Not3(Or3(a_gt_1[r], b_lt_2[r])));
+        not_between.push_back(Not3(And3(a_ge_1[r], a_le_3[r])));
+    }
+    const auto gt = [&] { return Bin(Op::GT, Col("a", a), Int(1)); };
+    const auto lt = [&] { return Bin(Op::LT, Col("b", b), Int(2)); };
+    ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Bin(Op::AND, gt(), lt())), t), t, not_and, "NOT (a > 1 AND b < 2)");
+    ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Bin(Op::OR, gt(), lt())), t), t, not_or, "NOT (a > 1 OR b < 2)");
+    ExpectTruth(*Compile(*Un(UnaryOp::Op::NOT, Bin(Op::AND, Bin(Op::GTE, Col("a", a), Int(1)), Bin(Op::LTE, Col("a", a), Int(3)))), t), t,
+                not_between, "a NOT BETWEEN 1 AND 3");
+
+    // The AND chain filters and residuals compile to keeps only TRUE rows.
+    auto p1 = gt();
+    auto p2 = lt();
+    auto chain = CompiledExpr::CompileAnd({p1.get(), p2.get()}, t.layout);
+    std::vector<int> both;
+    for (size_t r = 0; r < 8; ++r) both.push_back(And3(a_gt_1[r], b_lt_2[r]));
+    ExpectTruth(*chain, t, both, "a > 1 AND b < 2, compiled as a chain");
+}
+
+TEST(ParallelExpressionTest, NoNullInputsRunTodaysPath) {
+    // Slots that can't be NULL whose vectors wrongly carry NULL flags: nothing reads them.
+    TestBatch t;
+    const uint32_t x = t.AddInts(ColumnType::Integer(), {1, 5, 3, 7, 0, 9});
+    const uint32_t s = t.AddStrings({"a", "b", "a", "b", "a", "b"}, true);
+    const uint32_t n = t.AddDecimals(15, 2, {100, 0, 300, 0, 500, 600});
+    for (uint32_t c : {x, s, n}) {
+        uint8_t* flags = t.batch.slots[c].MutableNulls();
+        flags[1] = 1;
+        flags[3] = 1;
+    }
+    t.Finish(6);
+    ASSERT_TRUE(t.layout.slot_nullable.empty());
+
+    const auto check = [&](ExprPtr e, const std::vector<int>& want, const std::string& what) {
+        auto c = Compile(*e, t);
+        EXPECT_FALSE(c->MayBeNull()) << what;
+        ExpectTruth(*c, t, want, what);
+        EXPECT_FALSE(EvaluateAll(*c, t).HasNulls()) << what;
+    };
+    check(Bin(Op::GT, Col("x", x), Int(2)), {F, T, T, T, F, T}, "x > 2");
+    check(Un(UnaryOp::Op::NOT, Bin(Op::GT, Col("x", x), Int(2))), {T, F, F, F, T, F}, "NOT x > 2");
+    check(Bin(Op::EQ, Col("s", s), Str("b")), {F, T, F, T, F, T}, "s = 'b'");
+    check(Bin(Op::LIKE, Col("s", s), Str("a%")), {T, F, T, F, T, F}, "s LIKE 'a%'");
+    check(IsNull(Col("x", x)), {F, F, F, F, F, F}, "x IS NULL");
+    check(Col("x", x), {T, T, T, T, F, T}, "x as a truth");
+    check(Bin(Op::OR, Bin(Op::EQ, Col("x", x), Int(5)), Bin(Op::EQ, Col("x", x), Int(7))), {F, T, F, T, F, F}, "x IN (5, 7)");
+
+    // Values: dividing by the 0s behind the flags gives +inf, as it always did.
+    auto div = Compile(*Bin(Op::DIV, Dec("1.0"), Col("n", n)), t);
+    EXPECT_FALSE(div->MayBeNull());
+    const Vector dv = EvaluateAll(*div, t);
+    EXPECT_FALSE(dv.HasNulls());
+    EXPECT_EQ(dv.F64()[1], std::numeric_limits<double>::infinity());
+    auto copy = Compile(*Col("s", s), t);
+    const Vector sv = EvaluateAll(*copy, t);
+    EXPECT_FALSE(sv.HasNulls());
+    EXPECT_EQ(View(sv.StrAt(1)), "b");
+    auto c = std::make_unique<CaseExpression>();
+    c->when_clauses.emplace_back(Bin(Op::GT, Col("x", x), Int(4)), Col("x", x));
+    c->else_clause = Int(0);
+    auto cc = Compile(*c, t);
+    EXPECT_FALSE(cc->MayBeNull());
+    const Vector cv = EvaluateAll(*cc, t);
+    EXPECT_FALSE(cv.HasNulls());
+    EXPECT_EQ(cv.I64()[1], 5);
 }
 
 }  // namespace shilmandb::parallel

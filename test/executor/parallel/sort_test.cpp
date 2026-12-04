@@ -831,6 +831,7 @@ struct SpillRow {
     double f{0.0};
     __int128 w{0};
     int64_t id{0};
+    uint8_t nulls{0};  // bit c set: slot c is NULL, whatever value sits behind it
 };
 
 using RowMaker = std::function<SpillRow(uint32_t)>;
@@ -914,9 +915,16 @@ SpillRow HugeRow(uint32_t i) {
     return r;
 }
 
-// Appends one cell's exact bytes: numbers raw, strings with their length first.
+// What a NULL cell writes in place of its bytes.
+constexpr char kNullCell[] = "<NULL>";
+
+// Appends one cell's exact bytes: numbers raw, strings with their length first, NULL as kNullCell.
 void AppendBytes(const Vector& v, uint32_t row, std::string& out) {
     const auto raw = [&out](const void* p, size_t n) { out.append(static_cast<const char*>(p), n); };
+    if (v.IsNullAt(row)) {
+        out += kNullCell;
+        return;
+    }
     switch (ArrayOf(v.Type())) {
         case ValueArray::I64: raw(&v.I64()[row], sizeof(int64_t)); break;
         case ValueArray::I128: raw(&v.I128()[row], sizeof(__int128)); break;
@@ -935,6 +943,10 @@ std::string EncodeRow(const SpillRow& r, const std::vector<uint32_t>& kept) {
     std::string out;
     const auto raw = [&out](const void* p, size_t n) { out.append(static_cast<const char*>(p), n); };
     for (const uint32_t slot : kept) {
+        if ((r.nulls >> slot & 1) != 0) {
+            out += kNullCell;
+            continue;
+        }
         switch (slot) {
             case 0: raw(&r.k, sizeof(r.k)); break;
             case 1: {
@@ -1028,11 +1040,27 @@ public:
             out.slots[1].SetDictionary(&l.entries);
             for (uint32_t i = 0; i < n; ++i) out.slots[1].Codes()[i] = l.codes[l.next + i];
         }
+        SetNulls(l, n, out);
         l.next += n;
         return true;
     }
 
 private:
+    // Flags the batch's NULL slots; a coded NULL string points at entry 0.
+    void SetNulls(const Local& l, uint32_t n, Batch& out) const {
+        for (uint32_t c = 0; c < out.slots.size(); ++c) {
+            const auto null_at = [&](uint32_t i) { return (l.rows[l.next + i].nulls >> c & 1) != 0; };
+            bool any = false;
+            for (uint32_t i = 0; i < n && !any; ++i) any = null_at(i);
+            if (!any) continue;
+            uint8_t* flags = out.slots[c].MutableNulls();
+            for (uint32_t i = 0; i < n; ++i) {
+                flags[i] = null_at(i) ? 1 : 0;
+                if (flags[i] != 0 && c == 1 && dictionary_) out.slots[1].Codes()[i] = 0;
+            }
+        }
+    }
+
     uint32_t rows_;
     size_t morsels_;
     RowMaker make_;
@@ -1074,14 +1102,16 @@ struct SortCase {
     std::optional<int64_t> limit;
     std::string label;
     bool computed_keys{false};  // each key behind a CASE that gives it back unchanged
+    bool nullable{false};       // every slot may hold NULLs
 };
 
-// The spill input's slots as a layout.
-InputLayout SpillLayout() {
+// The spill input's slots as a layout, every slot nullable when asked.
+InputLayout SpillLayout(bool nullable = false) {
     InputLayout in;
     in.slot_of_column = {0, 1, 2, 3, 4};
     in.slot_types = SpillTypes();
     in.slot_precision = {0, 0, 0, 30, 0};
+    if (nullable) in.slot_nullable.assign(in.slot_types.size(), 1);
     return in;
 }
 
@@ -1094,7 +1124,7 @@ std::unique_ptr<Expression> SlotRef(uint32_t c) {
 }
 
 // Slot c behind a CASE that gives it back unchanged, never read in place.
-std::unique_ptr<CompiledExpr> SameValue(uint32_t c) {
+std::unique_ptr<CompiledExpr> SameValue(uint32_t c, bool nullable) {
     auto always = std::make_unique<BinaryOp>();
     always->op = BinaryOp::Op::EQ;
     always->left = SlotRef(4);
@@ -1102,15 +1132,15 @@ std::unique_ptr<CompiledExpr> SameValue(uint32_t c) {
     CaseExpression pick;
     pick.when_clauses.emplace_back(std::move(always), SlotRef(c));
     pick.else_clause = SlotRef(c);
-    return CompiledExpr::Compile(pick, SpillLayout());
+    return CompiledExpr::Compile(pick, SpillLayout(nullable));
 }
 
 // The case compiled over the input slots.
 SortSpec SpecFor(const SortCase& c) {
-    const InputLayout in = SpillLayout();
+    const InputLayout in = SpillLayout(c.nullable);
     SortSpec spec;
     for (const auto& [slot, ascending] : c.keys) {
-        spec.keys.push_back(c.computed_keys ? SameValue(slot) : CompiledExpr::Compile(*SlotRef(slot), in));
+        spec.keys.push_back(c.computed_keys ? SameValue(slot, c.nullable) : CompiledExpr::Compile(*SlotRef(slot), in));
         spec.ascending.push_back(ascending);
     }
     for (const uint32_t slot : c.kept) {
@@ -1278,6 +1308,69 @@ private:
     bool done_{false};
 };
 
+// True when the directory has no entries, or doesn't exist yet.
+bool DirEmpty(const std::string& dir) {
+    std::error_code ec;
+    return !std::filesystem::exists(dir, ec) || std::filesystem::is_empty(dir, ec);
+}
+
+// Sorts the source's rows through two pipelines, as a query would, spilling into temp_dir,
+// on pool past one thread; after_sink runs between, operators between the source and the sort.
+// Once the sort is gone, no grant, file or descriptor is left.
+SpillResult RunSortIn(const std::string& temp_dir, WorkerPool* pool, const SortCase& c, uint32_t rows, size_t morsels, const RowMaker& make,
+                      bool dictionary, const SpillConfig& cfg, const std::function<void(MemoryBudget&)>& after_sink = {},
+                      const std::vector<Operator*>& operators = {}) {
+    const std::string label = c.label + ", " + std::to_string(cfg.threads) + " threads" +
+                              (cfg.spill_everything ? ", everything" : "") +
+                              (cfg.limit ? ", limit " + std::to_string(*cfg.limit) : "") +
+                              ", held " + std::to_string(cfg.held);
+    const size_t descriptors = OpenDescriptors();
+    EXPECT_GT(descriptors, 0u) << "can't list /dev/fd";
+    // The budget comes first, so everything counted in it goes before it.
+    std::optional<MemoryBudget> budget;
+    if (cfg.limit) budget.emplace(*cfg.limit, cfg.threads);
+    MemoryBudget* b = budget ? &*budget : nullptr;
+    std::vector<MemoryReservation> held;
+    for (unsigned w = 0; w < cfg.threads && cfg.held > 0; ++w) {
+        held.emplace_back(b, w);
+        EXPECT_TRUE(held.back().Grow(cfg.held)) << label;
+    }
+    SpillCounters counters;
+    auto made = MakeSort(SpecFor(c));
+    SpillSource input(rows, morsels, make, dictionary);
+    ByteSink out;
+    QueryContext ctx{nullptr, nullptr, cfg.threads, cfg.threads > 1 ? pool : nullptr};
+    ctx.budget = b;
+    ctx.spill = &counters;
+    ctx.temp_dir = &temp_dir;
+    ctx.spill_everything = cfg.spill_everything;
+
+    Pipeline sort_in{&input, operators, made.first.get(), {}};
+    Pipeline sort_out{made.second.get(), {}, &out, {0}};
+    std::string error;
+    try {
+        std::optional<FailWritesScope> fail;
+        if (cfg.fail_writes != 0) fail.emplace(cfg.fail_writes);
+        std::optional<OpenHookScope> opens;
+        if (cfg.on_open) opens.emplace([&cfg, b](const std::string& path) { cfg.on_open(b, path); });
+        RunPipeline(sort_in, ctx);
+        if (after_sink && b != nullptr) after_sink(*b);
+        RunPipeline(sort_out, ctx);
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+
+    made.first.reset();
+    made.second.reset();
+    held.clear();
+    EXPECT_EQ(error.empty(), cfg.fail_writes == 0 && !cfg.damaged) << label << ": " << error;
+    if (!cfg.limit && !cfg.spill_everything) EXPECT_EQ(counters.files.load(), 0u) << label;
+    if (b != nullptr) EXPECT_EQ(b->HeldBytes(), 0u) << label;
+    EXPECT_TRUE(DirEmpty(temp_dir)) << label;
+    EXPECT_EQ(OpenDescriptors(), descriptors) << label;
+    return SpillResult{std::move(out.rows), counters.files.load(), counters.bytes_written.load(), counters.bytes_read.load(), error};
+}
+
 class ParallelSortSpillTest : public ParallelSortTest {
 protected:
     std::string temp_dir_;
@@ -1298,66 +1391,13 @@ protected:
     }
 
     // The temp directory has no entries, or doesn't exist yet.
-    bool TempDirEmpty() const {
-        std::error_code ec;
-        return !std::filesystem::exists(temp_dir_, ec) || std::filesystem::is_empty(temp_dir_, ec);
-    }
+    bool TempDirEmpty() const { return DirEmpty(temp_dir_); }
 
-    // Sorts the source's rows through two pipelines, as a query would; after_sink runs between,
-    // operators between the source and the sort.
-    // Once the sort is gone, no grant, file or descriptor is left.
+    // RunSortIn on this fixture's temp directory and workers.
     SpillResult RunSpill(const SortCase& c, uint32_t rows, size_t morsels, const RowMaker& make, bool dictionary,
                          const SpillConfig& cfg, const std::function<void(MemoryBudget&)>& after_sink = {},
                          const std::vector<Operator*>& operators = {}) {
-        const std::string label = c.label + ", " + std::to_string(cfg.threads) + " threads" +
-                                  (cfg.spill_everything ? ", everything" : "") +
-                                  (cfg.limit ? ", limit " + std::to_string(*cfg.limit) : "") +
-                                  ", held " + std::to_string(cfg.held);
-        const size_t descriptors = OpenDescriptors();
-        EXPECT_GT(descriptors, 0u) << "can't list /dev/fd";
-        // The budget comes first, so everything counted in it goes before it.
-        std::optional<MemoryBudget> budget;
-        if (cfg.limit) budget.emplace(*cfg.limit, cfg.threads);
-        MemoryBudget* b = budget ? &*budget : nullptr;
-        std::vector<MemoryReservation> held;
-        for (unsigned w = 0; w < cfg.threads && cfg.held > 0; ++w) {
-            held.emplace_back(b, w);
-            EXPECT_TRUE(held.back().Grow(cfg.held)) << label;
-        }
-        SpillCounters counters;
-        auto made = MakeSort(SpecFor(c));
-        SpillSource input(rows, morsels, make, dictionary);
-        ByteSink out;
-        QueryContext ctx{nullptr, nullptr, cfg.threads, cfg.threads > 1 ? pool_.get() : nullptr};
-        ctx.budget = b;
-        ctx.spill = &counters;
-        ctx.temp_dir = &temp_dir_;
-        ctx.spill_everything = cfg.spill_everything;
-
-        Pipeline sort_in{&input, operators, made.first.get(), {}};
-        Pipeline sort_out{made.second.get(), {}, &out, {0}};
-        std::string error;
-        try {
-            std::optional<FailWritesScope> fail;
-            if (cfg.fail_writes != 0) fail.emplace(cfg.fail_writes);
-            std::optional<OpenHookScope> opens;
-            if (cfg.on_open) opens.emplace([&cfg, b](const std::string& path) { cfg.on_open(b, path); });
-            RunPipeline(sort_in, ctx);
-            if (after_sink && b != nullptr) after_sink(*b);
-            RunPipeline(sort_out, ctx);
-        } catch (const std::exception& e) {
-            error = e.what();
-        }
-
-        made.first.reset();
-        made.second.reset();
-        held.clear();
-        EXPECT_EQ(error.empty(), cfg.fail_writes == 0 && !cfg.damaged) << label << ": " << error;
-        if (!cfg.limit && !cfg.spill_everything) EXPECT_EQ(counters.files.load(), 0u) << label;
-        if (b != nullptr) EXPECT_EQ(b->HeldBytes(), 0u) << label;
-        EXPECT_TRUE(TempDirEmpty()) << label;
-        EXPECT_EQ(OpenDescriptors(), descriptors) << label;
-        return SpillResult{std::move(out.rows), counters.files.load(), counters.bytes_written.load(), counters.bytes_read.load(), error};
+        return RunSortIn(temp_dir_, pool_.get(), c, rows, morsels, make, dictionary, cfg, after_sink, operators);
     }
 
     // A query with these threads, spilling everything or not.
@@ -1850,8 +1890,8 @@ TEST_F(ParallelSortSpillTest, BareAndComputedKeysSortAlike) {
     b.Reset(1);
     for (const uint32_t slot : {0u, 1u, 2u, 3u, 4u}) {
         EXPECT_EQ(CompiledExpr::Compile(*SlotRef(slot), SpillLayout())->Direct(b), &b.slots[slot]) << slot;
-        EXPECT_EQ(SameValue(slot)->Direct(b), nullptr) << slot;
-        EXPECT_EQ(SameValue(slot)->Type(), SpillTypes()[slot]) << slot;
+        EXPECT_EQ(SameValue(slot, false)->Direct(b), nullptr) << slot;
+        EXPECT_EQ(SameValue(slot, false)->Type(), SpillTypes()[slot]) << slot;
     }
 
     // Keys of every kind with id last, so one order is right;
@@ -2094,6 +2134,464 @@ TEST_F(ParallelSortSpillTest, DamagedRunBlockLeavesNothing) {
                 EXPECT_GT(next.files, 0u) << label;
             }
         }
+    }
+}
+
+//  NULLs
+
+TEST_F(ParallelSortSpillTest, NullFlagsCountInRunsAndMerges) {
+    // The same rows with and without NULLs in id. A loaded run block counts
+    // a byte a row per column holding a NULL, so the merge holds more.
+    // No string is NULL, so the strings' bytes stay the same.
+    SortCase c{{{0, true}}, {0, 1, 2, 3, 4}, std::nullopt, "k"};
+    c.nullable = true;
+    const auto loaded = [&](bool nulls) {
+        const RowMaker make = [nulls](uint32_t i) {
+            SpillRow r = SmallRow(i);
+            if (nulls && i % 2 == 0) r.nulls |= 1u << 4;
+            return r;
+        };
+        size_t total = 0;
+        const MergeHookScope hook([&total](const SortMergeState& s) { total += s.loaded_bytes; });
+        const SpillResult got = RunSpill(c, 20000, kSpillMorsels, make, false, Everything(1));
+        EXPECT_GT(got.files, 0u);
+        EXPECT_EQ(got.rows.size(), 20000u);
+        return total;
+    };
+    const size_t plain = loaded(false);
+    EXPECT_GT(plain, 0u);
+    EXPECT_GT(loaded(true), plain);
+}
+
+TEST_F(ParallelSortTest, NullsLastAscendingFirstDescending) {
+    // Hand-fed: a nullable INTEGER key with values behind its NULL flags that
+    // would sort first (-100), in the middle (2) or last (99) if read.
+    // Ties go to the kept columns: the key (NULL equals NULL), then the label.
+    struct KeyRow {
+        std::optional<int64_t> key;
+        int64_t behind;  // what a NULL key's slot holds
+        std::string label;
+    };
+    const std::vector<KeyRow> rows = {{3, 0, "a"}, {std::nullopt, -100, "n1"}, {1, 0, "b"}, {std::nullopt, 2, "n0"},
+                                {2, 0, "c"}, {3, 0, "0"},              {std::nullopt, 99, "n2"}, {1, 0, "a"}};
+    using Out = std::pair<std::optional<int64_t>, std::string>;
+    const std::vector<Out> asc = {{1, "a"}, {1, "b"}, {2, "c"}, {3, "0"}, {3, "a"}, {std::nullopt, "n0"}, {std::nullopt, "n1"}, {std::nullopt, "n2"}};
+    const std::vector<Out> desc = {{std::nullopt, "n0"}, {std::nullopt, "n1"}, {std::nullopt, "n2"}, {3, "0"}, {3, "a"}, {2, "c"}, {1, "a"}, {1, "b"}};
+
+    // Rows dealt to workers in turn, one batch each.
+    const auto run = [](const std::vector<KeyRow>& input, size_t workers, bool ascending, std::optional<int64_t> limit) {
+        SortSpec spec = KeyedSpec(ascending, limit);
+        InputLayout in;
+        in.slot_of_column = {0, 1};
+        in.slot_types = {kInt, kStr};
+        in.slot_precision = {0, 0};
+        in.slot_nullable = {1, 0};
+        ColumnRef key;
+        key.column_name = "k";
+        key.bound_index = 0;
+        spec.keys[0] = CompiledExpr::Compile(key, in);
+        auto made = MakeSort(std::move(spec));
+        QueryContext ctx{nullptr, nullptr};
+        for (size_t w = 0; w < workers; ++w) {
+            Batch b;
+            ShapeBatch(b, {kInt, kStr});
+            uint32_t n = 0;
+            for (size_t i = w; i < input.size(); i += workers) ++n;
+            b.Reset(n);
+            uint8_t* nulls = b.slots[0].MutableNulls();
+            n = 0;
+            for (size_t i = w; i < input.size(); i += workers, ++n) {
+                b.slots[0].I64()[n] = input[i].key.value_or(input[i].behind);
+                nulls[n] = input[i].key ? 0 : 1;
+                b.slots[1].Str()[n] = StringRef{input[i].label.data(), static_cast<uint32_t>(input[i].label.size())};
+            }
+            auto local = made.first->MakeLocal();
+            made.first->Consume(b, *local);
+            made.first->Combine(std::move(local));
+        }
+        made.first->Finalize(ctx);
+        made.second->Prepare(ctx);
+        auto local = made.second->MakeLocal();
+        made.second->StartMorsel(0, *local);
+        std::vector<Out> out;
+        Batch batch;
+        while (made.second->NextBatch(*local, batch)) {
+            for (uint32_t k = 0; k < batch.Active(); ++k) {
+                const uint32_t r = batch.sel[k];
+                const std::optional<int64_t> key = batch.slots[0].IsNullAt(r) ? std::nullopt : std::optional<int64_t>(batch.slots[0].I64()[r]);
+                out.emplace_back(key, std::string(View(batch.slots[1].StrAt(r))));
+            }
+        }
+        return out;
+    };
+    const std::vector<KeyRow> reversed(rows.rbegin(), rows.rend());
+    for (const size_t workers : {size_t{1}, size_t{2}, size_t{3}}) {
+        for (const std::vector<KeyRow>* input : {&rows, &reversed}) {
+            EXPECT_EQ(run(*input, workers, true, std::nullopt), asc) << workers << " workers";
+            EXPECT_EQ(run(*input, workers, false, std::nullopt), desc) << workers << " workers";
+            for (const int64_t n : {2, 6}) {
+                EXPECT_EQ(run(*input, workers, true, n), std::vector<Out>(asc.begin(), asc.begin() + n)) << workers << " workers, top " << n;
+                EXPECT_EQ(run(*input, workers, false, n), std::vector<Out>(desc.begin(), desc.begin() + n)) << workers << " workers, top " << n;
+            }
+        }
+    }
+
+    // Through SQL, two row groups: a CASE with no ELSE is NULL below 40,000.
+    // k is unique, so NULL ties break on it, ascending.
+    std::string text;
+    std::vector<std::string> s_of_k(kUniqueRows);
+    for (uint32_t r = 0; r < kUniqueRows; ++r) {
+        const auto k = static_cast<uint32_t>((uint64_t{r} * 7919) % kUniqueRows);
+        s_of_k[k] = kWords[r % 7];
+        text += std::to_string(k) + "|" + kWords[r % 7] + "|\n";
+    }
+    Load("nl", Schema({Column("nl_k", ColumnType::Integer()), Column("nl_s", ColumnType::Varchar(16))}), text);
+    struct Query {
+        std::string sql;
+        std::vector<std::pair<uint32_t, bool>> want;  // (k, the second column is NULL)
+    };
+    std::vector<uint32_t> high;
+    std::vector<uint32_t> low;
+    for (uint32_t k = 0; k < kUniqueRows; ++k) (k >= 40000 ? high : low).push_back(k);
+    const auto concat = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, size_t n) {
+        std::vector<std::pair<uint32_t, bool>> out;
+        for (const uint32_t k : a) out.emplace_back(k, k < 40000);
+        for (const uint32_t k : b) out.emplace_back(k, k < 40000);
+        out.resize(std::min(n, out.size()));
+        return out;
+    };
+    std::vector<uint32_t> high_desc(high.rbegin(), high.rend());
+    const std::string pick = "SELECT nl_k, CASE WHEN nl_k >= 40000 THEN nl_k END AS c FROM nl ORDER BY c";
+    const std::vector<Query> queries = {
+        {pick, concat(high, low, kUniqueRows)},
+        {pick + " DESC", concat(low, high_desc, kUniqueRows)},
+        {pick + " LIMIT 35000", concat(high, low, 35000)},
+        {pick + " DESC LIMIT 10", concat(low, high_desc, 10)},
+    };
+    for (const unsigned threads : {1u, 18u}) {
+        for (const bool spill : {false, true}) {
+            QueryOptions options;
+            options.threads = threads;
+            options.spill_everything = spill;
+            for (const Query& q : queries) {
+                const QueryResult got = db_->ExecuteSQL(q.sql, options);
+                const std::string where = q.sql + ", " + std::to_string(threads) + " threads" + (spill ? ", spilled" : "");
+                ASSERT_EQ(got.tuples.size(), q.want.size()) << where;
+                for (size_t i = 0; i < q.want.size(); ++i) {
+                    const Value k = got.tuples[i].GetValue(got.schema, 0);
+                    const bool null = got.tuples[i].IsNull(1);
+                    ASSERT_EQ(std::make_pair(static_cast<uint32_t>(k.integer_), null), q.want[i]) << where << ", row " << i;
+                    if (!null) ASSERT_EQ(got.tuples[i].GetValue(got.schema, 1).integer_, k.integer_) << where << ", row " << i;
+                }
+            }
+            // A NULL in a kept column, not the key, comes through the sort.
+            const QueryResult kept = db_->ExecuteSQL("SELECT CASE WHEN nl_k < 5 THEN nl_s END AS t, nl_k FROM nl ORDER BY nl_k LIMIT 8", options);
+            ASSERT_EQ(kept.tuples.size(), 8u);
+            for (uint32_t k = 0; k < 8; ++k) {
+                EXPECT_EQ(kept.tuples[k].GetValue(kept.schema, 1).integer_, static_cast<int32_t>(k));
+                EXPECT_EQ(kept.tuples[k].IsNull(0), k >= 5) << k;
+                if (k < 5) EXPECT_EQ(kept.tuples[k].GetValue(kept.schema, 0).ToString(), s_of_k[k]) << k;
+            }
+        }
+    }
+}
+
+// -1, 0 or 1 by < alone.
+template <typename T>
+int OrderOf(const T& a, const T& b) {
+    return a < b ? -1 : (b < a ? 1 : 0);
+}
+
+// A double's bits.
+uint64_t BitsOf(double d) {
+    uint64_t b = 0;
+    std::memcpy(&b, &d, sizeof(b));
+    return b;
+}
+
+// Doubles written without the code under test: numbers by value, then NaNs by bits.
+// Zeros tie, unless total is set: then -0.0 comes first.
+int DoubleOrder(double a, double b, bool total) {
+    if (std::isnan(a) || std::isnan(b)) return std::isnan(a) != std::isnan(b) ? (std::isnan(a) ? 1 : -1) : OrderOf(BitsOf(a), BitsOf(b));
+    const int c = OrderOf(a, b);
+    return c != 0 || !total ? c : OrderOf(!std::signbit(a), !std::signbit(b));
+}
+
+// Slot c of a against b: NULL equals NULL and sorts after every value.
+// tie: doubles in their total order, as tie-breaks use.
+int SlotOrder(const SpillRow& a, const SpillRow& b, uint32_t c, bool tie) {
+    const bool a_null = (a.nulls >> c & 1) != 0;
+    const bool b_null = (b.nulls >> c & 1) != 0;
+    if (a_null || b_null) return static_cast<int>(a_null) - static_cast<int>(b_null);
+    switch (c) {
+        case 0: return OrderOf(a.k, b.k);
+        case 1: return OrderOf(a.s, b.s);
+        case 2: return DoubleOrder(a.f, b.f, tie);
+        case 3: return OrderOf(a.w, b.w);
+        default: return OrderOf(a.id, b.id);
+    }
+}
+
+// The case's rows in order, cut at its limit, as ByteSink rows.
+// Keys first, then kept columns ascending.
+std::vector<std::string> ExpectedSort(const SortCase& c, uint32_t rows, const RowMaker& make) {
+    std::vector<SpillRow> all;
+    for (uint32_t i = 0; i < rows; ++i) all.push_back(make(i));
+    std::vector<uint32_t> order(rows);
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) {
+        for (const auto& [slot, ascending] : c.keys) {
+            const int v = SlotOrder(all[x], all[y], slot, false);
+            if (v != 0) return ascending ? v < 0 : v > 0;
+        }
+        for (const uint32_t slot : c.kept) {
+            const int v = SlotOrder(all[x], all[y], slot, true);
+            if (v != 0) return v < 0;
+        }
+        return false;
+    });
+    if (c.limit) order.resize(std::min<size_t>(rows, static_cast<size_t>(std::max<int64_t>(*c.limit, 0))));
+    std::vector<std::string> out;
+    for (const uint32_t r : order) out.push_back(EncodeRow(all[r], c.kept));
+    return out;
+}
+
+// Few values per slot and NULLs in every slot, values behind the flags,
+// so most rows tie on their keys and many on every kept column.
+SpillRow NullTieRow(uint32_t i) {
+    const double values[] = {0.0, -0.0, 1.5, std::numeric_limits<double>::quiet_NaN(), -std::numeric_limits<double>::infinity()};
+    SpillRow r;
+    r.k = i % 4;
+    r.s = kWords[(i * 3) % 7];
+    r.f = values[(i / 3) % 5];
+    r.w = static_cast<__int128>((i / 7) % 3) - 1;
+    r.id = (i * 13) % 1009;
+    if (i % 5 == 0) r.nulls |= 1u << 0;
+    if (i % 3 == 1) r.nulls |= 1u << 1;
+    if (i % 7 == 2) r.nulls |= 1u << 2;
+    if (i % 4 == 3) r.nulls |= 1u << 3;
+    if (i % 11 == 5) r.nulls |= 1u << 4;
+    return r;
+}
+
+TEST_F(ParallelSortTest, NullTiesBreakTheSameAtAnyThreadCount) {
+    // NULLs in keys and kept columns, many ties, against an order written by hand:
+    // sorts and top n at 1, 2 and 18 threads, in memory and spilled.
+    constexpr uint32_t kRows = 12000;
+    constexpr size_t kMorsels = 36;
+    std::vector<SortCase> cases = {
+        {{{0, true}}, {0, 1, 2, 3, 4}, std::nullopt, "k"},
+        {{{0, false}, {1, true}}, {0, 1, 2, 3, 4}, std::nullopt, "k DESC, s"},
+        {{{2, true}}, {0, 1, 2, 3, 4}, std::nullopt, "f: NaNs, then NULLs"},
+        {{{3, false}}, {1, 4}, std::nullopt, "w DESC, key not kept"},
+        {{{0, true}}, {0, 1, 2, 3, 4}, 100, "k LIMIT 100"},
+        {{{1, false}}, {0, 1, 2, 3, 4}, 2049, "s DESC LIMIT 2049"},
+        {{{2, false}, {4, true}}, {2, 4}, 7, "f DESC, id LIMIT 7"},
+    };
+    SortCase computed = cases[1];
+    computed.computed_keys = true;
+    computed.label += ", computed keys";
+    cases.push_back(computed);
+
+    WorkerPool pool(18);
+    const std::string dir = TempPath("_null_ties_dir");
+    std::filesystem::remove_all(dir);
+    for (SortCase c : cases) {
+        c.nullable = true;
+        const std::vector<std::string> want = ExpectedSort(c, kRows, NullTieRow);
+        for (const bool dictionary : {false, true}) {
+            if (dictionary && c.keys[0].first != 1) continue;  // coded strings only where s is a key
+            for (const unsigned threads : {1u, 2u, 18u}) {
+                for (const SpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
+                    const SpillResult got = RunSortIn(dir, &pool, c, kRows, kMorsels, NullTieRow, dictionary, cfg);
+                    const std::string where = c.label + (dictionary ? ", coded" : "") + ", " + std::to_string(threads) + " threads" +
+                                              (cfg.spill_everything ? ", spilled" : "");
+                    EXPECT_EQ(FirstDifference(got.rows, want), "") << where;
+                    if (cfg.spill_everything) EXPECT_GT(got.files, 0u) << where;
+                }
+            }
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(ParallelSortTest, NullAgainstNaN) {
+    // A NULL key comes after every NaN in ASC (before in DESC); NaNs keep
+    // their order by bits after every number. Behind the NULL flags: a NaN, -inf, 0.0.
+    const VType kDouble{Kind::DOUBLE, 0, false, TypeId::DECIMAL};
+    const auto from_bits = [](uint64_t b) {
+        double d = 0.0;
+        std::memcpy(&d, &b, sizeof(d));
+        return d;
+    };
+    const double inf = std::numeric_limits<double>::infinity();
+    const std::vector<double> pool = {from_bits(0x7FF8000000000000ULL), from_bits(0x7FF8000000000003ULL), from_bits(0xFFF8000000000000ULL),
+                                      -inf, inf, -0.0, 0.0, 1.5, -2.25, 1e300};
+    const std::vector<double> behind = {from_bits(0x7FF8000000000003ULL), -inf, 0.0};
+    struct KeyRow {
+        double key;
+        bool null;
+        int64_t id;
+    };
+    std::vector<KeyRow> rows;
+    std::mt19937 rng(20261202);
+    for (int64_t id = 0; id < 3000; ++id) {
+        const bool null = rng() % 6 == 0;
+        rows.push_back({null ? behind[rng() % behind.size()] : pool[rng() % pool.size()], null, id});
+    }
+    // An output row: NULL or not, the key's bits (else 0), the id.
+    using Out = std::tuple<bool, uint64_t, int64_t>;
+
+    // Written by hand: NULL after NaN after numbers.
+    // Ties go to the kept key (NULLs alike), then id.
+    const auto reference = [&](bool ascending, std::optional<int64_t> limit, bool keep_key) {
+        std::vector<KeyRow> want = rows;
+        const auto key_order = [](const KeyRow& a, const KeyRow& b) {
+            if (a.null || b.null) return static_cast<int>(a.null) - static_cast<int>(b.null);
+            return DoubleOrder(a.key, b.key, false);
+        };
+        std::sort(want.begin(), want.end(), [&](const KeyRow& a, const KeyRow& b) {
+            const int c = key_order(a, b);
+            if (c != 0) return ascending ? c < 0 : c > 0;
+            if (keep_key && !a.null && !b.null) {
+                const int t = DoubleOrder(a.key, b.key, true);
+                if (t != 0) return t < 0;
+            }
+            return a.id < b.id;
+        });
+        if (limit) want.resize(std::min<size_t>(want.size(), static_cast<size_t>(*limit)));
+        std::vector<Out> out;
+        for (const KeyRow& r : want) out.emplace_back(r.null, keep_key && !r.null ? BitsOf(r.key) : 0, r.id);
+        return out;
+    };
+
+    // Rows shuffled by seed, dealt to workers in batches of up to 700.
+    const auto run = [&](bool ascending, std::optional<int64_t> limit, bool keep_key, size_t workers, uint32_t seed) {
+        std::vector<KeyRow> input = rows;
+        std::mt19937 shuffle(seed);
+        for (size_t i = input.size() - 1; i > 0; --i) std::swap(input[i], input[shuffle() % (i + 1)]);
+        InputLayout in;
+        in.slot_of_column = {0, 1};
+        in.slot_types = {kDouble, kInt};
+        in.slot_precision = {0, 0};
+        in.slot_nullable = {1, 0};
+        ColumnRef key;
+        key.column_name = "k";
+        key.bound_index = 0;
+        SortSpec spec;
+        spec.keys.push_back(CompiledExpr::Compile(key, in));
+        spec.ascending.push_back(ascending);
+        spec.columns = keep_key ? std::vector<uint32_t>{0, 1} : std::vector<uint32_t>{1};
+        spec.types = keep_key ? std::vector<VType>{kDouble, kInt} : std::vector<VType>{kInt};
+        spec.limit = limit;
+        auto made = MakeSort(std::move(spec));
+        QueryContext ctx{nullptr, nullptr};
+        std::vector<std::unique_ptr<LocalState>> locals;
+        for (size_t w = 0; w < workers; ++w) locals.push_back(made.first->MakeLocal());
+        size_t turn = 0;
+        for (size_t at = 0; at < input.size(); at += 700, ++turn) {
+            const auto n = static_cast<uint32_t>(std::min<size_t>(700, input.size() - at));
+            Batch b;
+            ShapeBatch(b, {kDouble, kInt});
+            b.Reset(n);
+            uint8_t* nulls = b.slots[0].MutableNulls();
+            for (uint32_t i = 0; i < n; ++i) {
+                b.slots[0].F64()[i] = input[at + i].key;
+                nulls[i] = input[at + i].null ? 1 : 0;
+                b.slots[1].I64()[i] = input[at + i].id;
+            }
+            made.first->Consume(b, *locals[turn % workers]);
+        }
+        for (auto& local : locals) made.first->Combine(std::move(local));
+        made.first->Finalize(ctx);
+        made.second->Prepare(ctx);
+        auto local = made.second->MakeLocal();
+        made.second->StartMorsel(0, *local);
+        std::vector<Out> out;
+        Batch batch;
+        while (made.second->NextBatch(*local, batch)) {
+            for (uint32_t k = 0; k < batch.Active(); ++k) {
+                const uint32_t r = batch.sel[k];
+                const bool null = keep_key ? batch.slots[0].IsNullAt(r) : false;
+                const uint64_t bits = keep_key && !null ? BitsOf(batch.slots[0].F64()[r]) : 0;
+                out.emplace_back(null, bits, batch.slots[keep_key ? 1 : 0].I64()[r]);
+            }
+        }
+        return out;
+    };
+
+    for (const bool keep_key : {true, false}) {
+        for (const bool ascending : {true, false}) {
+            for (const std::optional<int64_t> limit : {std::optional<int64_t>{}, std::optional<int64_t>{10}, std::optional<int64_t>{2999}}) {
+                std::vector<Out> want = reference(ascending, limit, keep_key);
+                if (!keep_key) {
+                    for (Out& o : want) std::get<0>(o) = false;  // a key not kept shows nothing
+                }
+                for (const size_t workers : {size_t{1}, size_t{2}, size_t{5}}) {
+                    for (const uint32_t seed : {1u, 2u}) {
+                        EXPECT_EQ(run(ascending, limit, keep_key, workers, seed), want)
+                            << (keep_key ? "key kept, " : "key not kept, ") << (ascending ? "asc" : "desc") << " limit "
+                            << (limit ? std::to_string(*limit) : "none") << ", " << workers << " workers, seed " << seed;
+                    }
+                }
+            }
+        }
+    }
+    const auto all = reference(true, std::nullopt, true);
+    EXPECT_TRUE(std::get<0>(all.back()));
+    EXPECT_TRUE(std::isnan(from_bits(std::get<1>(*std::find_if(all.rbegin(), all.rend(), [](const Out& o) { return !std::get<0>(o); })))));
+
+    // A kept DOUBLE breaking ties: NULL after NaN there too, whatever sits behind it.
+    const std::vector<std::pair<std::optional<double>, double>> kept = {
+        {2.0, 0}, {std::nullopt, -inf}, {pool[0], 0}, {-0.0, 0}, {std::nullopt, pool[1]}, {-inf, 0}, {0.0, 0}};
+    const std::vector<std::pair<bool, uint64_t>> kept_want = {{false, BitsOf(-inf)}, {false, BitsOf(-0.0)}, {false, BitsOf(0.0)}, {false, BitsOf(2.0)},
+                                                              {false, BitsOf(pool[0])}, {true, 0}, {true, 0}};
+    for (const size_t workers : {size_t{1}, size_t{2}, size_t{3}}) {
+        InputLayout in;
+        in.slot_of_column = {0, 1};
+        in.slot_types = {kInt, kDouble};
+        in.slot_precision = {0, 0};
+        ColumnRef key;
+        key.column_name = "k";
+        key.bound_index = 0;
+        SortSpec spec;
+        spec.keys.push_back(CompiledExpr::Compile(key, in));
+        spec.ascending.push_back(true);
+        spec.columns = {0, 1};
+        spec.types = {kInt, kDouble};
+        auto made = MakeSort(std::move(spec));
+        QueryContext ctx{nullptr, nullptr};
+        for (size_t w = 0; w < workers; ++w) {
+            Batch b;
+            ShapeBatch(b, {kInt, kDouble});
+            uint32_t n = 0;
+            for (size_t i = w; i < kept.size(); i += workers) ++n;
+            b.Reset(n);
+            uint8_t* nulls = b.slots[1].MutableNulls();
+            n = 0;
+            for (size_t i = w; i < kept.size(); i += workers, ++n) {
+                b.slots[0].I64()[n] = 1;
+                b.slots[1].F64()[n] = kept[i].first.value_or(kept[i].second);
+                nulls[n] = kept[i].first ? 0 : 1;
+            }
+            auto local = made.first->MakeLocal();
+            made.first->Consume(b, *local);
+            made.first->Combine(std::move(local));
+        }
+        made.first->Finalize(ctx);
+        made.second->Prepare(ctx);
+        auto local = made.second->MakeLocal();
+        made.second->StartMorsel(0, *local);
+        std::vector<std::pair<bool, uint64_t>> got;
+        Batch batch;
+        while (made.second->NextBatch(*local, batch)) {
+            for (uint32_t k = 0; k < batch.Active(); ++k) {
+                const uint32_t r = batch.sel[k];
+                const bool null = batch.slots[1].IsNullAt(r);
+                got.emplace_back(null, null ? 0 : BitsOf(batch.slots[1].F64()[r]));
+            }
+        }
+        EXPECT_EQ(got, kept_want) << workers << " workers";
     }
 }
 

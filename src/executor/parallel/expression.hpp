@@ -13,6 +13,7 @@ struct InputLayout {
     std::vector<int> slot_of_column;      // indexed by the plan schema's column index (bound_index)
     std::vector<VType> slot_types;        // indexed by slot
     std::vector<uint8_t> slot_precision;
+    std::vector<uint8_t> slot_nullable;   // indexed by slot: 1 = may hold NULLs; a missing entry means not
 };
 
 // Per-worker temporaries (vectors, selections, lookup tables), reused across calls.
@@ -44,10 +45,18 @@ public:
 
     // Writes a value for every row in `rows` into out at the same physical index.
     // Strings come out plain, pointing into the batch or this tree's constants.
+    // NULL rows get out's NULL flags and a placeholder value; when MayBeNull() is
+    // false, or no row is NULL, out's NULL array is put out of use.
     virtual void Evaluate(const Batch& in, const Selection& rows, Vector& out, EvalScratch& scratch) const = 0;
 
-    // Narrows sel to the rows where this expression is true (a non-zero INTEGER).
+    // Narrows sel to the rows where this expression is true (a non-zero INTEGER, not NULL).
     virtual void Select(const Batch& in, Selection& sel, EvalScratch& scratch) const = 0;
+
+    // Narrows sel to the rows where this expression is false: not true and not NULL.
+    virtual void SelectFalse(const Batch& in, Selection& sel, EvalScratch& scratch) const = 0;
+
+    // True when some row's value may be NULL.
+    [[nodiscard]] virtual bool MayBeNull() const = 0;
 
     // A bare column's own batch vector, read in place; nullptr for computed expressions.
     [[nodiscard]] virtual const Vector* Direct(const Batch&) const { return nullptr; }

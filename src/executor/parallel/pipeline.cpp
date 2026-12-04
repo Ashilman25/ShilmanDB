@@ -294,10 +294,14 @@ void Operator::PipelineDone() {}
 void Source::PipelineDone() {}
 
 // Batches are reused across morsels, so this rebuilds at most a few times per worker.
+// Reused slots drop the last batch's NULLs.
 void ShapeBatch(Batch& batch, const std::vector<VType>& types) {
     bool same = batch.slots.size() == types.size();
     for (size_t i = 0; same && i < types.size(); ++i) same = batch.slots[i].Type() == types[i];
-    if (same) return;
+    if (same) {
+        for (Vector& slot : batch.slots) slot.ClearNulls();
+        return;
+    }
     batch.slots.clear();
     batch.slots.reserve(types.size());
     for (const VType& t : types) batch.slots.emplace_back(t);

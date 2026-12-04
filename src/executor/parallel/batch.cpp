@@ -23,7 +23,7 @@ void Selection::Resize(uint32_t n) {
     all_ = false;
 }
 
-// Drops any dictionary, so a reused batch never reads a stale one.
+// Drops any dictionary and NULLs, so a reused batch never reads stale ones.
 void Batch::Reset(uint32_t n) {
     assert(n <= kBatchSize && "batch bigger than kBatchSize");
     rows = n;
@@ -32,6 +32,7 @@ void Batch::Reset(uint32_t n) {
         if (slot.IsDictionary()) {
             slot.SetDictionary(nullptr);
         }
+        slot.ClearNulls();
     }
 }
 

@@ -26,7 +26,8 @@ struct SortSpec {
 // The sink takes every row. After its Finalize the source hands them out sorted,
 // at most max(limit, 0) of them, in one morsel so the order holds.
 // Keys compare as Value's < and > do: integers and dates as integers,
-// decimals exactly, doubles as doubles, strings bytewise.
+// decimals exactly, doubles as doubles, strings bytewise. NULL comes after every
+// value, NaN included, in keys and tie-breaks: last ascending, first descending.
 // Rows past a worker's budget go to temp files as sorted runs;
 // the source merges them into the same order, byte for byte.
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeSort(SortSpec spec);

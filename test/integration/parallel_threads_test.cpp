@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -33,7 +34,6 @@ namespace {
 constexpr size_t kWideGroups = 40;
 constexpr size_t kWideRows = (kWideGroups - 1) * 65536 + 1000;  // 40 row groups
 constexpr size_t kZeroGroup = 17;                              // w_div is 0 only here
-constexpr size_t kNullRow = 23 * 65536 + 500;                  // w_null's one NULL
 constexpr size_t kSideRows = 70000;                            // past one hash partition
 constexpr double kDoubleTol = 1e-9;                            // DECIMAL cells, random queries
 constexpr unsigned kThreadCounts[] = {1, 2, 4, 8, 18};
@@ -64,6 +64,13 @@ std::string FindDataDir() {
     return {};
 }
 
+// w_null at row r of wide40: NULL on every 13th row,
+// so in every row group; else 1 to 7.
+std::optional<int> WideNull(size_t r) {
+    if (r % 13 == 0) return std::nullopt;
+    return static_cast<int>(1 + (r / 7) % 7);
+}
+
 // Row r of wide40: w_id, w_grp, w_amt, w_div, w_null, w_tag, w_dbl.
 // w_dbl holds quarters, so its sums are exact in any order.
 void WriteWide(const std::string& path) {
@@ -74,7 +81,8 @@ void WriteWide(const std::string& path) {
         const size_t group = r / 65536;
         const unsigned cents = static_cast<unsigned>((r * 7919) % 100000);
         const unsigned div = group == kZeroGroup ? 0 : static_cast<unsigned>(1 + r % 5);
-        const std::string null_field = r == kNullRow ? "\\N" : std::to_string(r % 50);
+        const std::optional<int> w_null = WideNull(r);
+        const std::string null_field = w_null ? std::to_string(*w_null) : "\\N";
         std::snprintf(buf, sizeof(buf), "%zu|%zu|%u.%02u|%u|%s|%s|%.2f|\n", r, group, cents / 100, cents % 100, div, null_field.c_str(),
                       kTags[r % 7], static_cast<double>(r % 1000) * 0.25);
         out += buf;
@@ -94,7 +102,14 @@ void WriteSide(const std::string& path) {
     std::ofstream(path, std::ios::binary) << out;
 }
 
-// Every tuple's bytes equal: the same cells, bit for bit.
+// A row's bytes, then one flag per column: a NULL equals only a NULL.
+std::string BytesAndNulls(const Tuple& t, uint32_t columns) {
+    std::string out(t.GetData(), t.GetLength());
+    for (uint32_t c = 0; c < columns; ++c) out += t.IsNull(c) ? '1' : '0';
+    return out;
+}
+
+// Every tuple's bytes and NULL flags equal: the same cells, bit for bit.
 ::testing::AssertionResult SameBits(const QueryResult& got, const QueryResult& want) {
     if (got.schema.GetColumnCount() != want.schema.GetColumnCount()) return ::testing::AssertionFailure() << "column counts differ";
     for (uint32_t c = 0; c < want.schema.GetColumnCount(); ++c) {
@@ -106,7 +121,8 @@ void WriteSide(const std::string& path) {
     for (size_t r = 0; r < want.tuples.size(); ++r) {
         const Tuple& a = got.tuples[r];
         const Tuple& b = want.tuples[r];
-        if (a.GetLength() != b.GetLength() || std::memcmp(a.GetData(), b.GetData(), b.GetLength()) != 0) {
+        const uint32_t columns = want.schema.GetColumnCount();
+        if (BytesAndNulls(a, columns) != BytesAndNulls(b, columns)) {
             auto failure = ::testing::AssertionFailure() << "row " << r << " differs:";
             for (uint32_t c = 0; c < want.schema.GetColumnCount(); ++c) {
                 failure << " [" << a.GetValue(got.schema, c).ToString() << " vs " << b.GetValue(want.schema, c).ToString() << "]";
@@ -249,7 +265,8 @@ protected:
     }
 
     // One shard of the random queries: every kRandomShards-th seed from shard + 1.
-    static void RandomShard(int shard);
+    // With NULLs, the tables' columns are nullable and about a tenth of their cells NULL.
+    static void RandomShard(int shard, bool with_nulls = false);
 };
 
 std::unique_ptr<Database> ParallelThreadsTest::db_;
@@ -262,8 +279,9 @@ bool ParallelThreadsTest::wide_loaded_ = false;
 
 // ---- Comparing random answers ----
 
-// One cell: DECIMAL as a number, everything else exactly as text.
+// One cell: DECIMAL as a number, the rest exactly as text; NULL equals only NULL.
 struct Cell {
+    bool null{false};
     bool decimal{false};
     double number{0};
     std::string text;
@@ -279,6 +297,7 @@ std::vector<Row> RowsOf(const QueryResult& r) {
         for (uint32_t c = 0; c < r.schema.GetColumnCount(); ++c) {
             const Value v = t.GetValue(r.schema, c);
             Cell cell;
+            cell.null = t.IsNull(c);
             cell.decimal = v.type_ == TypeId::DECIMAL;
             if (cell.decimal) {
                 cell.number = v.decimal_;
@@ -296,7 +315,7 @@ std::vector<Row> RowsOf(const QueryResult& r) {
 bool SameRow(const Row& a, const Row& b) {
     if (a.size() != b.size()) return false;
     for (size_t c = 0; c < a.size(); ++c) {
-        if (a[c].decimal != b[c].decimal) return false;
+        if (a[c].null != b[c].null || a[c].decimal != b[c].decimal) return false;
         if (!a[c].decimal) {
             if (a[c].text != b[c].text) return false;
             continue;
@@ -313,7 +332,7 @@ bool SameRow(const Row& a, const Row& b) {
 std::string TextKey(const Row& row) {
     std::string key;
     for (const Cell& c : row) {
-        key += c.decimal ? std::string("#") : c.text;
+        key += c.null ? std::string("\x1e") : (c.decimal ? std::string("#") : c.text);
         key += '\x1f';
     }
     return key;
@@ -330,7 +349,9 @@ std::string ExactKey(const Row& row) {
         key.append(static_cast<const char*>(data), length);
     };
     for (const Cell& c : row) {
-        if (c.decimal) {
+        if (c.null) {
+            key.append(sizeof(uint32_t), '\xff');  // a length no real cell has
+        } else if (c.decimal) {
             append(&c.number, sizeof(double));
         } else {
             append(c.text.data(), static_cast<uint32_t>(c.text.size()));
@@ -383,11 +404,11 @@ bool InKeyOrder(const QueryResult& r, const std::vector<std::pair<size_t, bool>>
     return true;
 }
 
-// Every tuple's bytes, one string per row.
+// Every tuple's bytes and NULL flags, one string per row.
 std::vector<std::string> RowBytes(const QueryResult& r) {
     std::vector<std::string> rows;
     rows.reserve(r.tuples.size());
-    for (const Tuple& t : r.tuples) rows.emplace_back(t.GetData(), t.GetLength());
+    for (const Tuple& t : r.tuples) rows.push_back(BytesAndNulls(t, r.schema.GetColumnCount()));
     return rows;
 }
 
@@ -466,7 +487,7 @@ Outcome RunCaught(Database& db, const std::string& sql, unsigned threads, std::o
     return out;
 }
 
-void ParallelThreadsTest::RandomShard(int shard) {
+void ParallelThreadsTest::RandomShard(int shard, bool with_nulls) {
     const std::string base = (std::filesystem::temp_directory_path() / ("shilmandb_parallel_threads_random_" + std::to_string(::getpid()))).string();
     int failures = 0;
     int compared = 0;
@@ -475,16 +496,18 @@ void ParallelThreadsTest::RandomShard(int shard) {
     int tiny_spilled[2] = {0, 0};
     int tiny_no_keep[2] = {0, 0};  // tiny runs that keep nothing on the floors, and those that spilled
     int tiny_default_spilled = 0;  // tiny runs at the default kept cap, not spilling everything, that spilled
+    int null_cells = 0;            // NULL cells in the 1-thread answers
     for (int seed = 1 + shard; seed <= kRandomSeeds; seed += kRandomShards) {
         test::Rng rng = test::SeedRng(seed);
         // Each seed gets a table of 2 or 3 row groups, so 4 threads use several workers.
-        const std::vector<test::TableData> tables = test::SeedTables(rng, seed, true);
+        const std::vector<test::TableData> tables = test::SeedTables(rng, seed, true, with_nulls);
         std::filesystem::remove(base + ".db");
         {
             Database db(base + ".db", 4096);
             LoadOptions options;
             options.storage = StorageKind::COLUMNAR;
             options.threads = 4;
+            if (with_nulls) options.null_text = test::kNullText;
             for (const test::TableData& t : tables) {
                 const std::string path = base + "_" + t.name + ".tbl";
                 test::WriteTable(t, path);
@@ -497,6 +520,9 @@ void ParallelThreadsTest::RandomShard(int shard) {
                 const std::string sql = q.Sql();
                 const Outcome one = RunCaught(db, sql, 1);
                 const Outcome four = RunCaught(db, sql, 4);
+                for (const Tuple& t : one.result.tuples) {
+                    for (uint32_t c = 0; c < one.result.schema.GetColumnCount(); ++c) null_cells += t.IsNull(c) ? 1 : 0;
+                }
                 // The smallest budget 4 threads allow; every other seed spills everything too.
                 // On the other seeds every other query keeps nothing on the floors, so its
                 // finished state spills as before kept state existed; the rest keep what fits.
@@ -551,6 +577,8 @@ void ParallelThreadsTest::RandomShard(int shard) {
     EXPECT_GT(tiny_spilled[1], 0) << "some runs spill everything";
     EXPECT_GT(tiny_spilled[0], 0) << "some tiny-budget runs spill on their own";
     EXPECT_GT(tiny_no_keep[1], 0) << "runs that keep nothing on the floors spill as before";
+    if (with_nulls) EXPECT_GT(null_cells, 0) << "NULLs reach the answers";
+    RecordProperty("null_cells", null_cells);
     RecordProperty("compared", compared);
     RecordProperty("exact", exact);
     RecordProperty("tiny_runs", tiny_runs[0]);
@@ -623,13 +651,118 @@ TEST_F(ParallelThreadsTest, EmptyMorselsAndEmptyWorkers) {
         EXPECT_FALSE(one.tuples.empty());
     }
 
-    // A filter that keeps nothing: the aggregate's one zero-default row, and no groups.
+    // A filter keeping nothing: one row of COUNT 0 and SUM NULL, and no groups.
     const QueryResult none = Run("SELECT COUNT(*), SUM(w_amt) FROM wide40 WHERE w_grp - 99 = 0", 18);
     ASSERT_EQ(none.tuples.size(), 1u);
     EXPECT_EQ(none.tuples[0].GetValue(none.schema, 0).bigint_, 0);
-    EXPECT_EQ(none.tuples[0].GetValue(none.schema, 1).decimal_, 0.0);
+    EXPECT_FALSE(none.tuples[0].IsNull(0));
+    EXPECT_TRUE(none.tuples[0].IsNull(1));
     EXPECT_TRUE(SameBits(none, Run("SELECT COUNT(*), SUM(w_amt) FROM wide40 WHERE w_grp - 99 = 0", 1)));
     EXPECT_TRUE(Run("SELECT w_tag, COUNT(*) FROM wide40 WHERE w_grp - 99 = 0 GROUP BY w_tag", 18).tuples.empty());
+}
+
+TEST_F(ParallelThreadsTest, NullsInEveryRowGroupGiveExactAnswers) {
+    NeedWide();
+    // What WideNull says: rows per value (index 0 for NULL), their count and sum.
+    std::array<int64_t, 8> rows_with{};
+    int64_t values = 0;
+    int64_t sum = 0;
+    for (size_t r = 0; r < kWideRows; ++r) {
+        const std::optional<int> v = WideNull(r);
+        ++rows_with[v ? *v : 0];
+        values += v ? 1 : 0;
+        sum += v.value_or(0);
+    }
+    ASSERT_GT(rows_with[0], 0);
+
+    // Rows with w_amt > 999.50 (cents past 99950), spread over every row group.
+    std::vector<std::pair<std::optional<int>, int64_t>> picked;
+    for (size_t r = 0; r < kWideRows; ++r) {
+        if ((r * 7919) % 100000 > 99950) picked.emplace_back(WideNull(r), static_cast<int64_t>(r));
+    }
+    // NULL after every value ascending, before them descending; ties by w_id.
+    const auto ordered = [&](bool descending) {
+        auto rows = picked;
+        std::sort(rows.begin(), rows.end(), [descending](const auto& a, const auto& b) {
+            if (a.first != b.first) {
+                if (!a.first || !b.first) return descending ? !a.first : !b.first;
+                return descending ? *a.first > *b.first : *a.first < *b.first;
+            }
+            return a.second < b.second;
+        });
+        return rows;
+    };
+
+    for (const bool spill : {false, true}) {
+        SCOPED_TRACE(spill ? "spilling everything" : "unspilled");
+        const auto run = [&](const std::string& sql) {
+            QueryOptions options;
+            options.threads = 18;
+            options.spill_everything = spill;
+            const QueryResult got = Db().ExecuteSQL(sql, options);
+            EXPECT_EQ(Db().LastParallelStats().threads, 18u) << sql;
+            EXPECT_GE(Db().LastParallelStats().morsels, kWideGroups) << sql;
+            return got;
+        };
+        const auto cell = [](const QueryResult& q, size_t row, uint32_t c) { return q.tuples[row].GetValue(q.schema, c); };
+
+        const QueryResult global = run("SELECT COUNT(*), COUNT(w_null), SUM(w_null), MIN(w_null), MAX(w_null), AVG(w_null) FROM wide40");
+        ASSERT_EQ(global.tuples.size(), 1u);
+        EXPECT_EQ(cell(global, 0, 0).bigint_, static_cast<int64_t>(kWideRows));
+        EXPECT_EQ(cell(global, 0, 1).bigint_, values);
+        EXPECT_EQ(cell(global, 0, 2).decimal_, static_cast<double>(sum));
+        EXPECT_EQ(cell(global, 0, 3).integer_, 1);
+        EXPECT_EQ(cell(global, 0, 4).integer_, 7);
+        EXPECT_NEAR(cell(global, 0, 5).decimal_, static_cast<double>(sum) / static_cast<double>(values), 1e-12);
+
+        const QueryResult nulls = run("SELECT COUNT(*) FROM wide40 WHERE w_null IS NULL");
+        const QueryResult not_nulls = run("SELECT COUNT(*) FROM wide40 WHERE w_null IS NOT NULL");
+        ASSERT_EQ(nulls.tuples.size(), 1u);
+        ASSERT_EQ(not_nulls.tuples.size(), 1u);
+        EXPECT_EQ(cell(nulls, 0, 0).bigint_, rows_with[0]);
+        EXPECT_EQ(cell(not_nulls, 0, 0).bigint_, values);
+
+        // One group per value, then the NULL group, last ascending.
+        const QueryResult groups = run("SELECT w_null, COUNT(*), COUNT(w_null), SUM(w_null) FROM wide40 GROUP BY w_null ORDER BY w_null");
+        ASSERT_EQ(groups.tuples.size(), 8u);
+        for (int v = 1; v <= 7; ++v) {
+            const size_t row = static_cast<size_t>(v - 1);
+            EXPECT_EQ(cell(groups, row, 0).integer_, v);
+            EXPECT_EQ(cell(groups, row, 1).bigint_, rows_with[v]) << v;
+            EXPECT_EQ(cell(groups, row, 2).bigint_, rows_with[v]) << v;
+            EXPECT_EQ(cell(groups, row, 3).decimal_, static_cast<double>(v * rows_with[v])) << v;
+        }
+        EXPECT_TRUE(groups.tuples[7].IsNull(0));
+        EXPECT_EQ(cell(groups, 7, 1).bigint_, rows_with[0]);
+        EXPECT_EQ(cell(groups, 7, 2).bigint_, 0);
+        EXPECT_TRUE(groups.tuples[7].IsNull(3));
+
+        // Sorted: the whole order of the picked rows, both ways.
+        for (const bool descending : {false, true}) {
+            const std::string sql = std::string("SELECT w_id, w_null FROM wide40 WHERE w_amt > 999.50 ORDER BY w_null") +
+                                    (descending ? " DESC" : "") + ", w_id";
+            const QueryResult sorted = run(sql);
+            const auto want = ordered(descending);
+            ASSERT_EQ(sorted.tuples.size(), want.size()) << sql;
+            for (size_t i = 0; i < want.size(); ++i) {
+                EXPECT_EQ(cell(sorted, i, 0).bigint_, want[i].second) << sql << " row " << i;
+                EXPECT_EQ(sorted.tuples[i].IsNull(1), !want[i].first) << sql << " row " << i;
+                if (want[i].first) EXPECT_EQ(cell(sorted, i, 1).integer_, *want[i].first) << sql << " row " << i;
+            }
+        }
+
+        // Top rows of the whole table: NULLs first descending, 1s first ascending.
+        const QueryResult top_desc = run("SELECT w_id, w_null FROM wide40 ORDER BY w_null DESC, w_id LIMIT 3");
+        const QueryResult top_asc = run("SELECT w_id, w_null FROM wide40 ORDER BY w_null, w_id LIMIT 3");
+        ASSERT_EQ(top_desc.tuples.size(), 3u);
+        ASSERT_EQ(top_asc.tuples.size(), 3u);
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_EQ(cell(top_desc, i, 0).bigint_, static_cast<int64_t>(13 * i));
+            EXPECT_TRUE(top_desc.tuples[i].IsNull(1));
+            EXPECT_EQ(cell(top_asc, i, 0).bigint_, static_cast<int64_t>(i + 1));
+            EXPECT_EQ(cell(top_asc, i, 1).integer_, 1);
+        }
+    }
 }
 
 TEST_F(ParallelThreadsTest, ErrorMidQuery) {
@@ -648,15 +781,6 @@ TEST_F(ParallelThreadsTest, ErrorMidQuery) {
         ADD_FAILURE() << "the division should throw";
     } catch (const DatabaseException& e) {
         EXPECT_EQ(std::string(e.what()), one_error);
-    }
-    ExpectCleanAfterError();
-
-    // Only row group 23's w_null chunk holds a NULL.
-    try {
-        (void)Run("SELECT SUM(w_null) FROM wide40", 18);
-        ADD_FAILURE() << "the NULL should throw";
-    } catch (const DatabaseException& e) {
-        EXPECT_EQ(std::string(e.what()), "column 'w_null' holds NULLs, which queries can't read yet");
     }
     ExpectCleanAfterError();
 }
@@ -720,5 +844,9 @@ TEST_F(ParallelThreadsTest, RandomQueriesAtFourThreads1) { RandomShard(1); }
 TEST_F(ParallelThreadsTest, RandomQueriesAtFourThreads2) { RandomShard(2); }
 TEST_F(ParallelThreadsTest, RandomQueriesAtFourThreads3) { RandomShard(3); }
 TEST_F(ParallelThreadsTest, RandomQueriesAtFourThreads4) { RandomShard(4); }
+
+// The same queries over nullable copies of shard 0's tables: 4 threads and the tiny
+// budget must give the 1-thread answer. The reference never reads these tables.
+TEST_F(ParallelThreadsTest, RandomQueriesWithNullsAgreeAcrossThreads) { RandomShard(0, true); }
 
 }  // namespace shilmandb

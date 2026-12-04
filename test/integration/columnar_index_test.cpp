@@ -18,8 +18,12 @@
 #include "catalog/catalog.hpp"
 #include "common/exception.hpp"
 #include "engine/database.hpp"
+#include "index/btree_index.hpp"
 #include "index/btree_internal_page.hpp"
 #include "index/btree_leaf_page.hpp"
+#include "parser/parser.hpp"
+#include "planner/plan_node.hpp"
+#include "planner/planner.hpp"
 #include "storage/columnar/column_vector.hpp"
 #include "storage/columnar/columnar_file.hpp"
 #include "storage/columnar/columnar_table.hpp"
@@ -457,10 +461,6 @@ TEST_F(ColumnarIndexTest, ReplaceLeavesOldPagesUntouched) {
 TEST_F(ColumnarIndexTest, FailedReplaceKeepsOldTable) {
     const std::string v1 = WriteTbl("v1", KeyRange(1, 1000));
     const std::string bad = WriteTbl("bad", KeyRange(1001, 1500) + "abc|0\n" + KeyRange(1502, 2000));
-    const std::string nulls = WriteTbl("nulls", "1001|0\n\\N|0\n1003|0\n");
-    const Schema nullable({Column("k", ColumnType::BigInt(), true), Column("v", ColumnType::Integer())});
-    LoadOptions null_options = Columnar();
-    null_options.null_text = "\\N";
 
     // Checks v1 and its index still answer, with v1's schema.
     const auto expect_v1 = [](Database& db) {
@@ -486,10 +486,6 @@ TEST_F(ColumnarIndexTest, FailedReplaceKeepsOldTable) {
 
         const std::string msg = ErrorOf([&] { db.LoadTable("t", KeyValue(), bad, Columnar()); });
         EXPECT_EQ(msg.rfind("t: line 501, column k: ", 0), 0u) << msg;
-        expect_v1(db);
-
-        EXPECT_EQ(ErrorOf([&] { db.LoadTable("t", nullable, nulls, null_options); }),
-                  "Cannot create index on column 'k': it holds a NULL");
         expect_v1(db);
     }
     Database db(db_file_);
@@ -520,23 +516,189 @@ TEST_F(ColumnarIndexTest, IndexOnEmptyTable) {
     EXPECT_TRUE(index->index->Begin().IsEnd());
 }
 
-TEST_F(ColumnarIndexTest, NullKeyRefused) {
-    const std::string tbl = WriteTbl("nulls", "1|0\n\\N|0\n3|0\n");
-    const Schema schema({Column("k", ColumnType::BigInt(), true), Column("v", ColumnType::Integer())});
-    Database db(db_file_);
-    LoadOptions options = Columnar();
-    options.null_text = "\\N";
-    db.LoadTable("t", schema, tbl, options);
-    EXPECT_EQ(ErrorOf([&] { (void)db.GetCatalog()->CreateIndex("idx_k", "t", "k"); }),
-              "Cannot create index on column 'k': it holds a NULL");
-    EXPECT_EQ(db.GetCatalog()->GetIndex("idx_k"), nullptr);
-
-    // The failed build took no OID
-    IndexInfo* index = db.GetCatalog()->CreateIndex("idx_v", "t", "v");
-    ASSERT_NE(index, nullptr);
-    EXPECT_EQ(index->oid, 16385u);
+// Rows 1 to rows of KeyOf(n) and n, with k NULL on every fifth row.
+std::string LinesWithNullKeys(size_t rows) {
+    std::string text;
+    for (size_t n = 1; n <= rows; ++n) text += (n % 5 == 0 ? std::string("\\N") : std::to_string(KeyOf(n))) + "|" + std::to_string(n) + "\n";
+    return text;
 }
 
+// A nullable big integer key and a small integer value.
+Schema NullableKeyValue() { return Schema({Column("k", ColumnType::BigInt(), true), Column("v", ColumnType::Integer())}); }
+
+// Columnar loading that reads \N as NULL.
+LoadOptions ColumnarWithNulls() {
+    LoadOptions options = Columnar();
+    options.null_text = "\\N";
+    return options;
+}
+
+// Runs sql on this many threads.
+QueryResult RunOn(Database& db, const std::string& sql, unsigned threads) {
+    QueryOptions options;
+    options.threads = threads;
+    return db.ExecuteSQL(sql, options);
+}
+
+// Whether the database's plan for sql reads through an index.
+bool PlansIndexScan(Database& db, const std::string& sql) {
+    std::vector<const PlanNode*> stack;
+    const std::unique_ptr<PlanNode> plan = db.MakePlanner(QueryOptions{}).Plan(std::move(*Parser(sql).Parse()));
+    stack.push_back(plan.get());
+    while (!stack.empty()) {
+        const PlanNode* n = stack.back();
+        stack.pop_back();
+        if (n->type == PlanNodeType::INDEX_SCAN) return true;
+        for (const auto& child : n->children) stack.push_back(child.get());
+    }
+    return false;
+}
+
+// v of each result row, sorted.
+std::vector<int32_t> SortedValues(const QueryResult& r) {
+    std::vector<int32_t> out;
+    for (const Tuple& t : r.tuples) out.push_back(t.GetValue(r.schema, 0).integer_);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// Walks the tree's entries: each key matches its row's key, never NULL.
+size_t CheckEntries(BTreeIndex& tree, const ColumnarTable& table) {
+    size_t entries = 0;
+    for (auto it = tree.Begin(); !it.IsEnd(); ++it) {
+        const auto entry = *it;
+        ColumnVector key(ColumnType::BigInt());
+        table.ReadValue(FromRid(entry.second), 0, key);
+        EXPECT_FALSE(key.IsNull(0)) << "a NULL key in the tree";
+        if (!key.IsNull(0)) EXPECT_EQ(entry.first.bigint_, key.GetInt(0));
+        ++entries;
+    }
+    return entries;
+}
+
+// The index holds the non-NULL rows; =, ranges and IS NULL give the standard answers.
+TEST_F(ColumnarIndexTest, NullKeysAreSkipped) {
+    const std::string tbl = WriteTbl("nulls", LinesWithNullKeys(kBigRows));
+    // v of the rows whose non-NULL key passes keep.
+    const auto want = [](const std::function<bool(int64_t)>& keep) {
+        std::vector<int32_t> out;
+        for (size_t n = 1; n <= kBigRows; ++n) {
+            if (n % 5 != 0 && keep(KeyOf(n))) out.push_back(static_cast<int32_t>(n));
+        }
+        return out;
+    };
+    struct Case {
+        std::string where;
+        std::vector<int32_t> rows;
+    };
+    const Case cases[] = {{"k = 4321", want([](int64_t k) { return k == 4321; })},
+                          {"k >= 100 AND k <= 200", want([](int64_t k) { return k >= 100 && k <= 200; })},
+                          {"k < 10", want([](int64_t k) { return k < 10; })},
+                          {"k > 59990", want([](int64_t k) { return k > 59990; })}};
+    const auto check = [&](Database& db) {
+        db.SetColumnarScanCosts(ColumnarScanCosts{0.0, 0.0, -1.0, 0.0});
+        TableInfo* info = db.GetCatalog()->GetTable("t");
+        IndexInfo* index = db.GetCatalog()->GetIndex("idx_k");
+        ASSERT_NE(index, nullptr);
+        EXPECT_EQ(CheckEntries(*index->index, *info->columnar), kBigRows - kBigRows / 5);
+        for (const Case& c : cases) {
+            const std::string sql = "SELECT v FROM t WHERE " + c.where;
+            ASSERT_TRUE(PlansIndexScan(db, sql)) << sql;
+            ASSERT_FALSE(c.rows.empty()) << sql;
+            for (unsigned threads : {1u, 4u}) EXPECT_EQ(SortedValues(RunOn(db, sql, threads)), c.rows) << sql << " at " << threads;
+        }
+        // IS NULL scans: the tree has no NULL keys to walk.
+        EXPECT_FALSE(PlansIndexScan(db, "SELECT COUNT(*) FROM t WHERE k IS NULL"));
+        for (unsigned threads : {1u, 4u}) {
+            const QueryResult nulls = RunOn(db, "SELECT COUNT(*) FROM t WHERE k IS NULL", threads);
+            EXPECT_EQ(nulls.tuples[0].GetValue(nulls.schema, 0).bigint_, static_cast<int64_t>(kBigRows / 5));
+            const QueryResult values = RunOn(db, "SELECT COUNT(*) FROM t WHERE k IS NOT NULL AND k >= 0", threads);
+            EXPECT_EQ(values.tuples[0].GetValue(values.schema, 0).bigint_, static_cast<int64_t>(kBigRows - kBigRows / 5));
+        }
+    };
+    {
+        Database db(db_file_);
+        db.LoadTable("t", NullableKeyValue(), tbl, ColumnarWithNulls());
+        ASSERT_NE(db.GetCatalog()->CreateIndex("idx_k", "t", "k"), nullptr);
+        check(db);
+    }
+    Database db(db_file_);
+    check(db);
+}
+
+// A replace whose new rows hold NULL keys rebuilds the index over the rest.
+TEST_F(ColumnarIndexTest, ReplaceWithNullsRebuildsIndexes) {
+    const std::string v1 = WriteTbl("v1", KeyRange(1, 1000));
+    std::string text;
+    for (int64_t k = 2001; k <= 3000; ++k) text += (k % 10 == 0 ? std::string("\\N") : std::to_string(k)) + "|" + std::to_string(k) + "\n";
+    const std::string v2 = WriteTbl("v2", text);
+
+    const auto expect_v2 = [](Database& db) {
+        TableInfo* info = db.GetCatalog()->GetTable("t");
+        ASSERT_NE(info, nullptr);
+        EXPECT_TRUE(info->schema.GetColumn(0).nullable);
+        EXPECT_EQ(info->stats.row_count, 1000u);
+        IndexInfo* index = db.GetCatalog()->GetIndex("idx_k");
+        ASSERT_NE(index, nullptr);
+        EXPECT_EQ(index->oid, 16385u);
+        EXPECT_EQ(index->root_page_id, index->index->GetRootPageId());
+        EXPECT_EQ(CheckEntries(*index->index, *info->columnar), 900u);
+        EXPECT_TRUE(index->index->PointLookup(Value(int64_t{500})).empty()) << "the old rows are gone";
+        EXPECT_EQ(index->index->PointLookup(Value(int64_t{2005})).size(), 1u);
+        EXPECT_TRUE(index->index->PointLookup(Value(int64_t{2010})).empty()) << "a NULL row's key isn't there";
+
+        db.SetColumnarScanCosts(ColumnarScanCosts{0.0, 0.0, -1.0, 0.0});
+        const std::string range = "SELECT v FROM t WHERE k >= 2001 AND k <= 2100";
+        ASSERT_TRUE(PlansIndexScan(db, range));
+        std::vector<int32_t> want;
+        for (int32_t k = 2001; k <= 2100; ++k) {
+            if (k % 10 != 0) want.push_back(k);
+        }
+        EXPECT_EQ(SortedValues(RunOn(db, range, 4)), want);
+        const QueryResult nulls = RunOn(db, "SELECT v FROM t WHERE k IS NULL", 4);
+        EXPECT_EQ(nulls.tuples.size(), 100u);
+    };
+
+    {
+        Database db(db_file_);
+        db.LoadTable("t", KeyValue(), v1, Columnar());
+        ASSERT_NE(db.GetCatalog()->CreateIndex("idx_k", "t", "k"), nullptr);
+        db.LoadTable("t", NullableKeyValue(), v2, ColumnarWithNulls());
+        expect_v2(db);
+    }
+    Database db(db_file_);
+    expect_v2(db);
+}
+
+// A comparison with a NULL literal keeps no row and is never an index bound.
+TEST_F(ColumnarIndexTest, EqualsNullOnAnIndexedColumnGivesNoRows) {
+    const std::string tbl = WriteTbl("nulls", LinesWithNullKeys(kBigRows));
+    Database db(db_file_);
+    db.LoadTable("t", NullableKeyValue(), tbl, ColumnarWithNulls());
+    ASSERT_NE(db.GetCatalog()->CreateIndex("idx_k", "t", "k"), nullptr);
+    db.SetColumnarScanCosts(ColumnarScanCosts{0.0, 0.0, -1.0, 0.0});
+
+    std::vector<int32_t> k1;
+    std::vector<int32_t> k7;
+    for (size_t n = 1; n <= kBigRows; ++n) {
+        if (n % 5 == 0) continue;
+        if (KeyOf(n) == 1) k1.push_back(static_cast<int32_t>(n));
+        if (KeyOf(n) == 7) k7.push_back(static_cast<int32_t>(n));
+    }
+    ASSERT_FALSE(k1.empty());
+    ASSERT_FALSE(k7.empty());
+
+    for (const std::string where : {"k = NULL", "NULL = k", "k <> NULL", "k >= NULL", "k < NULL", "k NOT IN (1, NULL)"}) {
+        const std::string sql = "SELECT v FROM t WHERE " + where;
+        EXPECT_FALSE(PlansIndexScan(db, sql)) << sql;
+        for (unsigned threads : {1u, 4u}) EXPECT_TRUE(RunOn(db, sql, threads).tuples.empty()) << sql << " at " << threads;
+    }
+    for (unsigned threads : {1u, 4u}) {
+        EXPECT_TRUE(RunOn(db, "SELECT v FROM t WHERE k = 7 AND k = NULL", threads).tuples.empty());
+        EXPECT_EQ(SortedValues(RunOn(db, "SELECT v FROM t WHERE k IN (1, NULL)", threads)), k1);
+        EXPECT_EQ(SortedValues(RunOn(db, "SELECT v FROM t WHERE k = NULL OR k = 7", threads)), k7);
+    }
+}
 
 TEST_F(ColumnarIndexTest, ZeroedRootThrows) {
     const page_id_t root = CommitTwoLevelIndex();

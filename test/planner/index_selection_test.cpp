@@ -3,6 +3,8 @@
 #include <unistd.h>
 #include "planner/cost_model.hpp"
 #include "planner/index_selector.hpp"
+#include "planner/planner.hpp"
+#include "parser/parser.hpp"
 #include "parser/ast.hpp"
 #include "catalog/schema.hpp"
 #include "catalog/table_stats.hpp"
@@ -625,6 +627,63 @@ TEST_F(IndexSelectorStrategyTest, IntegerKeyWidenedToBigint) {
     ASSERT_TRUE(idx_scan->low_key.has_value());
     EXPECT_EQ(idx_scan->low_key->type_, TypeId::BIGINT);
     EXPECT_EQ(idx_scan->low_key->bigint_, 42);
+}
+
+// A NULL literal is no key; Value() would read as the index's open end.
+TEST_F(IndexSelectorStrategyTest, EqualsNullIsNeverAnIndexBound) {
+    Database db(test_file_);
+    Catalog& catalog = *db.GetCatalog();
+
+    auto* ti = test::EmptyColumnarTable(db, "t", Schema({Column("id", TypeId::INTEGER)}));
+    ASSERT_NE(ti, nullptr);
+    ti->stats.row_count = 1000000;
+    ti->stats.distinct_counts["id"] = 10000;
+    (void)catalog.CreateIndex("idx_t_id", "t", "id");
+
+    const auto null_literal = [] { return std::make_unique<Literal>(); };
+    using Op = BinaryOp::Op;
+
+    // Alone, on either side and with every comparison: a table scan, the term kept.
+    for (const Op op : {Op::EQ, Op::GTE, Op::LTE, Op::GT, Op::LT}) {
+        for (const bool literal_left : {false, true}) {
+            std::vector<std::unique_ptr<Expression>> preds;
+            preds.push_back(literal_left ? MakeBinOp(op, null_literal(), MakeColRef("id")) : MakeBinOp(op, MakeColRef("id"), null_literal()));
+            std::vector<std::unique_ptr<Expression>> residual;
+            auto scan = IndexSelector::SelectScanStrategy("t", ti->schema, preds, residual, &catalog);
+            ASSERT_NE(scan, nullptr);
+            EXPECT_EQ(scan->type, PlanNodeType::SEQ_SCAN) << "op " << static_cast<int>(op) << ", literal left " << literal_left;
+            EXPECT_EQ(residual.size(), 1u);
+        }
+    }
+
+    // Beside a real key, the index takes that key; the NULL term stays a filter.
+    std::vector<std::unique_ptr<Expression>> preds;
+    preds.push_back(MakeBinOp(Op::EQ, MakeColRef("id"), MakeLit(3)));
+    preds.push_back(MakeBinOp(Op::EQ, MakeColRef("id"), null_literal()));
+    std::vector<std::unique_ptr<Expression>> residual;
+    auto scan = IndexSelector::SelectScanStrategy("t", ti->schema, preds, residual, &catalog);
+    ASSERT_NE(scan, nullptr);
+    ASSERT_EQ(scan->type, PlanNodeType::INDEX_SCAN);
+    auto* idx_scan = static_cast<IndexScanPlanNode*>(scan.get());
+    ASSERT_TRUE(idx_scan->low_key.has_value());
+    ASSERT_TRUE(idx_scan->high_key.has_value());
+    EXPECT_EQ(*idx_scan->low_key, Value(int32_t{3}));
+    EXPECT_EQ(*idx_scan->high_key, Value(int32_t{3}));
+    ASSERT_EQ(residual.size(), 1u);
+    const auto* kept = dynamic_cast<const BinaryOp*>(residual[0].get());
+    ASSERT_NE(kept, nullptr);
+    ASSERT_EQ(kept->right->type, ExprType::LITERAL);
+    EXPECT_TRUE(static_cast<const Literal&>(*kept->right).value.IsNull());
+
+    // Planned from SQL, IN and NOT IN included: a filter over a table scan.
+    for (const std::string sql : {"SELECT * FROM t WHERE id = NULL", "SELECT * FROM t WHERE id IN (1, NULL)",
+                                  "SELECT * FROM t WHERE id NOT IN (1, NULL)"}) {
+        Planner planner(&catalog);
+        auto plan = planner.Plan(std::move(*Parser(sql).Parse()));
+        ASSERT_EQ(plan->type, PlanNodeType::PROJECTION) << sql;
+        ASSERT_EQ(plan->children[0]->type, PlanNodeType::FILTER) << sql;
+        EXPECT_EQ(plan->children[0]->children[0]->type, PlanNodeType::SEQ_SCAN) << sql;
+    }
 }
 
 }  // namespace shilmandb

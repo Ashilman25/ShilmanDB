@@ -213,7 +213,7 @@ A miss served from the OS file cache costs about 0.56 µs (*measured*), so on ca
 
 A hand-written lexer and a recursive descent parser turn a `SELECT` into a `SelectStatement`: the select list (expressions, aliases, `*`), `FROM` tables, `JOIN ... ON` clauses (`INNER` or `LEFT`), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`.
 
-Expressions are `ColumnRef`, `Literal`, `BinaryOp` (comparisons, `AND`/`OR`, arithmetic, `LIKE`), `UnaryOp` (`NOT`, negation), `Aggregate` (COUNT, SUM, AVG, MIN, MAX), `StarExpr` and `CaseExpression`. `BETWEEN` is rewritten to `>= AND <=` and `IN (...)` to a chain of `=` joined by `OR`. The negated forms work too: `NOT BETWEEN` and `NOT LIKE` wrap the same expression in `NOT`, and `NOT IN (...)` becomes a chain of `<>` joined by `AND`. `DATE 'YYYY-MM-DD'` becomes a date literal. Every node has `Clone()`.
+Expressions are `ColumnRef`, `Literal`, `BinaryOp` (comparisons, `AND`/`OR`, arithmetic, `LIKE`), `UnaryOp` (`NOT`, negation), `NullTest` (`IS [NOT] NULL`), `Aggregate` (COUNT, SUM, AVG, MIN, MAX), `StarExpr` and `CaseExpression`; the `NULL` literal is a `Literal` holding a NULL value. `NOT` binds below comparisons and `IS NULL`, as in Postgres, so `NOT a = 1` means `NOT (a = 1)`. `BETWEEN` is rewritten to `>= AND <=` and `IN (...)` to a chain of `=` joined by `OR`. The negated forms work too: `NOT BETWEEN` and `NOT LIKE` wrap the same expression in `NOT`, and `NOT IN (...)` becomes a chain of `<>` joined by `AND`. `DATE 'YYYY-MM-DD'` becomes a date literal. Every node has `Clone()`.
 
 SQL is read-only: tables come in through `Database::LoadTable`, not `CREATE` or `INSERT`.
 
@@ -404,11 +404,10 @@ Each falls back to a simple choice if inference fails. On the row store V2 spent
 
 The main gaps today (all from the code):
 
-- **No NULLs in queries.** Columnar tables store NULLs, but a query that reads a column holding one throws. Aggregates over empty input return zero defaults, not NULL.
-- **`LEFT JOIN` runs as an inner join, silently.** The parser records it; nothing downstream reads it.
+- **Outer joins are refused.** `LEFT JOIN` throws `LEFT JOIN isn't supported yet` until it is built (8b's second half); `RIGHT` and `FULL JOIN` are parse errors. NULLs themselves follow the SQL standard: queries read them, three-valued logic, aggregates that skip them (NULL over no rows, `COUNT` 0), one NULL group, NULLs last when sorting ascending, and indexes over the non-NULL keys.
+- **No NULL statistics.** `IS NULL` and `IS NOT NULL` are priced at flat rates, zone maps don't skip on them, and `IS NULL` scans the table.
 - **No functions** (`extract`, `substring`, casts), no `DISTINCT`, subqueries, `WITH`, set operations or window functions. A few shapes the parser accepts are refused when the plan is compiled, such as `GROUP BY` on an expression and `HAVING` with an aggregate.
 - **Table qualifiers are ignored when binding**, so two joined tables with the same column name read the wrong column. TPC-H's prefixed names (`l_`, `o_`, ...) avoid it.
-- **A single-table `WHERE` condition that names no column is dropped** (`WHERE 1 = 0` returns every row).
 - **Joins written in `WHERE`** are priced as joins, but the learned path's check counts only `ON` links, so such a query always gets the classical order.
 - **Read-only SQL.** No `CREATE`, `INSERT`, `UPDATE` or `DELETE`; tables are bulk-loaded.
 - **One query at a time,** and the buffer pool's single latch limits scaling past about 6-8 threads.

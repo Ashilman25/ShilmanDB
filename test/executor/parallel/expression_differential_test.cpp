@@ -385,6 +385,20 @@ class TreeGen {
 public:
     TreeGen(Rng& rng, const Schema& schema) : rng_(rng), schema_(schema) {}
 
+    // A numeric CASE with one or two WHENs and no ELSE.
+    Gen CaseWithoutElse(int depth) {
+        auto c = std::make_unique<CaseExpression>();
+        const int whens = 1 + Pick(2);
+        for (int w = 0; w < whens; ++w) {
+            ExprPtr cond = Condition(depth - 1);
+            ExprPtr result = Numeric(depth - 1, false, false).e;
+            c->when_clauses.emplace_back(std::move(cond), std::move(result));
+        }
+        Gen g;
+        g.e = std::move(c);
+        return g;
+    }
+
     Gen Root() {
         const int pick = Pick(20);
         if (pick < 9) {
@@ -664,13 +678,16 @@ private:
             results.push_back(branch());
             c->when_clauses.emplace_back(std::move(cond), std::move(results.back().e));
         }
-        // A missing ELSE gives today's INTEGER 0. So a dividing fractional CASE keeps one,
+        // A left-out ELSE is written ELSE 0, the reference's meaning;
+        // compiled, a missing ELSE is NULL. A dividing fractional CASE draws a real ELSE,
         // and so does a truth-safe CASE whose type isn't INTEGER.
         const bool needs_else = allowed == Branches::FRACTIONAL || (need_truth_safe && allowed != Branches::INT_ONLY);
         const bool has_else = needs_else || Chance(0.7);
         if (has_else) {
             results.push_back(branch());
             c->else_clause = std::move(results.back().e);
+        } else {
+            c->else_clause = LitE(Value(int32_t{0}));
         }
 
         Gen out;
@@ -692,7 +709,7 @@ private:
         const bool int_rows = any_int || any_big || !has_else;
         if (int_rows && (any_num || any_dbl)) out.div_safe = false;
         if ((any_int || !has_else) && out.type != G::INT) out.truth_safe = false;
-        // Today each row keeps its result's type; a missing ELSE is an INTEGER 0.
+        // Today each row keeps its result's type; the written ELSE 0 is an INTEGER 0.
         for (const Gen& r : results) {
             out.type_exact = out.type_exact && r.type_exact && TypeIdOf(r.type) == TypeIdOf(out.type);
         }
@@ -1442,6 +1459,108 @@ TEST(ParallelExpressionDifferentialTest, CompiledMatchesEvaluateExpression) {
     EXPECT_EQ(stats.failures, 0);
     EXPECT_GT(stats.errors, 0u);  // the error path ran
     EXPECT_LE(stats.forgiven_flips, kMaxForgivenFlips);
+}
+
+
+// Which branch the reference takes on each row: its index, kNoBranch, or kRowThrows.
+constexpr int kNoBranch = -1;
+constexpr int kRowThrows = -2;
+
+std::vector<int> TakenBranches(const CaseExpression& c, const std::vector<Tuple>& tuples, const Schema& schema) {
+    std::vector<int> taken(kRows, kNoBranch);
+    for (uint32_t r = 0; r < kRows; ++r) {
+        try {
+            for (size_t w = 0; w < c.when_clauses.size(); ++w) {
+                if (!reference::IsTruthy(reference::EvaluateExpression(c.when_clauses[w].first.get(), tuples[r], schema))) continue;
+                (void)reference::EvaluateExpression(c.when_clauses[w].second.get(), tuples[r], schema);
+                taken[r] = static_cast<int>(w);
+                break;
+            }
+        } catch (const std::exception&) {
+            taken[r] = kRowThrows;
+        }
+    }
+    return taken;
+}
+
+// Evaluates e on rows, leaving out any row that throws alone; returns the rows kept.
+std::vector<uint16_t> EvaluateSkippingErrors(const CompiledExpr& e, const Batch& batch, std::vector<uint16_t> rows, Vector& out) {
+    EvalScratch scratch;
+    try {
+        e.Evaluate(batch, MakeSelection(rows, false), out, scratch);
+        return rows;
+    } catch (const DatabaseException&) {
+    }
+    std::vector<uint16_t> kept;
+    for (uint16_t r : rows) {
+        try {
+            e.Evaluate(batch, MakeSelection({r}, false), out, scratch);
+            kept.push_back(r);
+        } catch (const DatabaseException&) {
+        }
+    }
+    e.Evaluate(batch, MakeSelection(kept, false), out, scratch);
+    return kept;
+}
+
+TEST(ParallelExpressionDifferentialTest, CaseWithoutElseIsNullOnUntakenRows) {
+    // Its own seeds, so the trees above keep their draws. Exact conditions only:
+    // a decimal near a tie could flip a WHEN between the two engines.
+    const Schema schema = MakeSchema();
+    uint64_t untaken_rows = 0;
+    uint64_t taken_rows = 0;
+    int failures = 0;
+    for (uint32_t seed = 1; seed <= 60; ++seed) {
+        Rng rng(1000000 + seed);
+        const Data data = MakeData(rng);
+        const std::vector<Tuple> tuples = MakeTuples(data, schema);
+        Fixture fx;
+        MakeBatch(data, rng, seed % 2 == 0, fx);
+        TreeGen gen(rng, schema);
+        for (int t = 0; t < kTreesPerSeed; ++t) {
+            Gen tree = gen.CaseWithoutElse(kRootDepth);
+            auto& c = static_cast<CaseExpression&>(*tree.e);
+            const bool exact = std::none_of(c.when_clauses.begin(), c.when_clauses.end(), [](const auto& w) {
+                return TouchesDecimal(*w.first) || TruthSeesHiddenIntegers(*w.first) || ValueMayHideIntegers(*w.first);
+            });
+            if (!exact) continue;
+            const std::vector<int> taken = TakenBranches(c, tuples, schema);
+            std::vector<uint16_t> rows;
+            for (uint16_t r = 0; r < kRows; ++r) {
+                if (taken[r] != kRowThrows) rows.push_back(r);
+            }
+
+            // The same CASE with ELSE 0 gives the taken rows' values.
+            const std::string label = "seed " + std::to_string(seed) + " tree " + std::to_string(t) + ": " + Show(c);
+            const std::unique_ptr<CompiledExpr> no_else = CompiledExpr::Compile(c, fx.layout);
+            c.else_clause = LitE(Value(int32_t{0}));
+            const std::unique_ptr<CompiledExpr> with_zero = CompiledExpr::Compile(c, fx.layout);
+            EXPECT_TRUE(no_else->MayBeNull()) << label;
+            ASSERT_EQ(no_else->Type(), with_zero->Type()) << label;
+
+            Vector got(no_else->Type());
+            Vector zero(with_zero->Type());
+            rows = EvaluateSkippingErrors(*no_else, fx.batch, rows, got);
+            rows = EvaluateSkippingErrors(*with_zero, fx.batch, rows, zero);
+            (void)EvaluateSkippingErrors(*no_else, fx.batch, rows, got);
+            for (uint16_t r : rows) {
+                const bool want_null = taken[r] == kNoBranch;
+                (want_null ? untaken_rows : taken_rows) += 1;
+                bool ok = got.IsNullAt(r) == want_null && !zero.IsNullAt(r);
+                if (ok && !want_null) ok = Describe(OurValue(got, r)) == Describe(OurValue(zero, r));
+                if (ok && want_null) ok = Describe(OurValue(got, r)) == Describe(OurValue(zero, r));  // the placeholder is the zero
+                if (!ok && ++failures <= kMaxFailures) {
+                    ADD_FAILURE() << label << " row " << r << ": " << (got.IsNullAt(r) ? "NULL" : Describe(OurValue(got, r)))
+                                  << ", expected " << (want_null ? "NULL" : Describe(OurValue(zero, r)));
+                }
+            }
+        }
+    }
+    std::printf("[ differential ] CASE without ELSE: %llu untaken rows NULL, %llu taken rows checked\n",
+                static_cast<unsigned long long>(untaken_rows), static_cast<unsigned long long>(taken_rows));
+    EXPECT_EQ(failures, 0);
+    EXPECT_GT(untaken_rows, 1000u);
+    EXPECT_GT(taken_rows, 1000u);
 }
 
 }  // namespace shilmandb::parallel

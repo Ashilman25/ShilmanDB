@@ -124,17 +124,31 @@ std::vector<TableRef> Parser::ParseFromClause() {
 }
 
 
+// The words a join can start with.
+static bool StartsJoin(TokenType type) {
+    return type == TokenType::JOIN || type == TokenType::INNER || type == TokenType::LEFT || type == TokenType::RIGHT || type == TokenType::FULL;
+}
+
 std::vector<JoinClause> Parser::ParseJoins() {
     std::vector<JoinClause> joins;
 
-    while (current_token_.type == TokenType::JOIN || current_token_.type == TokenType::INNER || current_token_.type == TokenType::LEFT) {
+    while (StartsJoin(current_token_.type)) {
         auto join_type = JoinType::INNER;
 
         if (current_token_.type == TokenType::LEFT) {
             join_type = JoinType::LEFT;
             Advance();
+            (void)Match(TokenType::OUTER);
         } else if (current_token_.type == TokenType::INNER) {
             Advance();
+        } else if (current_token_.type == TokenType::RIGHT || current_token_.type == TokenType::FULL) {
+            // RIGHT and FULL joins can't run yet, so I refuse them here
+            const Token word = current_token_;
+            const std::string kind = word.type == TokenType::RIGHT ? "RIGHT" : "FULL";
+            Advance();
+            (void)Match(TokenType::OUTER);
+            Expect(TokenType::JOIN);
+            throw ParseException(kind + " JOIN isn't supported yet", word.line, word.column);
         }
 
         Expect(TokenType::JOIN);
@@ -186,12 +200,12 @@ std::unique_ptr<Expression> Parser::ParseExpression() {
 }
 
 std::unique_ptr<Expression> Parser::ParseAndExpr() {
-    auto left = ParseComparison();
+    auto left = ParseNot();
 
     while (current_token_.type == TokenType::AND) {
         Advance();
 
-        auto right = ParseComparison();
+        auto right = ParseNot();
         auto node = std::make_unique<BinaryOp>();
 
         node->op = BinaryOp::Op::AND;
@@ -203,10 +217,40 @@ std::unique_ptr<Expression> Parser::ParseAndExpr() {
     return left;
 }
 
+// NOT binds looser than IS NULL and comparisons,
+// so NOT a = 1 is NOT (a = 1)
+std::unique_ptr<Expression> Parser::ParseNot() {
+    if (current_token_.type != TokenType::NOT) return ParseIsNull();
+    Advance();
+
+    auto node = std::make_unique<UnaryOp>();
+    node->op = UnaryOp::Op::NOT;
+    node->operand = ParseNot();
+    return node;
+}
+
+// A comparison followed by IS [NOT] NULL tests, each of which may be compared again
+std::unique_ptr<Expression> Parser::ParseIsNull() {
+    auto expr = ParseComparison();
+
+    while (Match(TokenType::IS)) {
+        auto node = std::make_unique<NullTest>();
+        node->negated = Match(TokenType::NOT);
+        Expect(TokenType::NULL_LITERAL);
+        node->operand = std::move(expr);
+        expr = ParseComparisonTail(std::move(node));
+    }
+
+    return expr;
+}
+
 //comparisons like <, >, =, <=, >=, !=
 std::unique_ptr<Expression> Parser::ParseComparison() {
-    auto left = ParseAddSub();
+    return ParseComparisonTail(ParseAddSub());
+}
 
+// The comparison, BETWEEN, IN or LIKE that may follow a left operand
+std::unique_ptr<Expression> Parser::ParseComparisonTail(std::unique_ptr<Expression> left) {
     if (current_token_.type == TokenType::NOT) {
         Token peek = lexer_.PeekToken();
         if (peek.type == TokenType::BETWEEN) {
@@ -321,16 +365,14 @@ std::unique_ptr<Expression> Parser::ParseMulDiv() {
     return left;
 }
 
-//parse NOT, unary minus
+//parse unary minus, and a NOT after an operator, as in a = NOT b
 std::unique_ptr<Expression> Parser::ParseUnary() {
     if (current_token_.type == TokenType::NOT) {
         Advance();
 
-        auto operand = ParseUnary();
         auto node = std::make_unique<UnaryOp>();
-
         node->op = UnaryOp::Op::NOT;
-        node->operand = std::move(operand);
+        node->operand = ParseNot();
         return node;
     }
 
@@ -399,6 +441,12 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         
         Advance();
         return node;
+    }
+
+    // NULL: a Literal holding Value(), with no written text
+    if (current_token_.type == TokenType::NULL_LITERAL) {
+        Advance();
+        return std::make_unique<Literal>();
     }
 
     // String literal

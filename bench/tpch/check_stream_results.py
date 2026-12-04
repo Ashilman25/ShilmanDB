@@ -76,8 +76,8 @@ def load_items(folder: Path, sf: str) -> List[Item]:
 
 
 def sqlite_cells(row: tuple) -> List[str]:
-    # ShilmanDB has no NULL: an aggregate over no rows gives 0.
-    return ["0" if value is None else str(value) for value in row]
+    # SQLite's NULL as load_tpch writes one, so NULL matches only NULL.
+    return ["NULL" if value is None else str(value) for value in row]
 
 
 #None when the two answers match, else a short reason

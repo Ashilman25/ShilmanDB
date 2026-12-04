@@ -43,6 +43,8 @@ bool HoldsCase(const Expression* expr) {
         }
         case ExprType::UNARY_OP:
             return HoldsCase(static_cast<const UnaryOp*>(expr)->operand.get());
+        case ExprType::IS_NULL:
+            return HoldsCase(static_cast<const NullTest*>(expr)->operand.get());
         case ExprType::AGGREGATE:
             return HoldsCase(static_cast<const Aggregate*>(expr)->arg.get());
         default:
@@ -153,6 +155,11 @@ bool SameExpression(const Expression& a, const Expression& b) {
             const auto& au = static_cast<const UnaryOp&>(a);
             const auto& bu = static_cast<const UnaryOp&>(b);
             return au.op == bu.op && SameChild(au.operand.get(), bu.operand.get());
+        }
+        case ExprType::IS_NULL: {
+            const auto& an = static_cast<const NullTest&>(a);
+            const auto& bn = static_cast<const NullTest&>(b);
+            return an.negated == bn.negated && SameChild(an.operand.get(), bn.operand.get());
         }
         case ExprType::AGGREGATE: {
             const auto& aa = static_cast<const Aggregate&>(a);

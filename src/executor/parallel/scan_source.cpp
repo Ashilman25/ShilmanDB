@@ -26,8 +26,10 @@ struct ColumnValues {
     std::vector<StringRef> str;      // plain strings, TIMESTAMP text included
     std::vector<uint32_t> codes;     // a DICTIONARY string chunk's codes
     std::vector<StringRef> entries;
+    std::vector<uint8_t> nulls;      // 1 = NULL, per survivor; read only while has_nulls
     uint64_t str_bytes{0};           // at least the survivors' string bytes, each row counted
     bool coded{false};               // held as codes over entries
+    bool has_nulls{false};           // some survivor is NULL
     bool ready{false};               // decoded and lined up with the survivors
 };
 
@@ -75,7 +77,9 @@ void WithValues(ColumnValues& col, const VType& t, Fn&& fn) {
 }
 
 // Copies survivors [from, from + n) into a batch slot; coded strings stay coded.
+// The slot's NULL array, cleared by Batch::Reset, is set only when the column has NULLs.
 void FillSlot(const ColumnValues& col, uint32_t from, uint32_t n, Vector& slot) {
+    if (col.has_nulls) std::memcpy(slot.MutableNulls(), col.nulls.data() + from, n);
     const VType& t = slot.Type();
     if (col.coded) {
         slot.SetDictionary(&col.entries);
@@ -130,12 +134,7 @@ std::vector<uint32_t> ColumnarReadColumns(const TableInfo& table, const std::opt
     return *listed;
 }
 
-// The error for reading a column that holds NULLs.
-std::string ColumnarNullError(const std::string& column) {
-    return "column '" + column + "' holds NULLs, which queries can't read yet";
-}
-
-// Slot types come from the stored column types.
+// Slot types and nullability come from the stored columns.
 InputLayout ScanLayout(const ColumnarTable& table, const std::vector<uint32_t>& columns) {
     const auto& meta = table.Meta().columns;
     InputLayout layout;
@@ -146,6 +145,7 @@ InputLayout ScanLayout(const ColumnarTable& table, const std::vector<uint32_t>& 
         layout.slot_of_column[columns[k]] = static_cast<int>(k);
         layout.slot_types.push_back(VTypeOf(type));
         layout.slot_precision.push_back(type.id == ColumnTypeId::NUMERIC ? type.precision : 0);
+        layout.slot_nullable.push_back(meta[columns[k]].nullable ? 1 : 0);
     }
     return layout;
 }
@@ -189,7 +189,11 @@ void ScanSource::Prepare(QueryContext& ctx) {
     const auto& meta = table_->Meta().columns;
     const size_t n = meta.size();
     types_.clear();
-    for (const auto& column : meta) types_.push_back(VTypeOf(column.type));
+    nullable_.clear();
+    for (const auto& column : meta) {
+        types_.push_back(VTypeOf(column.type));
+        nullable_.push_back(column.nullable);
+    }
 
     // After step s, a column is live if handed up or read later.
     handed_.assign(n, false);
@@ -218,15 +222,6 @@ void ScanSource::Prepare(QueryContext& ctx) {
         if (types_[c].kind == Kind::STRING) string_slots_.push_back(c);
     }
     byte_cap_ = test_batch_bytes != 0 ? test_batch_bytes : kMaxBatchStringBytes;
-
-    // The plan's listed columns first, so the error names the first listed column holding NULLs.
-    refused_ = spec_.refuse_nulls;
-    for (uint32_t c : refused_) {
-        if (c >= n) throw DatabaseException(spec_.table + ": no column " + std::to_string(c) + " to read");
-    }
-    for (uint32_t c : read_) {
-        if (std::find(refused_.begin(), refused_.end(), c) == refused_.end()) refused_.push_back(c);
-    }
 
     // A skipped row group never becomes a morsel, so it costs no page read.
     groups_.clear();
@@ -332,11 +327,6 @@ void ScanSource::StartMorsel(size_t morsel, LocalState& local) const {
     auto& l = static_cast<Local&>(local);
     const size_t group = groups_[morsel];
 
-    // Refused before any read, whether or not c is decoded.
-    for (uint32_t c : refused_) {
-        if (table_->ChunkAt(group, c).null_count > 0) throw DatabaseException(ColumnarNullError(table_->Meta().columns[c].name));
-    }
-
     // The last morsel's batches are all consumed, so its strings can go.
     l.arena.Clear();
     for (uint32_t c : read_) l.columns[c].ready = false;
@@ -405,6 +395,8 @@ void ScanSource::Decode(Local& l, uint32_t column) const {
     const bool gather = whole && !all;
 
     const size_t arena_before = l.arena.BytesUsed();
+    const bool flagged = nullable_[column] && table_->ChunkAt(l.group, column).null_count > 0;
+    uint8_t* flags = flagged ? Room(gather ? l.whole.nulls : col.nulls, count) : nullptr;
 
     // read writes count values: straight into target, or into scratch to gather from.
     auto fill = [&](auto& target, auto& scratch, auto read) {
@@ -420,30 +412,38 @@ void ScanSource::Decode(Local& l, uint32_t column) const {
     switch (PhysicalKindOf(type)) {
         case PhysicalKind::INT64:
             if (type.id == ColumnTypeId::TIMESTAMP) {
-                // Formatted as text (see FormatTimestamp), for the survivors only.
-                table_->ReadRows(l.group, column, rows, count, Room(l.micros, count));
+                table_->ReadRows(l.group, column, rows, count, Room(l.micros, count), flags);
                 StringRef* text = Room(col.str, n);
-                for (uint32_t i = 0; i < n; ++i) text[i] = l.arena.Copy(FormatTimestamp(l.micros[gather ? l.rows[i] : i]));
+                if (flags == nullptr) {
+                    for (uint32_t i = 0; i < n; ++i) text[i] = l.arena.Copy(FormatTimestamp(l.micros[gather ? l.rows[i] : i]));
+                } else {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const uint32_t at = gather ? l.rows[i] : i;
+                        text[i] = flags[at] != 0 ? StringRef{"", 0} : l.arena.Copy(FormatTimestamp(l.micros[at]));
+                    }
+                }
             } else {
-                fill(col.i64, l.whole.i64, [&](int64_t* out) { table_->ReadRows(l.group, column, rows, count, out); });
+                fill(col.i64, l.whole.i64, [&](int64_t* out) { table_->ReadRows(l.group, column, rows, count, out, flags); });
             }
             break;
         case PhysicalKind::INT128:
-            fill(col.i128, l.whole.i128, [&](__int128* out) { table_->ReadRows(l.group, column, rows, count, out); });
+            fill(col.i128, l.whole.i128, [&](__int128* out) { table_->ReadRows(l.group, column, rows, count, out, flags); });
             break;
         case PhysicalKind::DOUBLE:
-            fill(col.f64, l.whole.f64, [&](double* out) { table_->ReadRows(l.group, column, rows, count, out); });
+            fill(col.f64, l.whole.f64, [&](double* out) { table_->ReadRows(l.group, column, rows, count, out, flags); });
             break;
         case PhysicalKind::STRING:
             if (table_->ChunkAt(l.group, column).encoding == Encoding::DICTIONARY) {
                 table_->ReadDictionary(l.group, column, col.entries, l.arena);
-                fill(col.codes, l.whole.codes, [&](uint32_t* out) { table_->ReadCodes(l.group, column, rows, count, out); });
+                fill(col.codes, l.whole.codes, [&](uint32_t* out) { table_->ReadCodes(l.group, column, rows, count, out, flags); });
                 col.coded = true;
             } else {
-                fill(col.str, l.whole.str, [&](StringRef* out) { table_->ReadRows(l.group, column, rows, count, out, l.arena); });
+                fill(col.str, l.whole.str, [&](StringRef* out) { table_->ReadRows(l.group, column, rows, count, out, l.arena, flags); });
             }
             break;
     }
+    if (flagged && gather) Gather(l.whole.nulls, l.rows.data(), n, col.nulls);
+    col.has_nulls = flagged && std::memchr(col.nulls.data(), 1, n) != nullptr;
     col.ready = true;
     // A CONSTANT chunk's rows all point at one copy, so it counts once per survivor.
     const bool shared = PhysicalKindOf(type) == PhysicalKind::STRING && table_->ChunkAt(l.group, column).encoding == Encoding::CONSTANT;
@@ -478,6 +478,7 @@ void ScanSource::Narrow(Local& l, size_t step) const {
         if (!col.ready) continue;
         if (handed_[c] || last_use_[c] > step) {
             WithValues(col, types_[c], [&](auto& values) { Keep(values, l.kept); });
+            if (col.has_nulls) Keep(col.nulls, l.kept);
         } else {
             col.ready = false;
         }
@@ -500,13 +501,27 @@ bool ScanSource::NextBatch(LocalState& local, Batch& out) const {
 }
 
 // A batch ends once its string bytes pass the cap, keeping the row that
-// passed it, so it always holds at least one row.
+// passed it, so it always holds at least one row. NULLs count nothing.
 uint32_t ScanSource::RowsWithinCap(const Local& l, uint32_t n) const {
+    const bool nulls = std::any_of(string_slots_.begin(), string_slots_.end(), [&](uint32_t c) { return l.columns[c].has_nulls; });
     uint64_t bytes = 0;
+    if (!nulls) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t row = l.cursor + i;
+            for (uint32_t c : string_slots_) {
+                const ColumnValues& col = l.columns[c];
+                bytes += col.coded ? col.entries[col.codes[row]].size : col.str[row].size;
+            }
+            if (bytes > byte_cap_) return i + 1;
+        }
+        return n;
+    }
+    
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t row = l.cursor + i;
         for (uint32_t c : string_slots_) {
             const ColumnValues& col = l.columns[c];
+            if (col.has_nulls && col.nulls[row] != 0) continue;
             bytes += col.coded ? col.entries[col.codes[row]].size : col.str[row].size;
         }
         if (bytes > byte_cap_) return i + 1;

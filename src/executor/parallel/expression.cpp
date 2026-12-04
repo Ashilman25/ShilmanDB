@@ -56,9 +56,10 @@ struct ScratchAccess {
         return v;
     }
 
-    // Takes a vector back, in plain form.
+    // Takes a vector back, in plain form and with no NULLs.
     static void GiveVector(EvalScratch& s, std::unique_ptr<Vector> v) {
         if (v->Type().kind == Kind::STRING) v->SetDictionary(nullptr);
+        v->ClearNulls();
         s.vectors_[StorageOf(v->Type())].push_back(std::move(v));
     }
 
@@ -230,6 +231,105 @@ void MergeInto(const Selection& a, const Selection& b, Selection& sel) {
     while (i < na) o[n++] = pa[i++];
     while (j < nb) o[n++] = pb[j++];
     Narrow(sel, n);
+}
+
+// NULL flags
+
+// A batch's worth of zero flags, read in place of a missing NULL array.
+constexpr uint8_t kNoNulls[kBatchSize] = {};
+
+// The array itself, or the zeros when there is none.
+const uint8_t* OrNoNulls(const uint8_t* nulls) {
+    return nulls != nullptr ? nulls : kNoNulls;
+}
+
+// Keeps the rows where test(row) == want that neither NULL array marks.
+// With no arrays it's the plain filter; test never sees a NULL row.
+template <typename Test>
+void KeepRows(Selection& sel, const uint8_t* a, const uint8_t* b, bool want, Test test) {
+    if (a == nullptr && b == nullptr) {
+        if (want) {
+            FilterRows(sel, test);
+        } else {
+            FilterRows(sel, [&test](uint32_t i) { return !test(i); });
+        }
+        return;
+    }
+    const uint8_t* na = OrNoNulls(a);
+    const uint8_t* nb = OrNoNulls(b);
+    FilterRows(sel, [&](uint32_t i) { return (na[i] | nb[i]) == 0 && test(i) == want; });
+}
+
+// Writes the placeholder (0, 0.0 or '') into each flagged row; strings must be plain.
+void WritePlaceholders(const Selection& rows, const uint8_t* flags, Vector& out) {
+    switch (StorageOf(out.Type())) {
+        case kI64: {
+            int64_t* o = out.I64();
+            ForRows(rows, [&](uint32_t i) {
+                if (flags[i] != 0) o[i] = 0;
+            });
+            break;
+        }
+        case kI128: {
+            __int128* o = out.I128();
+            ForRows(rows, [&](uint32_t i) {
+                if (flags[i] != 0) o[i] = 0;
+            });
+            break;
+        }
+        case kF64: {
+            double* o = out.F64();
+            ForRows(rows, [&](uint32_t i) {
+                if (flags[i] != 0) o[i] = 0.0;
+            });
+            break;
+        }
+        case kStr: {
+            StringRef* o = out.Str();
+            ForRows(rows, [&](uint32_t i) {
+                if (flags[i] != 0) o[i] = StringRef{"", 0};
+            });
+            break;
+        }
+    }
+}
+
+// Copies the rows' flags (nullptr: none) into out with a placeholder behind
+// each NULL; when no row is NULL, out's array goes out of use instead.
+void SetNulls(const Selection& rows, const uint8_t* from, Vector& out) {
+    bool any = false;
+    if (from != nullptr) ForRows(rows, [&](uint32_t i) { any = any || from[i] != 0; });
+    if (!any) {
+        out.ClearNulls();
+        return;
+    }
+    uint8_t* flags = out.MutableNulls();
+    ForRows(rows, [&](uint32_t i) { flags[i] = from[i] != 0 ? 1 : 0; });
+    WritePlaceholders(rows, flags, out);
+}
+
+// Runs kernel on the rows neither array marks NULL, so its checks skip NULL rows,
+// then flags the NULL rows with placeholders. With no arrays: every row, no flags.
+template <typename Kernel>
+void RunStrict(const Selection& rows, const uint8_t* a, const uint8_t* b, Vector& out, EvalScratch& s, Kernel kernel) {
+    if (a == nullptr && b == nullptr) {
+        kernel(rows);
+        out.ClearNulls();
+        return;
+    }
+    const uint8_t* na = OrNoNulls(a);
+    const uint8_t* nb = OrNoNulls(b);
+    TempSelection valid(s);
+    CopySelection(rows, *valid);
+    FilterRows(*valid, [&](uint32_t i) { return (na[i] | nb[i]) == 0; });
+    kernel(*valid);
+    if ((*valid).Size() == rows.Size()) {
+        out.ClearNulls();
+        return;
+    }
+    uint8_t* flags = out.MutableNulls();
+    ForRows(rows, [&](uint32_t i) { flags[i] = (na[i] | nb[i]) != 0 ? 1 : 0; });
+    WritePlaceholders(rows, flags, out);
 }
 
 // Small helpers
@@ -462,12 +562,16 @@ void Map2(const Selection& rows, const A& a, const B& b, O* out, F f) {
 class Node;
 using NodePtr = std::unique_ptr<Node>;
 
-// A compiled node: its type, its digit bound, and how to read its values.
+// A compiled node: its type, its digit bound, whether it may be NULL,
+// and how to read its values.
 class Node : public CompiledExpr {
 public:
-    Node(VType type, uint8_t precision) : type_(type), precision_(precision) {}
+    Node(VType type, uint8_t precision, bool may_be_null = false) : type_(type), precision_(precision), may_be_null_(may_be_null) {}
 
     [[nodiscard]] VType Type() const override { return type_; }
+
+    // Fixed when the node is built.
+    [[nodiscard]] bool MayBeNull() const final { return may_be_null_; }
 
     // Most digits a DECIMAL, or an integer meeting one, can hold.
     [[nodiscard]] uint8_t Precision() const { return precision_; }
@@ -478,10 +582,19 @@ public:
     // True when every child is a constant, so this node can fold.
     [[nodiscard]] virtual bool ChildrenConstant() const = 0;
 
-    // Evaluates, then keeps the rows whose value is a true INTEGER.
+    // True when a NULL constant child makes every row NULL, so it folds.
+    [[nodiscard]] virtual bool NullChild() const { return false; }
+
+    // Evaluates, then keeps the rows whose value is a true INTEGER and not NULL.
     void Select(const Batch& in, Selection& sel, EvalScratch& scratch) const override;
 
+    // The rest of Select's rows when nothing can be NULL, else FalseRows.
+    void SelectFalse(const Batch& in, Selection& sel, EvalScratch& scratch) const final;
+
 protected:
+    // SelectFalse for a node that may be NULL: rows neither true nor NULL.
+    virtual void FalseRows(const Batch& in, Selection& sel, EvalScratch& scratch) const;
+
     // Debug check that out keeps values where this node writes them.
     void CheckOut(const Vector& out) const {
         assert(StorageOf(out.Type()) == StorageOf(type_) && "output vector has the wrong storage");
@@ -491,6 +604,7 @@ protected:
 private:
     VType type_;
     uint8_t precision_;
+    bool may_be_null_;
 };
 
 // A child's values for `rows`: its batch vector, or a scratch vector it fills.
@@ -501,6 +615,11 @@ const Vector& ValuesOf(const Node& n, const Batch& in, const Selection& rows, Ev
     return out;
 }
 
+// A child's NULL flags in v; nullptr when the child can't be NULL.
+const uint8_t* NullsOf(const Node& n, const Vector& v) {
+    return n.MayBeNull() ? v.Nulls() : nullptr;
+}
+
 void Node::Select(const Batch& in, Selection& sel, EvalScratch& scratch) const {
     TempVector hold(scratch);
     const Vector& v = ValuesOf(*this, in, sel, scratch, hold);  // runs even when nothing can be true, for errors
@@ -509,32 +628,75 @@ void Node::Select(const Batch& in, Selection& sel, EvalScratch& scratch) const {
         return;
     }
     const int64_t* a = v.I64();
-    FilterRows(sel, [a](uint32_t i) { return a[i] != 0; });
+    KeepRows(sel, NullsOf(*this, v), nullptr, true, [a](uint32_t i) { return a[i] != 0; });
 }
 
-// A node whose value is 1 or 0; Evaluate is built from Select.
+void Node::SelectFalse(const Batch& in, Selection& sel, EvalScratch& scratch) const {
+    if (may_be_null_) {
+        FalseRows(in, sel, scratch);
+        return;
+    }
+    TempSelection yes(scratch);
+    CopySelection(sel, *yes);
+    Select(in, *yes, scratch);
+    Subtract(sel, *yes, sel);
+}
+
+// Non-NULL rows whose value is zero; a never-true value is false wherever it isn't NULL.
+void Node::FalseRows(const Batch& in, Selection& sel, EvalScratch& scratch) const {
+    TempVector hold(scratch);
+    const Vector& v = ValuesOf(*this, in, sel, scratch, hold);
+    if (!CanBeTrue(type_)) {
+        KeepRows(sel, NullsOf(*this, v), nullptr, true, [](uint32_t) { return true; });
+        return;
+    }
+    const int64_t* a = v.I64();
+    KeepRows(sel, NullsOf(*this, v), nullptr, true, [a](uint32_t i) { return a[i] == 0; });
+}
+
+// A node whose value is 1, 0 or NULL, built from Select and SelectFalse.
 class PredicateNode : public Node {
 public:
-    PredicateNode() : Node(kBoolType, 1) {}
+    explicit PredicateNode(bool may_be_null) : Node(kBoolType, 1, may_be_null) {}
 
-    // 1 for the rows Select keeps, 0 for the others.
+    // 1 for the rows Select keeps, 0 for the others; when it may be NULL,
+    // the rows neither Select nor SelectFalse keeps are NULL.
     void Evaluate(const Batch& in, const Selection& rows, Vector& out, EvalScratch& scratch) const override {
         CheckOut(out);
-        TempSelection keep(scratch);
-        CopySelection(rows, *keep);
-        Select(in, *keep, scratch);
+        TempSelection yes(scratch);
+        CopySelection(rows, *yes);
+        Select(in, *yes, scratch);
         int64_t* o = out.I64();
         ForRows(rows, [o](uint32_t i) { o[i] = 0; });
-        ForRows(*keep, [o](uint32_t i) { o[i] = 1; });
+        ForRows(*yes, [o](uint32_t i) { o[i] = 1; });
+        if (!MayBeNull()) {
+            out.ClearNulls();
+            return;
+        }
+        TempSelection no(scratch);
+        CopySelection(rows, *no);
+        SelectFalse(in, *no, scratch);
+        if ((*yes).Size() + (*no).Size() == rows.Size()) {
+            out.ClearNulls();
+            return;
+        }
+        uint8_t* flags = out.MutableNulls();
+        ForRows(rows, [flags](uint32_t i) { flags[i] = 1; });
+        ForRows(*yes, [flags](uint32_t i) { flags[i] = 0; });
+        ForRows(*no, [flags](uint32_t i) { flags[i] = 0; });
     }
+
+protected:
+    // Every predicate that may be NULL says which rows are false.
+    void FalseRows(const Batch& in, Selection& sel, EvalScratch& scratch) const override = 0;
 };
 
 // Column 
 
-// Reads one slot of the batch.
+// Reads one slot of the batch; nullable when the layout marks the slot.
 class ColumnNode final : public Node {
 public:
-    ColumnNode(uint32_t slot, VType type, uint8_t precision) : Node(type, precision), slot_(slot) {}
+    ColumnNode(uint32_t slot, VType type, uint8_t precision, bool nullable) : Node(type, precision, nullable), slot_(slot) {}
 
     bool ChildrenConstant() const override { return false; }
 
@@ -544,10 +706,11 @@ public:
         return &in.slots[slot_];
     }
 
-    // Copies the rows' values; strings come out plain.
+    // Copies the rows' values and NULL flags; strings come out plain.
     void Evaluate(const Batch& in, const Selection& rows, Vector& out, EvalScratch&) const override {
         CheckOut(out);
         const Vector& src = *Direct(in);
+        const uint8_t* nulls = NullsOf(*this, src);
         switch (StorageOf(Type())) {
             case kI64: {
                 const int64_t* a = src.I64();
@@ -570,10 +733,16 @@ public:
             case kStr: {
                 out.SetDictionary(nullptr);
                 StringRef* o = out.Str();
-                ForRows(rows, [&](uint32_t i) { o[i] = src.StrAt(i); });
+                if (nulls != nullptr) {
+                    // A dictionary NULL's code is never looked up.
+                    ForRows(rows, [&](uint32_t i) { o[i] = nulls[i] != 0 ? StringRef{"", 0} : src.StrAt(i); });
+                } else {
+                    ForRows(rows, [&](uint32_t i) { o[i] = src.StrAt(i); });
+                }
                 break;
             }
         }
+        SetNulls(rows, nulls, out);
     }
 
 private:
@@ -582,13 +751,21 @@ private:
 
 //  Constant 
 
-// A literal or a folded sub-expression: one value for every row.
+// A literal or a folded sub-expression: one value, or NULL, for every row.
+// A NULL literal starts untyped (text) and takes the type of what it meets.
 class ConstantNode final : public Node {
 public:
-    ConstantNode(VType type, uint8_t precision, int64_t i64, __int128 i128, double f64, std::string str) : Node(type, precision), i64_(i64), i128_(i128), f64_(f64), str_(std::move(str)) {}
+    ConstantNode(VType type, uint8_t precision, int64_t i64, __int128 i128, double f64, std::string str, bool null = false, bool untyped = false)
+        : Node(type, precision, null), i64_(i64), i128_(i128), f64_(f64), str_(std::move(str)), untyped_(untyped) {}
 
     bool IsConstant() const override { return true; }
     bool ChildrenConstant() const override { return false; }
+
+    // A NULL constant's values are the placeholders.
+    bool IsNull() const { return MayBeNull(); }
+
+    // A NULL literal no other side has typed yet.
+    bool IsUntyped() const { return untyped_; }
 
     int64_t I64() const { return i64_; }
     __int128 I128() const { return Type().wide ? i128_ : i64_; }
@@ -625,17 +802,27 @@ public:
                 break;
             }
         }
+        if (!IsNull()) {
+            out.ClearNulls();
+            return;
+        }
+        uint8_t* flags = out.MutableNulls();
+        ForRows(rows, [flags](uint32_t i) { flags[i] = 1; });
     }
 
     void Select(const Batch&, Selection& sel, EvalScratch&) const override {
-        if (!(CanBeTrue(Type()) && i64_ != 0)) sel.Resize(0);
+        if (IsNull() || !(CanBeTrue(Type()) && i64_ != 0)) sel.Resize(0);
     }
+
+protected:
+    void FalseRows(const Batch&, Selection& sel, EvalScratch&) const override { sel.Resize(0); }
 
 private:
     int64_t i64_;
     __int128 i128_;
     double f64_;
     std::string str_;  // owns a string constant's bytes
+    bool untyped_;
 };
 
 template <>
@@ -678,6 +865,31 @@ NodePtr MakeString(std::string s) {
     return std::make_unique<ConstantNode>(MakeType(Kind::STRING, TypeId::VARCHAR), 0, 0, 0, 0.0, std::move(s));
 }
 
+// A NULL of type t for every row.
+NodePtr MakeNull(const VType& t, uint8_t precision) {
+    return std::make_unique<ConstantNode>(t, precision, 0, 0, 0.0, std::string(), true);
+}
+
+// A NULL literal: text, as Postgres reads an unknown, until another side types it.
+NodePtr MakeUntypedNull() {
+    return std::make_unique<ConstantNode>(MakeType(Kind::STRING, TypeId::VARCHAR), 0, 0, 0, 0.0, std::string(), true, true);
+}
+
+// True for a NULL constant, typed or not.
+bool IsNullConstant(const Node& n) {
+    return n.IsConstant() && AsConstant(n).IsNull();
+}
+
+// True for a NULL literal that hasn't met a type.
+bool IsUntypedNull(const Node& n) {
+    return n.IsConstant() && AsConstant(n).IsUntyped();
+}
+
+// An untyped NULL beside a typed side takes that side's type and digits.
+void TypeNullLike(NodePtr& n, const Node& other) {
+    if (IsUntypedNull(*n) && !IsUntypedNull(other)) n = MakeNull(other.Type(), other.Precision());
+}
+
 // Digits for a decimal: at least its scale and 1, and 19 when wide,
 // so a wide value never meets a sum or product that narrows it.
 uint8_t DecimalDigits(int digits, uint8_t scale, bool wide) {
@@ -706,32 +918,38 @@ NodePtr ConstantFrom(const VType& t, const Vector& v, uint32_t row) {
 }
 
 // Calls fn with the child as a VecArg or, for a constant, a ConstArg.
+// nulls gets the child's NULL flags first, or nullptr when it has none.
 template <typename T, typename Fn>
-void WithArg(const Node& n, const Batch& in, const Selection& rows, EvalScratch& s, TempVector& hold, Fn&& fn) {
+void WithArg(const Node& n, const Batch& in, const Selection& rows, EvalScratch& s, TempVector& hold, const uint8_t*& nulls, Fn&& fn) {
     if (n.IsConstant()) {
+        assert(!IsNullConstant(n) && "a NULL constant folds before a kernel reads it");
+        nulls = nullptr;
         fn(ConstArg<T>{AsConstant(n).As<T>()});
     } else {
-        fn(VecArg<T>{DataOf<T>(ValuesOf(n, in, rows, s, hold))});
+        const Vector& v = ValuesOf(n, in, rows, s, hold);
+        nulls = NullsOf(n, v);
+        fn(VecArg<T>{DataOf<T>(v)});
     }
 }
 
 // The same for a decimal, read in whichever width it is held.
 template <typename Fn>
-void WithDecimalArg(const Node& n, const Batch& in, const Selection& rows, EvalScratch& s, TempVector& hold, Fn&& fn) {
+void WithDecimalArg(const Node& n, const Batch& in, const Selection& rows, EvalScratch& s, TempVector& hold, const uint8_t*& nulls, Fn&& fn) {
     if (StorageOf(n.Type()) == kI128) {
-        WithArg<__int128>(n, in, rows, s, hold, fn);
+        WithArg<__int128>(n, in, rows, s, hold, nulls, fn);
     } else {
-        WithArg<int64_t>(n, in, rows, s, hold, fn);
+        WithArg<int64_t>(n, in, rows, s, hold, nulls, fn);
     }
 }
 
 // Calls fn(a, b) with both children read as T, the left one first.
+// ln and rn get their NULL flags.
 template <typename T, typename Fn>
-void WithArgs(const Node& l, const Node& r, const Batch& in, const Selection& rows, EvalScratch& s, Fn&& fn) {
+void WithArgs(const Node& l, const Node& r, const Batch& in, const Selection& rows, EvalScratch& s, const uint8_t*& ln, const uint8_t*& rn, Fn&& fn) {
     TempVector hl(s);
     TempVector hr(s);
-    WithArg<T>(l, in, rows, s, hl, [&](const auto& a) {
-        WithArg<T>(r, in, rows, s, hr, [&](const auto& b) { fn(a, b); });
+    WithArg<T>(l, in, rows, s, hl, ln, [&](const auto& a) {
+        WithArg<T>(r, in, rows, s, hr, rn, [&](const auto& b) { fn(a, b); });
     });
 }
 
@@ -743,37 +961,42 @@ enum class CastOp : uint8_t { INT_TO_DOUBLE, DECIMAL_TO_DOUBLE, TO_DECIMAL };
 class CastNode final : public Node {
 public:
     // checked: a wide result may pass 38 digits, so each value is checked.
-    CastNode(CastOp op, NodePtr child, VType to, uint8_t precision, bool checked = false) : Node(to, precision), op_(op), child_(std::move(child)), checked_(checked) {}
+    CastNode(CastOp op, NodePtr child, VType to, uint8_t precision, bool checked = false)
+        : Node(to, precision, child->MayBeNull()), op_(op), child_(std::move(child)), checked_(checked) {}
 
     bool ChildrenConstant() const override { return child_->IsConstant(); }
+    bool NullChild() const override { return IsNullConstant(*child_); }
 
+    // NULL rows stay NULL and are never converted, so a checked cast skips them.
     void Evaluate(const Batch& in, const Selection& rows, Vector& out, EvalScratch& s) const override {
         CheckOut(out);
         TempVector hold(s);
         const Vector& src = ValuesOf(*child_, in, rows, s, hold);
         const VType from = child_->Type();
-        switch (op_) {
-            case CastOp::INT_TO_DOUBLE: {
-                const int64_t* a = src.I64();
-                double* o = out.F64();
-                ForRows(rows, [&](uint32_t i) { o[i] = static_cast<double>(a[i]); });
-                break;
-            }
-            case CastOp::DECIMAL_TO_DOUBLE: {
-                double* o = out.F64();
-                if (from.wide) {
-                    const __int128* a = src.I128();
-                    ForRows(rows, [&](uint32_t i) { o[i] = DecimalToDouble(a[i], from.scale); });
-                } else {
+        RunStrict(rows, NullsOf(*child_, src), nullptr, out, s, [&](const Selection& on) {
+            switch (op_) {
+                case CastOp::INT_TO_DOUBLE: {
                     const int64_t* a = src.I64();
-                    ForRows(rows, [&](uint32_t i) { o[i] = DecimalToDouble(a[i], from.scale); });
+                    double* o = out.F64();
+                    ForRows(on, [&](uint32_t i) { o[i] = static_cast<double>(a[i]); });
+                    break;
                 }
-                break;
+                case CastOp::DECIMAL_TO_DOUBLE: {
+                    double* o = out.F64();
+                    if (from.wide) {
+                        const __int128* a = src.I128();
+                        ForRows(on, [&](uint32_t i) { o[i] = DecimalToDouble(a[i], from.scale); });
+                    } else {
+                        const int64_t* a = src.I64();
+                        ForRows(on, [&](uint32_t i) { o[i] = DecimalToDouble(a[i], from.scale); });
+                    }
+                    break;
+                }
+                case CastOp::TO_DECIMAL:
+                    ToDecimal(src, from, on, out);
+                    break;
             }
-            case CastOp::TO_DECIMAL:
-                ToDecimal(src, from, rows, out);
-                break;
-        }
+        });
     }
 
 private:
@@ -830,26 +1053,38 @@ private:
 class ArithmeticNode final : public Node {
 public:
     // WIDE takes either width on each side; checked: the result may pass 38 digits.
-    ArithmeticNode(BinaryOp::Op op, Domain domain, NodePtr l, NodePtr r, VType type, uint8_t precision, bool checked = false) : Node(type, precision), op_(op), domain_(domain), l_(std::move(l)), r_(std::move(r)), checked_(checked) {}
+    ArithmeticNode(BinaryOp::Op op, Domain domain, NodePtr l, NodePtr r, VType type, uint8_t precision, bool checked = false)
+        : Node(type, precision, l->MayBeNull() || r->MayBeNull()), op_(op), domain_(domain), l_(std::move(l)), r_(std::move(r)), checked_(checked) {}
 
     bool ChildrenConstant() const override { return l_->IsConstant() && r_->IsConstant(); }
+    bool NullChild() const override { return IsNullConstant(*l_) || IsNullConstant(*r_); }
 
+    // A row NULL on either side is NULL, and the kernel never sees it:
+    // no division by its zero, no overflow check on its placeholder.
     void Evaluate(const Batch& in, const Selection& rows, Vector& out, EvalScratch& s) const override {
         CheckOut(out);
+        const uint8_t* ln = nullptr;
+        const uint8_t* rn = nullptr;
         switch (domain_) {
             case Domain::I64:
-                WithArgs<int64_t>(*l_, *r_, in, rows, s, [&](const auto& a, const auto& b) { RunI64(rows, a, b, out.I64()); });
+                WithArgs<int64_t>(*l_, *r_, in, rows, s, ln, rn, [&](const auto& a, const auto& b) {
+                    RunStrict(rows, ln, rn, out, s, [&](const Selection& on) { RunI64(on, a, b, out.I64()); });
+                });
                 break;
             case Domain::WIDE: {
                 TempVector hl(s);
                 TempVector hr(s);
-                WithDecimalArg(*l_, in, rows, s, hl, [&](const auto& a) {
-                    WithDecimalArg(*r_, in, rows, s, hr, [&](const auto& b) { RunWide(rows, a, b, out.I128()); });
+                WithDecimalArg(*l_, in, rows, s, hl, ln, [&](const auto& a) {
+                    WithDecimalArg(*r_, in, rows, s, hr, rn, [&](const auto& b) {
+                        RunStrict(rows, ln, rn, out, s, [&](const Selection& on) { RunWide(on, a, b, out.I128()); });
+                    });
                 });
                 break;
             }
             case Domain::F64:
-                WithArgs<double>(*l_, *r_, in, rows, s, [&](const auto& a, const auto& b) { RunF64(rows, a, b, out.F64()); });
+                WithArgs<double>(*l_, *r_, in, rows, s, ln, rn, [&](const auto& a, const auto& b) {
+                    RunStrict(rows, ln, rn, out, s, [&](const Selection& on) { RunF64(on, a, b, out.F64()); });
+                });
                 break;
             case Domain::STR:
                 assert(false && "no string arithmetic");
@@ -942,113 +1177,111 @@ private:
 
 class NegateNode final : public Node {
 public:
-    explicit NegateNode(NodePtr child) : Node(child->Type(), child->Precision()), child_(std::move(child)) {}
+    explicit NegateNode(NodePtr child) : Node(child->Type(), child->Precision(), child->MayBeNull()), child_(std::move(child)) {}
 
     bool ChildrenConstant() const override { return child_->IsConstant(); }
+    bool NullChild() const override { return IsNullConstant(*child_); }
 
+    // NULL rows stay NULL with the placeholder.
     void Evaluate(const Batch& in, const Selection& rows, Vector& out, EvalScratch& s) const override {
         CheckOut(out);
         TempVector hold(s);
         const Vector& src = ValuesOf(*child_, in, rows, s, hold);
-        switch (StorageOf(Type())) {
-            case kI64: {
-                const int64_t* a = src.I64();
-                int64_t* o = out.I64();
-                ForRows(rows, [&](uint32_t i) { o[i] = WrapNeg(a[i]); });
-                break;
+        RunStrict(rows, NullsOf(*child_, src), nullptr, out, s, [&](const Selection& on) {
+            switch (StorageOf(Type())) {
+                case kI64: {
+                    const int64_t* a = src.I64();
+                    int64_t* o = out.I64();
+                    ForRows(on, [&](uint32_t i) { o[i] = WrapNeg(a[i]); });
+                    break;
+                }
+                case kI128: {
+                    const __int128* a = src.I128();  // within 38 digits, so negating is safe
+                    __int128* o = out.I128();
+                    ForRows(on, [&](uint32_t i) { o[i] = -a[i]; });
+                    break;
+                }
+                case kF64: {
+                    const double* a = src.F64();
+                    double* o = out.F64();
+                    ForRows(on, [&](uint32_t i) { o[i] = -a[i]; });
+                    break;
+                }
+                case kStr:
+                    assert(false && "no string negation");
+                    break;
             }
-            case kI128: {
-                const __int128* a = src.I128();  // within 38 digits, so negating is safe
-                __int128* o = out.I128();
-                ForRows(rows, [&](uint32_t i) { o[i] = -a[i]; });
-                break;
-            }
-            case kF64: {
-                const double* a = src.F64();
-                double* o = out.F64();
-                ForRows(rows, [&](uint32_t i) { o[i] = -a[i]; });
-                break;
-            }
-            case kStr:
-                assert(false && "no string negation");
-                break;
-        }
+        });
     }
 
 private:
     NodePtr child_;
 };
 
-// Keeps the rows where pred(string) is true. On a dictionary no bigger than the
-// selection, pred runs once per entry and rows look up their code.
+// Keeps the rows where pred(string) == want, never a NULL row; nulls may be nullptr.
+// On a dictionary no bigger than the selection, pred runs once per entry and rows
+// look up their code; a NULL row's code is masked before it's looked up.
 // Testing entries no row uses is safe only because string predicates never throw.
 template <typename Pred>
-void FilterStrings(const Vector& v, Selection& sel, EvalScratch& s, Pred pred) {
+void FilterStrings(const Vector& v, const uint8_t* nulls, Selection& sel, EvalScratch& s, bool want, Pred pred) {
     if (v.IsDictionary() && v.Entries().size() <= sel.Size()) {
         const std::vector<StringRef>& entries = v.Entries();
         TempTable table(s);
         std::vector<uint8_t>& t = *table;
         t.resize(entries.size());
-        for (size_t e = 0; e < entries.size(); ++e) t[e] = pred(entries[e]) ? 1 : 0;
+        for (size_t e = 0; e < entries.size(); ++e) t[e] = pred(entries[e]) == want ? 1 : 0;
         const uint32_t* codes = v.Codes();
         const uint8_t* hit = t.data();
-        FilterRows(sel, [&](uint32_t i) { return hit[codes[i]] != 0; });
+        if (nulls != nullptr) {
+            FilterRows(sel, [&](uint32_t i) { return nulls[i] == 0 && hit[codes[i]] != 0; });
+        } else {
+            FilterRows(sel, [&](uint32_t i) { return hit[codes[i]] != 0; });
+        }
         return;
     }
-    FilterRows(sel, [&](uint32_t i) { return pred(v.StrAt(i)); });
+    KeepRows(sel, nulls, nullptr, want, [&](uint32_t i) { return pred(v.StrAt(i)); });
 }
 
 //  Compare 
 
 // = <> < > <= >= on two children already in one domain.
+// A row NULL on either side is NULL.
 class CompareNode final : public PredicateNode {
 public:
-    CompareNode(BinaryOp::Op op, Domain domain, NodePtr l, NodePtr r, uint8_t shift_l, uint8_t shift_r) : op_(op), domain_(domain), l_(std::move(l)), r_(std::move(r)), shift_l_(shift_l), shift_r_(shift_r) {}
+    CompareNode(BinaryOp::Op op, Domain domain, NodePtr l, NodePtr r, uint8_t shift_l, uint8_t shift_r) : PredicateNode(l->MayBeNull() || r->MayBeNull()), op_(op), domain_(domain), l_(std::move(l)), r_(std::move(r)), shift_l_(shift_l), shift_r_(shift_r) {}
 
     bool ChildrenConstant() const override { return l_->IsConstant() && r_->IsConstant(); }
+    bool NullChild() const override { return IsNullConstant(*l_) || IsNullConstant(*r_); }
 
-    void Select(const Batch& in, Selection& sel, EvalScratch& s) const override {
-        switch (domain_) {
-            case Domain::I64:
-                WithArgs<int64_t>(*l_, *r_, in, sel, s, [&](const auto& a, const auto& b) {
-                    WithCmp(op_, [&](auto cmp) { FilterRows(sel, [&](uint32_t i) { return cmp(a[i], b[i]); }); });
-                });
-                break;
-            case Domain::F64:
-                WithArgs<double>(*l_, *r_, in, sel, s, [&](const auto& a, const auto& b) {
-                    WithCmp(op_, [&](auto cmp) { FilterRows(sel, [&](uint32_t i) { return cmp(a[i], b[i]); }); });
-                });
-                break;
-            case Domain::WIDE:
-                WithArgs<__int128>(*l_, *r_, in, sel, s, [&](const auto& a, const auto& b) {
-                    WithCmp(op_, [&](auto cmp) { FilterRows(sel, [&](uint32_t i) { return cmp(Wide(a[i], b[i]), 0); }); });
-                });
-                break;
-            case Domain::STR:
-                SelectStrings(in, sel, s);
-                break;
-        }
-    }
+    void Select(const Batch& in, Selection& sel, EvalScratch& s) const override { Filter(in, sel, s, true); }
 
-    // Numbers write 1 / 0 directly; strings go through Select.
+    // Numbers write 1 / 0 directly, NULL where either side is; strings go through Select.
     void Evaluate(const Batch& in, const Selection& rows, Vector& out, EvalScratch& s) const override {
         CheckOut(out);
         int64_t* o = out.I64();
+        const uint8_t* ln = nullptr;
+        const uint8_t* rn = nullptr;
         switch (domain_) {
             case Domain::I64:
-                WithArgs<int64_t>(*l_, *r_, in, rows, s, [&](const auto& a, const auto& b) {
-                    WithCmp(op_, [&](auto cmp) { Map2(rows, a, b, o, [cmp](int64_t x, int64_t y) -> int64_t { return cmp(x, y) ? 1 : 0; }); });
+                WithArgs<int64_t>(*l_, *r_, in, rows, s, ln, rn, [&](const auto& a, const auto& b) {
+                    RunStrict(rows, ln, rn, out, s, [&](const Selection& on) {
+                        WithCmp(op_, [&](auto cmp) { Map2(on, a, b, o, [cmp](int64_t x, int64_t y) -> int64_t { return cmp(x, y) ? 1 : 0; }); });
+                    });
                 });
                 break;
             case Domain::F64:
-                WithArgs<double>(*l_, *r_, in, rows, s, [&](const auto& a, const auto& b) {
-                    WithCmp(op_, [&](auto cmp) { Map2(rows, a, b, o, [cmp](double x, double y) -> int64_t { return cmp(x, y) ? 1 : 0; }); });
+                WithArgs<double>(*l_, *r_, in, rows, s, ln, rn, [&](const auto& a, const auto& b) {
+                    RunStrict(rows, ln, rn, out, s, [&](const Selection& on) {
+                        WithCmp(op_, [&](auto cmp) { Map2(on, a, b, o, [cmp](double x, double y) -> int64_t { return cmp(x, y) ? 1 : 0; }); });
+                    });
                 });
                 break;
             case Domain::WIDE:
-                WithArgs<__int128>(*l_, *r_, in, rows, s, [&](const auto& a, const auto& b) {
-                    WithCmp(op_, [&](auto cmp) {
-                        Map2(rows, a, b, o, [&](__int128 x, __int128 y) -> int64_t { return cmp(Wide(x, y), 0) ? 1 : 0; });
+                WithArgs<__int128>(*l_, *r_, in, rows, s, ln, rn, [&](const auto& a, const auto& b) {
+                    RunStrict(rows, ln, rn, out, s, [&](const Selection& on) {
+                        WithCmp(op_, [&](auto cmp) {
+                            Map2(on, a, b, o, [&](__int128 x, __int128 y) -> int64_t { return cmp(Wide(x, y), 0) ? 1 : 0; });
+                        });
                     });
                 });
                 break;
@@ -1058,7 +1291,36 @@ public:
         }
     }
 
+protected:
+    void FalseRows(const Batch& in, Selection& sel, EvalScratch& s) const override { Filter(in, sel, s, false); }
+
 private:
+    // Keeps the rows, NULL on neither side, where the comparison is `want`.
+    void Filter(const Batch& in, Selection& sel, EvalScratch& s, bool want) const {
+        const uint8_t* ln = nullptr;
+        const uint8_t* rn = nullptr;
+        switch (domain_) {
+            case Domain::I64:
+                WithArgs<int64_t>(*l_, *r_, in, sel, s, ln, rn, [&](const auto& a, const auto& b) {
+                    WithCmp(op_, [&](auto cmp) { KeepRows(sel, ln, rn, want, [&](uint32_t i) { return cmp(a[i], b[i]); }); });
+                });
+                break;
+            case Domain::F64:
+                WithArgs<double>(*l_, *r_, in, sel, s, ln, rn, [&](const auto& a, const auto& b) {
+                    WithCmp(op_, [&](auto cmp) { KeepRows(sel, ln, rn, want, [&](uint32_t i) { return cmp(a[i], b[i]); }); });
+                });
+                break;
+            case Domain::WIDE:
+                WithArgs<__int128>(*l_, *r_, in, sel, s, ln, rn, [&](const auto& a, const auto& b) {
+                    WithCmp(op_, [&](auto cmp) { KeepRows(sel, ln, rn, want, [&](uint32_t i) { return cmp(Wide(a[i], b[i]), 0); }); });
+                });
+                break;
+            case Domain::STR:
+                FilterStringRows(in, sel, s, want);
+                break;
+        }
+    }
+
     // The sign of l - r once both sides sit at the common scale.
     int Wide(__int128 a, __int128 b) const {
         if (shift_l_ > 0) return CompareShifted(a, b, shift_l_);
@@ -1067,22 +1329,22 @@ private:
     }
 
     // Bytewise; a dictionary side against a constant is tested once per entry.
-    void SelectStrings(const Batch& in, Selection& sel, EvalScratch& s) const {
+    void FilterStringRows(const Batch& in, Selection& sel, EvalScratch& s, bool want) const {
         TempVector hl(s);
         TempVector hr(s);
         WithCmp(op_, [&](auto cmp) {
             if (r_->IsConstant()) {
                 const StringRef c = AsConstant(*r_).Str();
                 const Vector& v = ValuesOf(*l_, in, sel, s, hl);
-                FilterStrings(v, sel, s, [&](StringRef x) { return cmp(CompareBytes(x, c), 0); });
+                FilterStrings(v, NullsOf(*l_, v), sel, s, want, [&](StringRef x) { return cmp(CompareBytes(x, c), 0); });
             } else if (l_->IsConstant()) {
                 const StringRef c = AsConstant(*l_).Str();
                 const Vector& v = ValuesOf(*r_, in, sel, s, hr);
-                FilterStrings(v, sel, s, [&](StringRef x) { return cmp(CompareBytes(c, x), 0); });
+                FilterStrings(v, NullsOf(*r_, v), sel, s, want, [&](StringRef x) { return cmp(CompareBytes(c, x), 0); });
             } else {
                 const Vector& lv = ValuesOf(*l_, in, sel, s, hl);
                 const Vector& rv = ValuesOf(*r_, in, sel, s, hr);
-                FilterRows(sel, [&](uint32_t i) { return cmp(CompareBytes(lv.StrAt(i), rv.StrAt(i)), 0); });
+                KeepRows(sel, NullsOf(*l_, lv), NullsOf(*r_, rv), want, [&](uint32_t i) { return cmp(CompareBytes(lv.StrAt(i), rv.StrAt(i)), 0); });
             }
         });
     }
@@ -1097,16 +1359,33 @@ private:
 
 // ---- AND / OR / NOT ----
 
-// The right side runs only on rows the left side left true.
+// TRUE when both sides are, FALSE when either is. The right side never runs
+// on rows the left side already decided.
 class AndNode final : public PredicateNode {
 public:
-    AndNode(NodePtr l, NodePtr r) : l_(std::move(l)), r_(std::move(r)) {}
+    AndNode(NodePtr l, NodePtr r) : PredicateNode(l->MayBeNull() || r->MayBeNull()), l_(std::move(l)), r_(std::move(r)) {}
 
     bool ChildrenConstant() const override { return l_->IsConstant() && r_->IsConstant(); }
 
+    // The right side runs only on rows the left side left true.
     void Select(const Batch& in, Selection& sel, EvalScratch& s) const override {
         l_->Select(in, sel, s);
         if (sel.Size() > 0) r_->Select(in, sel, s);
+    }
+
+protected:
+    // The right side runs only on rows the left side left true or NULL.
+    void FalseRows(const Batch& in, Selection& sel, EvalScratch& s) const override {
+        if (sel.Size() == 0) return;
+        TempSelection left_false(s);
+        CopySelection(sel, *left_false);
+        l_->SelectFalse(in, *left_false, s);
+        if ((*left_false).Size() == sel.Size()) return;  // every row is already false
+
+        TempSelection rest(s);
+        Subtract(sel, *left_false, *rest);
+        r_->SelectFalse(in, *rest, s);
+        MergeInto(*left_false, *rest, sel);
     }
 
 private:
@@ -1114,13 +1393,14 @@ private:
     NodePtr r_;
 };
 
-// The right side runs only on rows the left side left false.
+// TRUE when either side is, FALSE when both are.
 class OrNode final : public PredicateNode {
 public:
-    OrNode(NodePtr l, NodePtr r) : l_(std::move(l)), r_(std::move(r)) {}
+    OrNode(NodePtr l, NodePtr r) : PredicateNode(l->MayBeNull() || r->MayBeNull()), l_(std::move(l)), r_(std::move(r)) {}
 
     bool ChildrenConstant() const override { return l_->IsConstant() && r_->IsConstant(); }
 
+    // The right side runs only on rows the left side left false or NULL.
     void Select(const Batch& in, Selection& sel, EvalScratch& s) const override {
         if (sel.Size() == 0) return;
         TempSelection taken(s);
@@ -1134,23 +1414,30 @@ public:
         MergeInto(*taken, *rest, sel);
     }
 
+protected:
+    // The right side runs only on rows the left side left false.
+    void FalseRows(const Batch& in, Selection& sel, EvalScratch& s) const override {
+        l_->SelectFalse(in, sel, s);
+        if (sel.Size() > 0) r_->SelectFalse(in, sel, s);
+    }
+
 private:
     NodePtr l_;
     NodePtr r_;
 };
 
+// Swaps TRUE and FALSE; NULL stays NULL. When the child can't be NULL,
+// its false rows are the rest of its true ones.
 class NotNode final : public PredicateNode {
 public:
-    explicit NotNode(NodePtr child) : child_(std::move(child)) {}
+    explicit NotNode(NodePtr child) : PredicateNode(child->MayBeNull()), child_(std::move(child)) {}
 
     bool ChildrenConstant() const override { return child_->IsConstant(); }
 
-    void Select(const Batch& in, Selection& sel, EvalScratch& s) const override {
-        TempSelection yes(s);
-        CopySelection(sel, *yes);
-        child_->Select(in, *yes, s);
-        Subtract(sel, *yes, sel);
-    }
+    void Select(const Batch& in, Selection& sel, EvalScratch& s) const override { child_->SelectFalse(in, sel, s); }
+
+protected:
+    void FalseRows(const Batch& in, Selection& sel, EvalScratch& s) const override { child_->Select(in, sel, s); }
 
 private:
     NodePtr child_;
@@ -1158,34 +1445,50 @@ private:
 
 // ---- IN ----
 
-// `column IN (constants)` as one probe against a set.
+// `column IN (constants)` as one probe against a set. A NULL operand is NULL;
+// with a NULL in the list, a row that matches nothing is NULL, never FALSE.
 class InNode final : public PredicateNode {
 public:
-    InNode(NodePtr operand, Domain domain, std::vector<int64_t> ints, std::vector<double> doubles, std::vector<std::string> strings)
-        : operand_(std::move(operand)), domain_(domain), ints_(std::move(ints)), doubles_(std::move(doubles)), strings_(std::move(strings)) {
+    InNode(NodePtr operand, Domain domain, std::vector<int64_t> ints, std::vector<double> doubles, std::vector<std::string> strings, bool has_null)
+        : PredicateNode(operand->MayBeNull() || has_null), operand_(std::move(operand)), domain_(domain), ints_(std::move(ints)),
+          doubles_(std::move(doubles)), strings_(std::move(strings)), has_null_(has_null) {
         std::sort(ints_.begin(), ints_.end());
     }
 
     bool ChildrenConstant() const override { return false; }
 
-    void Select(const Batch& in, Selection& sel, EvalScratch& s) const override {
+    void Select(const Batch& in, Selection& sel, EvalScratch& s) const override { Filter(in, sel, s, true); }
+
+protected:
+    void FalseRows(const Batch& in, Selection& sel, EvalScratch& s) const override {
+        if (has_null_) {
+            sel.Resize(0);
+            return;
+        }
+        Filter(in, sel, s, false);
+    }
+
+private:
+    // Keeps the non-NULL rows whose match is `want`.
+    void Filter(const Batch& in, Selection& sel, EvalScratch& s, bool want) const {
         TempVector hold(s);
         const Vector& v = ValuesOf(*operand_, in, sel, s, hold);
+        const uint8_t* nulls = NullsOf(*operand_, v);
         switch (domain_) {
             case Domain::I64: {
                 const int64_t* a = v.I64();
-                FilterRows(sel, [&](uint32_t i) { return std::binary_search(ints_.begin(), ints_.end(), a[i]); });
+                KeepRows(sel, nulls, nullptr, want, [&](uint32_t i) { return std::binary_search(ints_.begin(), ints_.end(), a[i]); });
                 break;
             }
             case Domain::F64: {
                 const double* a = v.F64();
-                FilterRows(sel, [&](uint32_t i) {
+                KeepRows(sel, nulls, nullptr, want, [&](uint32_t i) {
                     return std::any_of(doubles_.begin(), doubles_.end(), [&](double d) { return a[i] == d; });
                 });
                 break;
             }
             case Domain::STR:
-                FilterStrings(v, sel, s, [&](StringRef x) {
+                FilterStrings(v, nulls, sel, s, want, [&](StringRef x) {
                     const std::string_view sv = View(x);
                     return std::any_of(strings_.begin(), strings_.end(), [&](const std::string& c) { return sv == c; });
                 });
@@ -1196,12 +1499,12 @@ public:
         }
     }
 
-private:
     NodePtr operand_;
     Domain domain_;
     std::vector<int64_t> ints_;  // sorted
     std::vector<double> doubles_;
     std::vector<std::string> strings_;
+    bool has_null_;  // the list holds a NULL
 };
 
 //  LIKE 
@@ -1228,28 +1531,37 @@ LikeShape ShapeOf(const std::string& p, std::string& needle) {
     return LikeShape::GENERAL;
 }
 
+// A row whose text or pattern is NULL is NULL.
 class LikeNode final : public PredicateNode {
 public:
     // pattern is nullptr when the pattern is the literal `text`.
-    LikeNode(NodePtr str, NodePtr pattern, std::string text) : str_(std::move(str)), pattern_(std::move(pattern)), text_(std::move(text)) {
+    LikeNode(NodePtr str, NodePtr pattern, std::string text)
+        : PredicateNode(str->MayBeNull() || (pattern && pattern->MayBeNull())), str_(std::move(str)), pattern_(std::move(pattern)), text_(std::move(text)) {
         shape_ = pattern_ ? LikeShape::GENERAL : ShapeOf(text_, needle_);
     }
 
     bool ChildrenConstant() const override { return str_->IsConstant() && (!pattern_ || pattern_->IsConstant()); }
 
-    void Select(const Batch& in, Selection& sel, EvalScratch& s) const override {
+    void Select(const Batch& in, Selection& sel, EvalScratch& s) const override { Filter(in, sel, s, true); }
+
+protected:
+    void FalseRows(const Batch& in, Selection& sel, EvalScratch& s) const override { Filter(in, sel, s, false); }
+
+private:
+    // Keeps the rows, NULL on neither side, whose match is `want`.
+    void Filter(const Batch& in, Selection& sel, EvalScratch& s, bool want) const {
         TempVector hs(s);
         const Vector& v = ValuesOf(*str_, in, sel, s, hs);
+        const uint8_t* str_nulls = NullsOf(*str_, v);
         if (!pattern_) {
-            FilterStrings(v, sel, s, [this](StringRef x) { return Matches(View(x)); });
+            FilterStrings(v, str_nulls, sel, s, want, [this](StringRef x) { return Matches(View(x)); });
             return;
         }
         TempVector hp(s);
         const Vector& p = ValuesOf(*pattern_, in, sel, s, hp);
-        FilterRows(sel, [&](uint32_t i) { return MatchLikeView(View(v.StrAt(i)), View(p.StrAt(i))); });
+        KeepRows(sel, str_nulls, NullsOf(*pattern_, p), want, [&](uint32_t i) { return MatchLikeView(View(v.StrAt(i)), View(p.StrAt(i))); });
     }
 
-private:
     // Fast paths give MatchLikeView's answers only when the text has no '%', since
     // MatchLikeView lets a pattern '%' match a text '%' literally first.
     bool Matches(std::string_view x) const {
@@ -1275,12 +1587,52 @@ private:
     LikeShape shape_{LikeShape::GENERAL};
 };
 
+// ---- IS [NOT] NULL ----
+
+// TRUE or FALSE for every row, never NULL.
+class NullTestNode final : public PredicateNode {
+public:
+    NullTestNode(NodePtr child, bool negated) : PredicateNode(false), child_(std::move(child)), negated_(negated) {}
+
+    bool ChildrenConstant() const override { return child_->IsConstant(); }
+
+    void Select(const Batch& in, Selection& sel, EvalScratch& s) const override { Keep(in, sel, s, !negated_); }
+
+protected:
+    // Never reached, since this node is never NULL; the answer would still be right.
+    void FalseRows(const Batch& in, Selection& sel, EvalScratch& s) const override { Keep(in, sel, s, negated_); }
+
+private:
+    // Keeps the rows whose child is NULL (want_null) or isn't.
+    void Keep(const Batch& in, Selection& sel, EvalScratch& s, bool want_null) const {
+        TempVector hold(s);
+        const Vector& v = ValuesOf(*child_, in, sel, s, hold);  // runs even when it can't be NULL, for errors
+        const uint8_t* nulls = NullsOf(*child_, v);
+        if (nulls == nullptr) {
+            if (want_null) sel.Resize(0);
+            return;
+        }
+        FilterRows(sel, [nulls, want_null](uint32_t i) { return (nulls[i] != 0) == want_null; });
+    }
+
+    NodePtr child_;
+    bool negated_;  // IS NOT NULL
+};
+
 // ---- CASE ----
 
+// True when a CASE may give NULL: no ELSE, or some result may be NULL.
+bool CaseMayBeNull(const std::vector<std::pair<NodePtr, NodePtr>>& whens, const NodePtr& otherwise) {
+    if (!otherwise || otherwise->MayBeNull()) return true;
+    return std::any_of(whens.begin(), whens.end(), [](const auto& w) { return w.second->MayBeNull(); });
+}
+
 // WHENs run in order on rows still open; each THEN only on its rows.
+// A WHEN takes its TRUE rows; FALSE and NULL rows move on.
+// No ELSE gives NULL.
 class CaseNode final : public Node {
 public:
-    CaseNode(VType type, uint8_t precision, std::vector<std::pair<NodePtr, NodePtr>> whens, NodePtr otherwise) : Node(type, precision), whens_(std::move(whens)), else_(std::move(otherwise)) {}
+    CaseNode(VType type, uint8_t precision, std::vector<std::pair<NodePtr, NodePtr>> whens, NodePtr otherwise) : Node(type, precision, CaseMayBeNull(whens, otherwise)), whens_(std::move(whens)), else_(std::move(otherwise)) {}
 
     bool ChildrenConstant() const override {
         for (const auto& [cond, result] : whens_) {
@@ -1289,9 +1641,32 @@ public:
         return !else_ || else_->IsConstant();
     }
 
+    // Results write into out on their rows; their NULL flags are gathered aside,
+    // since each result sets or clears out's whole array.
     void Evaluate(const Batch& in, const Selection& rows, Vector& out, EvalScratch& s) const override {
         CheckOut(out);
         if (Type().kind == Kind::STRING) out.SetDictionary(nullptr);
+        if (!MayBeNull()) {
+            Branches(in, rows, out, s, nullptr);
+            out.ClearNulls();
+            return;
+        }
+        TempTable table(s);
+        std::vector<uint8_t>& flags = *table;
+        flags.resize(kBatchSize);
+        ForRows(rows, [&](uint32_t i) { flags[i] = 1; });  // a row no branch takes stays NULL
+        Branches(in, rows, out, s, flags.data());
+        SetNulls(rows, flags.data(), out);
+    }
+
+private:
+    // Runs the branches; with flags, copies each result's NULL flags for its rows.
+    void Branches(const Batch& in, const Selection& rows, Vector& out, EvalScratch& s, uint8_t* flags) const {
+        const auto keep_flags = [&](const Node& result, const Selection& on) {
+            if (flags == nullptr) return;
+            const uint8_t* from = NullsOf(result, out);
+            ForRows(on, [&](uint32_t i) { flags[i] = from != nullptr ? from[i] : 0; });
+        };
         TempSelection open(s);
         TempSelection taken(s);
         CopySelection(rows, *open);
@@ -1302,41 +1677,12 @@ public:
             cond->Select(in, *taken, s);
             if ((*taken).Size() == 0) continue;
             result->Evaluate(in, *taken, out, s);
+            keep_flags(*result, *taken);
             Subtract(*open, *taken, *open);
         }
-        if ((*open).Size() == 0) return;
-        if (else_) {
-            else_->Evaluate(in, *open, out, s);
-        } else {
-            FillZero(*open, out);
-        }
-    }
-
-private:
-    // No ELSE: zero of the CASE's type.
-    void FillZero(const Selection& rows, Vector& out) const {
-        switch (StorageOf(Type())) {
-            case kI64: {
-                int64_t* o = out.I64();
-                ForRows(rows, [o](uint32_t i) { o[i] = 0; });
-                break;
-            }
-            case kI128: {
-                __int128* o = out.I128();
-                ForRows(rows, [o](uint32_t i) { o[i] = 0; });
-                break;
-            }
-            case kF64: {
-                double* o = out.F64();
-                ForRows(rows, [o](uint32_t i) { o[i] = 0.0; });
-                break;
-            }
-            case kStr: {
-                StringRef* o = out.Str();
-                ForRows(rows, [o](uint32_t i) { o[i] = StringRef{"", 0}; });
-                break;
-            }
-        }
+        if ((*open).Size() == 0 || !else_) return;
+        else_->Evaluate(in, *open, out, s);
+        keep_flags(*else_, *open);
     }
 
     std::vector<std::pair<NodePtr, NodePtr>> whens_;
@@ -1347,8 +1693,11 @@ private:
 
 // Runs a node with all-constant children once, on one row, keeping the value.
 // A node that throws stays, so it throws only for rows that reach it.
+// A strict node over a NULL constant is NULL unrun: x / NULL never divides.
 NodePtr Fold(NodePtr n) {
-    if (n->IsConstant() || !n->ChildrenConstant()) return n;
+    if (n->IsConstant()) return n;
+    if (n->NullChild()) return MakeNull(n->Type(), n->Precision());
+    if (!n->ChildrenConstant()) return n;
     try {
         Batch one;
         one.rows = 1;
@@ -1356,6 +1705,7 @@ NodePtr Fold(NodePtr n) {
         Vector out(n->Type());
         EvalScratch scratch;
         n->Evaluate(one, one.sel, out, scratch);
+        if (out.IsNullAt(0)) return MakeNull(n->Type(), n->Precision());
         return ConstantFrom(n->Type(), out, 0);
     } catch (const std::exception&) {
         return n;
@@ -1424,7 +1774,11 @@ NodePtr RescaleForSum(NodePtr n, uint8_t scale) {
 }
 
 // + - * /: a double side makes doubles, then exact decimals, then integers.
+// A NULL takes the other side's type, and the node folds to NULL.
 NodePtr MakeArithmetic(BinaryOp::Op op, NodePtr l, NodePtr r) {
+    TypeNullLike(l, *r);
+    TypeNullLike(r, *l);
+    if (IsUntypedNull(*l)) return l;  // NULL with NULL: still untyped
     const VType lt = l->Type();
     const VType rt = r->Type();
     const TypeId common = CommonType(lt.result, rt.result);
@@ -1479,9 +1833,11 @@ NodePtr ParseDate(const Node& n) {
 }
 
 // A string constant facing a DATE becomes a DATE, as Value::FromString reads it.
+// A NULL one becomes a NULL DATE.
 NodePtr DateFromString(NodePtr n, const VType& other) {
     if (n->Type().kind != Kind::STRING || other.kind != Kind::DATE) return n;
     if (!n->IsConstant()) throw DatabaseException("a DATE can only be compared with a constant string");
+    if (IsNullConstant(*n)) return MakeNull(other, 0);
     return ParseDate(*n);
 }
 
@@ -1495,7 +1851,10 @@ struct Prepared {
 };
 
 // Types a comparison: exact for decimals and integers, doubles when a double is there.
+// A NULL takes the other side's type.
 Prepared PrepareCompare(NodePtr l, NodePtr r) {
+    TypeNullLike(l, *r);
+    TypeNullLike(r, *l);
     l = DateFromString(std::move(l), r->Type());
     r = DateFromString(std::move(r), l->Type());
     const VType lt = l->Type();
@@ -1579,6 +1938,10 @@ public:
                 return Unary(static_cast<const UnaryOp&>(e));
             case ExprType::CASE:
                 return Case(static_cast<const CaseExpression&>(e));
+            case ExprType::IS_NULL: {
+                const auto& test = static_cast<const NullTest&>(e);
+                return Fold(std::make_unique<NullTestNode>(Build(*test.operand), test.negated));
+            }
             case ExprType::AGGREGATE:
             case ExprType::STAR:
                 break;
@@ -1588,6 +1951,7 @@ public:
 
 private:
     // A bound column found in the layout; throws when it isn't there.
+    // It may be NULL when the layout marks its slot nullable.
     NodePtr Column(const ColumnRef& c) {
         if (!c.bound_index) throw DatabaseException("column '" + c.column_name + "' is not bound");
         const uint32_t index = *c.bound_index;
@@ -1606,11 +1970,14 @@ private:
         } else if (t.kind == Kind::INTEGER) {
             p = IntegerPrecision(t.result);
         }
-        return std::make_unique<ColumnNode>(static_cast<uint32_t>(slot), t, p);
+        const auto s = static_cast<size_t>(slot);
+        const bool nullable = s < in_.slot_nullable.size() && in_.slot_nullable[s] != 0;
+        return std::make_unique<ColumnNode>(static_cast<uint32_t>(slot), t, p, nullable);
     }
 
     // A decimal literal is exact from its written text while its value still matches it,
     // else exact from a round-trip text of at most 15 digits, else a double.
+    // A NULL literal is an untyped NULL.
     static NodePtr Constant(const Literal& lit) {
         const Value& v = lit.value;
         switch (v.type_) {
@@ -1630,7 +1997,7 @@ private:
             case TypeId::INVALID:
                 break;
         }
-        throw DatabaseException("NULL literals aren't supported here");
+        return MakeUntypedNull();
     }
 
     // True when the literal's text is set and the binder left its value alone.
@@ -1669,14 +2036,20 @@ private:
     }
 
     // One probe for an IN list; nullptr when the plain OR chain should run instead.
+    // A NULL in the list matches nothing, but makes a row with no match NULL.
     NodePtr InList(const std::vector<InLeaf>& leaves) {
         NodePtr operand;
         Domain domain = Domain::I64;
         std::vector<int64_t> ints;
         std::vector<double> doubles;
         std::vector<std::string> strings;
+        bool has_null = false;
 
         for (const InLeaf& leaf : leaves) {
+            if (leaf.literal->value.IsNull()) {
+                has_null = true;
+                continue;
+            }
             NodePtr col = Column(*leaf.column);
             const Node* raw = col.get();
             Prepared p = PrepareCompare(std::move(col), Constant(*leaf.literal));  // PrepareCompare's type errors
@@ -1704,15 +2077,23 @@ private:
                 domain = p.domain;
             }
         }
-        if (!operand) return MakeInteger(0, TypeId::INTEGER);  // nothing can match
-        return std::make_unique<InNode>(std::move(operand), domain, std::move(ints), std::move(doubles), std::move(strings));
+        if (!operand) {
+            // Nothing can match: NULL beside a NULL in the list,
+            // else FALSE, or NULL on a NULL row (the OR chain).
+            if (has_null) return MakeNull(kBoolType, 1);
+            if (Column(*leaves.front().column)->MayBeNull()) return nullptr;
+            return MakeInteger(0, TypeId::INTEGER);
+        }
+        return std::make_unique<InNode>(std::move(operand), domain, std::move(ints), std::move(doubles), std::move(strings), has_null);
     }
 
     // LIKE on strings only; a literal pattern is classified once.
+    // A NULL side makes it NULL.
     static NodePtr Like(NodePtr str, NodePtr pattern) {
         if (str->Type().kind != Kind::STRING || pattern->Type().kind != Kind::STRING) {
             throw DatabaseException("LIKE needs text on both sides");
         }
+        if (IsNullConstant(*str) || IsNullConstant(*pattern)) return MakeNull(kBoolType, 1);
         if (pattern->IsConstant()) {
             std::string text(View(AsConstant(*pattern).Str()));
             return Fold(std::make_unique<LikeNode>(std::move(str), nullptr, std::move(text)));
@@ -1720,16 +2101,18 @@ private:
         return Fold(std::make_unique<LikeNode>(std::move(str), std::move(pattern), std::string()));
     }
 
-    // NOT any value; NEGATE numbers only.
+    // NOT any value; NEGATE numbers only, or an untyped NULL, which stays as it is.
     NodePtr Unary(const UnaryOp& u) {
         NodePtr child = Build(*u.operand);
         if (u.op == UnaryOp::Op::NOT) return Fold(std::make_unique<NotNode>(std::move(child)));
+        if (IsUntypedNull(*child)) return child;
         const Kind k = child->Type().kind;
         if (k == Kind::DATE || k == Kind::STRING) throw DatabaseException("NEGATE not supported for this type");
         return Fold(std::make_unique<NegateNode>(std::move(child)));
     }
 
     // The CASE's type is the common type of its results, as the planner types it.
+    // An untyped NULL result takes that type; with only NULL results it's text.
     NodePtr Case(const CaseExpression& c) {
         std::vector<std::pair<NodePtr, NodePtr>> whens;
         for (const auto& [cond, result] : c.when_clauses) whens.emplace_back(Build(*cond), Build(*result));
@@ -1740,15 +2123,21 @@ private:
         }
 
         std::vector<NodePtr*> results;
-        for (auto& w : whens) results.push_back(&w.second);
-        if (otherwise) results.push_back(&otherwise);
+        std::vector<NodePtr*> nulls;  // untyped NULL results
+        for (auto& w : whens) (IsUntypedNull(*w.second) ? nulls : results).push_back(&w.second);
+        if (otherwise) (IsUntypedNull(*otherwise) ? nulls : results).push_back(&otherwise);
+        if (results.empty()) {
+            const VType text = (*nulls.front())->Type();
+            return Fold(std::make_unique<CaseNode>(text, 0, std::move(whens), std::move(otherwise)));
+        }
 
         // Next to DATE results, a constant string reads as a DATE, as comparisons do.
+        const VType date = MakeType(Kind::DATE, TypeId::DATE);
         const bool any_date = std::any_of(results.begin(), results.end(), [](NodePtr* r) { return (*r)->Type().kind == Kind::DATE; });
         for (NodePtr* r : results) {
             if (!any_date || (*r)->Type().kind != Kind::STRING) continue;
             if (!(*r)->IsConstant()) throw DatabaseException("CASE results have types that don't mix");
-            *r = ParseDate(**r);
+            *r = IsNullConstant(**r) ? MakeNull(date, 0) : ParseDate(**r);
         }
 
         bool strings = true, dates = true, numbers = true, doubles = false, decimals = false;
@@ -1788,6 +2177,7 @@ private:
             type = MakeType(Kind::INTEGER, int_result);
             precision = IntegerPrecision(int_result);
         }
+        for (NodePtr* r : nulls) *r = MakeNull(type, precision);
         return Fold(std::make_unique<CaseNode>(type, precision, std::move(whens), std::move(otherwise)));
     }
 
@@ -1810,6 +2200,9 @@ void Collect(const Expression& e, std::vector<uint32_t>& out) {
         }
         case ExprType::UNARY_OP:
             Collect(*static_cast<const UnaryOp&>(e).operand, out);
+            break;
+        case ExprType::IS_NULL:
+            Collect(*static_cast<const NullTest&>(e).operand, out);
             break;
         case ExprType::AGGREGATE: {
             const auto& a = static_cast<const Aggregate&>(e);

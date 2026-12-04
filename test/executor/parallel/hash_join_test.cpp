@@ -1300,6 +1300,7 @@ struct JoinRow {
     int64_t v{0};
     double f{0.0};
     __int128 w{0};
+    uint8_t nulls{0};  // bit s set: slot s is NULL, whatever value sits behind it
 };
 
 using JoinRowMaker = std::function<JoinRow(uint32_t)>;
@@ -1394,11 +1395,27 @@ public:
             out.slots[1].SetDictionary(&l.entries);
             for (uint32_t i = 0; i < n; ++i) out.slots[1].Codes()[i] = l.codes[l.next + i];
         }
+        SetNulls(l, n, out);
         l.next += n;
         return true;
     }
 
 private:
+    // Flags the batch's NULL slots; a coded NULL string points at entry 0.
+    void SetNulls(const Local& l, uint32_t n, Batch& out) const {
+        for (uint32_t s = 0; s < out.slots.size(); ++s) {
+            const auto null_at = [&](uint32_t i) { return (l.rows[l.next + i].nulls >> s & 1) != 0; };
+            bool any = false;
+            for (uint32_t i = 0; i < n && !any; ++i) any = null_at(i);
+            if (!any) continue;
+            uint8_t* flags = out.slots[s].MutableNulls();
+            for (uint32_t i = 0; i < n; ++i) {
+                flags[i] = null_at(i) ? 1 : 0;
+                if (flags[i] != 0 && s == 1 && data_.dictionary) out.slots[1].Codes()[i] = 0;
+            }
+        }
+    }
+
     SideData data_;
 };
 
@@ -1407,8 +1424,15 @@ void AppendRaw(std::string& out, const void* data, size_t n) {
     out.append(static_cast<const char*>(data), n);
 }
 
-// Appends a cell's exact bytes: numbers raw, strings length-prefixed.
+// What a NULL cell writes in place of its bytes.
+constexpr char kNullCell[] = "<NULL>";
+
+// Appends a cell's exact bytes: numbers raw, strings length-prefixed, NULL as kNullCell.
 void AppendCell(const Vector& v, uint32_t row, std::string& out) {
+    if (v.IsNullAt(row)) {
+        out += kNullCell;
+        return;
+    }
     switch (ArrayOf(v.Type())) {
         case ValueArray::I64: AppendRaw(out, &v.I64()[row], sizeof(int64_t)); break;
         case ValueArray::I128: AppendRaw(out, &v.I128()[row], sizeof(__int128)); break;
@@ -1516,6 +1540,7 @@ struct JoinCase {
     std::string label;
     uint32_t build_key_slot{0};
     uint32_t probe_key_slot{0};
+    bool nullable{false};  // every slot may hold NULLs
 };
 
 // The join's output types: the left side's slots, then the right side's.
@@ -1525,9 +1550,16 @@ std::vector<VType> JoinTypes() {
     return types;
 }
 
+// A layout of these types, every slot nullable when asked.
+InputLayout LayoutOf(const std::vector<VType>& types, bool nullable) {
+    InputLayout in = LayoutOf(types);
+    if (nullable) in.slot_nullable.assign(types.size(), 1);
+    return in;
+}
+
 // The case's join spec over SideInput batches.
 JoinSpec SpecOf(const JoinCase& c) {
-    const InputLayout side = LayoutOf(SideTypes());
+    const InputLayout side = LayoutOf(SideTypes(), c.nullable);
     JoinSpec spec;
     spec.build_key = Col(c.build_key_slot, side);
     spec.probe_key = Col(c.probe_key_slot, side);
@@ -1535,7 +1567,7 @@ JoinSpec SpecOf(const JoinCase& c) {
     spec.probe_slots = {0, 1, 2, 3, 4};
     spec.types = JoinTypes();
     spec.build_left = c.build_left;
-    if (c.residual) spec.residual = Compare(BinaryOp::Op::LT, RefTo(2), RefTo(7), LayoutOf(spec.types));
+    if (c.residual) spec.residual = Compare(BinaryOp::Op::LT, RefTo(2), RefTo(7), LayoutOf(spec.types, c.nullable));
     return spec;
 }
 
@@ -1726,6 +1758,92 @@ JoinRow PlainRow(int64_t k, uint32_t i, size_t len = 12) {
     return JoinRow{k, s, static_cast<int64_t>(i), i * 0.25 - 7.5, static_cast<__int128>(i) * 1000003 - 4000000};
 }
 
+// True when the directory has no entries, or doesn't exist yet.
+bool DirEmpty(const std::string& dir) {
+    std::error_code ec;
+    return !std::filesystem::exists(dir, ec) || std::filesystem::is_empty(dir, ec);
+}
+
+// Runs a plan's pipelines in order under the config, spilling into temp_dir, on pool
+// past one thread; between(i, budget) runs before pipeline i > 0. Afterwards no grant,
+// temp file or descriptor is left.
+JoinSpillResult RunSpillIn(const std::string& temp_dir, WorkerPool* pool, const std::string& label, const JoinSpillConfig& cfg,
+                           const std::function<SpillPlan()>& make, const std::function<void(size_t, MemoryBudget*)>& between = {}) {
+    const std::string where = label + ", " + std::to_string(cfg.threads) + " threads" + (cfg.spill_everything ? ", everything" : "") +
+                              (cfg.limit ? ", limit " + std::to_string(*cfg.limit) : "") + ", held " + std::to_string(cfg.held_build) + " / " +
+                              std::to_string(cfg.held_probe);
+    const size_t descriptors = OpenDescriptors();
+    EXPECT_GT(descriptors, 0u) << "can't list /dev/fd";
+    // The budget comes first, so everything counted in it goes before it.
+    std::optional<MemoryBudget> budget;
+    if (cfg.limit) budget.emplace(*cfg.limit, cfg.threads);
+    MemoryBudget* b = budget ? &*budget : nullptr;
+    std::vector<MemoryReservation> held;
+    const auto hold = [&](size_t bytes) {
+        held.clear();
+        for (unsigned w = 0; w < cfg.threads && bytes > 0; ++w) {
+            held.emplace_back(b, w);
+            EXPECT_TRUE(held.back().Grow(bytes)) << where;
+        }
+    };
+    SpillCounters counters;
+    JoinSpillResult result;
+    {
+        const LoadCapScope cap(cfg.load_cap);
+        SpillPlan plan = make();
+        QueryContext ctx{nullptr, nullptr, cfg.threads, cfg.threads > 1 ? pool : nullptr};
+        ctx.budget = b;
+        ctx.spill = &counters;
+        ctx.temp_dir = &temp_dir;
+        ctx.spill_everything = cfg.spill_everything;
+        try {
+            std::optional<FailWritesScope> fail;
+            hold(cfg.held_build);
+            for (size_t i = 0; i < plan.pipelines.size(); ++i) {
+                if (i == plan.first_probe) hold(cfg.held_probe);
+                if (i > 0 && between) between(i, b);
+                if (cfg.fail_writes != 0 && i == cfg.fail_from) fail.emplace(cfg.fail_writes);
+                RunPipeline(plan.pipelines[i], ctx);
+            }
+        } catch (const std::exception& e) {
+            result.error = e.what();
+        }
+        for (const Operator* op : plan.joins) result.joins.push_back(InspectHashJoin(*op).value_or(HashJoinInfo{}));
+        if (plan.out != nullptr) result.rows = std::move(plan.out->rows);
+    }
+    held.clear();
+    EXPECT_EQ(result.error.empty(), cfg.fail_writes == 0 && !cfg.expect_error) << where << ": " << result.error;
+    if (!cfg.limit && !cfg.spill_everything) EXPECT_EQ(counters.files.load(), 0u) << where;
+    if (b != nullptr) EXPECT_EQ(b->HeldBytes(), 0u) << where;
+    EXPECT_TRUE(DirEmpty(temp_dir)) << where;
+    EXPECT_EQ(OpenDescriptors(), descriptors) << where;
+    result.files = counters.files.load();
+    result.written = counters.bytes_written.load();
+    result.read = counters.bytes_read.load();
+    result.partitions = counters.partitions.load();
+    return result;
+}
+
+// The build pipeline, then the probe pipeline through `above` into a bytes sink.
+SpillPlan OneJoin(const JoinCase& c, std::vector<std::unique_ptr<Operator>> above = {}, const LimitCounter* limit = nullptr) {
+    SpillPlan plan;
+    auto made = MakeHashJoin(SpecOf(c));
+    plan.sources.push_back(std::make_unique<SideInput>(c.build));
+    plan.sources.push_back(std::make_unique<SideInput>(c.probe));
+    plan.joins.push_back(made.second.get());
+    auto out = std::make_unique<BytesSink>(limit);
+    plan.out = out.get();
+    plan.pipelines.push_back(Pipeline{plan.sources[0].get(), {}, made.first.get(), {}});
+    Pipeline probe{plan.sources[1].get(), {made.second.get()}, out.get(), {0}};
+    for (auto& op : above) probe.operators.push_back(op.get());
+    plan.pipelines.push_back(std::move(probe));
+    plan.sinks.push_back(std::move(made.first));
+    plan.sinks.push_back(std::move(out));
+    plan.operators.push_back(std::move(made.second));
+    for (auto& op : above) plan.operators.push_back(std::move(op));
+    return plan;
+}
+
 class ParallelHashJoinSpillTest : public ParallelHashJoinTest {
 protected:
     std::string temp_dir_;
@@ -1746,88 +1864,12 @@ protected:
     }
 
     // The temp directory has no entries, or doesn't exist yet.
-    bool TempDirEmpty() const {
-        std::error_code ec;
-        return !std::filesystem::exists(temp_dir_, ec) || std::filesystem::is_empty(temp_dir_, ec);
-    }
+    bool TempDirEmpty() const { return DirEmpty(temp_dir_); }
 
-    // Runs a plan's pipelines in order under the config; between(i, budget) runs before
-    // pipeline i > 0. Afterwards no grant, temp file or descriptor is left.
+    // RunSpillIn on this fixture's temp directory and workers.
     JoinSpillResult RunSpill(const std::string& label, const JoinSpillConfig& cfg, const std::function<SpillPlan()>& make,
                              const std::function<void(size_t, MemoryBudget*)>& between = {}) {
-        const std::string where = label + ", " + std::to_string(cfg.threads) + " threads" + (cfg.spill_everything ? ", everything" : "") +
-                                  (cfg.limit ? ", limit " + std::to_string(*cfg.limit) : "") + ", held " + std::to_string(cfg.held_build) + " / " +
-                                  std::to_string(cfg.held_probe);
-        const size_t descriptors = OpenDescriptors();
-        EXPECT_GT(descriptors, 0u) << "can't list /dev/fd";
-        // The budget comes first, so everything counted in it goes before it.
-        std::optional<MemoryBudget> budget;
-        if (cfg.limit) budget.emplace(*cfg.limit, cfg.threads);
-        MemoryBudget* b = budget ? &*budget : nullptr;
-        std::vector<MemoryReservation> held;
-        const auto hold = [&](size_t bytes) {
-            held.clear();
-            for (unsigned w = 0; w < cfg.threads && bytes > 0; ++w) {
-                held.emplace_back(b, w);
-                EXPECT_TRUE(held.back().Grow(bytes)) << where;
-            }
-        };
-        SpillCounters counters;
-        JoinSpillResult result;
-        {
-            const LoadCapScope cap(cfg.load_cap);
-            SpillPlan plan = make();
-            QueryContext ctx{nullptr, nullptr, cfg.threads, cfg.threads > 1 ? pool_.get() : nullptr};
-            ctx.budget = b;
-            ctx.spill = &counters;
-            ctx.temp_dir = &temp_dir_;
-            ctx.spill_everything = cfg.spill_everything;
-            try {
-                std::optional<FailWritesScope> fail;
-                hold(cfg.held_build);
-                for (size_t i = 0; i < plan.pipelines.size(); ++i) {
-                    if (i == plan.first_probe) hold(cfg.held_probe);
-                    if (i > 0 && between) between(i, b);
-                    if (cfg.fail_writes != 0 && i == cfg.fail_from) fail.emplace(cfg.fail_writes);
-                    RunPipeline(plan.pipelines[i], ctx);
-                }
-            } catch (const std::exception& e) {
-                result.error = e.what();
-            }
-            for (const Operator* op : plan.joins) result.joins.push_back(InspectHashJoin(*op).value_or(HashJoinInfo{}));
-            if (plan.out != nullptr) result.rows = std::move(plan.out->rows);
-        }
-        held.clear();
-        EXPECT_EQ(result.error.empty(), cfg.fail_writes == 0 && !cfg.expect_error) << where << ": " << result.error;
-        if (!cfg.limit && !cfg.spill_everything) EXPECT_EQ(counters.files.load(), 0u) << where;
-        if (b != nullptr) EXPECT_EQ(b->HeldBytes(), 0u) << where;
-        EXPECT_TRUE(TempDirEmpty()) << where;
-        EXPECT_EQ(OpenDescriptors(), descriptors) << where;
-        result.files = counters.files.load();
-        result.written = counters.bytes_written.load();
-        result.read = counters.bytes_read.load();
-        result.partitions = counters.partitions.load();
-        return result;
-    }
-
-    // The build pipeline, then the probe pipeline through `above` into a bytes sink.
-    static SpillPlan OneJoin(const JoinCase& c, std::vector<std::unique_ptr<Operator>> above = {}, const LimitCounter* limit = nullptr) {
-        SpillPlan plan;
-        auto made = MakeHashJoin(SpecOf(c));
-        plan.sources.push_back(std::make_unique<SideInput>(c.build));
-        plan.sources.push_back(std::make_unique<SideInput>(c.probe));
-        plan.joins.push_back(made.second.get());
-        auto out = std::make_unique<BytesSink>(limit);
-        plan.out = out.get();
-        plan.pipelines.push_back(Pipeline{plan.sources[0].get(), {}, made.first.get(), {}});
-        Pipeline probe{plan.sources[1].get(), {made.second.get()}, out.get(), {0}};
-        for (auto& op : above) probe.operators.push_back(op.get());
-        plan.pipelines.push_back(std::move(probe));
-        plan.sinks.push_back(std::move(made.first));
-        plan.sinks.push_back(std::move(out));
-        plan.operators.push_back(std::move(made.second));
-        for (auto& op : above) plan.operators.push_back(std::move(op));
-        return plan;
+        return RunSpillIn(temp_dir_, pool_.get(), label, cfg, make, between);
     }
 
     // One join's run with no extra steps.
@@ -2953,6 +2995,317 @@ TEST_F(ParallelHashJoinSpillTest, ValuesOver64KiBSpill) {
             EXPECT_GT(capped.Join().chunked_pieces, 0u);
         }
     }
+}
+
+//  NULLs
+
+TEST_F(ParallelHashJoinSpillTest, NullFlagsCountInTheBuild) {
+    // 80,000 build rows of one integer payload, kept on one floor. Their NULL flags,
+    // a byte a row once the payload holds a NULL, count in what's kept.
+    const auto build = [](bool nulls) {
+        return SideData{80000, [nulls](uint32_t i) {
+                            JoinRow r = PlainRow(i % 5000, i, 0);
+                            if (nulls && i % 10 == 0) r.nulls |= 1u << 2;
+                            return r;
+                        }};
+    };
+    const SideData probe{100, [](uint32_t i) { return PlainRow(i, i, 0); }};
+    const JoinSpillResult plain = HandFedJoin(build(false), probe, kWorkerMinimumBytes, 1, nullptr);
+    const JoinSpillResult flagged = HandFedJoin(build(true), probe, kWorkerMinimumBytes, 1, nullptr);
+    EXPECT_EQ(plain.files, 0u);
+    EXPECT_EQ(flagged.files, 0u);
+    EXPECT_EQ(flagged.rows.size(), plain.rows.size());
+    ASSERT_GT(plain.kept_after_finalize, 0u);
+    EXPECT_GE(flagged.kept_after_finalize, plain.kept_after_finalize + 80000 - kFloorStepBytes);
+}
+
+// Appends one side row's slots as BytesSink writes them.
+void AppendSide(const JoinRow& r, std::string& out) {
+    const auto cell = [&](uint32_t slot, const void* data, size_t n) {
+        if ((r.nulls >> slot & 1) != 0) {
+            out += kNullCell;
+        } else {
+            AppendRaw(out, data, n);
+        }
+    };
+    std::string text;
+    const auto size = static_cast<uint32_t>(r.s.size());
+    AppendRaw(text, &size, sizeof(size));
+    text += r.s;
+    cell(0, &r.k, sizeof(r.k));
+    cell(1, text.data(), text.size());
+    cell(2, &r.v, sizeof(r.v));
+    cell(3, &r.f, sizeof(r.f));
+    cell(4, &r.w, sizeof(r.w));
+}
+
+// What a row's key slot joins on; nullopt when it matches nothing (NULL or NaN).
+// k and w meet as thousandths, as an INTEGER key meets a NUMERIC(30,3) one.
+std::optional<std::string> KeyText(const JoinRow& r, uint32_t slot) {
+    if ((r.nulls >> slot & 1) != 0) return std::nullopt;
+    const auto bytes = [](const auto& x) { return std::string(reinterpret_cast<const char*>(&x), sizeof(x)); };
+    switch (slot) {
+        case 0: return "n" + bytes(static_cast<__int128>(r.k) * 1000);
+        case 1: return "s" + r.s;
+        case 3: return std::isnan(r.f) ? std::nullopt : std::optional<std::string>("f" + bytes(r.f == 0.0 ? 0.0 : r.f));
+        default: return "n" + bytes(r.w);
+    }
+}
+
+// The join written without the code under test, as BytesSink rows: pairs whose keys
+// meet and, with the case's residual, whose left v is below their right v.
+std::vector<std::string> ExpectedJoin(const JoinCase& c) {
+    std::vector<JoinRow> build;
+    std::unordered_multimap<std::string, size_t> by_key;
+    for (uint32_t i = 0; i < c.build.rows; ++i) {
+        build.push_back(c.build.make(i));
+        if (const auto key = KeyText(build.back(), c.build_key_slot)) by_key.emplace(*key, build.size() - 1);
+    }
+    std::vector<std::string> rows;
+    for (uint32_t i = 0; i < c.probe.rows; ++i) {
+        const JoinRow probe = c.probe.make(i);
+        const auto key = KeyText(probe, c.probe_key_slot);
+        if (!key) continue;
+        const auto range = by_key.equal_range(*key);
+        for (auto it = range.first; it != range.second; ++it) {
+            const JoinRow& left = c.build_left ? build[it->second] : probe;
+            const JoinRow& right = c.build_left ? probe : build[it->second];
+            // A NULL v makes the residual NULL, which keeps nothing.
+            if (c.residual && ((left.nulls | right.nulls) >> 2 & 1) != 0) continue;
+            if (c.residual && !(left.v < right.v)) continue;
+            std::string row;
+            AppendSide(left, row);
+            AppendSide(right, row);
+            rows.push_back(std::move(row));
+        }
+    }
+    return rows;
+}
+
+// Build rows whose key can match something.
+size_t MatchableRows(const SideData& side, uint32_t key_slot) {
+    size_t n = 0;
+    for (uint32_t i = 0; i < side.rows; ++i) n += KeyText(side.make(i), key_slot) ? 1 : 0;
+    return n;
+}
+
+// Rows of `keys` keys with every slot filled. Every 5th row's key slot is NULL,
+// a key that would match behind it; every 10th, from the 3rd, NULL with
+// a placeholder behind it (key 0 matches). v is NULL every 7th row.
+JoinRow NullKeyRow(uint32_t i, uint32_t keys, uint32_t key_slot) {
+    const uint32_t k = i % keys;
+    JoinRow r;
+    r.k = k;
+    r.s = (k % 3 == 0 ? "ключ " : "key ") + std::to_string(k);
+    r.v = i;
+    r.f = k == 0 ? (i % 2 == 0 ? -0.0 : 0.0) : k * 0.5;
+    r.w = static_cast<__int128>(k) * 1000;
+    if (i % 5 == 1) r.nulls |= static_cast<uint8_t>(1u << key_slot);
+    if (i % 10 == 3) {
+        r.nulls |= static_cast<uint8_t>(1u << key_slot);
+        r.k = 0;
+        r.s.clear();
+        r.f = 0.0;
+        r.w = 0;
+    }
+    if (i % 7 == 2) r.nulls |= 1u << 2;
+    return r;
+}
+
+TEST_F(ParallelHashJoinTest, NullKeysNeverMatch) {
+    // Hand-fed int keys, both build sides: a NULL with key 5 behind it,
+    // a NULL with the placeholder 0 behind it, and the same on the probe side.
+    const InputLayout two = LayoutOf({kInt, kInt}, true);
+    const auto batch = [](const std::vector<int64_t>& keys, const std::vector<uint8_t>& nulls, int64_t first) {
+        Batch b = PairBatch({});
+        b.Reset(static_cast<uint32_t>(keys.size()));
+        uint8_t* flags = b.slots[0].MutableNulls();
+        for (size_t i = 0; i < keys.size(); ++i) {
+            b.slots[0].I64()[i] = keys[i];
+            b.slots[1].I64()[i] = first + static_cast<int64_t>(i);
+            flags[i] = nulls[i];
+        }
+        return b;
+    };
+    for (const bool build_left : {false, true}) {
+        JoinSpec spec;
+        spec.build_key = Col(0, two);
+        spec.probe_key = Col(0, two);
+        spec.build_payload = {1};
+        spec.probe_slots = {1};
+        spec.types = {kInt, kInt};
+        spec.build_left = build_left;
+        auto made = MakeHashJoin(std::move(spec));
+        QueryContext ctx{nullptr, nullptr};
+        Batch build = batch({5, 0, 5, 7, 0}, {1, 1, 0, 0, 0}, 0);
+        auto build_local = made.first->MakeLocal();
+        made.first->Consume(build, *build_local);
+        made.first->Combine(std::move(build_local));
+        made.first->Finalize(ctx);
+        EXPECT_EQ(InspectHashJoin(*made.second)->build_rows, 3u) << "NULL keys are never kept";
+
+        Batch probe = batch({5, 0, 7, 0, 5}, {0, 0, 0, 1, 1}, 10);
+        auto local = made.second->MakeLocal();
+        auto got = Drain(*made.second, probe, local.get());
+        std::sort(got.begin(), got.end());
+        // The output is the left side's slot, then the right side's.
+        std::vector<std::pair<int64_t, int64_t>> want = {{10, 2}, {11, 4}, {12, 3}};
+        if (build_left) {
+            for (auto& [a, b] : want) std::swap(a, b);
+            std::sort(want.begin(), want.end());
+        }
+        EXPECT_EQ(got, want) << (build_left ? "build left" : "build right");
+    }
+
+    // Every key form, strings plain and coded, both build sides, spilled and not.
+    // A coded NULL key reads as entry 0, a real key, unless it's masked.
+    // String keys run with the probe plain, then coded, so both sides meet coded NULLs.
+    WorkerPool pool(kSpillThreads);
+    const std::string dir = TempPath("_null_keys_dir");
+    std::filesystem::remove_all(dir);
+    struct Form {
+        uint32_t build_slot;
+        uint32_t probe_slot;
+        const char* label;
+    };
+    for (const Form& form : {Form{0, 0, "integer keys"}, Form{1, 1, "string keys"}, Form{3, 3, "double keys"}, Form{4, 4, "wide decimal keys"},
+                             Form{0, 4, "integer against wide decimal keys"}}) {
+        for (const bool build_left : {false, true}) {
+            for (const bool probe_coded : {false, true}) {
+                if (!probe_coded && form.build_slot != 1) continue;  // only string keys mix codings
+                JoinCase c;
+                c.label = std::string(form.label) + (build_left ? ", build left" : "") + (probe_coded ? ", probe coded" : ", probe plain");
+                c.nullable = true;
+                c.build_left = build_left;
+                c.build_key_slot = form.build_slot;
+                c.probe_key_slot = form.probe_slot;
+                c.build = SideData{3000, [form](uint32_t i) { return NullKeyRow(i, 300, form.build_slot); }, true};
+                c.probe = SideData{1500, [form](uint32_t i) { return NullKeyRow(i * 7, 350, form.probe_slot); }, probe_coded};
+                const std::vector<std::string> want = ExpectedJoin(c);
+                ASSERT_GT(want.size(), 1000u) << c.label;
+                const size_t matchable = MatchableRows(c.build, c.build_key_slot);
+                for (const unsigned threads : {1u, kSpillThreads}) {
+                    for (const JoinSpillConfig& cfg : {Unspilled(threads), Everything(threads), Squeezed(threads, 0)}) {
+                        const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, cfg, [&c] { return OneJoin(c); });
+                        const std::string where = c.label + ", " + std::to_string(threads) + " threads" + (cfg.limit ? ", spilled" : "");
+                        EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+                        EXPECT_EQ(got.Join().build_rows, matchable) << where << ": NULL keys are dropped before any spill";
+                        if (cfg.limit) EXPECT_GT(got.Join().spilled_partitions, 0u) << where;
+                    }
+                }
+            }
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(ParallelHashJoinTest, NullPayloadsSurviveSpills) {
+    // Every payload slot NULL in its own pattern on both sides, values behind the flags;
+    // long and multibyte strings, plain and coded. Through stores, spilled build
+    // and probe rows, whole loads, splits and chunks, and out of the join.
+    const auto make = [](uint32_t i, uint32_t keys) {
+        JoinRow r;
+        r.k = i % keys;
+        r.s = i % 37 == 4 ? BigText(i % 3) : (i % 4 == 0 ? "épée " : "s ") + std::to_string(i % 40);
+        r.v = static_cast<int64_t>(i % 50);
+        r.f = i % 11 == 6 ? std::nan("") : i * 0.25 - 3.0;
+        r.w = static_cast<__int128>(i) * 1000000007 - 5;
+        if (i % 5 == 1) r.nulls |= 1u << 1;
+        if (i % 7 == 3) r.nulls |= 1u << 2;
+        if (i % 4 == 2) r.nulls |= 1u << 3;
+        if (i % 6 == 5) r.nulls |= 1u << 4;
+        return r;
+    };
+    WorkerPool pool(kSpillThreads);
+    const std::string dir = TempPath("_null_payloads_dir");
+    std::filesystem::remove_all(dir);
+    for (const bool dictionary : {false, true}) {
+        for (const bool build_left : {false, true}) {
+            for (const bool residual : {false, true}) {
+                if (residual && dictionary) continue;
+                JoinCase c;
+                c.label = std::string("NULL payloads") + (dictionary ? ", coded" : "") + (build_left ? ", build left" : "") + (residual ? ", residual" : "");
+                c.nullable = true;
+                c.build_left = build_left;
+                c.residual = residual;
+                c.build = SideData{3000, [make](uint32_t i) { return make(i, 300); }, dictionary};
+                c.probe = SideData{1000, [make](uint32_t i) { return make(i * 3 + 1, 320); }, dictionary};
+                const std::vector<std::string> want = ExpectedJoin(c);
+                ASSERT_GT(want.size(), 1000u) << c.label;
+                for (const unsigned threads : {1u, kSpillThreads}) {
+                    JoinSpillConfig capped = Everything(threads);
+                    capped.load_cap = 40;
+                    for (const JoinSpillConfig& cfg : {Unspilled(threads), Everything(threads), Squeezed(threads, 0), capped}) {
+                        const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, cfg, [&c] { return OneJoin(c); });
+                        const std::string where = c.label + ", " + std::to_string(threads) + " threads" + (cfg.limit ? ", spilled" : "") +
+                                                  (cfg.load_cap != 0 ? ", capped" : "");
+                        EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+                        if (!cfg.limit) continue;
+                        EXPECT_GT(got.files, 0u) << where;
+                        EXPECT_GT(got.Join().spilled_partitions, 0u) << where;
+                        if (cfg.load_cap != 0) EXPECT_GT(got.Join().splits, 0u) << where;
+                    }
+                }
+            }
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(ParallelHashJoinTest, DivertedRowsAreNotInvalidRows) {
+    // Probe rows of spilled partitions go to disk for the spill phase; rows whose
+    // key is NULL can't match and never go. The join counts the two apart:
+    // a NULL key whose value lands in a spilled partition is invalid, not diverted.
+    // Build rows of about 700 bytes: one thread squeezed to a grant spills some partitions.
+    const auto make = [](uint32_t i, uint32_t keys, bool nulls) {
+        JoinRow r = PlainRow(i % keys, i, nulls ? 12 : 700);
+        if (nulls && i % 4 == 1) r.nulls |= 1u;
+        return r;
+    };
+    WorkerPool pool(kSpillThreads);
+    const std::string dir = TempPath("_diverted_dir");
+    std::filesystem::remove_all(dir);
+    for (const bool build_left : {false, true}) {
+        JoinCase c;
+        c.label = build_left ? "diverted, build left" : "diverted";
+        c.nullable = true;
+        c.build_left = build_left;
+        c.build = SideData{6400, [make](uint32_t i) { return make(i, 640, false); }};
+        c.probe = SideData{3200, [make](uint32_t i) { return make(i * 3, 700, true); }};
+        const std::vector<std::string> want = ExpectedJoin(c);
+        size_t nulls = 0;
+        std::vector<int64_t> valid_keys;
+        for (uint32_t i = 0; i < c.probe.rows; ++i) {
+            const JoinRow r = c.probe.make(i);
+            if ((r.nulls & 1) != 0) {
+                ++nulls;
+            } else {
+                valid_keys.push_back(r.k);
+            }
+        }
+        ASSERT_EQ(nulls, 800u);
+        for (const unsigned threads : {1u, kSpillThreads}) {
+            for (const JoinSpillConfig& cfg : {Unspilled(threads), Squeezed(threads, 1), Everything(threads)}) {
+                const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, cfg, [&c] { return OneJoin(c); });
+                const std::string where = c.label + ", " + std::to_string(threads) + " threads" + (cfg.spill_everything ? ", everything" : "") +
+                                          (cfg.limit && !cfg.spill_everything ? ", squeezed" : "");
+                EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+                const HashJoinInfo& info = got.Join();
+                size_t diverted = 0;
+                for (const int64_t k : valid_keys) diverted += (info.spilled_mask >> KeyPartition(k) & 1) != 0 ? 1 : 0;
+                EXPECT_EQ(info.probe_rows_invalid, nulls) << where;
+                EXPECT_EQ(info.probe_rows_diverted, diverted) << where;
+                if (cfg.limit) {
+                    EXPECT_GT(info.probe_rows_diverted, 0u) << where;
+                } else {
+                    EXPECT_EQ(info.probe_rows_diverted, 0u) << where;
+                }
+                // One thread squeezed keeps some partitions in memory: rows are walked and diverted.
+                if (threads == 1 && cfg.limit && !cfg.spill_everything) EXPECT_LT(info.probe_rows_diverted, valid_keys.size()) << where;
+            }
+        }
+    }
+    std::filesystem::remove_all(dir);
 }
 
 }  // namespace

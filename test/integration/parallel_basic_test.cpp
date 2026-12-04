@@ -336,6 +336,46 @@ TEST_F(ParallelBasicTest, FilterKeepsNothingInSomeBatches) {
     EXPECT_EQ(Difference(got, Reference(some)), "");
 }
 
+// A WHERE term naming no column filters one table too, as it does a join.
+TEST_F(ParallelBasicTest, ColumnFreeWhereOnOneTable) {
+    for (const unsigned threads : {1u, 3u}) {
+        EXPECT_TRUE(Run("SELECT a FROM t WHERE 1 = 0", ExecutionMode::PARALLEL, threads).tuples.empty()) << threads;
+        EXPECT_EQ(Run("SELECT a FROM t WHERE 1 = 1", ExecutionMode::PARALLEL, threads).tuples.size(), kRows) << threads;
+        EXPECT_TRUE(Run("SELECT a, i FROM t WHERE c < 100 AND 2 < 1", ExecutionMode::PARALLEL, threads).tuples.empty()) << threads;
+        EXPECT_EQ(Run("SELECT a, i FROM t WHERE c < 100 AND 1 < 2", ExecutionMode::PARALLEL, threads).tuples.size(), 20000u) << threads;
+        EXPECT_TRUE(Run("SELECT 7 FROM t WHERE 1 = 0", ExecutionMode::PARALLEL, threads).tuples.empty()) << threads;
+
+        const QueryResult counted = Run("SELECT COUNT(*) FROM t WHERE 1 = 0", ExecutionMode::PARALLEL, threads);
+        ASSERT_EQ(counted.tuples.size(), 1u) << threads;
+        EXPECT_EQ(counted.tuples[0].GetValue(counted.schema, 0).bigint_, 0) << threads;
+    }
+
+    // A term with columns only inside a CASE looks column-free; it filters too.
+    const std::string in_case = "SELECT a FROM t WHERE CASE WHEN a < 10 THEN 1 ELSE 0 END = 1";
+    EXPECT_EQ(Run(in_case, ExecutionMode::PARALLEL, 3).tuples.size(), 10u);
+
+    // An unknown column fails when the query runs; it's never dropped.
+    EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT a FROM t WHERE nosuch = 5", ExecutionMode::PARALLEL); }), "column 'nosuch' is not bound");
+
+    // The reference plans the same filter.
+    for (const std::string& sql : {std::string("SELECT a FROM t WHERE 1 = 0"), std::string("SELECT a, i FROM t WHERE c < 100 AND 1 < 2"), in_case}) {
+        EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), Reference(sql)), "") << sql;
+    }
+
+    // Terms with a NULL literal are kept as the filter on top, never dropped.
+    const std::vector<std::pair<std::string, std::string>> kept = {
+        {"SELECT a FROM t WHERE 1 IN (2, NULL)", "((INTEGER:1 = INTEGER:2) OR (INTEGER:1 = NULL))"},
+        {"SELECT a FROM t WHERE NOT (1 = NULL)", "NOT((INTEGER:1 = NULL))"},
+        {"SELECT a FROM t WHERE c > 1 AND NULL = NULL", "(NULL = NULL)"},
+    };
+    for (const auto& [sql, predicate] : kept) {
+        const auto plan = PlanFor(sql, ExecutionMode::PARALLEL);
+        ASSERT_EQ(plan->type, PlanNodeType::PROJECTION) << sql;
+        ASSERT_EQ(plan->children[0]->type, PlanNodeType::FILTER) << sql;
+        EXPECT_EQ(test::ExprText(static_cast<const FilterPlanNode&>(*plan->children[0]).predicate.get()), predicate) << sql;
+    }
+}
+
 TEST_F(ParallelBasicTest, IndexScanReadsTheIndexRange) {
     (void)db_->GetCatalog()->CreateIndex("t_a", "t", "a");
     (void)db_->GetCatalog()->CreateIndex("t_g", "t", "g");
@@ -453,17 +493,38 @@ TEST_F(ParallelBasicTest, IntendedDifferenceSelectStarJoinColumnOrder) {
     EXPECT_EQ(Difference(reordered, want), "");
 }
 
-TEST_F(ParallelBasicTest, NullIsRefused) {
+TEST_F(ParallelBasicTest, NullsRead) {
     LoadOptions options = Columnar();
     options.null_text = "";
     const Schema schema({Column("x", ColumnType::Integer(), true), Column("y", ColumnType::Integer())});
     db_->LoadTable("n", schema, WriteTbl("n", "1|5\n|6\n3|7\n"), options);
 
-    const std::string today = "column 'x' holds NULLs, which queries can't read yet";
-    EXPECT_EQ(ErrorOf([&] { (void)Reference("SELECT x FROM n"); }), today);
-    EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT x FROM n", ExecutionMode::PARALLEL); }), today);
-    // Only the columns a query reads are checked.
-    EXPECT_EQ(Run("SELECT y FROM n", ExecutionMode::PARALLEL).tuples.size(), 3u);
+    // x as its cells, NULL as "NULL", in the order the query gives.
+    const auto xs = [](const QueryResult& r) {
+        std::vector<std::string> out;
+        for (const Tuple& t : r.tuples) out.push_back(t.IsNull(0) ? "NULL" : std::to_string(t.GetValue(r.schema, 0).integer_));
+        return out;
+    };
+    for (unsigned threads : {1u, 4u}) {
+        SCOPED_TRACE(threads);
+        EXPECT_EQ(xs(Run("SELECT x FROM n ORDER BY x", ExecutionMode::PARALLEL, threads)), (std::vector<std::string>{"1", "3", "NULL"}));
+        EXPECT_EQ(xs(Run("SELECT x FROM n ORDER BY x DESC", ExecutionMode::PARALLEL, threads)), (std::vector<std::string>{"NULL", "3", "1"}));
+        EXPECT_EQ(Run("SELECT x, y FROM n WHERE x > 0", ExecutionMode::PARALLEL, threads).tuples.size(), 2u);
+        EXPECT_EQ(Run("SELECT x, y FROM n WHERE NOT (x > 1)", ExecutionMode::PARALLEL, threads).tuples.size(), 1u);
+        const QueryResult null_row = Run("SELECT y FROM n WHERE x IS NULL", ExecutionMode::PARALLEL, threads);
+        ASSERT_EQ(null_row.tuples.size(), 1u);
+        EXPECT_EQ(null_row.tuples[0].GetValue(null_row.schema, 0).integer_, 6);
+
+        const QueryResult agg = Run("SELECT SUM(x), COUNT(x), COUNT(*), MIN(x), MAX(x), AVG(x) FROM n", ExecutionMode::PARALLEL, threads);
+        ASSERT_EQ(agg.tuples.size(), 1u);
+        const Tuple& a = agg.tuples[0];
+        EXPECT_DOUBLE_EQ(a.GetValue(agg.schema, 0).decimal_, 4.0);
+        EXPECT_EQ(a.GetValue(agg.schema, 1).bigint_, 2);
+        EXPECT_EQ(a.GetValue(agg.schema, 2).bigint_, 3);
+        EXPECT_EQ(a.GetValue(agg.schema, 3).integer_, 1);
+        EXPECT_EQ(a.GetValue(agg.schema, 4).integer_, 3);
+        EXPECT_DOUBLE_EQ(a.GetValue(agg.schema, 5).decimal_, 2.0);
+    }
     EXPECT_NO_THROW(db_->GetBufferPoolManager()->DropAllPages());
 }
 

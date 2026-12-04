@@ -45,7 +45,7 @@ public:
 
     uint32_t GetFixedLength() const;
     size_t Hash() const;
-    bool IsNull() const;
+    bool IsNull() const { return type_ == TypeId::INVALID; }
 
     [[nodiscard]] Value CastTo(TypeId target) const;
 

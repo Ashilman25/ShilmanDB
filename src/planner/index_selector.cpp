@@ -65,6 +65,8 @@ ConjunctMatch IndexSelector::MatchSingleConjunct(const Expression* expr, const s
     const NormalizedCompare n = NormalizeCompare(bin);
     if (!n.col) return m;
     if (n.col->column_name != indexed_column) return m;
+    // A NULL literal is never a key: Value() is also the index's open end.
+    if (n.lit->value.IsNull()) return m;
 
     switch (n.op) {
         case BinaryOp::Op::EQ:
@@ -192,6 +194,8 @@ void CollectNames(const Expression* expr, std::unordered_set<std::string>& names
         CollectNames(bin->right.get(), names);
     } else if (const auto* un = dynamic_cast<const UnaryOp*>(expr)) {
         CollectNames(un->operand.get(), names);
+    } else if (const auto* test = dynamic_cast<const NullTest*>(expr)) {
+        CollectNames(test->operand.get(), names);
     } else if (const auto* ce = dynamic_cast<const CaseExpression*>(expr)) {
         for (const auto& [cond, result] : ce->when_clauses) {
             CollectNames(cond.get(), names);
