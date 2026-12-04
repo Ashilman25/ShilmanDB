@@ -572,3 +572,250 @@ g397|o|SELECT (r_m * 6) + 5 AS o1 FROM jt, rt WHERE j_k = r_k AND r_m > 4.250 OR
 g398|o|SELECT ((n_id = 19 AND j_d BETWEEN NULL AND '2024-06-30')) AS o1, j_m AS o2, ((n_s <> n_c AND j_id IS NOT NULL)) AS o3 FROM jt JOIN nt ON j_d = n_d WHERE (j_k >= n_b AND (j_w IN (600) AND n_c NOT IN ('x', 'z'))) ORDER BY o3, o2, o1
 g399|u|SELECT n_b AS o1, j_m - j_id AS o2, (j_id - j_id) - 9 AS o3 FROM jt, nt WHERE j_d = n_d AND n_f BETWEEN 8.5 AND 1.5
 g400|u|SELECT r_v * 1 AS o1 FROM rt WHERE r_k <= 1
+h175|o|SELECT n_id AS o1, j_id AS o2, j_w AS o3 FROM nt LEFT JOIN jt ON n_k = j_k ORDER BY o1, o2, o3
+h176|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND j_w > 150 ORDER BY o1, o2
+h177|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND n_i > 20 ORDER BY o1, o2
+h178|o|SELECT n_id AS o1, n_k AS o2 FROM nt LEFT JOIN jt ON n_k = j_k WHERE j_id IS NULL ORDER BY o1, o2
+h179|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k WHERE j_w IS NULL ORDER BY o1, o2
+h180|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k WHERE n_i > 30 OR j_w > 300 ORDER BY o1, o2
+h181|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k WHERE j_w >= 200 ORDER BY o1, o2
+h182|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k WHERE n_i > 20 ORDER BY o1, o2
+h183|o|SELECT r_id AS o1, n_id AS o2, j_id AS o3 FROM rt, nt LEFT JOIN jt ON n_k = j_k AND n_c = j_c WHERE r_k = n_k ORDER BY o1, o2, o3
+h184|o|SELECT r_id AS o1, n_id AS o2, j_t AS o3 FROM rt, nt LEFT JOIN jt ON n_d = j_d WHERE r_id = 4 ORDER BY o1, o2, o3
+h185|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_c = j_c ORDER BY o1, o2
+h186|o|SELECT j_id AS o1, n_id AS o2 FROM jt LEFT JOIN nt ON j_k = n_k ORDER BY o1, o2
+h187|o|SELECT n_id AS o1, e_id AS o2, e_v AS o3 FROM nt LEFT JOIN et ON n_k = e_k ORDER BY o1, o2, o3
+h188|u|SELECT COUNT(*) AS o1, COUNT(e_id) AS o2, SUM(e_v) AS o3, MAX(e_s) AS o4 FROM nt LEFT JOIN et ON n_k = e_k
+h189|o|SELECT e_id AS o1, n_id AS o2 FROM et LEFT JOIN nt ON e_k = n_k ORDER BY o1, o2
+h190|u|SELECT COUNT(*) AS o1, COUNT(j_id) AS o2, SUM(j_w) AS o3 FROM nt LEFT JOIN jt ON n_k = j_k WHERE n_id > 100
+h191|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND n_i < j_w - 150 ORDER BY o1, o2
+h192|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND 1 = 0 ORDER BY o1, o2
+h193|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND NULL = 1 ORDER BY o1, o2
+h194|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND j_t = NULL ORDER BY o1, o2
+h195|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k ORDER BY o1 DESC, o2 LIMIT 7
+h196|o|SELECT n_id AS o1, r_id AS o2, j_id AS o3 FROM nt JOIN rt ON n_k = r_k LEFT JOIN jt ON r_k = j_k ORDER BY o1, o2, o3
+h197|o|SELECT n_id AS o1, j_id AS o2, f_id AS o3 FROM nt LEFT JOIN jt ON n_k = j_k JOIN ft ON n_k = f_k ORDER BY o1, o2, o3
+h198|o|SELECT n_id AS o1, j_id AS o2, f_id AS o3 FROM nt LEFT JOIN jt ON n_k = j_k JOIN ft ON j_k = f_k ORDER BY o1, o2, o3
+h199|o|SELECT n_id AS o1, j_id AS o2, f_id AS o3 FROM nt LEFT JOIN jt ON n_k = j_k LEFT JOIN ft ON j_k = f_k ORDER BY o1, o2, o3
+h200|o|SELECT n_k AS o1, COUNT(*) AS o2, COUNT(j_id) AS o3, COUNT(r_id) AS o4 FROM nt LEFT JOIN jt ON n_k = j_k LEFT JOIN rt ON j_k = r_k AND r_v > 50 GROUP BY n_k ORDER BY o1, o2, o3, o4
+h201|o|SELECT n_id AS o1, COUNT(*) AS o2, COUNT(j_id) AS o3, COUNT(j_t) AS o4 FROM nt LEFT JOIN jt ON n_k = j_k GROUP BY n_id ORDER BY o1, o2, o3, o4
+h202|o|SELECT n_k AS o1, SUM(j_w) AS o2, MIN(j_t) AS o3, MAX(j_d) AS o4, AVG(j_m) AS o5 FROM nt LEFT JOIN jt ON n_k = j_k GROUP BY n_k ORDER BY o1, o2, o3, o4, o5
+h203|u|SELECT COUNT(*) AS o1, COUNT(r_id) AS o2, SUM(r_v) AS o3, MIN(r_s) AS o4, MAX(r_d) AS o5, AVG(r_f) AS o6 FROM nt LEFT JOIN rt ON n_k = r_k
+h204|o|SELECT j_c AS o1, COUNT(*) AS o2, SUM(n_i) AS o3 FROM nt LEFT JOIN jt ON n_k = j_k GROUP BY j_c ORDER BY o1, o2, o3
+h205|o|SELECT r_s AS o1, COUNT(*) AS o2 FROM nt LEFT JOIN rt ON n_k = r_k GROUP BY r_s ORDER BY o1, o2
+h206|o|SELECT n_k AS o1, j_k AS o2, COUNT(*) AS o3 FROM nt LEFT JOIN jt ON n_k = j_k GROUP BY n_k, j_k HAVING j_k IS NULL ORDER BY o1, o2, o3
+h207|o|SELECT n_id AS o1, j_w AS o2 FROM nt LEFT JOIN jt ON n_k = j_k ORDER BY o2, o1
+h208|o|SELECT n_id AS o1, j_t AS o2 FROM nt LEFT JOIN jt ON n_k = j_k ORDER BY o2 DESC, o1
+h209|o|SELECT n_id AS o1, r_id AS o2 FROM nt LEFT JOIN rt ON n_i > r_v ORDER BY o1, o2
+h210|o|SELECT n_id AS o1, r_id AS o2 FROM nt LEFT JOIN rt ON n_i < r_v AND n_k <> r_k ORDER BY o1, o2
+h211|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON j_w BETWEEN 100 AND 150 ORDER BY o1, o2
+h212|o|SELECT n_id AS o1, e_id AS o2 FROM nt LEFT JOIN et ON e_v > 0 ORDER BY o1, o2
+h213|o|SELECT n_id AS o1, r_id AS o2 FROM nt LEFT JOIN rt ON 1 = 0 ORDER BY o1, o2
+h214|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k OR n_i IS NULL ORDER BY o1, o2
+h215|o|SELECT f_id AS o1, j_id AS o2 FROM ft LEFT OUTER JOIN jt ON f_k = j_k AND f_s IS NOT NULL ORDER BY o1, o2
+h216|o|SELECT n_id AS o1, j_id AS o2, j_b AS o3 FROM nt LEFT JOIN jt ON n_b = j_b ORDER BY o1, o2, o3
+h217|o|SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_d = j_d ORDER BY o1, o2
+h218|o|SELECT r_id AS o1, n_id AS o2, n_s AS o3 FROM rt LEFT JOIN nt ON r_k = n_k AND n_s LIKE 'a%' ORDER BY o1, o2, o3
+h219|o|SELECT n_id AS o1, r_v + 1 AS o2, r_v IS NULL AS o3, j_w > 100 AS o4 FROM nt LEFT JOIN rt ON n_k = r_k LEFT JOIN jt ON r_k = j_k ORDER BY o1, o2, o3, o4
+h220|u|SELECT * FROM jt LEFT JOIN et ON j_k = e_k WHERE j_id < 4
+h221|u|SELECT n_i AS o1, j_w AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND n_i < j_w
+g401|o|SELECT n_z AS o1, n_s AS o2, COUNT(*) AS o3, MAX(n_f) AS o4, AVG(j_m) AS o5 FROM nt LEFT OUTER JOIN jt ON n_c = j_c GROUP BY n_z, n_s ORDER BY o2 DESC, o5, o1, o3, o4 LIMIT 3
+g402|u|SELECT COUNT(CASE WHEN NOT (r_s > n_c) THEN 1 END) AS o1 FROM nt LEFT JOIN rt ON n_id <> r_k AND r_f IN (8.0, -9.5, 2)
+g403|o|SELECT n_k AS o1, MAX(r_d) AS o2, SUM(r_f - 8) AS o3, COUNT(n_d) AS o4 FROM rt JOIN jt ON r_k = j_k LEFT JOIN nt ON r_k = n_k GROUP BY n_k ORDER BY o3, o1 DESC, o2, o4
+g404|u|SELECT j_id AS o1, e_d AS o2, COUNT(*) AS o3, COUNT(CASE WHEN n_id <> e_k THEN 1 END) AS o4, AVG(e_k + n_f) AS o5, COUNT(j_id) AS o6 FROM et JOIN nt ON e_k = n_k LEFT JOIN jt ON n_k = j_k WHERE j_id IS NOT NULL GROUP BY j_id, e_d
+g405|o|SELECT (-n_id) AS o1, e_id + n_k AS o2, n_b + j_b AS o3 FROM nt JOIN et ON n_k = e_k LEFT JOIN jt ON n_c = j_c WHERE (n_m + e_id) IS NULL ORDER BY o2, o3, o1 DESC
+g406|o|SELECT j_b AS o1, COUNT(*) AS o2, COUNT(j_w) AS o3, COUNT(n_c) AS o4 FROM jt JOIN rt ON j_k = r_k LEFT JOIN nt ON r_k = n_k AND r_id <= r_v GROUP BY j_b ORDER BY o2, o3 DESC, o4 DESC, o1 DESC
+g407|u|SELECT COUNT(r_b) AS o1, MIN(n_d) AS o2, COUNT(f_m) AS o3 FROM rt LEFT JOIN ft ON r_k = f_k LEFT JOIN nt ON f_k = n_k WHERE f_m = 99.9
+g408|u|SELECT COUNT(*) AS o1, MAX(r_id) AS o2, COUNT(*) AS o3 FROM jt LEFT JOIN nt ON j_c = n_c AND 1 = 0 JOIN rt ON j_k = r_k
+g409|o|SELECT (j_m + f_k) * n_z AS o1, j_b AS o2, j_d AS o3 FROM nt LEFT JOIN jt ON n_b = j_b LEFT JOIN ft ON j_k = f_k WHERE n_id = f_id ORDER BY o2 DESC, o1, o3 DESC
+g410|o|SELECT n_b + f_m AS o1, f_m - NULL AS o2, n_m - 9 AS o3 FROM nt, jt LEFT OUTER JOIN ft ON j_k = f_k AND j_k = f_m WHERE n_k = j_k ORDER BY o1 DESC, o3 DESC, o2
+g411|o|SELECT (-n_k) AS o1, j_b AS o2 FROM nt, rt LEFT JOIN jt ON r_k = j_k AND j_k < 3 WHERE j_b <> 0 ORDER BY o2, o1 DESC
+g412|u|SELECT r_m AS o1, COUNT(*) AS o2, COUNT(n_k) * 2 AS o3, AVG(n_m) AS o4, COUNT(f_v) AS o5 FROM rt LEFT JOIN ft ON r_k = f_k JOIN nt ON r_k = n_k GROUP BY r_m
+g413|u|SELECT n_b AS o1, AVG(n_k - 1) AS o2, COUNT(n_c) AS o3 FROM ft, rt LEFT JOIN nt ON r_k = n_k GROUP BY n_b
+g414|o|SELECT n_b AS o1, AVG(j_w * n_m) AS o2, COUNT(n_z) AS o3 FROM jt LEFT JOIN nt ON j_b = n_b WHERE n_c <= n_s GROUP BY n_b ORDER BY o2, o1, o3 DESC
+g415|u|SELECT MIN(j_t) AS o1, COUNT(*) AS o2 FROM rt LEFT JOIN jt ON r_k = j_k LEFT JOIN nt ON j_b = n_b
+g416|o|SELECT j_b + j_b AS o1, CASE WHEN (j_w <> NULL OR j_b - j_w > 5) THEN f_id END AS o2 FROM nt JOIN jt ON n_b = j_b LEFT OUTER JOIN ft ON j_k = f_k AND NULL = 1 WHERE f_f IS NULL ORDER BY o2, o1
+g417|o|SELECT f_v AS o1 FROM jt LEFT JOIN ft ON j_k = f_k WHERE (NOT (f_v > 0) OR f_k + 2 <= 6) ORDER BY o1 DESC LIMIT 5
+g418|o|SELECT j_b AS o1, COUNT(CASE WHEN (r_s LIKE '' OR n_c < 'm') THEN 1 END) AS o2, AVG(r_f) AS o3, COUNT(j_c) AS o4 FROM rt LEFT JOIN nt ON r_k = n_k LEFT JOIN jt ON n_d = j_d WHERE n_b IS NULL GROUP BY j_b ORDER BY o3 DESC, o2, o1 DESC, o4 DESC
+g419|u|SELECT n_i AS o1, n_s AS o2 FROM jt LEFT JOIN nt ON j_d = n_d WHERE n_f IS NOT NULL
+g420|o|SELECT r_v AS o1 FROM rt, ft LEFT OUTER JOIN et ON f_k = e_k ORDER BY o1
+g421|o|SELECT (f_id NOT IN (8, 66, 7)) AS o1, n_s AS o2, (NOT (r_f > 0.5)) AS o3, f_s AS o4 FROM rt JOIN nt ON r_k = n_k LEFT JOIN ft ON n_k = f_k AND n_b > f_m WHERE (f_id IS NULL OR f_id NOT IN (3)) ORDER BY o2, o3 DESC, o4, o1 DESC
+g422|u|SELECT CASE WHEN (n_k + 4) - n_m <= 3 THEN 'zz' ELSE 'zz' END AS o1 FROM nt LEFT OUTER JOIN jt ON n_m > j_w
+g423|o|SELECT n_s AS o1, f_id AS o2, MAX(n_m) AS o3 FROM nt LEFT JOIN jt ON n_d = j_d AND j_b > j_k LEFT OUTER JOIN ft ON n_k = f_k GROUP BY n_s, f_id ORDER BY o3, o1, o2 DESC LIMIT 6
+g424|o|SELECT f_f AS o1, AVG(r_b) AS o2, COUNT(f_s) AS o3, SUM(r_m - 2) AS o4 FROM rt LEFT JOIN ft ON r_k = f_k AND NULL = 1 GROUP BY f_f ORDER BY o2, o1, o4, o3 DESC
+g425|o|SELECT f_s AS o1, n_id - n_m AS o2 FROM ft LEFT JOIN nt ON f_m <= n_m WHERE NOT (n_b IS NOT NULL) ORDER BY o1 DESC, o2
+g426|o|SELECT r_m AS o1, f_f AS o2, COUNT(r_f) AS o3, COUNT(f_f) AS o4 FROM rt LEFT JOIN ft ON r_k = f_k WHERE f_id IS NULL GROUP BY r_m, f_f ORDER BY o2 DESC, o1 DESC, o4, o3
+g427|o|SELECT j_m AS o1, r_k AS o2, n_f * NULL AS o3 FROM jt LEFT JOIN nt ON j_k = n_k JOIN rt ON n_k = r_k WHERE ((r_id - 8) - r_id < 1 AND r_s LIKE '%') ORDER BY o1 DESC, o3 DESC, o2 DESC
+g428|o|SELECT j_id AS o1, r_v AS o2 FROM ft LEFT OUTER JOIN rt ON f_k = r_k JOIN jt ON f_k = j_k WHERE r_s LIKE 'a%' ORDER BY o2, o1 DESC
+g429|u|SELECT n_k AS o1, MAX(n_b) AS o2, COUNT(n_m) AS o3 FROM jt LEFT JOIN nt ON j_c = n_c AND j_m < n_i GROUP BY n_k
+g430|o|SELECT r_s AS o1, COUNT(r_id) * 2 AS o2 FROM ft LEFT JOIN rt ON f_k = r_k AND f_s LIKE 'x%' JOIN nt ON f_k = n_k WHERE r_m = 0.5 GROUP BY r_s ORDER BY o2, o1 LIMIT 2
+g431|u|SELECT n_c AS o1, r_s AS o2, CASE WHEN NOT (n_f BETWEEN 1000.0 AND 0.75) THEN r_f ELSE r_id END AS o3 FROM nt LEFT OUTER JOIN rt ON n_f <> r_f WHERE r_s LIKE '%e'
+g432|u|SELECT COUNT(*) AS o1, SUM(n_i) + 1 AS o2, AVG(j_id) AS o3 FROM jt LEFT JOIN ft ON j_k = f_k JOIN nt ON j_d = n_d
+g433|u|SELECT SUM(r_id * r_v) AS o1, MIN(n_s) AS o2, COUNT(*) AS o3 FROM jt LEFT JOIN nt ON j_k = n_k AND n_f NOT BETWEEN 8.5 AND 100.25 LEFT JOIN rt ON n_k = r_k
+g434|o|SELECT n_s AS o1 FROM jt JOIN ft ON j_k = f_k LEFT JOIN nt ON j_b = n_b WHERE n_d > '2025-01-01' ORDER BY o1
+g435|o|SELECT r_b AS o1, j_d AS o2 FROM rt LEFT OUTER JOIN jt ON r_m >= j_id WHERE (j_m IS NULL OR (r_id IS NOT NULL AND j_m >= 1.250)) ORDER BY o1, o2 LIMIT 8
+g436|u|SELECT MAX(n_d) AS o1, MIN(j_m) AS o2, COUNT(CASE WHEN NOT (f_d BETWEEN '2024-06-30' AND '2024-06-15') THEN 1 END) AS o3 FROM ft LEFT JOIN jt ON f_k = j_k LEFT JOIN nt ON j_c = n_c
+g437|u|SELECT COUNT(CASE WHEN (r_b >= 4 AND r_s IN (NULL, 'indigo', 'green', 'a')) THEN 1 END) AS o1, MAX(f_m) AS o2 FROM ft LEFT JOIN rt ON f_k = r_k AND f_f <= 0.5 WHERE f_id IS NULL
+g438|u|SELECT COUNT(f_d) AS o1, COUNT(f_s) AS o2 FROM nt JOIN jt ON n_k = j_k LEFT OUTER JOIN ft ON j_k = f_k WHERE f_f <= 0.0
+g439|o|SELECT ((n_id * n_b > 2 AND n_s <> 'cherry')) AS o1, j_w AS o2 FROM nt LEFT JOIN jt ON n_z <= j_id ORDER BY o2 DESC, o1
+g440|o|SELECT n_z AS o1, j_b AS o2, CASE WHEN (j_b IS NULL AND j_b IS NULL) THEN NULL WHEN n_z = 8 THEN j_k END AS o3 FROM jt LEFT JOIN nt ON j_c = n_c AND j_b >= n_m ORDER BY o3, o1, o2 DESC
+g441|o|SELECT n_i AS o1, MAX(j_k) AS o2, COUNT(n_s) AS o3 FROM jt LEFT JOIN nt ON j_c = n_c WHERE n_z BETWEEN -19 AND -28 GROUP BY n_i ORDER BY o2 DESC, o1, o3 LIMIT 6
+g442|o|SELECT j_d AS o1, SUM(j_id) AS o2 FROM jt LEFT JOIN rt ON j_k = r_k GROUP BY j_d ORDER BY o2 DESC, o1 DESC LIMIT 3
+g443|u|SELECT COUNT(n_f) AS o1, COUNT(j_k) AS o2 FROM rt, nt LEFT JOIN jt ON n_b = j_b
+g444|u|SELECT COUNT(j_w) AS o1, SUM(j_m - 2.5) AS o2 FROM jt LEFT OUTER JOIN nt ON j_b = n_b
+g445|u|SELECT j_c AS o1, MIN(n_c) AS o2, MIN(f_v) AS o3, SUM(n_k) AS o4, COUNT(f_id) AS o5 FROM jt JOIN nt ON j_k = n_k LEFT JOIN ft ON j_k = f_k AND n_k NOT BETWEEN 3 AND 5 GROUP BY j_c
+g446|u|SELECT COUNT(*) AS o1, COUNT(j_m) AS o2 FROM nt LEFT JOIN jt ON n_d = j_d JOIN rt ON j_k = r_k WHERE (n_c BETWEEN NULL AND 'y' OR (r_f IS NULL AND n_s BETWEEN 'nut%' AND ''))
+g447|u|SELECT n_k AS o1, j_w AS o2, MIN(j_id) AS o3 FROM nt LEFT JOIN jt ON n_k = j_k GROUP BY n_k, j_w
+g448|o|SELECT f_m AS o1, (f_m + 6) + j_w AS o2 FROM jt LEFT JOIN ft ON j_k = f_k ORDER BY o1 DESC, o2
+g449|u|SELECT MAX(n_z) AS o1, COUNT(n_z) AS o2 FROM jt LEFT JOIN nt ON j_b = n_b AND n_z = -43
+g450|u|SELECT f_v AS o1 FROM nt JOIN jt ON n_d = j_d LEFT OUTER JOIN ft ON n_k = f_k AND n_id <> f_m
+g451|o|SELECT n_id AS o1, j_w AS o2, SUM(CASE WHEN j_k BETWEEN 2 AND 2 THEN j_b END) AS o3, MAX(j_id) AS o4, COUNT(j_d) AS o5 FROM jt LEFT JOIN nt ON j_d = n_d GROUP BY n_id, j_w ORDER BY o4, o5, o3, o2 DESC, o1
+g452|o|SELECT n_k AS o1, COUNT(CASE WHEN (n_c IN ('z', 'z', 'z') AND j_d BETWEEN '2025-01-01' AND '2024-01-15') THEN 1 END) AS o2 FROM jt JOIN nt ON j_k = n_k LEFT JOIN ft ON n_k = f_k AND f_v < NULL GROUP BY n_k ORDER BY o2, o1 LIMIT 4
+g453|u|SELECT n_c AS o1, n_z + 2 AS o2, j_k AS o3 FROM jt LEFT JOIN nt ON j_c = n_c
+g454|u|SELECT MAX(r_b) AS o1, MAX(r_s) AS o2, COUNT(*) AS o3 FROM nt LEFT JOIN rt ON n_k = r_k AND n_m = r_id
+g455|o|SELECT n_m * NULL AS o1 FROM nt LEFT JOIN jt ON n_d = j_d ORDER BY o1 LIMIT 5
+g456|o|SELECT CASE WHEN (f_s IN ('cc') OR f_k <> f_v) THEN NULL WHEN e_d IS NULL THEN 2 ELSE 0.5 END AS o1, e_id - f_id AS o2, f_f * NULL AS o3 FROM et LEFT JOIN ft ON e_k = f_k AND e_id >= f_id WHERE (e_id - 0.01) IS NOT NULL ORDER BY o1, o2, o3
+g457|o|SELECT f_m AS o1, MAX(f_v) AS o2, COUNT(f_s) AS o3 FROM rt LEFT JOIN ft ON r_k = f_k AND r_b <= f_v WHERE (f_d <> '2024-06-30' OR f_s NOT IN ('cc', 'ee', 'dd')) GROUP BY f_m ORDER BY o3, o2, o1
+g458|u|SELECT j_t AS o1, j_d AS o2, AVG(j_w) AS o3, COUNT(j_c) AS o4 FROM nt LEFT JOIN jt ON n_k = j_k WHERE j_k NOT BETWEEN 1 AND 3 GROUP BY j_t, j_d
+g459|u|SELECT (r_k + 6) - j_m AS o1, ((j_b > NULL AND f_v IS NOT NULL)) AS o2, CASE WHEN r_b BETWEEN NULL AND 0 THEN 'm' ELSE 'm' END AS o3 FROM ft JOIN rt ON f_k = r_k LEFT JOIN jt ON f_k = j_k AND f_k <= j_m
+g460|o|SELECT j_t AS o1, j_c AS o2, SUM(n_id) AS o3, COUNT(*) AS o4, COUNT(n_i) AS o5 FROM jt LEFT OUTER JOIN nt ON j_id < n_id WHERE NOT (n_d < '2024-07-04') GROUP BY j_t, j_c ORDER BY o1 DESC, o3 DESC, o2, o4 DESC, o5 DESC
+g461|o|SELECT r_v AS o1, CASE WHEN (r_s >= j_c AND f_k >= 3) THEN 1.25 END AS o2 FROM jt, ft LEFT OUTER JOIN rt ON f_k = r_k WHERE j_k = f_k AND r_s LIKE '%' ORDER BY o1 DESC, o2 DESC LIMIT 5
+g462|o|SELECT f_m AS o1 FROM nt LEFT JOIN ft ON n_k = f_k LEFT OUTER JOIN et ON f_k = e_k WHERE (e_b IS NULL OR (e_id >= 86 AND e_b IN (-2000000000, 2000000000))) ORDER BY o1 DESC
+g463|o|SELECT CASE WHEN (n_z >= n_id OR r_s NOT LIKE '%e') THEN f_s ELSE n_s END AS o1, CASE WHEN n_s IN ('apple') THEN 1.25 WHEN (n_d IS NOT NULL OR r_m < f_k) THEN f_m ELSE 9 END AS o2 FROM rt LEFT JOIN nt ON r_k = n_k JOIN ft ON n_k = f_k ORDER BY o1, o2
+g464|o|SELECT r_k AS o1, MAX(r_k) AS o2, COUNT(r_b) AS o3 FROM nt LEFT JOIN ft ON n_k = f_k LEFT JOIN rt ON f_k = r_k GROUP BY r_k ORDER BY o3, o1 DESC, o2 DESC
+g465|o|SELECT n_id AS o1, SUM(f_v) + 1 AS o2, AVG(n_f - 2) AS o3, COUNT(j_id) AS o4, COUNT(f_v) AS o5 FROM nt JOIN jt ON n_b = j_b LEFT JOIN ft ON j_k = f_k AND f_d IS NULL WHERE f_s <> 'dd' GROUP BY n_id ORDER BY o5 DESC, o1, o3 DESC, o4, o2 DESC
+g466|o|SELECT n_id AS o1, COUNT(*) AS o2 FROM jt LEFT JOIN nt ON j_d = n_d JOIN rt ON j_k = r_k WHERE ((r_m IN (4.250, 6.000) OR j_b IS NOT NULL) AND j_d <= '2024-07-04') GROUP BY n_id ORDER BY o2, o1
+g467|o|SELECT j_m AS o1, SUM(e_f - 9) AS o2, MAX(e_f) AS o3, COUNT(r_v) AS o4 FROM jt, et LEFT OUTER JOIN rt ON e_k = r_k WHERE j_k = e_k GROUP BY j_m ORDER BY o4, o3 DESC, o1 DESC, o2 DESC
+g468|o|SELECT j_b AS o1, COUNT(n_f) AS o2, COUNT(j_d) AS o3 FROM nt LEFT JOIN jt ON n_b = j_b AND n_id > j_k JOIN rt ON j_k = r_k WHERE j_d IS NULL GROUP BY j_b ORDER BY o2 DESC, o1 DESC, o3
+g469|u|SELECT COUNT(*) AS o1, COUNT(CASE WHEN n_c IS NOT NULL THEN 1 END) AS o2, SUM(CASE WHEN n_c NOT IN ('apple') THEN j_b END) AS o3, COUNT(j_c) AS o4 FROM nt LEFT JOIN rt ON n_k = r_k AND r_id NOT BETWEEN 8 AND 1 LEFT JOIN jt ON r_k = j_k
+g470|o|SELECT f_v AS o1, f_k AS o2 FROM jt LEFT JOIN ft ON j_k = f_k AND f_s LIKE 'a%' JOIN nt ON j_c = n_c WHERE (f_d = '2024-02-01' OR f_k BETWEEN 7 AND 2) ORDER BY o2 DESC, o1
+g471|o|SELECT f_v AS o1, r_b AS o2, SUM(f_f) AS o3, COUNT(j_c) AS o4, COUNT(r_d) AS o5 FROM jt, ft LEFT OUTER JOIN rt ON f_k = r_k GROUP BY f_v, r_b ORDER BY o1, o4 DESC, o2, o5 DESC, o3 LIMIT 5
+g472|u|SELECT n_m - n_id AS o1, (n_k + 0.01) + j_w AS o2 FROM nt LEFT OUTER JOIN jt ON n_id > j_k AND n_c >= j_c WHERE j_t >= 'one'
+g473|u|SELECT j_k * NULL AS o1 FROM nt LEFT OUTER JOIN jt ON n_k = j_k
+g474|o|SELECT r_v AS o1, n_c AS o2, COUNT(*) - COUNT(n_m) AS o3 FROM ft, nt LEFT JOIN rt ON n_k = r_k WHERE f_k = n_k AND ((f_k BETWEEN 4 AND 6 AND f_id IS NULL) OR n_id = f_k) GROUP BY r_v, n_c ORDER BY o2, o3, o1
+g475|u|SELECT f_f AS o1, AVG(f_m) AS o2, MAX(f_v) AS o3, MIN(n_c) AS o4 FROM jt LEFT JOIN ft ON j_k = f_k LEFT JOIN nt ON j_b = n_b GROUP BY f_f
+g476|u|SELECT COUNT(CASE WHEN j_b * r_f > 10 THEN 1 END) AS o1 FROM nt LEFT OUTER JOIN jt ON n_b = j_b LEFT JOIN rt ON j_k = r_k
+g477|o|SELECT n_s AS o1, COUNT(*) - COUNT(j_b) AS o2, SUM(f_id * f_f) AS o3 FROM nt LEFT JOIN jt ON n_d = j_d LEFT JOIN ft ON n_k = f_k WHERE f_id IN (2, 7, -12) GROUP BY n_s ORDER BY o1, o2, o3 DESC
+g478|o|SELECT n_id AS o1, COUNT(*) AS o2, AVG(j_m * 0.01) AS o3 FROM jt LEFT OUTER JOIN nt ON j_k = n_k GROUP BY n_id ORDER BY o2, o1, o3
+g479|o|SELECT f_d AS o1, n_i AS o2, SUM(n_m) AS o3, MIN(n_s) AS o4 FROM nt LEFT JOIN ft ON n_k = f_k GROUP BY f_d, n_i ORDER BY o2 DESC, o4, o3 DESC, o1
+g480|o|SELECT f_id AS o1, r_s AS o2, MIN(j_c) AS o3, COUNT(j_c) AS o4 FROM rt LEFT OUTER JOIN ft ON r_k = f_k LEFT JOIN jt ON r_k = j_k GROUP BY f_id, r_s ORDER BY o3, o1 DESC, o2 DESC, o4
+g481|o|SELECT CASE WHEN f_f = 16.5 THEN NULL ELSE 0.5 END AS o1, f_s AS o2 FROM nt LEFT JOIN ft ON n_k = f_k JOIN rt ON f_k = r_k ORDER BY o2, o1 LIMIT 4
+g482|u|SELECT n_m AS o1, AVG(n_b) AS o2, MAX(j_d) AS o3, COUNT(j_t) AS o4, COUNT(n_f) AS o5 FROM rt, jt LEFT JOIN nt ON j_d = n_d AND n_m + n_i > 5 GROUP BY n_m
+g483|o|SELECT j_k AS o1, COUNT(*) AS o2, COUNT(j_c) AS o3 FROM nt LEFT JOIN jt ON n_k = j_k JOIN ft ON n_k = f_k GROUP BY j_k ORDER BY o1 DESC, o2, o3
+g484|o|SELECT n_id - n_z AS o1, j_m AS o2, n_s AS o3 FROM et LEFT JOIN nt ON e_k = n_k AND e_id >= 38 JOIN jt ON n_d = j_d WHERE n_d IS NULL ORDER BY o2, o3, o1 LIMIT 6
+g485|o|SELECT n_id AS o1, j_w AS o2 FROM nt LEFT JOIN jt ON n_c = j_c LEFT JOIN rt ON j_k = r_k ORDER BY o2, o1 LIMIT 4
+g486|u|SELECT COUNT(n_z) AS o1, MIN(j_d) AS o2 FROM jt JOIN nt ON j_b = n_b LEFT JOIN ft ON n_k = f_k AND j_k <= f_m
+g487|o|SELECT ((n_k <> 47 OR j_d BETWEEN '2024-01-15' AND '2024-07-04')) AS o1, j_m AS o2, j_b AS o3 FROM ft, nt LEFT JOIN jt ON n_b = j_b AND j_w IS NULL WHERE f_k = n_k AND j_b <= j_m ORDER BY o1, o2, o3
+g488|o|SELECT n_c AS o1, n_i AS o2 FROM nt JOIN jt ON n_d = j_d LEFT JOIN et ON n_k = e_k WHERE e_s IS NULL ORDER BY o2, o1
+g489|u|SELECT COUNT(f_k) * 2 AS o1 FROM nt LEFT JOIN jt ON n_c = j_c LEFT JOIN ft ON j_k = f_k WHERE f_v BETWEEN 120 AND 70
+g490|o|SELECT f_k AS o1, SUM(e_id) AS o2, COUNT(*) AS o3, AVG(e_id) AS o4, COUNT(r_v) AS o5 FROM ft LEFT JOIN rt ON f_k = r_k JOIN et ON f_k = e_k WHERE (e_b > r_m AND e_v IS NOT NULL) GROUP BY f_k ORDER BY o5, o4 DESC, o3, o2 DESC, o1
+g491|o|SELECT f_d AS o1, AVG(n_i) AS o2, COUNT(CASE WHEN f_k IS NULL THEN 1 END) AS o3, SUM(n_z - f_k) AS o4 FROM jt, nt LEFT JOIN ft ON n_k = f_k WHERE j_c = n_c AND (f_id BETWEEN 12 AND 8 OR (f_k + f_id) IS NULL) GROUP BY f_d ORDER BY o3, o1, o4, o2 DESC
+g492|o|SELECT r_b AS o1, MAX(e_k) AS o2, MAX(r_id) AS o3 FROM et LEFT JOIN rt ON e_k = r_k GROUP BY r_b ORDER BY o1, o2 DESC, o3 DESC
+g493|o|SELECT n_d AS o1, r_b AS o2 FROM nt, rt LEFT JOIN ft ON r_k = f_k WHERE n_k = r_k AND f_id IS NULL ORDER BY o1, o2 LIMIT 1
+g494|o|SELECT j_b AS o1, r_m AS o2, COUNT(n_i) * 2 AS o3 FROM nt LEFT JOIN jt ON n_b = j_b JOIN rt ON j_k = r_k WHERE j_k IS NULL GROUP BY j_b, r_m ORDER BY o2, o3 DESC, o1 DESC LIMIT 8
+g495|o|SELECT n_b * NULL AS o1, j_t AS o2 FROM nt LEFT JOIN jt ON n_b = j_b AND n_f < j_k WHERE n_m <> 1.50 ORDER BY o1 DESC, o2 DESC
+g496|u|SELECT n_k - n_b AS o1 FROM ft LEFT JOIN rt ON f_k = r_k JOIN nt ON r_k = n_k WHERE r_id IS NOT NULL
+g497|o|SELECT ((f_id + 8) IS NULL) AS o1, CASE WHEN NOT (((f_v + j_b) * 1) IS NOT NULL) THEN j_w END AS o2 FROM jt LEFT JOIN nt ON j_c = n_c JOIN ft ON n_k = f_k WHERE n_f IS NULL ORDER BY o1 DESC, o2 DESC LIMIT 6
+g498|o|SELECT r_s AS o1 FROM jt LEFT JOIN nt ON j_d = n_d AND j_t > 'one' JOIN rt ON j_k = r_k WHERE n_d IS NOT NULL ORDER BY o1 DESC
+g499|u|SELECT SUM(f_id) AS o1, AVG(f_id + r_b) AS o2 FROM rt LEFT JOIN ft ON r_k = f_k
+g500|o|SELECT n_b + n_id AS o1, n_m AS o2 FROM jt LEFT JOIN nt ON j_k = n_k AND 1 = 1 ORDER BY o1 DESC, o2 DESC
+g501|u|SELECT CASE WHEN j_m = -4.500 THEN f_v ELSE n_f END AS o1, n_d AS o2 FROM ft, nt LEFT JOIN jt ON n_b = j_b AND NULL = 1 WHERE n_id IS NOT NULL
+g502|o|SELECT n_c AS o1, r_k + 1 AS o2, (j_c LIKE '_%') AS o3 FROM jt JOIN nt ON j_k = n_k LEFT OUTER JOIN rt ON j_k = r_k ORDER BY o2, o3, o1
+g503|o|SELECT n_z AS o1, MIN(n_d) AS o2 FROM nt LEFT OUTER JOIN ft ON n_k = f_k GROUP BY n_z ORDER BY o2, o1 DESC
+g504|u|SELECT COUNT(*) AS o1, SUM(j_k) AS o2, SUM(j_m + j_b) AS o3, COUNT(r_d) AS o4 FROM jt LEFT JOIN rt ON j_k = r_k AND j_d > '2024-01-01'
+g505|o|SELECT r_id AS o1, r_m AS o2, MIN(n_s) AS o3, COUNT(n_c) AS o4, COUNT(j_w) AS o5 FROM nt LEFT JOIN jt ON n_d = j_d JOIN rt ON n_k = r_k GROUP BY r_id, r_m ORDER BY o2 DESC, o5, o3 DESC, o1, o4 LIMIT 6
+g506|o|SELECT r_m AS o1, MAX(j_c) AS o2 FROM jt LEFT JOIN rt ON j_k = r_k AND r_d > NULL WHERE j_m < 0.300 GROUP BY r_m ORDER BY o2, o1
+g507|o|SELECT j_t AS o1, MIN(j_d) AS o2, AVG(j_m - 5) AS o3, COUNT(j_m) AS o4 FROM nt LEFT JOIN jt ON n_c = j_c AND n_f <= j_k GROUP BY j_t ORDER BY o2, o4 DESC, o3, o1 DESC LIMIT 2
+g508|o|SELECT j_t AS o1, CASE WHEN NOT (j_d = '2024-07-04') THEN j_id WHEN j_k NOT BETWEEN 4 AND 1 THEN 9 ELSE NULL END AS o2, n_i AS o3 FROM nt LEFT JOIN jt ON n_d = j_d WHERE j_b >= 12 ORDER BY o3 DESC, o1, o2 DESC LIMIT 8
+g509|o|SELECT n_s AS o1, j_w AS o2, CASE WHEN (j_t IN ('two', 'nine') OR f_id <= 10) THEN j_c ELSE NULL END AS o3 FROM ft JOIN nt ON f_k = n_k LEFT OUTER JOIN jt ON n_c = j_c AND 1 = 1 ORDER BY o2, o3, o1 DESC
+g510|o|SELECT j_w AS o1, n_id AS o2, SUM(f_f + j_k) AS o3, COUNT(*) AS o4, MAX(n_id) AS o5 FROM nt LEFT JOIN jt ON n_b = j_b JOIN ft ON j_k = f_k WHERE n_b NOT BETWEEN -1 AND 100 GROUP BY j_w, n_id ORDER BY o5, o2, o4, o3, o1
+g511|o|SELECT e_m AS o1, e_f AS o2, SUM(e_f) AS o3, MAX(r_id) AS o4 FROM et LEFT JOIN rt ON e_k = r_k WHERE (r_s NOT LIKE '%%' OR r_id <> 4) GROUP BY e_m, e_f ORDER BY o3 DESC, o4, o1 DESC, o2 DESC LIMIT 3
+g512|o|SELECT r_b AS o1, MIN(n_m) AS o2, SUM(r_id) AS o3, AVG(r_v) AS o4, COUNT(r_k) AS o5 FROM nt LEFT JOIN rt ON n_b = r_k GROUP BY r_b ORDER BY o2 DESC, o5 DESC, o3, o4, o1 LIMIT 5
+g513|u|SELECT MAX(r_d) AS o1, MIN(r_f) AS o2, SUM(CASE WHEN r_id > j_k THEN r_m END) AS o3, COUNT(j_b) AS o4 FROM rt LEFT JOIN jt ON r_k = j_k AND j_b IN (-7, 12)
+g514|o|SELECT (-r_b) AS o1, (r_b IN (0, 9)) AS o2, j_c AS o3 FROM jt LEFT JOIN rt ON j_k = r_k LEFT JOIN nt ON j_d = n_d WHERE n_c IS NOT NULL ORDER BY o3 DESC, o1 DESC, o2
+g515|u|SELECT j_d AS o1, f_f AS o2, j_c AS o3, j_id AS o4 FROM nt LEFT JOIN jt ON n_c = j_c JOIN ft ON j_k = f_k WHERE j_c IS NULL
+g516|u|SELECT MIN(n_b) AS o1, COUNT(n_z) AS o2 FROM jt LEFT JOIN nt ON j_c = n_c AND j_k = n_b LEFT JOIN et ON n_k = e_k WHERE (n_b = -1 OR e_id IS NULL)
+g517|o|SELECT f_f AS o1, MAX(f_v) AS o2, COUNT(f_v) AS o3, MAX(e_s) AS o4 FROM ft LEFT JOIN et ON f_k = e_k GROUP BY f_f ORDER BY o2, o1 DESC, o4, o3
+g518|o|SELECT n_z AS o1, CASE WHEN (j_b NOT IN (-7, 7, NULL) AND j_w BETWEEN 100 AND 450) THEN n_k WHEN NOT (j_c > f_s) THEN n_z END AS o2, CASE WHEN (j_d IN ('2024-01-15', '2023-12-31', DATE '2024-01-01') AND n_k >= 1) THEN n_i END AS o3 FROM nt LEFT JOIN ft ON n_k = f_k AND n_id BETWEEN 16 AND -30 JOIN jt ON f_k = j_k WHERE f_m IS NOT NULL ORDER BY o2, o1 DESC, o3 DESC
+g519|o|SELECT (-n_b) AS o1, ((e_f >= e_id AND n_d IS NOT NULL)) AS o2 FROM nt LEFT JOIN et ON n_k = e_k JOIN ft ON n_k = f_k WHERE e_s LIKE '%%' ORDER BY o2, o1 DESC LIMIT 8
+g520|o|SELECT j_t AS o1, COUNT(*) AS o2, COUNT(j_m) AS o3 FROM nt LEFT JOIN jt ON n_d = j_d WHERE NOT (j_m IS NOT NULL) GROUP BY j_t ORDER BY o3 DESC, o2 DESC, o1 DESC LIMIT 7
+g521|o|SELECT CASE WHEN (((j_id + j_m) + 5) IS NOT NULL AND j_c <= 'y') THEN 3 WHEN NOT (j_t < 'two') THEN j_k END AS o1, n_z AS o2, CASE WHEN (n_i + 1) IS NULL THEN 0.01 END AS o3 FROM nt LEFT JOIN jt ON n_d = j_d ORDER BY o1 DESC, o3, o2
+g522|o|SELECT j_d AS o1, COUNT(CASE WHEN (n_m < n_f AND (j_w * n_id) * n_b <= 10) THEN 1 END) AS o2, COUNT(*) - COUNT(j_w) AS o3, COUNT(j_b) AS o4 FROM nt LEFT JOIN jt ON n_d = j_d AND n_b < j_m GROUP BY j_d ORDER BY o4, o2, o1, o3
+g523|u|SELECT MIN(e_f) AS o1, COUNT(r_k) AS o2 FROM nt, et LEFT JOIN rt ON e_k = r_k AND e_id = -40 WHERE n_k = e_k AND r_s IS NULL
+g524|o|SELECT j_id AS o1 FROM nt LEFT JOIN jt ON n_k = j_k AND n_id >= n_i JOIN ft ON j_k = f_k WHERE n_z < -35 ORDER BY o1
+g525|o|SELECT ((f_k * 9 <= 5 AND f_d >= '2024-05-20')) AS o1, (-f_id) AS o2, n_z AS o3 FROM jt LEFT JOIN nt ON j_b = n_b LEFT JOIN ft ON n_k = f_k WHERE (f_id IS NULL AND n_s NOT LIKE '%%') ORDER BY o2, o3, o1 LIMIT 2
+g526|o|SELECT n_m + j_w AS o1, j_d AS o2, j_m AS o3 FROM nt LEFT JOIN jt ON n_k = j_k AND n_b BETWEEN 7 AND -7 ORDER BY o2, o3, o1 DESC
+g527|o|SELECT j_t AS o1, MAX(n_d) AS o2, SUM(n_b) AS o3 FROM nt JOIN et ON n_k = e_k LEFT JOIN jt ON n_b = j_b AND n_id <> j_id WHERE j_b IS NULL GROUP BY j_t ORDER BY o3, o2, o1
+g528|o|SELECT n_m AS o1, n_i AS o2, n_s AS o3 FROM jt LEFT JOIN nt ON j_b = n_b ORDER BY o1 DESC, o2, o3
+g529|o|SELECT r_k AS o1, MAX(j_b) AS o2, COUNT(j_w) AS o3, COUNT(r_f) AS o4 FROM jt LEFT JOIN rt ON j_k = r_k JOIN et ON j_k = e_k WHERE ((r_d > '2024-05-01' OR r_k + r_m <= 7) AND NOT (r_v * 9 <> 0.01)) GROUP BY r_k ORDER BY o3, o2 DESC, o4 DESC, o1
+g530|o|SELECT f_k AS o1, SUM(j_w) AS o2, MAX(j_w) AS o3 FROM nt LEFT OUTER JOIN jt ON n_k = j_k LEFT JOIN ft ON j_k = f_k GROUP BY f_k ORDER BY o1 DESC, o2, o3
+g531|u|SELECT AVG(j_id) AS o1, COUNT(j_b) AS o2 FROM nt JOIN rt ON n_k = r_k LEFT OUTER JOIN jt ON n_k = j_k
+g532|o|SELECT CASE WHEN j_b < f_k THEN j_c END AS o1, n_k + NULL AS o2, j_id * NULL AS o3, f_v AS o4 FROM jt JOIN nt ON j_k = n_k LEFT JOIN ft ON n_k = f_k AND n_m <= f_k WHERE j_w = 600 ORDER BY o4 DESC, o2, o1 DESC, o3
+g533|o|SELECT n_m AS o1, n_s AS o2, MAX(n_z) AS o3, MIN(j_id) AS o4, COUNT(j_c) AS o5, COUNT(n_c) AS o6 FROM jt LEFT JOIN nt ON j_k = n_k AND j_k >= n_z GROUP BY n_m, n_s ORDER BY o1, o4, o6 DESC, o5, o2, o3
+g534|o|SELECT (j_k < NULL) AS o1, n_c AS o2 FROM jt LEFT OUTER JOIN nt ON j_c = n_c LEFT JOIN ft ON n_k = f_k ORDER BY o1, o2
+g535|u|SELECT r_d AS o1 FROM et LEFT JOIN rt ON e_k = r_k JOIN ft ON r_k = f_k
+g536|o|SELECT (n_c NOT IN ('x')) AS o1, j_k + NULL AS o2, (n_s BETWEEN NULL AND 'banana') AS o3 FROM nt LEFT JOIN jt ON n_b = j_b JOIN rt ON n_k = r_k ORDER BY o1 DESC, o2, o3 DESC LIMIT 8
+g537|o|SELECT j_b AS o1 FROM jt LEFT JOIN nt ON j_id <> n_f WHERE (n_z <= 8 OR n_id <> 10) ORDER BY o1 DESC
+g538|o|SELECT e_id AS o1, MAX(n_c) AS o2, COUNT(e_id) AS o3 FROM jt JOIN nt ON j_k = n_k LEFT JOIN et ON n_k = e_k AND j_b < 7 GROUP BY e_id ORDER BY o2 DESC, o1 DESC, o3 DESC
+g539|o|SELECT n_f AS o1, n_i AS o2, r_s AS o3, r_m AS o4 FROM jt JOIN nt ON j_b = n_b LEFT JOIN rt ON j_k = r_k AND n_b <= r_f ORDER BY o3 DESC, o2 DESC, o1, o4 DESC
+g540|o|SELECT ((j_t LIKE 'x%' AND e_b BETWEEN 2000000000 AND -2000000000)) AS o1, e_s AS o2 FROM et LEFT OUTER JOIN rt ON e_k = r_k AND e_v < e_f LEFT JOIN jt ON r_k = j_k ORDER BY o1, o2 DESC
+g541|o|SELECT j_m AS o1 FROM nt LEFT JOIN jt ON n_k = j_k WHERE n_s LIKE '_%' ORDER BY o1 LIMIT 7
+g542|u|SELECT SUM(n_z) AS o1, COUNT(j_t) AS o2 FROM ft, nt LEFT JOIN jt ON n_k = j_k WHERE f_k = n_k
+g543|u|SELECT j_k AS o1, r_k AS o2, AVG(n_i) AS o3, COUNT(j_id) AS o4 FROM nt LEFT OUTER JOIN jt ON n_d = j_d JOIN rt ON n_k = r_k GROUP BY j_k, r_k
+g544|o|SELECT j_k AS o1, MAX(r_d) AS o2, MAX(r_b) AS o3 FROM nt LEFT OUTER JOIN rt ON n_k = r_k LEFT JOIN jt ON n_k = j_k WHERE r_id NOT IN (5, 10, 7, NULL) GROUP BY j_k ORDER BY o1 DESC, o3, o2 LIMIT 4
+g545|o|SELECT r_k AS o1, MIN(f_d) AS o2, SUM(r_id) AS o3, COUNT(r_d) AS o4 FROM ft LEFT JOIN rt ON f_k = r_k WHERE NOT (r_m IN (100.00, 0.001)) GROUP BY r_k ORDER BY o3 DESC, o2, o1, o4
+g546|o|SELECT n_i + NULL AS o1, (j_m IS NULL) AS o2 FROM jt, nt LEFT JOIN ft ON n_k = f_k WHERE j_c = n_c AND f_m BETWEEN 1.5 AND -0.1 ORDER BY o1, o2 DESC
+g547|o|SELECT e_s AS o1, COUNT(CASE WHEN n_c NOT LIKE '%an%' THEN 1 END) AS o2 FROM rt, et LEFT JOIN nt ON e_k = n_k GROUP BY e_s ORDER BY o1 DESC, o2 LIMIT 5
+g548|o|SELECT (j_k - n_k) * 0.5 AS o1, j_d AS o2 FROM nt LEFT JOIN jt ON n_c = j_c LEFT JOIN et ON j_k = e_k WHERE NOT (j_k <> 1) ORDER BY o1, o2 LIMIT 6
+g549|o|SELECT j_k AS o1 FROM ft LEFT JOIN jt ON f_k = j_k AND j_k IN (4, NULL) LEFT OUTER JOIN nt ON j_k = n_k WHERE n_s IS NOT NULL ORDER BY o1 DESC
+g550|u|SELECT CASE WHEN (f_id - j_w) IS NULL THEN j_c ELSE e_s END AS o1, e_k AS o2, j_w AS o3 FROM jt, et LEFT JOIN ft ON e_k = f_k AND 1 = 0 WHERE j_k = e_k AND NOT (f_s > 'gg')
+g551|o|SELECT r_k AS o1, SUM(j_m * r_id) AS o2, COUNT(*) AS o3 FROM rt, ft LEFT JOIN jt ON f_k = j_k GROUP BY r_k ORDER BY o2, o1, o3 DESC
+g552|o|SELECT n_d AS o1, f_d AS o2, COUNT(*) AS o3 FROM jt LEFT JOIN nt ON j_b = n_b AND j_w NOT BETWEEN 200 AND 600 JOIN ft ON j_k = f_k GROUP BY n_d, f_d ORDER BY o1 DESC, o3 DESC, o2
+g553|u|SELECT SUM(r_v) AS o1, SUM(r_f) AS o2, COUNT(f_v) AS o3 FROM rt LEFT JOIN ft ON r_k = f_k
+g554|u|SELECT n_k AS o1, MAX(f_v) AS o2, COUNT(*) AS o3 FROM ft, jt LEFT JOIN nt ON j_d = n_d AND j_id >= n_m GROUP BY n_k
+g555|o|SELECT (f_f - j_id) + j_m AS o1, f_f * n_k AS o2, n_f AS o3 FROM jt LEFT JOIN ft ON j_k = f_k JOIN nt ON f_k = n_k ORDER BY o3, o2, o1
+g556|u|SELECT MIN(j_w) AS o1, COUNT(j_t) AS o2 FROM nt LEFT JOIN jt ON n_b = j_b WHERE ((n_c >= 'z' OR j_m >= NULL) OR j_t LIKE '%%')
+g557|u|SELECT MIN(n_c) AS o1 FROM jt LEFT JOIN nt ON j_k <> n_id AND 1 = 1
+g558|o|SELECT f_f AS o1 FROM nt LEFT JOIN jt ON n_d = j_d JOIN ft ON n_k = f_k WHERE n_b IS NULL ORDER BY o1
+g559|o|SELECT j_c AS o1, (r_k <= 5) AS o2, r_m AS o3 FROM jt LEFT JOIN rt ON j_k = r_k AND j_b IN (0) JOIN nt ON j_b = n_b WHERE NOT (r_d >= '2024-10-01') ORDER BY o2, o1 DESC, o3 DESC
+g560|u|SELECT COUNT(j_id) AS o1, AVG(j_m) AS o2, COUNT(*) AS o3, COUNT(n_s) AS o4 FROM jt LEFT OUTER JOIN nt ON j_k = n_k
+g561|o|SELECT n_z + j_k AS o1, f_f AS o2, (f_v IS NOT NULL) AS o3, n_k AS o4 FROM jt LEFT JOIN nt ON j_b = n_b LEFT JOIN ft ON j_k = f_k ORDER BY o4, o1, o3, o2 DESC LIMIT 4
+g562|u|SELECT AVG(j_w - n_z) AS o1, COUNT(*) AS o2, COUNT(n_f) AS o3 FROM jt LEFT JOIN nt ON j_d = n_d AND j_b >= n_i WHERE n_id IS NULL
+g563|u|SELECT j_id AS o1, SUM(CASE WHEN NOT (n_k >= 4) THEN j_w END) AS o2, MAX(j_w) - MIN(j_w) AS o3, AVG(j_w) AS o4 FROM nt LEFT OUTER JOIN jt ON n_f < j_id AND j_d = '2024-01-15' GROUP BY j_id
+g564|u|SELECT n_b AS o1, CASE WHEN j_c <> n_s THEN '' END AS o2, n_c AS o3 FROM jt LEFT OUTER JOIN nt ON j_c = n_c
+g565|o|SELECT f_k * NULL AS o1, f_s AS o2, (n_z - 4) * n_i AS o3, n_z AS o4 FROM ft LEFT JOIN nt ON f_k = n_k AND 1 = 0 WHERE NOT ((n_s LIKE '_' OR f_m IN (NULL, 2.5, 0.0, 1.0))) ORDER BY o2, o4, o1, o3
+g566|o|SELECT j_c AS o1, n_id AS o2, j_d AS o3 FROM nt LEFT OUTER JOIN jt ON n_k = j_k AND j_d IS NOT NULL WHERE j_d BETWEEN '2024-06-30' AND '2024-01-15' ORDER BY o2, o1 DESC, o3
+g567|o|SELECT f_id AS o1, j_m AS o2, COUNT(*) AS o3, MAX(f_v) AS o4, SUM(j_w) AS o5 FROM jt LEFT JOIN ft ON j_k = f_k GROUP BY f_id, j_m ORDER BY o4 DESC, o2 DESC, o1 DESC, o3, o5
+g568|o|SELECT r_b AS o1, COUNT(CASE WHEN j_w * j_m > 2 THEN 1 END) AS o2, COUNT(CASE WHEN NOT (j_m <= 0.000) THEN 1 END) AS o3, SUM(j_b * r_id) AS o4, COUNT(r_b) AS o5 FROM nt LEFT JOIN jt ON n_c = j_c AND n_b <= j_b LEFT JOIN rt ON n_k = r_k WHERE j_b IS NOT NULL GROUP BY r_b ORDER BY o1 DESC, o4 DESC, o3, o2, o5
+g569|u|SELECT j_m + 6 AS o1, r_id AS o2 FROM jt JOIN nt ON j_c = n_c LEFT JOIN rt ON j_k = r_k AND r_b BETWEEN 4 AND 2000000000 WHERE j_w <> n_m
+g570|o|SELECT (-n_f) AS o1, j_id - n_id AS o2, n_z AS o3 FROM jt LEFT OUTER JOIN nt ON j_d = n_d ORDER BY o2 DESC, o1 DESC, o3
+g571|o|SELECT n_m AS o1, n_k AS o2, j_m + NULL AS o3 FROM ft LEFT JOIN jt ON f_k = j_k LEFT JOIN nt ON j_d = n_d ORDER BY o1 DESC, o2, o3 DESC
+g572|o|SELECT (j_b IS NOT NULL) AS o1 FROM nt LEFT OUTER JOIN jt ON n_c = j_c WHERE NOT (n_i <= -5) ORDER BY o1 DESC
+g573|u|SELECT r_m AS o1 FROM et LEFT OUTER JOIN rt ON e_k = r_k AND e_d < r_d LEFT JOIN jt ON r_k = j_k WHERE (r_d IS NULL OR e_k >= -42)
+g574|u|SELECT j_d AS o1, COUNT(*) - COUNT(n_f) AS o2, AVG(n_f) AS o3 FROM nt LEFT JOIN jt ON n_k = j_k AND j_k < 3 GROUP BY j_d
+g575|o|SELECT f_s AS o1, r_k AS o2, f_f AS o3 FROM rt LEFT JOIN ft ON r_k = f_k JOIN nt ON f_k = n_k ORDER BY o2, o3 DESC, o1
+g576|o|SELECT n_z AS o1 FROM jt LEFT JOIN ft ON j_k = f_k JOIN nt ON f_k = n_k ORDER BY o1 LIMIT 8
+g577|u|SELECT r_d AS o1, MIN(r_s) AS o2, SUM(r_k) AS o3, AVG(f_id - f_id) AS o4 FROM rt LEFT JOIN ft ON r_m = f_v GROUP BY r_d
+g578|u|SELECT r_k AS o1, MIN(j_b) AS o2, SUM(r_k - 10) AS o3, COUNT(j_m) AS o4 FROM ft JOIN rt ON f_k = r_k LEFT JOIN jt ON f_k = j_k WHERE ((j_id - 1.25) * 5 > 2.5 OR j_t >= 'apple') GROUP BY r_k
+g579|o|SELECT r_d AS o1, f_id AS o2 FROM rt LEFT JOIN ft ON r_b < f_k ORDER BY o2 DESC, o1
+g580|o|SELECT f_s AS o1, (-r_k) AS o2 FROM ft, rt LEFT JOIN nt ON r_k = n_k WHERE f_k = r_k ORDER BY o1, o2 DESC
+g581|o|SELECT (j_m IS NOT NULL) AS o1 FROM rt JOIN nt ON r_k = n_k LEFT JOIN jt ON n_k = j_k WHERE r_id IS NOT NULL ORDER BY o1 DESC
+g582|u|SELECT (j_t NOT IN ('six', NULL)) AS o1, n_m AS o2, n_s AS o3 FROM jt, rt LEFT JOIN nt ON r_k = n_k WHERE j_k = r_k AND (j_t IS NULL OR n_m <> -1.25)
+g583|o|SELECT j_w AS o1 FROM ft, nt LEFT JOIN jt ON n_c = j_c AND n_z <> 5 WHERE NOT (j_id <> -50) ORDER BY o1 DESC
+g584|u|SELECT COUNT(j_w) AS o1, COUNT(*) AS o2, COUNT(j_m) AS o3 FROM ft, jt LEFT JOIN rt ON j_k = r_k WHERE f_k = j_k AND r_s IS NULL
+g585|u|SELECT n_id AS o1, (r_v IS NULL) AS o2, (-r_id) AS o3 FROM nt LEFT JOIN jt ON n_c = j_c LEFT JOIN rt ON j_k = r_k WHERE r_id > 1
+g586|u|SELECT AVG(j_m - 1.25) AS o1 FROM jt LEFT JOIN nt ON j_b = n_b JOIN rt ON n_k = r_k WHERE n_s BETWEEN 'nut%' AND 'apple'
+g587|o|SELECT r_k AS o1, COUNT(j_id) AS o2, MIN(j_m) AS o3, SUM(r_v) AS o4 FROM rt LEFT OUTER JOIN nt ON r_k = n_k LEFT JOIN jt ON n_c = j_c WHERE n_c <= n_s GROUP BY r_k ORDER BY o4, o2, o3, o1 LIMIT 5
+g588|o|SELECT j_w AS o1, n_b AS o2 FROM jt, nt LEFT JOIN rt ON n_k = r_k WHERE j_k = n_k ORDER BY o1, o2 LIMIT 7
+g589|u|SELECT COUNT(n_i) AS o1 FROM ft LEFT JOIN nt ON f_f >= n_m WHERE n_z = 100
+g590|o|SELECT CASE WHEN NOT (j_k <> 18) THEN 2 END AS o1, CASE WHEN j_d IS NOT NULL THEN n_c WHEN (j_b IN (7) AND j_w > 450) THEN 'm' END AS o2, ((r_s LIKE 'a%' AND r_s >= 'indigo')) AS o3 FROM rt JOIN nt ON r_k = n_k LEFT JOIN jt ON n_b = j_b WHERE j_d NOT IN ('2023-12-31') ORDER BY o1 DESC, o2, o3
+g591|o|SELECT (e_f * 2) - j_w AS o1, (e_id * e_b) * e_f AS o2 FROM jt, nt LEFT JOIN et ON n_k = e_k WHERE e_d >= '2023-01-01' ORDER BY o1, o2 DESC
+g592|u|SELECT SUM(n_f) AS o1, AVG(r_v) AS o2 FROM nt JOIN jt ON n_d = j_d LEFT JOIN rt ON j_k = r_k AND j_k IN (2)
+g593|o|SELECT j_m AS o1 FROM nt LEFT OUTER JOIN jt ON n_k = j_k ORDER BY o1 LIMIT 4
+g594|o|SELECT CASE WHEN NOT (n_s NOT IN ('a', 'apple')) THEN j_k END AS o1 FROM jt LEFT JOIN ft ON j_k = f_k AND j_w = f_m LEFT JOIN nt ON j_k = n_k WHERE f_m > -0.1 ORDER BY o1
+g595|u|SELECT SUM(j_k) AS o1, COUNT(n_f) AS o2 FROM jt LEFT JOIN nt ON j_k = n_k AND j_k = n_k LEFT JOIN rt ON n_k = r_k
+g596|o|SELECT j_m AS o1, (NOT (n_id IN (NULL, 19))) AS o2 FROM rt, nt LEFT JOIN jt ON n_c = j_c WHERE r_k = n_k AND j_d IS NULL ORDER BY o1 DESC, o2 DESC
+g597|o|SELECT j_d AS o1, j_b AS o2, MIN(j_k) AS o3, SUM(r_m) + 1 AS o4, COUNT(j_m) AS o5 FROM rt LEFT JOIN jt ON r_k = j_k JOIN nt ON r_k = n_k GROUP BY j_d, j_b ORDER BY o5, o3, o2, o1 DESC, o4
+g598|u|SELECT MAX(f_s) AS o1, COUNT(j_w) AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND n_d IS NULL JOIN ft ON j_k = f_k
+g599|o|SELECT n_id AS o1, n_f AS o2, COUNT(n_d) AS o3, COUNT(*) AS o4, COUNT(n_i) AS o5 FROM jt LEFT JOIN nt ON j_id <= n_b WHERE ((j_c IN (NULL, 'w', 'x') OR j_c IS NULL) AND (j_k + 1) IS NOT NULL) GROUP BY n_id, n_f ORDER BY o1, o4, o5, o3, o2 DESC
+g600|u|SELECT r_v AS o1, n_c AS o2 FROM rt LEFT JOIN nt ON r_k = n_k AND r_s >= 'orange' WHERE n_f IS NULL

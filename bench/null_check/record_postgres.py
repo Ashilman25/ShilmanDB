@@ -104,11 +104,10 @@ def query_line(case_id: str, flags: str, sql: str) -> str:
     return f"{case_id}|{flags}|{sql}"
 
 
-# Runs every hand-written case and the first count generated queries Postgres answers.
-# run(sql) returns (type OIDs, raw rows) or raises Refused; dropped collects refused generated SQL.
-def collect(run: Callable[[str], Tuple[List[int], List[List[Optional[str]]]]], seed: int = 1, count: int = 400, dropped: Optional[List[str]] = None) -> List[Answer]:
+# The hand-written cases of one set, as answers; a refusal must match the case's mark.
+def _hand_answers(run: Callable[[str], Tuple[List[int], List[List[Optional[str]]]]], hand: Sequence) -> List[Answer]:
     answers: List[Answer] = []
-    for case in cases.CASES:
+    for case in hand:
         flags = flags_for(case.sql, case.error)
         try:
             oids, raw = run(case.sql)
@@ -117,15 +116,18 @@ def collect(run: Callable[[str], Tuple[List[int], List[List[Optional[str]]]]], s
                 raise RuntimeError(f"Postgres refused {case.id} ({case.sql}): {e}") from e
             answers.append(Answer(case.id, flags, case.sql, None))
             continue
-        
+
         if case.error:
             raise RuntimeError(f"Postgres answered {case.id}, which is marked as an error: {case.sql}")
         answers.append(Answer(case.id, flags, case.sql, answer_rows(raw, oids, "o" in flags)))
+    return answers
 
-    stream = generate.query_stream(seed)
-    kept = 0
+
+# The first count queries of stream Postgres answers, from g<first>; refused SQL goes to dropped.
+def _generated_answers(run: Callable[[str], Tuple[List[int], List[List[Optional[str]]]]], stream: Iterator[str], count: int, first: int, dropped: Optional[List[str]]) -> List[Answer]:
+    answers: List[Answer] = []
     straight = 0  # refusals in a row
-    while kept < count:
+    while len(answers) < count:
         sql = next(stream)
         try:
             oids, raw = run(sql)
@@ -138,9 +140,18 @@ def collect(run: Callable[[str], Tuple[List[int], List[List[Optional[str]]]]], s
             continue
 
         straight = 0
-        kept += 1
         flags = flags_for(sql, False)
-        answers.append(Answer(f"g{kept:03d}", flags, sql, answer_rows(raw, oids, "o" in flags)))
+        answers.append(Answer(f"g{first + len(answers):03d}", flags, sql, answer_rows(raw, oids, "o" in flags)))
+    return answers
+
+
+# Every answer, ordered so the files only grow: first cases, count from seed's stream,
+# LEFT cases, left_count from left_seed's. run(sql) gives (OIDs, rows) or raises Refused.
+def collect(run: Callable[[str], Tuple[List[int], List[List[Optional[str]]]]], seed: int = 1, count: int = 400, dropped: Optional[List[str]] = None, left_seed: int = 2, left_count: int = 200) -> List[Answer]:
+    answers = _hand_answers(run, cases.FIRST_CASES)
+    answers += _generated_answers(run, generate.query_stream(seed), count, 1, dropped)
+    answers += _hand_answers(run, cases.LEFT_CASES)
+    answers += _generated_answers(run, generate.left_query_stream(left_seed), left_count, count + 1, dropped)
     return answers
 
 

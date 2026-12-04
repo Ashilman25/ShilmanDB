@@ -2,8 +2,10 @@
 #include <unistd.h>
 
 #include "engine/database.hpp"
+#include "executor/parallel/hash_join.hpp"
 #include "integration/null_oracle.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -22,6 +24,18 @@ const std::string kOracleDir = NULL_ORACLE_DIR;
 // only the spilled pass's merges and join spill phases reach several workers.
 constexpr unsigned kThreadCounts[] = {1, 18};
 constexpr int kShownFailures = 25;
+
+// Forces the side every hash join builds while alive; by estimate again afterwards.
+class BuildSideScope {
+public:
+    explicit BuildSideScope(int side) { parallel::SetHashJoinBuildSideForTest(side); }
+    ~BuildSideScope() { parallel::SetHashJoinBuildSideForTest(-1); }
+    BuildSideScope(const BuildSideScope&) = delete;
+    BuildSideScope& operator=(const BuildSideScope&) = delete;
+};
+
+// True when the case's SQL has a LEFT join.
+bool HasLeftJoin(const OracleCase& c) { return c.sql.find(" LEFT ") != std::string::npos; }
 
 // The oracle's tables, loaded once for the suite.
 class ParallelNullOracleTest : public ::testing::Test {
@@ -56,9 +70,11 @@ protected:
 
     // Runs every case on this many threads, showing the first few disagreements.
     // A case Postgres refused must fail here too; its error text isn't compared.
-    static Pass RunEveryCase(unsigned threads, bool spill_everything) {
+    // With only_left, just the cases with a LEFT join run.
+    static Pass RunEveryCase(unsigned threads, bool spill_everything, bool only_left = false) {
         Pass pass;
         for (const OracleCase& c : cases_) {
+            if (only_left && !HasLeftJoin(c)) continue;
             QueryOptions options;
             options.threads = threads;
             options.spill_everything = spill_everything;
@@ -73,7 +89,10 @@ protected:
                 if (!c.error) why = c.id + " threw: " + e.what();
             }
             if (why.empty()) continue;
-            if (++pass.failures <= kShownFailures) ADD_FAILURE() << threads << " threads: " << why << "\n  " << c.sql;
+            if (++pass.failures <= kShownFailures) {
+                ADD_FAILURE() << threads << " threads" << (spill_everything ? ", spilled" : "") << ", build side "
+                              << parallel::HashJoinBuildSideForTest() << ": " << why << "\n  " << c.sql;
+            }
         }
         return pass;
     }
@@ -104,6 +123,24 @@ TEST_F(ParallelNullOracleTest, EveryCaseMatchesSpilled) {
         EXPECT_GT(pass.spilled, 0) << threads << " threads: cases with a breaker spill";
         RecordProperty("spilled_" + std::to_string(threads), pass.spilled);
     }
+}
+
+// Every LEFT case again with each hash join building its right side, then its left.
+TEST_F(ParallelNullOracleTest, LeftCasesMatchWithEachBuildSide) {
+    const auto left = static_cast<size_t>(std::count_if(cases_.begin(), cases_.end(), HasLeftJoin));
+    ASSERT_GE(left, 240u) << "the hand-written and generated LEFT cases";
+    for (const int side : {0, 1}) {
+        const BuildSideScope scope(side);
+        for (unsigned threads : kThreadCounts) {
+            for (const bool spill : {false, true}) {
+                const Pass pass = RunEveryCase(threads, spill, true);
+                EXPECT_EQ(pass.failures, 0) << threads << " threads, side " << side << (spill ? ", spilled" : "");
+                EXPECT_EQ(static_cast<size_t>(pass.answered), left) << threads << " threads, side " << side;
+                if (spill) EXPECT_GT(pass.spilled, 0) << threads << " threads, side " << side << ": LEFT joins spill";
+            }
+        }
+    }
+    RecordProperty("left_cases", static_cast<int>(left));
 }
 
 }  // namespace
