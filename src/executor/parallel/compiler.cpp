@@ -550,7 +550,8 @@ private:
 
     // The build child runs first, into the join's sink; probe batches stream through
     // the join. The smaller known estimate builds; a tie or an unknown builds the right.
-    // A LEFT join builds the right, padding left rows no pair kept with NULLs.
+    // A LEFT join pads left rows no pair kept with NULLs: as they probe
+    // when the right builds, after the probe when the left does.
     // Output slots: the needed and residual columns, left ones first.
     InputLayout HashJoin(const HashJoinPlanNode& join, const std::vector<uint32_t>& needed) {
         const bool left_outer = join.join_type == JoinType::LEFT;
@@ -578,7 +579,7 @@ private:
         InsertSorted(right_read, key->right);
 
         // The build side gets a pipeline of its own, closed once the join is made.
-        const bool build_left = !left_outer && BuildsLeft(join);
+        const bool build_left = BuildsLeft(join);
         Building outer = std::exchange(current_, Building{});
         const InputLayout build_in = Build(build_left ? left : right, build_left ? left_read : right_read);
         Building build_side = std::exchange(current_, std::move(outer));

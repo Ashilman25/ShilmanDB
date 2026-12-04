@@ -3074,12 +3074,23 @@ std::optional<std::string> KeyText(const JoinRow& r, uint32_t slot) {
     }
 }
 
+// The same join with its sides swapped and the other child built: a LEFT case
+// building its right side becomes the one building its left side, and back.
+JoinCase Twin(const JoinCase& c) {
+    JoinCase t = c;
+    std::swap(t.build, t.probe);
+    std::swap(t.build_key_slot, t.probe_key_slot);
+    t.build_left = !c.build_left;
+    t.label = c.label + (t.build_left ? ", build left" : ", build right");
+    return t;
+}
+
 // The join written without the code under test, as BytesSink rows: pairs whose keys
 // meet and, with the case's residual, whose left v is below their right v.
-// A LEFT case adds each probe row no pair kept, beside NULL build slots;
-// padded counts them.
+// A LEFT case adds each left row no pair kept, beside NULL right slots;
+// padded counts them. One building its left side is worked out as its twin.
 std::vector<std::string> ExpectedJoin(const JoinCase& c, size_t* padded = nullptr) {
-    EXPECT_FALSE(c.left_outer && c.build_left) << "a LEFT case builds its right side";
+    if (c.left_outer && c.build_left) return ExpectedJoin(Twin(c), padded);
     std::vector<JoinRow> build;
     std::unordered_multimap<std::string, size_t> by_key;
     for (uint32_t i = 0; i < c.build.rows; ++i) {
@@ -3369,6 +3380,15 @@ Batch NullablePairBatch(const std::vector<NullablePair>& rows) {
     return b;
 }
 
+// Appends a batch's active rows of two int slots, NULL cells as nullopt.
+void AddNullablePairs(const Batch& out, std::vector<NullablePair>& got) {
+    for (uint32_t k = 0; k < out.Active(); ++k) {
+        const uint32_t r = out.sel[k];
+        const auto cell = [&](size_t s) { return out.slots[s].IsNullAt(r) ? std::nullopt : std::optional<int64_t>(out.slots[s].I64()[r]); };
+        got.emplace_back(cell(0), cell(1));
+    }
+}
+
 // Runs one probe batch through the join until it asks for input; the rows sorted,
 // NULL cells as nullopt. Counts the calls.
 std::vector<NullablePair> DrainNullable(Operator& op, Batch& in, LocalState* local, int* calls = nullptr) {
@@ -3377,20 +3397,29 @@ std::vector<NullablePair> DrainNullable(Operator& op, Batch& in, LocalState* loc
     for (int guard = 0; guard < 1000; ++guard) {
         const OpResult result = op.Execute(in, out, local);
         if (calls != nullptr) ++*calls;
-        for (uint32_t k = 0; k < out.Active(); ++k) {
-            const uint32_t r = out.sel[k];
-            const auto cell = [&](size_t s) { return out.slots[s].IsNullAt(r) ? std::nullopt : std::optional<int64_t>(out.slots[s].I64()[r]); };
-            got.emplace_back(cell(0), cell(1));
-        }
+        AddNullablePairs(out, got);
         if (result == OpResult::NEED_INPUT) break;
     }
     std::sort(got.begin(), got.end());
     return got;
 }
 
-// A hand-fed LEFT join of (key, value) probe rows against (key, payload) build rows:
+// Runs every unmatched task of a probed join on one local; the rows sorted.
+std::vector<NullablePair> DrainUnmatched(const Operator& op, LocalState* local) {
+    std::vector<NullablePair> got;
+    Batch out;
+    for (size_t t = 0; t < op.UnmatchedTaskCount(); ++t) {
+        op.StartUnmatchedTask(t, local);
+        for (int guard = 0; guard < 1000 && op.NextUnmatchedBatch(local, out); ++guard) AddNullablePairs(out, got);
+    }
+    std::sort(got.begin(), got.end());
+    return got;
+}
+
+// A hand-fed LEFT join of (key, value) left rows against (key, payload) right rows:
 // the value, then the payload. With the residual, a pair needs value < payload.
-std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> LeftIntJoin(bool residual) {
+// The right side builds unless build_left.
+std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> LeftIntJoin(bool residual, bool build_left = false) {
     const InputLayout two = LayoutOf({kInt, kInt}, true);
     JoinSpec spec;
     spec.build_key = Col(0, two);
@@ -3398,6 +3427,7 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> LeftIntJoin(bool res
     spec.build_payload = {1};
     spec.probe_slots = {1};
     spec.types = {kInt, kInt};
+    spec.build_left = build_left;
     spec.left_outer = true;
     if (residual) spec.residual = Compare(BinaryOp::Op::LT, RefTo(0), RefTo(1), two);
     return MakeHashJoin(std::move(spec));
@@ -3651,8 +3681,10 @@ TEST_F(ParallelHashJoinTest, LeftProbePreservedSplitKeepsProbeOnlyPieces) {
 }
 
 TEST_F(ParallelHashJoinTest, LeftUnderALimit) {
-    // A LIMIT 5 above a LEFT join whose probe rows find build rows half the
-    // time, and above one with an empty build side, so every row is padded.
+    // A LIMIT 5 above a LEFT join whose left rows find right rows half the
+    // time, and above one with an empty right side, so every row is padded.
+    // Built on the right, padded left rows come with the probe; built on the
+    // left, after it, so the limit may stop the join in either phase.
     const auto keys = KeysByPartition(10);
     std::vector<int64_t> all;
     for (const auto& mine : keys) all.insert(all.end(), mine.begin(), mine.end());
@@ -3668,20 +3700,449 @@ TEST_F(ParallelHashJoinTest, LeftUnderALimit) {
         size_t padded = 0;
         const std::vector<std::string> every = ExpectedJoin(c, &padded);
         ASSERT_EQ(padded, build_rows == 0 ? 1280u : 640u);
-        const auto make = [&c] {
-            std::vector<std::unique_ptr<Operator>> above;
-            auto limit = std::make_unique<LimitOperator>(5);
-            const LimitCounter* counter = &limit->Counter();
-            above.push_back(std::move(limit));
-            return OneJoin(c, std::move(above), counter);
-        };
-        for (const unsigned threads : {1u, kLeftThreads}) {
-            for (const JoinSpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
-                const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, cfg, make);
-                const std::string where = c.label + ", " + std::to_string(threads) + " threads" + (cfg.limit ? ", spilled" : "");
-                ASSERT_EQ(got.rows.size(), 5u) << where;
-                for (const std::string& row : got.rows) EXPECT_NE(std::find(every.begin(), every.end(), row), every.end()) << where;
+        for (const JoinCase& run : {c, Twin(c)}) {
+            const auto make = [&run] {
+                std::vector<std::unique_ptr<Operator>> above;
+                auto limit = std::make_unique<LimitOperator>(5);
+                const LimitCounter* counter = &limit->Counter();
+                above.push_back(std::move(limit));
+                return OneJoin(run, std::move(above), counter);
+            };
+            for (const unsigned threads : {1u, kLeftThreads}) {
+                for (const JoinSpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
+                    const JoinSpillResult got = RunSpillIn(dir, &pool, run.label, cfg, make);
+                    const std::string where = run.label + ", " + std::to_string(threads) + " threads" + (cfg.limit ? ", spilled" : "");
+                    ASSERT_EQ(got.rows.size(), 5u) << where;
+                    for (const std::string& row : got.rows) EXPECT_NE(std::find(every.begin(), every.end(), row), every.end()) << where;
+                    // Every row the join gives differs from the others, so none came out twice.
+                    std::vector<std::string> sorted = got.rows;
+                    std::sort(sorted.begin(), sorted.end());
+                    EXPECT_EQ(std::adjacent_find(sorted.begin(), sorted.end()), sorted.end()) << where;
+                }
             }
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+//  LEFT joins, the build side preserved
+
+TEST_F(ParallelHashJoinTest, LeftBuildPreservedPadsUnmatched) {
+    // Hand-fed, the left side built: key 3 and the NULL key match nothing,
+    // so their rows go out after the probe. With the residual, 250's pairs are
+    // FALSE and the NULL value's pair is NULL, so those rows go out padded too.
+    // The NULL key's row never enters the table; it waits aside, in its own task.
+    const auto null = std::nullopt;
+    const std::vector<NullablePair> left_rows = {{2, 20}, {3, 30}, {1, 10}, {2, 250}, {4, null}, {null, 50}};
+    const std::vector<NullablePair> right_rows = {{1, 100}, {2, 200}, {2, 201}, {4, 400}, {null, 500}};
+    for (const bool residual : {false, true}) {
+        const std::string where = residual ? "residual" : "no residual";
+        auto made = LeftIntJoin(residual, true);
+        QueryContext ctx{nullptr, nullptr};
+        Batch rows = NullablePairBatch(left_rows);
+        auto build = made.first->MakeLocal();
+        made.first->Consume(rows, *build);
+        made.first->Combine(std::move(build));
+        made.first->Finalize(ctx);
+        const HashJoinInfo built = *InspectHashJoin(*made.second);
+        EXPECT_TRUE(built.build_left) << where;
+        EXPECT_EQ(built.build_rows, 5u) << where;
+        EXPECT_EQ(built.unmatchable_rows, 1u) << where;
+        EXPECT_EQ(made.second->UnmatchedTaskCount(), 2u) << where << ": the one partition, then the unmatchable rows";
+
+        Batch probe = NullablePairBatch(right_rows);
+        auto local = made.second->MakeLocal();
+        std::vector<NullablePair> got = DrainNullable(*made.second, probe, local.get());
+        const std::vector<NullablePair> padded = DrainUnmatched(*made.second, local.get());
+        EXPECT_EQ(padded, residual ? Sorted({{250, null}, {null, null}, {30, null}, {50, null}}) : Sorted({{30, null}, {50, null}})) << where;
+        got.insert(got.end(), padded.begin(), padded.end());
+        const std::vector<NullablePair> want =
+            residual ? Sorted({{20, 200}, {20, 201}, {10, 100}, {250, null}, {null, null}, {30, null}, {50, null}})
+                     : Sorted({{20, 200}, {20, 201}, {10, 100}, {250, 200}, {250, 201}, {null, 400}, {30, null}, {50, null}});
+        EXPECT_EQ(Sorted(got), want) << where;
+        EXPECT_EQ(InspectHashJoin(*made.second)->build_rows_padded, residual ? 4u : 2u) << where;
+        EXPECT_EQ(InspectHashJoin(*made.second)->probe_rows_padded, 0u) << where;
+    }
+
+    // Hand-fed, nothing probed: every left row goes out padded, the NULL key's too.
+    // Nothing built: no task, and right rows pair with nothing.
+    {
+        auto made = LeftIntJoin(false, true);
+        QueryContext ctx{nullptr, nullptr};
+        Batch rows = NullablePairBatch(left_rows);
+        auto build = made.first->MakeLocal();
+        made.first->Consume(rows, *build);
+        made.first->Combine(std::move(build));
+        made.first->Finalize(ctx);
+        auto local = made.second->MakeLocal();
+        EXPECT_EQ(DrainUnmatched(*made.second, local.get()), Sorted({{20, null}, {30, null}, {10, null}, {250, null}, {null, null}, {50, null}}));
+    }
+    {
+        auto made = LeftIntJoin(false, true);
+        QueryContext ctx{nullptr, nullptr};
+        made.first->Combine(made.first->MakeLocal());
+        made.first->Finalize(ctx);
+        EXPECT_EQ(made.second->UnmatchedTaskCount(), 0u);
+        Batch probe = NullablePairBatch(right_rows);
+        auto local = made.second->MakeLocal();
+        EXPECT_TRUE(DrainNullable(*made.second, probe, local.get()).empty());
+    }
+
+    // Hand-fed, every left key NULL, one worker. With its floor free, about 5.4 MB
+    // of rows fit it while building, but Finalize can neither pool them (no shared
+    // room) nor keep them (past the kept cap): they go to disk, freeing the floor
+    // for the next breaker. With its floor held by another breaker, they go to disk
+    // as they arrive.
+    const std::string dir = TempPath("_left_build_pads_dir");
+    std::filesystem::remove_all(dir);
+    for (const bool floor_held : {false, true}) {
+        const std::string where = floor_held ? "floor held" : "floor free";
+        const uint32_t batches = floor_held ? 3 : 110;
+        MemoryBudget budget(kWorkerMinimumBytes, 1);
+        SpillCounters counters;
+        {
+            MemoryReservation other(&budget, 0);
+            if (floor_held) ASSERT_TRUE(other.Grow(kWorkerMinimumBytes)) << where;
+            auto made = LeftIntJoin(false, true);
+            QueryContext ctx{nullptr, nullptr};
+            ctx.budget = &budget;
+            ctx.spill = &counters;
+            ctx.temp_dir = &dir;
+            auto build = made.first->MakeWorkerLocal(ctx, 0);
+            for (uint32_t b = 0; b < batches; ++b) {
+                std::vector<NullablePair> keyless;
+                for (uint32_t i = 0; i < kBatchSize; ++i) keyless.emplace_back(std::nullopt, static_cast<int64_t>(b * kBatchSize + i));
+                Batch rows = NullablePairBatch(keyless);
+                made.first->Consume(rows, *build);
+            }
+            EXPECT_EQ(counters.files.load(), floor_held ? 1u : 0u) << where << ": written while building only when refused";
+            made.first->Combine(std::move(build));
+            made.first->Finalize(ctx);
+            EXPECT_EQ(counters.files.load(), 1u) << where;
+            if (!floor_held) {
+                MemoryReservation next(&budget, 0);
+                EXPECT_TRUE(next.Grow(kWorkerMinimumBytes)) << where << ": the floor is free again";
+            }
+            EXPECT_EQ(InspectHashJoin(*made.second)->unmatchable_rows, batches * kBatchSize) << where;
+            auto local = made.second->MakeLocal();
+            const std::vector<NullablePair> padded = DrainUnmatched(*made.second, local.get());
+            ASSERT_EQ(padded.size(), batches * kBatchSize) << where;
+            for (uint32_t i = 0; i < padded.size(); ++i) ASSERT_EQ(padded[i], NullablePair(static_cast<int64_t>(i), std::nullopt)) << where << ", row " << i;
+        }
+        EXPECT_EQ(budget.HeldBytes(), 0u) << where;
+        EXPECT_TRUE(DirEmpty(dir)) << where;
+    }
+
+    // NULL keys on both sides and the residual's FALSE and NULL, with a right side
+    // and an empty one, on 1 and 18 threads, spilled and not: the same rows
+    // as building the right side, and as ExpectedJoin. The left side's NULL keys
+    // are kept aside, never dropped.
+    WorkerPool pool(kLeftThreads);
+    for (const uint32_t right_rows_count : {3000u, 0u}) {
+        for (const bool residual : {false, true}) {
+            JoinCase c;
+            c.label = std::string("LEFT") + (right_rows_count == 0 ? ", empty right" : "") + (residual ? ", residual" : "");
+            c.nullable = true;
+            c.left_outer = true;
+            c.residual = residual;
+            c.build = SideData{right_rows_count, [](uint32_t i) { return NullKeyRow(i, 300, 0); }, true, kLeftThreads};
+            c.probe = SideData{1500, [](uint32_t i) { return NullKeyRow(i * 7, 350, 0); }, false, kLeftThreads};
+            const JoinCase twin = Twin(c);
+            size_t padded = 0;
+            const std::vector<std::string> want = ExpectedJoin(c, &padded);
+            const size_t matchable = MatchableRows(twin.build, 0);
+            ASSERT_GT(padded, 0u) << c.label;
+            ASSERT_LT(matchable, twin.build.rows) << c.label;
+            if (right_rows_count > 0) ASSERT_GT(want.size(), padded + 1000) << c.label;
+            for (const unsigned threads : {1u, kLeftThreads}) {
+                for (const JoinSpillConfig& cfg : LeftConfigs(threads)) {
+                    const JoinSpillResult got = RunSpillIn(dir, &pool, twin.label, cfg, [&twin] { return OneJoin(twin); });
+                    const JoinSpillResult other = RunSpillIn(dir, &pool, c.label, cfg, [&c] { return OneJoin(c); });
+                    const std::string where = twin.label + ", " + std::to_string(threads) + " threads" + (cfg.spill_everything ? ", everything" : "") +
+                                              (cfg.limit && !cfg.spill_everything ? ", squeezed" : "");
+                    EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+                    EXPECT_EQ(BytesDifference(got.rows, other.rows), "") << where << ": against the right side built";
+                    const HashJoinInfo& info = got.Join();
+                    EXPECT_TRUE(info.build_left) << where;
+                    EXPECT_EQ(info.build_rows, matchable) << where;
+                    EXPECT_EQ(info.unmatchable_rows, twin.build.rows - matchable) << where;
+                    EXPECT_EQ(info.build_rows_padded, padded) << where;
+                    EXPECT_EQ(info.probe_rows_padded, 0u) << where;
+                    if (cfg.limit) EXPECT_GT(info.spilled_partitions, 0u) << where;
+                }
+            }
+        }
+    }
+
+    // Every left key NULL: the table stays empty, the one task is the rows aside,
+    // and only they can go to disk.
+    JoinCase keyless;
+    keyless.label = "LEFT built left, every key NULL";
+    keyless.nullable = true;
+    keyless.left_outer = true;
+    keyless.build_left = true;
+    keyless.build = SideData{2000,
+                             [](uint32_t i) {
+                                 JoinRow r = PlainRow(i % 50, i);
+                                 r.nulls |= 1u;
+                                 return r;
+                             },
+                             false, kLeftThreads};
+    keyless.probe = SideData{500, [](uint32_t i) { return PlainRow(i % 50, i); }, false, kLeftThreads};
+    size_t keyless_padded = 0;
+    const std::vector<std::string> keyless_want = ExpectedJoin(keyless, &keyless_padded);
+    ASSERT_EQ(keyless_padded, 2000u);
+    ASSERT_EQ(keyless_want.size(), 2000u);
+    for (const unsigned threads : {1u, kLeftThreads}) {
+        for (const JoinSpillConfig& cfg : LeftConfigs(threads)) {
+            const JoinSpillResult got = RunSpillIn(dir, &pool, keyless.label, cfg, [&keyless] { return OneJoin(keyless); });
+            const std::string where = keyless.label + ", " + std::to_string(threads) + " threads" + (cfg.spill_everything ? ", everything" : "") +
+                                      (cfg.limit && !cfg.spill_everything ? ", squeezed" : "");
+            EXPECT_EQ(BytesDifference(got.rows, keyless_want), "") << where;
+            const HashJoinInfo& info = got.Join();
+            EXPECT_EQ(info.build_rows, 0u) << where;
+            EXPECT_EQ(info.unmatchable_rows, 2000u) << where;
+            EXPECT_EQ(info.build_rows_padded, 2000u) << where;
+            EXPECT_EQ(info.spilled_partitions, 0u) << where;
+            if (cfg.limit) EXPECT_GT(got.files, 0u) << where;
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(ParallelHashJoinTest, LeftBuildPreservedMatchedFlagsAcrossWorkers) {
+    // The left side built: 70,000 rows of distinct keys, so the table has several
+    // partitions. 20,000 right rows over 64 morsels hit the multiples of 7 below 35,000,
+    // each four times from morsels far apart, so several workers may flag one row.
+    // Every other left row goes out padded once, whichever workers probed.
+    JoinCase c;
+    c.label = "LEFT built left, flags across workers";
+    c.left_outer = true;
+    c.build_left = true;
+    c.build = SideData{70000, [](uint32_t i) { return PlainRow(i, i, 4); }, false, kLeftThreads};
+    c.probe = SideData{20000, [](uint32_t j) { return PlainRow((j * 7) % 35000, j, 4); }, false, 64};
+    size_t padded = 0;
+    const std::vector<std::string> want = ExpectedJoin(c, &padded);
+    ASSERT_EQ(padded, 65000u);
+    ASSERT_EQ(want.size(), 85000u);
+
+    WorkerPool pool(kLeftThreads);
+    const std::string dir = TempPath("_left_flags_dir");
+    std::filesystem::remove_all(dir);
+    const JoinCase twin = Twin(c);
+    EXPECT_EQ(BytesDifference(RunSpillIn(dir, &pool, twin.label, Unspilled(kLeftThreads), [&twin] { return OneJoin(twin); }).rows, want), "")
+        << "the right side built";
+    for (const unsigned threads : {1u, kLeftThreads}) {
+        for (const JoinSpillConfig& cfg : LeftConfigs(threads)) {
+            const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, cfg, [&c] { return OneJoin(c); });
+            const std::string where = std::to_string(threads) + " threads" + (cfg.spill_everything ? ", everything" : "") +
+                                      (cfg.limit && !cfg.spill_everything ? ", squeezed" : "");
+            EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+            const HashJoinInfo& info = got.Join();
+            EXPECT_EQ(info.build_rows_padded, padded) << where;
+            if (cfg.limit) continue;
+            EXPECT_EQ(info.partitions, JoinPartitionCount(70000, threads)) << where;
+            EXPECT_GE(info.partitions, 2u) << where;
+            EXPECT_EQ(info.spilled_partitions, 0u) << where;
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(ParallelHashJoinTest, LeftBuildPreservedSpilledAndChunked) {
+    // The left side built: 3,000 rows of key 7 (v = i),
+    // loaded at most 300 at a time, so the level-0 piece splits into one part,
+    // which loads in chunks. Each chunk must see every probe block before
+    // its rows no pair kept go out: right rows of 2,000 bytes fill several
+    // blocks; only the last right row (v = 2,500) pairs left rows 500 to 2,499.
+    // Left rows with a NULL v (the residual is NULL), keys sharing 7's piece
+    // and NULL keys go out padded too; NULL keys wait aside, never in a chain.
+    std::vector<int64_t> neighbours;
+    for (int64_t k = 8; neighbours.size() < 3; ++k) {
+        if (KeyPartition(k) == KeyPartition(7) && KeyPartition(k, 1) == KeyPartition(7, 1)) neighbours.push_back(k);
+    }
+    JoinCase c;
+    c.label = "LEFT built left, chunked piece";
+    c.nullable = true;
+    c.left_outer = true;
+    c.build_left = true;
+    c.residual = true;
+    c.build = SideData{3000,
+                       [neighbours](uint32_t i) {
+                           JoinRow r = PlainRow(7, i);
+                           if (i % 97 == 3) r.k = neighbours[i % 3];  // shares the piece, matches nothing
+                           if (i % 101 == 7) r.nulls |= 1u;           // a NULL key
+                           if (i % 89 == 11) r.nulls |= 1u << 2;      // a NULL v, so the residual is NULL
+                           return r;
+                       },
+                       false, kLeftThreads};
+    c.probe = SideData{80,
+                       [](uint32_t i) {
+                           JoinRow r = PlainRow(7, i, 2000);
+                           r.v = i == 79 ? 2500 : (i % 4 == 0 ? 500 : -1);
+                           if (i % 4 == 1) r.nulls |= 1u << 2;  // a NULL v never passes
+                           return r;
+                       },
+                       false, kLeftThreads};
+    size_t padded = 0;
+    const std::vector<std::string> want = ExpectedJoin(c, &padded);
+    const size_t unmatchable = c.build.rows - MatchableRows(c.build, 0);
+    ASSERT_GT(unmatchable, 0u);
+    ASSERT_GT(padded, 500u + unmatchable);
+
+    WorkerPool pool(kLeftThreads);
+    const std::string dir = TempPath("_left_build_chunked_dir");
+    std::filesystem::remove_all(dir);
+    const JoinCase twin = Twin(c);
+    for (const unsigned threads : {1u, kLeftThreads}) {
+        EXPECT_EQ(BytesDifference(RunSpillIn(dir, &pool, twin.label, Unspilled(threads), [&twin] { return OneJoin(twin); }).rows, want), "")
+            << threads << " threads, the right side built";
+        JoinSpillConfig capped = Everything(threads);
+        capped.load_cap = 300;
+        std::vector<JoinSpillConfig> configs = LeftConfigs(threads);
+        configs.push_back(capped);
+        for (const JoinSpillConfig& cfg : configs) {
+            const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, cfg, [&c] { return OneJoin(c); });
+            const std::string where = std::to_string(threads) + " threads" + (cfg.spill_everything ? ", everything" : "") +
+                                      (cfg.limit && !cfg.spill_everything ? ", squeezed" : "") + (cfg.load_cap != 0 ? ", capped" : "");
+            EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+            const HashJoinInfo& info = got.Join();
+            EXPECT_EQ(info.build_rows_padded, padded) << where;
+            EXPECT_EQ(info.unmatchable_rows, unmatchable) << where;
+            if (cfg.load_cap == 0) continue;
+            EXPECT_EQ(info.spilled_partitions, 1u) << where;
+            EXPECT_EQ(info.splits, 1u) << where;
+            EXPECT_EQ(info.chunked_pieces, 1u) << where;
+            EXPECT_GE(info.loads, 3u) << where << ": a block or two per chunk";
+            EXPECT_EQ(info.probe_rows_diverted, 80u) << where;
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(ParallelHashJoinTest, LeftBuildPreservedSplitKeepsBuildOnlyPieces) {
+    // The left side built: 4,000 rows over 2,000 keys of level-0 partition 5,
+    // and 1,200 rows over 50 keys of partition 9. Right rows only for partition 5's
+    // keys in an even level-1 part. With loads capped at 1,000 rows partition 5
+    // splits once: its odd parts hold left rows alone, and they still run,
+    // padding every row. Partition 9 has no right row at all: past the cap,
+    // it loads in chunks instead of splitting, as it pairs nothing.
+    const std::vector<int64_t> keys = KeysIn(5, 2000);
+    const std::vector<int64_t> lone = KeysIn(9, 50);
+    std::vector<int64_t> probe_keys;
+    uint64_t build_parts = 0;
+    for (const int64_t k : keys) {
+        build_parts |= uint64_t{1} << KeyPartition(k, 1);
+        if (KeyPartition(k, 1) % 2 == 0) probe_keys.push_back(k);
+    }
+    JoinCase c;
+    c.label = "LEFT built left, split";
+    c.left_outer = true;
+    c.build_left = true;
+    c.build = SideData{5200, [&keys, &lone](uint32_t i) { return PlainRow(i < 4000 ? keys[(i * 7) % 2000] : lone[i % 50], i); }, false, kLeftThreads};
+    c.probe = SideData{static_cast<uint32_t>(probe_keys.size() * 4), [&probe_keys](uint32_t i) { return PlainRow(probe_keys[i % probe_keys.size()], i); },
+                       false, kLeftThreads};
+    size_t padded = 0;
+    const std::vector<std::string> want = ExpectedJoin(c, &padded);
+    ASSERT_GT(padded, 1000u + 1200u);
+    ASSERT_GT(probe_keys.size() * 4, 1000u);
+
+    WorkerPool pool(kLeftThreads);
+    const std::string dir = TempPath("_left_build_split_dir");
+    std::filesystem::remove_all(dir);
+    const JoinCase twin = Twin(c);
+    for (const unsigned threads : {1u, kLeftThreads}) {
+        const std::string where = std::to_string(threads) + " threads";
+        EXPECT_EQ(BytesDifference(RunSpillIn(dir, &pool, c.label, Unspilled(threads), [&c] { return OneJoin(c); }).rows, want), "") << where;
+        JoinSpillConfig capped = Everything(threads);
+        capped.load_cap = 1000;
+        const JoinSpillResult other = RunSpillIn(dir, &pool, twin.label, capped, [&twin] { return OneJoin(twin); });
+        const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, capped, [&c] { return OneJoin(c); });
+        EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+        EXPECT_EQ(BytesDifference(got.rows, other.rows), "") << where << ": against the right side built";
+        const HashJoinInfo& info = got.Join();
+        EXPECT_EQ(info.spilled_partitions, 2u) << where;
+        EXPECT_EQ(info.partitions_started, 2u) << where;
+        EXPECT_EQ(info.splits, 1u) << where;
+        EXPECT_EQ(info.chunked_pieces, 1u) << where;
+        EXPECT_EQ(info.deepest_level, 1) << where;
+        // A load per level-1 part with left rows, odd ones too, then partition 9's chunks.
+        EXPECT_GE(info.loads, static_cast<size_t>(__builtin_popcountll(build_parts)) + 1) << where;
+        EXPECT_EQ(info.build_rows_padded, padded) << where;
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(ParallelHashJoinTest, LeftBuildPreservedUnmatchedRowsReachASpilledJoin) {
+    // A LEFT join building its left side L feeds a second join on L's v,
+    // built from S. L's keys 0 to 199 and its NULL keys meet no right
+    // row, so they go out padded. With every build spilled, the NULL keys' rows leave
+    // in the first join's unmatched phase and the second join sends them to disk:
+    // its spill phase must come after, or they're lost.
+    const SideData left{3000,
+                        [](uint32_t i) {
+                            JoinRow r = PlainRow(i % 400, i);
+                            r.v = i % 250;
+                            if (i % 13 == 5) r.nulls |= 1u;
+                            return r;
+                        },
+                        false, kLeftThreads};
+    const SideData right{1500, [](uint32_t i) { return PlainRow(200 + i % 600, i); }, false, kLeftThreads};
+    const SideData third{400, [](uint32_t i) { return PlainRow(i % 200, i, 20); }, true, kLeftThreads};
+    JoinCase first;
+    first.label = "LEFT built left, then a join";
+    first.nullable = true;
+    first.left_outer = true;
+    first.build_left = true;
+    first.build = left;
+    first.probe = right;
+    const auto make = [&third](const JoinCase& c) {
+        SpillPlan plan;
+        auto a = MakeHashJoin(SpecOf(c));
+        JoinSpec spec;
+        spec.build_key = Col(0, LayoutOf(SideTypes()));
+        spec.probe_key = Col(2, OutputLayout(c));
+        spec.build_payload = {0, 1, 2, 3, 4};
+        spec.probe_slots = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        spec.types = JoinTypes();
+        spec.types.insert(spec.types.end(), SideTypes().begin(), SideTypes().end());
+        auto b = MakeHashJoin(std::move(spec));
+        auto rows = std::make_unique<BytesSink>();
+        plan.out = rows.get();
+        plan.sources.push_back(std::make_unique<SideInput>(c.build));
+        plan.sources.push_back(std::make_unique<SideInput>(third));
+        plan.sources.push_back(std::make_unique<SideInput>(c.probe));
+        plan.joins = {a.second.get(), b.second.get()};
+        plan.pipelines.push_back(Pipeline{plan.sources[0].get(), {}, a.first.get(), {}});
+        plan.pipelines.push_back(Pipeline{plan.sources[1].get(), {}, b.first.get(), {}});
+        plan.pipelines.push_back(Pipeline{plan.sources[2].get(), {a.second.get(), b.second.get()}, rows.get(), {0, 1}});
+        plan.first_probe = 2;
+        plan.sinks.push_back(std::move(a.first));
+        plan.sinks.push_back(std::move(b.first));
+        plan.sinks.push_back(std::move(rows));
+        plan.operators.push_back(std::move(a.second));
+        plan.operators.push_back(std::move(b.second));
+        return plan;
+    };
+
+    WorkerPool pool(kLeftThreads);
+    const std::string dir = TempPath("_left_then_join_dir");
+    std::filesystem::remove_all(dir);
+    const JoinCase twin = Twin(first);
+    const JoinSpillResult want = RunSpillIn(dir, &pool, twin.label, Unspilled(1), [&] { return make(twin); });
+    ASSERT_GT(want.rows.size(), 2000u);
+    ASSERT_GT(want.Join().probe_rows_padded, 1000u);
+    for (const unsigned threads : {1u, kLeftThreads}) {
+        for (const JoinSpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
+            const JoinSpillResult got = RunSpillIn(dir, &pool, first.label, cfg, [&] { return make(first); });
+            const std::string where = std::to_string(threads) + " threads" + (cfg.spill_everything ? ", everything" : "");
+            EXPECT_EQ(BytesDifference(got.rows, want.rows), "") << where << ": against the first join built on its right";
+            ASSERT_EQ(got.joins.size(), 2u) << where;
+            EXPECT_EQ(got.joins[0].build_rows_padded, want.Join().probe_rows_padded) << where;
+            if (!cfg.spill_everything) continue;
+            EXPECT_GT(got.joins[0].unmatchable_rows, 0u) << where;
+            EXPECT_GT(got.joins[1].spilled_partitions, 0u) << where;
+            EXPECT_GT(got.joins[1].probe_rows_diverted, 0u) << where;
         }
     }
     std::filesystem::remove_all(dir);
@@ -3830,20 +4291,26 @@ TEST_F(ParallelHashJoinTest, LeftJoinEndToEnd) {
         std::sort(rows.begin(), rows.end());
         return rows;
     };
-    for (const unsigned threads : {1u, kLeftThreads}) {
-        for (const bool spill : {false, true}) {
-            QueryOptions options;
-            options.threads = threads;
-            options.spill_everything = spill;
-            const std::string where = std::to_string(threads) + " threads" + (spill ? ", spilled" : "");
-            for (const auto& [sql, want] : cases) EXPECT_EQ(rows_of(db_->ExecuteSQL(sql, options)), want) << sql << ", " << where;
+    // Each hash join builds by its estimates, then its right child, then its left.
+    for (const int side : {-1, 0, 1}) {
+        const BuildSideScope scope(side);
+        for (const unsigned threads : {1u, kLeftThreads}) {
+            for (const bool spill : {false, true}) {
+                QueryOptions options;
+                options.threads = threads;
+                options.spill_everything = spill;
+                const std::string where = std::to_string(threads) + " threads" + (spill ? ", spilled" : "") + ", side " + std::to_string(side);
+                for (const auto& [sql, want] : cases) EXPECT_EQ(rows_of(db_->ExecuteSQL(sql, options)), want) << sql << ", " << where;
 
-            // Under a LIMIT: three of the rows each join gives.
-            for (const size_t c : {size_t{0}, size_t{5}}) {
-                const std::string limited = cases[c].first + " LIMIT 3";
-                const std::vector<std::string> some = rows_of(db_->ExecuteSQL(limited, options));
-                ASSERT_EQ(some.size(), 3u) << limited << ", " << where;
-                for (const std::string& row : some) EXPECT_NE(std::find(cases[c].second.begin(), cases[c].second.end(), row), cases[c].second.end()) << limited;
+                // Under a LIMIT: three of the rows each join gives, none twice,
+                // since p_v and q_t are unique.
+                for (const size_t c : {size_t{0}, size_t{5}}) {
+                    const std::string limited = cases[c].first + " LIMIT 3";
+                    const std::vector<std::string> some = rows_of(db_->ExecuteSQL(limited, options));
+                    ASSERT_EQ(some.size(), 3u) << limited << ", " << where;
+                    for (const std::string& row : some) EXPECT_NE(std::find(cases[c].second.begin(), cases[c].second.end(), row), cases[c].second.end()) << limited;
+                    EXPECT_EQ(std::adjacent_find(some.begin(), some.end()), some.end()) << limited << ", " << where;
+                }
             }
         }
     }
@@ -3864,15 +4331,21 @@ TEST_F(ParallelHashJoinTest, BuildSideSeamPicksTheChild) {
         EXPECT_EQ(RunPlan(*PlanBuilding(sql, estimate_left)).top.build_left, estimate_left) << "by estimate once the scope ends";
     }
 
-    // A LEFT join builds its right child whatever the seam or the estimates say.
-    // Each pair of key k, then l's keys 51 to 60 padded.
+    // A LEFT join builds by the seam or the estimates too.
+    // Each pair of key k, then l's keys 51 to 60 padded:
+    // probe rows when r builds, build rows when l does.
     const std::string left = "SELECT l_k, l_v, r_t FROM l LEFT JOIN r ON l_k = r_k";
-    for (const int side : {-1, 0, 1}) {
-        const BuildSideScope scope(side);
-        const Compiled c = RunPlan(*PlanBuilding(left, true));
-        EXPECT_FALSE(c.top.build_left) << "side " << side;
-        EXPECT_EQ(c.result.tuples.size(), 22110u) << "side " << side;
-        EXPECT_EQ(c.top.probe_rows_padded, 10u) << "side " << side;
+    for (const bool estimate_left : {false, true}) {
+        for (const int side : {-1, 0, 1}) {
+            const BuildSideScope scope(side);
+            const Compiled c = RunPlan(*PlanBuilding(left, estimate_left));
+            const bool built_left = side < 0 ? estimate_left : side == 1;
+            const std::string where = "side " + std::to_string(side) + ", estimate left " + std::to_string(estimate_left);
+            EXPECT_EQ(c.top.build_left, built_left) << where;
+            EXPECT_EQ(c.result.tuples.size(), 22110u) << where;
+            EXPECT_EQ(c.top.probe_rows_padded, built_left ? 0u : 10u) << where;
+            EXPECT_EQ(c.top.build_rows_padded, built_left ? 10u : 0u) << where;
+        }
     }
 }
 

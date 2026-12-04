@@ -293,6 +293,10 @@ constexpr size_t kTableIndexBytes = 24;
 // Per row loaded from disk, its chain 4 and bucket at most 8.
 constexpr size_t kChainBytes = 12;
 
+// A LEFT join building its left side keeps a byte per build row:
+// 1 once a pair kept it.
+constexpr size_t kMatchedFlagBytes = 1;
+
 // A string in memory is a 16-byte reference; on disk, a 4-byte length.
 constexpr size_t kStringRefExtra = sizeof(StringRef) - sizeof(uint32_t);
 
@@ -403,6 +407,11 @@ struct BuildTable {
     size_t spilled_rows{0};
     size_t load_rows{0};            // tests: the most rows a spilled load holds; 0 for no cap
     std::vector<MemoryReservation> reservations;  // the workers' counts of store and partitions
+
+    ColumnStore unmatched;
+    std::vector<SpillFile> unmatched_files;  // partition 0 of each holds them
+    size_t unmatched_rows{0};                // in memory and on disk
+    std::unique_ptr<std::atomic<uint8_t>[]> matched;
 };
 
 // Sends each build row to its partition, keeping arrival order within each.
@@ -451,7 +460,12 @@ struct BuildLocal : LocalState {
     bool spill_everything{false};
     std::unique_ptr<PartitionedWriter> writer;  // made on the first spill; after the reservation it counts in
 
-    BuildLocal(VType key_type, KeyForm form, size_t columns) : store(columns), marked_rows(columns), key_values(key_type), keys(form), part_of(kBatchSize), order(kBatchSize) {}
+    // A LEFT join building its left side: rows whose key matches nothing, kept aside.
+    ColumnStore unmatched;
+    size_t unmatched_bytes{0};  // their estimated bytes, part of held
+    std::unique_ptr<PartitionedWriter> unmatched_writer;  // made when they first go to disk
+
+    BuildLocal(VType key_type, KeyForm form, size_t columns, size_t unmatched_columns) : store(columns), marked_rows(columns), key_values(key_type), keys(form), part_of(kBatchSize), order(kBatchSize), unmatched(unmatched_columns) {}
 
     // True once spilling started and the rows are kept by spill partition.
     [[nodiscard]] bool Partitioned() const { return !parts.empty(); }
@@ -465,20 +479,23 @@ bool AnyValid(const BatchKeys& keys, uint32_t n) {
 
 // Keeps the build rows, strings copied, then builds the table. Past the budget,
 // rows are kept by spill partition and whole partitions go to disk, largest first.
+// A LEFT join building its left side also keeps rows whose key matches nothing,
+// aside; past the budget they go to disk first, as they're never probed.
 class BuildSink final : public Sink {
 public:
-    BuildSink(std::unique_ptr<CompiledExpr> key, KeyRule rule, std::vector<uint32_t> payload, std::vector<ValueArray> arrays, SharedOutput<BuildTable> table)
-        : key_(std::move(key)), rule_(rule), payload_(std::move(payload)), arrays_(std::move(arrays)), row_bytes_(FixedBytes(arrays_) + kTableIndexBytes),
+    BuildSink(std::unique_ptr<CompiledExpr> key, KeyRule rule, std::vector<uint32_t> payload, std::vector<ValueArray> arrays, bool keep_unmatched, SharedOutput<BuildTable> table)
+        : key_(std::move(key)), rule_(rule), payload_(std::move(payload)), arrays_(std::move(arrays)), keep_unmatched_(keep_unmatched),
+          row_bytes_(FixedBytes(arrays_) + kTableIndexBytes + (keep_unmatched ? kMatchedFlagBytes : 0)), unmatched_row_bytes_(FixedBytes(arrays_)),
           table_(std::move(table)) {}
 
     // A local without a budget, so it never spills.
     [[nodiscard]] std::unique_ptr<LocalState> MakeLocal() const override {
-        return std::make_unique<BuildLocal>(key_->Type(), rule_.form, arrays_.size());
+        return std::make_unique<BuildLocal>(key_->Type(), rule_.form, arrays_.size(), keep_unmatched_ ? arrays_.size() : 0);
     }
 
     // A local counted against this worker's budget, spilling to the query's temp directory.
     [[nodiscard]] std::unique_ptr<LocalState> MakeWorkerLocal(const QueryContext& ctx, unsigned worker) const override {
-        auto local = std::make_unique<BuildLocal>(key_->Type(), rule_.form, arrays_.size());
+        auto local = std::make_unique<BuildLocal>(key_->Type(), rule_.form, arrays_.size(), keep_unmatched_ ? arrays_.size() : 0);
         local->reservation = MemoryReservation(ctx.budget, worker);
         local->temp_dir = ctx.temp_dir;
         local->counters = ctx.spill;
@@ -493,12 +510,13 @@ public:
         const uint32_t n = in.Active();
         if (n == 0) return;
         Normalize(ValuesFor(*key_, in, l.key_values, l.scratch), in.sel, n, rule_, l.keys);
+        if (keep_unmatched_ && !l.keys.all_valid) KeepUnmatched(in, l, n);
 
         if (!l.Partitioned()) {
             if (l.spill_everything && AnyValid(l.keys, n)) marked_.fetch_or(kAllPartitions, std::memory_order_relaxed);
             if (marked_.load(std::memory_order_relaxed) == 0) {
                 AppendArrival(in, l, n);
-                if (Recount(l)) return;
+                if (Fits(l)) return;
                 SortByPartition(l);
                 SpillUntilCounted(l);
                 return;
@@ -524,7 +542,8 @@ public:
         BuildTable& t = table_.Mutable();
         t.store = ColumnStore(arrays_.size());
         std::vector<ColumnStore*> stores;  // every part's rows, in table order
-        std::vector<size_t> counted_rows;  // per reservation in t, the rows it counts
+        std::vector<ColumnStore*> unmatched;  // every part's unmatched rows still in memory
+        std::vector<size_t> counted_rows;  // per reservation in t, the table rows it counts
         size_t pooled_rows = 0;
         for (size_t i = 0; i < parts_.size(); ++i) {
             BuildLocal& p = Part(i);
@@ -533,6 +552,12 @@ public:
                 p.writer.reset();  // before its reservation moves
                 if (file) t.files.push_back(std::move(*file));
             }
+            if (p.unmatched_writer) {
+                std::optional<SpillFile> file = p.unmatched_writer->TakeFile();
+                p.unmatched_writer.reset();  // before its reservation moves
+                if (file) t.unmatched_files.push_back(std::move(*file));
+            }
+            if (p.unmatched.rows > 0) unmatched.push_back(&p.unmatched);
 
             size_t rows = p.store.rows;
             if (p.store.rows > 0) stores.push_back(&p.store);
@@ -551,6 +576,12 @@ public:
         }
         // Zero flags padded for parts without NULL arrays aren't counted (a byte a row).
         AbsorbAll(t.store, arrays_, stores);
+        if (keep_unmatched_) {
+            t.unmatched = ColumnStore(arrays_.size());
+            AbsorbAll(t.unmatched, arrays_, unmatched);
+            t.unmatched_rows = t.unmatched.rows;
+            for (const SpillFile& f : t.unmatched_files) t.unmatched_rows += f.rows[0];
+        }
         parts_.clear();
         // A marked partition with no rows on disk has nothing to join: not spilled.
         for (size_t q = 0; q < kSpillPartitions; ++q) {
@@ -576,6 +607,7 @@ public:
             (void)r.LeaveFloor();
         }
         ForEachTask(ctx, count, [&t](size_t p) { LinkChains(t.partitions[p].hashes.data(), t.partitions[p].hashes.size(), t.partitions[p].chains); });
+        if (keep_unmatched_ && t.store.rows > 0) t.matched = std::make_unique<std::atomic<uint8_t>[]>(t.store.rows);
         t.load_rows = test_load_rows;
         t.ready = true;
         if (ctx.spill != nullptr) ctx.spill->partitions += t.spilled.size();
@@ -605,8 +637,45 @@ private:
         }
         for (size_t p = 0; p < payload_.size(); ++p) Append(in.slots[payload_[p]], *keep, s.columns[kFirstKept + p], s.arena);
         s.rows += keep->Size();
-        l.held = Bytes(s);
+        l.held = Bytes(s) + l.unmatched_bytes;
     }
+
+    // A LEFT join building its left side keeps the batch's rows whose key matches nothing,
+    // in the same layout, keys and hashes as placeholders never read.
+    void KeepUnmatched(const Batch& in, BuildLocal& l, uint32_t n) const {
+        uint32_t m = 0;
+        for (uint32_t k = 0; k < n; ++k) {
+            if (l.keys.valid[k] == 0) l.order[m++] = k;
+        }
+
+        if (m == 0) return;
+        AppendAt(in, l, l.order.data(), m, l.unmatched);
+        const size_t bytes = UnmatchedBytes(l.unmatched);
+        l.held += bytes - l.unmatched_bytes;
+        l.unmatched_bytes = bytes;
+        if (l.spill_everything) (void)SpillUnmatched(l);
+    }
+
+    // Writes the worker's unmatched rows to its own file, uncounting them first;
+    // false when it holds none. They're never probed, so one write and one read.
+    [[nodiscard]] bool SpillUnmatched(BuildLocal& l) const {
+        if (l.unmatched.rows == 0) return false;
+        l.held -= l.unmatched_bytes;
+        l.unmatched_bytes = 0;
+        if (l.counted > l.held) {
+            l.reservation.Shrink(l.counted - l.held);
+            l.counted = l.held;
+        }
+
+        if (!l.unmatched_writer) l.unmatched_writer = std::make_unique<PartitionedWriter>(arrays_, SpillDirectory(l.temp_dir), l.counters, &l.reservation);
+        WriteAll(*l.unmatched_writer, 0, l.unmatched.columns, l.unmatched.rows, l.ids);
+        l.unmatched = ColumnStore(arrays_.size());
+        l.unmatched_writer->Flush();
+        return true;
+    }
+
+    // Brings the count to the rows held; refused, writes unmatched rows out, then tries again.
+    [[nodiscard]] bool Fits(BuildLocal& l) const { return Recount(l) || (SpillUnmatched(l) && Recount(l)); }
 
     // Sorts the rows held into one store per spill partition, keeping arrival order within each.
     // Copies a column at a time, freeing each once copied.
@@ -635,7 +704,7 @@ private:
             }
             from.columns[c] = ColumnBuffer();
         }
-        l.held = 0;
+        l.held = l.unmatched_bytes;
         for (size_t q = 0; q < kSpillPartitions; ++q) {
             HeldRows& p = l.parts[q];
             p.store.rows = offsets[q + 1] - offsets[q];
@@ -682,6 +751,9 @@ private:
 
     // A store's estimated bytes: its rows, the blocks its arena holds, and any NULL flags.
     [[nodiscard]] size_t Bytes(const ColumnStore& s) const { return s.rows * row_bytes_ + s.arena.BytesHeld() + NullFlagBytes(s.columns); }
+
+    // The same for unmatched rows, which never get an index entry or a flag.
+    [[nodiscard]] size_t UnmatchedBytes(const ColumnStore& s) const { return s.rows * unmatched_row_bytes_ + s.arena.BytesHeld() + NullFlagBytes(s.columns); }
 
     // Appends the batch's rows at key positions rows[0..n) to store: key, hash, then payload.
     void AppendAt(const Batch& in, BuildLocal& l, const uint32_t* rows, uint32_t n, ColumnStore& store) const {
@@ -750,7 +822,7 @@ private:
     // Writes out the marked partitions, then marks the largest until what's left is counted.
     void SpillUntilCounted(BuildLocal& l) const {
         SpillMarked(l);
-        while (!Recount(l) && MarkLargest(l)) SpillMarked(l);
+        while (!Fits(l) && MarkLargest(l)) SpillMarked(l);
     }
 
     // Pools every part's rows off the floors once marked rows hit disk; returns the pool.
@@ -790,6 +862,19 @@ private:
         }
 
         while (!pooled && !on_floors && std::any_of(stuck.begin(), stuck.end(), [](size_t s) { return s > 0; })) {
+            std::vector<size_t> aside;
+            for (size_t i = 0; i < parts_.size(); ++i) {
+                if (stuck[i] > 0 && Part(i).unmatched.rows > 0) aside.push_back(i);
+            }
+            if (!aside.empty()) {
+                ForEachTask(ctx, aside.size(), [&](size_t k) { (void)SpillUnmatched(Part(aside[k])); });
+                for (size_t i = 0; i < parts_.size(); ++i) {
+                    if (stuck[i] > 0) stuck[i] = Stuck(Part(i));
+                }
+                pooled = PoolRows(ctx);
+                continue;
+            }
+
             // Rows still in arrival order sort by partition, so each partition's bytes are known.
             std::vector<size_t> arrival;
             for (size_t i = 0; i < parts_.size(); ++i) {
@@ -807,8 +892,7 @@ private:
             round(busy);
             pooled = PoolRows(ctx);
         }
-        assert(std::none_of(parts_.begin(), parts_.end(), [this](const std::unique_ptr<LocalState>& p) { return HoldsMarked(static_cast<const BuildLocal&>(*p)); }) &&
-               "every marked partition's rows are on disk");
+        assert(std::none_of(parts_.begin(), parts_.end(), [this](const std::unique_ptr<LocalState>& p) { return HoldsMarked(static_cast<const BuildLocal&>(*p)); }) && "every marked partition's rows are on disk");
         return pooled;
     }
 
@@ -830,6 +914,7 @@ private:
             BuildLocal& p = Part(i);
             if (p.held > p.counted) return false;
             assert((!p.writer || p.writer->Flushed()) && "a kept part's reservation counts only its rows");
+            assert((!p.unmatched_writer || p.unmatched_writer->Flushed()) && "a kept part's reservation counts only its rows");
             parts.push_back(&p.reservation);
         }
         return MemoryReservation::KeepOnFloors(parts);
@@ -894,7 +979,9 @@ private:
     KeyRule rule_;
     std::vector<uint32_t> payload_;
     std::vector<ValueArray> arrays_;  // the row layout: key, hash, payload
+    bool keep_unmatched_;             // LEFT building its left side: rows matching nothing are kept
     size_t row_bytes_;                // a row's estimated bytes beside its strings
+    size_t unmatched_row_bytes_;      // the same for a row kept aside
     SharedOutput<BuildTable> table_;
     std::vector<std::unique_ptr<LocalState>> parts_;  // one per worker, after Combine
     mutable std::atomic<uint64_t> marked_{0};         // spill partitions every worker writes out
@@ -969,19 +1056,35 @@ struct ProbeLocal : LocalState {
     size_t mask_counted{0};           // what the reservation holds for a chunked piece's matched flags
     std::vector<ColumnBuffer> moving;  // a block on its way to a split
     StringArena moving_arena;
+    std::vector<uint8_t> build_matched;  // LEFT building its left side: 1 once a pair kept a loaded row
+    size_t build_pad_next{0};            // its first loaded row not yet padded or passed over
+
+    // The unmatched phase: the task, and the next row of its partition,
+    // of the rows in memory matching nothing, or of a block of them from disk.
+    size_t unmatched_task{0};
+    size_t unmatched_next{0};
+    bool stream_on_disk{false};
+    std::vector<const SpillFile*> stream_files;
+    BlockCursor stream_next;
+    std::vector<ColumnBuffer> stream_block;
+    StringArena stream_arena;
+    size_t stream_rows{0};
 
     ProbeLocal(VType key_type, KeyForm form, size_t columns) : key_values(key_type), keys(form), probe_rows(kBatchSize), build_rows(kBatchSize), diverted_rows(columns), part_of(kBatchSize), order(kBatchSize) {}
 };
 
 // Pairs probe rows with matching build rows, up to a batch per call. Rows of
 // spilled partitions go to disk instead; each spilled partition is joined in the spill phase.
+// A LEFT join building its left side then pads the build rows
+// no pair kept, in the unmatched phase.
 class ProbeOperator final : public Operator {
 public:
     ProbeOperator(JoinSpec spec, KeyRule rule, std::vector<ValueArray> build_arrays, std::vector<ValueArray> probe_arrays, std::shared_ptr<const BuildTable> table)
         : key_(std::move(spec.probe_key)), rule_(rule), probe_slots_(std::move(spec.probe_slots)), payload_count_(spec.build_payload.size()),
-          types_(std::move(spec.types)), residual_(std::move(spec.residual)), build_left_(spec.build_left), left_outer_(spec.left_outer),
-          build_arrays_(std::move(build_arrays)), probe_arrays_(std::move(probe_arrays)), loaded_row_bytes_(FixedBytes(build_arrays_) + kChainBytes),
-          loaded_string_extra_(StringColumns(build_arrays_) * kStringRefExtra + kChainBytes), table_(std::move(table)) {}
+          types_(std::move(spec.types)), residual_(std::move(spec.residual)), build_left_(spec.build_left), pad_probe_(spec.left_outer && !spec.build_left),
+          pad_build_(spec.left_outer && spec.build_left), build_arrays_(std::move(build_arrays)), probe_arrays_(std::move(probe_arrays)),
+          loaded_row_bytes_(FixedBytes(build_arrays_) + kChainBytes + (pad_build_ ? kMatchedFlagBytes : 0)),
+          loaded_string_extra_(StringColumns(build_arrays_) * kStringRefExtra + kChainBytes + (pad_build_ ? kMatchedFlagBytes : 0)), table_(std::move(table)) {}
 
     // Each worker keeps its own cursor, so workers never share one.
     [[nodiscard]] std::unique_ptr<LocalState> MakeLocal() const override {
@@ -1000,7 +1103,7 @@ public:
         return local;
     }
 
-    // HAVE_MORE_OUTPUT while pairs, or a LEFT join's padded rows, may remain for this input;
+    // HAVE_MORE_OUTPUT while pairs, or a LEFT join's padded probe rows, may remain for this input;
     // in is left untouched.
     OpResult Execute(Batch& in, Batch& out, LocalState* local) const override {
         const BuildTable& t = *table_;
@@ -1012,11 +1115,12 @@ public:
             EmitPadded(probe, out, l, std::exchange(l.pad_waiting, 0));
             return OpResult::NEED_INPUT;
         }
+        
         const uint32_t active = in.Active();
         if (!l.pending) {
             if (active == 0 || (t.store.rows == 0 && t.spilled_mask == 0)) {
-                // Nothing can pair; a LEFT join pads every row.
-                if (!left_outer_) {
+                // Nothing can pair; a LEFT join building its right side pads every row.
+                if (!pad_probe_) {
                     out.Reset(0);
                     return OpResult::NEED_INPUT;
                 }
@@ -1026,10 +1130,10 @@ public:
             }
             Normalize(ValuesFor(*key_, in, l.key_values, l.scratch), in.sel, active, rule_, l.keys);
             if (t.spilled_mask != 0) Divert(in, active, l);
-            if (left_outer_) l.matched.assign(kBatchSize, 0);
+            if (pad_probe_) l.matched.assign(kBatchSize, 0);
             if (t.store.rows == 0) {
                 CountInvalid(l.keys, active);
-                if (!left_outer_) {
+                if (!pad_probe_) {
                     out.Reset(0);
                     return OpResult::NEED_INPUT;
                 }
@@ -1043,11 +1147,15 @@ public:
 
         const uint32_t n = Pairs(in.sel, active, l);
         EmitPairs(probe, table_->store.columns, out, l, n);
-        if (left_outer_) MarkMatched(out, l, 0);
+        if (pad_probe_) {
+            MarkMatched(out, l, 0);
+        } else if (pad_build_) {
+            MarkBuildMatched(out, l);
+        }
         if (l.next_active < active) return OpResult::HAVE_MORE_OUTPUT;
         l.pending = false;
         CountInvalid(l.keys, active);
-        if (!left_outer_) return OpResult::NEED_INPUT;
+        if (!pad_probe_) return OpResult::NEED_INPUT;
 
         // The rows no pair kept go out next, now if no pair is waiting.
         const uint32_t unmatched = CollectUnmatched(in, active, l);
@@ -1073,7 +1181,8 @@ public:
 
     // Frees the last partition's state, then queues spilled partition p from every worker's files.
     // With no rows on either side it has no pairs, so nothing is queued.
-    // A LEFT join queues any probe rows; with no build row they go out padded.
+    // A LEFT join queues the rows of its preserved side: with none
+    // on the other side, they go out padded.
     void StartSpilledPartition(size_t p, LocalState* local) const override {
         auto& l = static_cast<ProbeLocal&>(*local);
         const BuildTable& t = *table_;
@@ -1093,12 +1202,15 @@ public:
                 if (f.rows[piece.partition] > 0) piece.probe.push_back(&f);
             }
         }
-        if (!piece.probe.empty() && (left_outer_ || !piece.build.empty())) l.pieces.push_back(std::move(piece));
+        const bool keep = pad_build_ ? !piece.build.empty() : (!piece.probe.empty() && (pad_probe_ || !piece.build.empty()));
+        if (keep) l.pieces.push_back(std::move(piece));
     }
 
     // Loads a piece's build rows (whole or a chunk), then streams its probe blocks through.
-    // A LEFT join pads each block's unmatched rows once its pairs are done; a chunked
-    // piece's, in one more pass over its probe blocks after the last chunk.
+    // A LEFT join building its right side pads each block's unmatched rows
+    // once its pairs are done; a chunked piece's, in one more pass over
+    // its probe blocks after the last chunk. Building its left side, it pads
+    // the loaded rows no pair kept once every probe block has passed them.
     // What a batch points into is freed only in a later call.
     bool NextSpilledBatch(LocalState* local, Batch& out) const override {
         auto& l = static_cast<ProbeLocal&>(*local);
@@ -1118,19 +1230,20 @@ public:
                 continue;
             }
             if (l.block_next >= l.block_rows) {
-                if (left_outer_ && (!l.piece.chunked || l.pad_pass) && l.pad_next < l.block_rows) {
+                if (pad_probe_ && (!l.piece.chunked || l.pad_pass) && l.pad_next < l.block_rows) {
                     if (PadBlock(probe, out, l)) return true;
                     continue;
                 }
                 if (NextProbeBlock(l)) {
-                    if (left_outer_) StartBlockPadding(l);
+                    if (pad_probe_) StartBlockPadding(l);
                     continue;
                 }
+                if (pad_build_ && PadLoaded(out, l)) return true;
                 if (l.piece.chunked && NextBlock(l.piece.build, l.piece.partition, l.next_build) != nullptr) {
                     LoadChunk(l);
                     continue;
                 }
-                if (left_outer_ && l.piece.chunked && !l.pad_pass) {
+                if (pad_probe_ && l.piece.chunked && !l.pad_pass) {
                     StartPadPass(l);
                     continue;
                 }
@@ -1140,9 +1253,43 @@ public:
             const uint32_t n = BlockPairs(l);
             if (n == 0) continue;  // the block ran out with no pair
             EmitPairs(probe, l.table, out, l, n);
-            if (left_outer_) MarkMatched(out, l, l.piece.chunked ? l.probe_base : 0);
+            if (pad_probe_) {
+                MarkMatched(out, l, l.piece.chunked ? l.probe_base : 0);
+            } else if (pad_build_) {
+                MarkLoadedMatched(out, l);
+            }
             return true;
         }
+    }
+
+    // A task per in-memory partition, then one for the rows whose key matches
+    // nothing; none unless a LEFT join builds its left side.
+    [[nodiscard]] size_t UnmatchedTaskCount() const override {
+        if (!pad_build_ || table_ == nullptr || !table_->ready) return 0;
+        return MemoryPartitions() + (table_->unmatched_rows > 0 ? 1 : 0);
+    }
+
+    // Starts task `task`: an in-memory partition's rows no pair kept,
+    // or, after the partitions, the rows whose key matches nothing.
+    void StartUnmatchedTask(size_t task, LocalState* local) const override {
+        auto& l = static_cast<ProbeLocal&>(*local);
+        l.unmatched_task = task;
+        l.unmatched_next = 0;
+        l.stream_on_disk = false;
+        l.stream_rows = 0;
+        l.stream_next = BlockCursor{};
+        l.stream_files.clear();
+        if (task < MemoryPartitions()) return;
+        for (const SpillFile& f : table_->unmatched_files) l.stream_files.push_back(&f);
+    }
+
+    // Every probe phase is done, so the matched flags are final.
+    bool NextUnmatchedBatch(LocalState* local, Batch& out) const override {
+        auto& l = static_cast<ProbeLocal&>(*local);
+        ShapeBatch(out, types_);
+        const bool more = l.unmatched_task < MemoryPartitions() ? PadPartition(table_->partitions[l.unmatched_task], out, l) : PadUnmatchable(out, l);
+        if (!more) out.Reset(0);
+        return more;
     }
 
     // The probe pipeline is done: the table and the probe
@@ -1164,6 +1311,7 @@ public:
         info.probe_rows_diverted = probe_rows_diverted_.load(std::memory_order_relaxed);
         info.probe_rows_invalid = probe_rows_invalid_.load(std::memory_order_relaxed);
         info.probe_rows_padded = probe_rows_padded_.load(std::memory_order_relaxed);
+        info.build_rows_padded = build_rows_padded_.load(std::memory_order_relaxed);
         return info;
     }
 
@@ -1178,7 +1326,84 @@ private:
         info.partitions = table_->partitions.size();
         info.spilled_partitions = table_->spilled.size();
         info.spilled_mask = table_->spilled_mask;
+        info.unmatchable_rows = table_->ready ? table_->unmatched_rows : 0;
         return info;
+    }
+
+    // In-memory partitions holding rows; none when every build row went to disk or matches nothing.
+    [[nodiscard]] size_t MemoryPartitions() const { return table_->store.rows > 0 ? table_->partitions.size() : 0; }
+
+    // LEFT building its left side: flags the build rows of the pairs the residual kept.
+    // Several workers may flag one row at once; flags only go from 0 to 1.
+    void MarkBuildMatched(const Batch& out, const ProbeLocal& l) const {
+        std::atomic<uint8_t>* matched = table_->matched.get();
+        for (uint32_t i = 0; i < out.Active(); ++i) {
+            std::atomic<uint8_t>& flag = matched[l.build_rows[out.sel[i]]];
+            if (flag.load(std::memory_order_relaxed) == 0) flag.store(1, std::memory_order_relaxed);
+        }
+    }
+
+    // The same in the spill phase, where a loaded piece's flags are the worker's own.
+    static void MarkLoadedMatched(const Batch& out, ProbeLocal& l) {
+        for (uint32_t i = 0; i < out.Active(); ++i) l.build_matched[l.build_rows[out.sel[i]]] = 1;
+    }
+
+    // LEFT building its left side: writes m build rows, rows build_rows[0..m) of build,
+    // beside NULL probe slots. The build payload leads the output.
+    void EmitBuildPadded(const std::vector<ColumnBuffer>& build, Batch& out, ProbeLocal& l, uint32_t m) const {
+        out.Reset(m);
+        for (size_t s = 0; s < payload_count_; ++s) Gather(build[kFirstKept + s], l.build_rows.data(), m, out.slots[s]);
+        for (size_t s = 0; s < probe_slots_.size(); ++s) FillNulls(out.slots[payload_count_ + s], m);
+        build_rows_padded_.fetch_add(m, std::memory_order_relaxed);
+    }
+
+    // Pads up to a batch of the loaded rows no pair kept; false when none
+    // is left. Called once every probe block has passed them.
+    bool PadLoaded(Batch& out, ProbeLocal& l) const {
+        uint32_t m = 0;
+        for (; l.build_pad_next < l.build_matched.size() && m < kBatchSize; ++l.build_pad_next) {
+            if (l.build_matched[l.build_pad_next] == 0) l.build_rows[m++] = static_cast<uint32_t>(l.build_pad_next);
+        }
+        if (m == 0) return false;
+        EmitBuildPadded(l.table, out, l, m);
+        return true;
+    }
+
+    // Pads up to a batch of an in-memory partition's rows no pair kept;
+    // false when none is left.
+    bool PadPartition(const Partition& p, Batch& out, ProbeLocal& l) const {
+        const std::atomic<uint8_t>* matched = table_->matched.get();
+        uint32_t m = 0;
+        for (; l.unmatched_next < p.rows.size() && m < kBatchSize; ++l.unmatched_next) {
+            const uint32_t g = p.rows[l.unmatched_next];
+            if (matched[g].load(std::memory_order_relaxed) == 0) l.build_rows[m++] = g;
+        }
+        if (m == 0) return false;
+        EmitBuildPadded(table_->store.columns, out, l, m);
+        return true;
+    }
+
+    // Pads up to a batch of the rows whose key matches nothing: those in memory,
+    // then each file's blocks, one read at a time; false when none is left.
+    bool PadUnmatchable(Batch& out, ProbeLocal& l) const {
+        for (;;) {
+            const std::vector<ColumnBuffer>& rows = l.stream_on_disk ? l.stream_block : table_->unmatched.columns;
+            const size_t count = l.stream_on_disk ? l.stream_rows : table_->unmatched.rows;
+            if (l.unmatched_next < count) {
+                const auto m = static_cast<uint32_t>(std::min<size_t>(kBatchSize, count - l.unmatched_next));
+                for (uint32_t i = 0; i < m; ++i) l.build_rows[i] = static_cast<uint32_t>(l.unmatched_next + i);
+                l.unmatched_next += m;
+                EmitBuildPadded(rows, out, l, m);
+                return true;
+            }
+            if (NextBlock(l.stream_files, 0, l.stream_next) == nullptr) return false;
+            for (ColumnBuffer& c : l.stream_block) ClearBuffer(c);
+            l.stream_arena.Clear();
+            ReadNext(l.stream_files, 0, l.stream_next, l.stream_block, l.stream_arena);
+            l.stream_rows = l.stream_block[kHashColumn].i64.size();
+            l.stream_on_disk = true;
+            l.unmatched_next = 0;
+        }
     }
 
     // Collects pairs from the cursor on, for the key form in use.
@@ -1384,7 +1609,8 @@ private:
             LoadWhole(l, rows);
         } else {
             if (!l.piece.chunked) {
-                if (l.piece.level < kMaxSpillLevel && (over_cap || CanHoldMore(l))) {
+                // A piece with no probe rows pairs nothing, so splitting it can't help.
+                if (!l.piece.probe.empty() && l.piece.level < kMaxSpillLevel && (over_cap || CanHoldMore(l))) {
                     Split(l);
                     return;
                 }
@@ -1392,7 +1618,7 @@ private:
             }
             chunked_pieces_.fetch_add(1, std::memory_order_relaxed);
             l.next_build = BlockCursor{};
-            if (left_outer_) StartPieceFlags(l);
+            if (pad_probe_) StartPieceFlags(l);
             LoadChunk(l);
         }
         l.in_piece = true;
@@ -1454,11 +1680,16 @@ private:
         Index(l);
     }
 
-    // Chains the loaded rows and counts the load.
+    // Chains the loaded rows and counts the load. A LEFT join building its left side
+    // starts their flags, counted with the rows.
     void Index(ProbeLocal& l) const {
         const std::vector<int64_t>& hashes = l.table[kHashColumn].i64;
         LinkChains(hashes.data(), hashes.size(), l.chains);
         loads_.fetch_add(1, std::memory_order_relaxed);
+        if (pad_build_) {
+            l.build_matched.assign(hashes.size(), 0);
+            l.build_pad_next = 0;
+        }
         RestartProbe(l);
     }
 
@@ -1486,12 +1717,13 @@ private:
         return true;
     }
 
-    // Frees the loaded rows and uncounts them.
+    // Frees the loaded rows, and their flags, and uncounts them.
     static void ClearTable(ProbeLocal& l) {
         l.table.clear();
         l.table.shrink_to_fit();
         l.table_arena = StringArena();
         l.chains = ChainIndex();
+        std::vector<uint8_t>().swap(l.build_matched);
         if (l.counted > 0) l.reservation.Shrink(std::exchange(l.counted, 0));
     }
 
@@ -1550,8 +1782,8 @@ private:
     }
 
     // Writes both sides again by next-level partition and queues each part with rows on both,
-    // or with probe rows for a LEFT join. A one-part split marks its part chunked,
-    // since splitting again can't help.
+    // or with rows of a LEFT join's preserved side. A one-part split
+    // marks its part chunked, since splitting again can't help.
     void Split(ProbeLocal& l) const {
         const SpillPiece in = l.piece;
         const int level = in.level + 1;
@@ -1567,10 +1799,13 @@ private:
         l.splits.push_back(SplitFiles{std::move(build), std::move(probe), l.pieces.size()});
         const auto parts = std::count_if(b->rows.begin(), b->rows.end(), [](uint64_t rows) { return rows > 0; });
         for (size_t q = 0; q < kSpillPartitions; ++q) {
-            if (p->rows[q] == 0 || (b->rows[q] == 0 && !left_outer_)) continue;
+            const bool any_build = b->rows[q] > 0;
+            const bool any_probe = p->rows[q] > 0;
+            const bool keep = pad_build_ ? any_build : (any_probe && (pad_probe_ || any_build));
+            if (!keep) continue;
             SpillPiece next;
             next.build = {b};
-            next.probe = {p};
+            if (any_probe) next.probe = {p};
             next.partition = q;
             next.level = level;
             next.chunked = parts == 1 && b->rows[q] > 0;
@@ -1604,7 +1839,8 @@ private:
     std::vector<VType> types_;
     std::unique_ptr<CompiledExpr> residual_;
     bool build_left_;
-    bool left_outer_;                       // probe rows no pair keeps go out padded
+    bool pad_probe_;                        // LEFT building its right side: probe rows no pair keeps go out padded
+    bool pad_build_;                        // LEFT building its left side: build rows no pair keeps go out padded
     std::vector<ValueArray> build_arrays_;  // spilled build rows: key, hash, payload
     std::vector<ValueArray> probe_arrays_;  // spilled probe rows: key, hash, probe slots
     size_t loaded_row_bytes_;               // a loaded row's bytes beside its strings
@@ -1622,6 +1858,7 @@ private:
     mutable std::atomic<uint64_t> probe_rows_diverted_{0};
     mutable std::atomic<uint64_t> probe_rows_invalid_{0};
     mutable std::atomic<uint64_t> probe_rows_padded_{0};
+    mutable std::atomic<uint64_t> build_rows_padded_{0};
 };
 
 }  // namespace
@@ -1648,7 +1885,8 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeHashJoin(JoinSpe
 
     SharedOutput<BuildTable> table;
     std::shared_ptr<const BuildTable> reader = table.Reader();
-    auto sink = std::make_unique<BuildSink>(std::move(spec.build_key), build_rule, spec.build_payload, build_arrays, std::move(table));
+    const bool keep_unmatched = spec.left_outer && spec.build_left;
+    auto sink = std::make_unique<BuildSink>(std::move(spec.build_key), build_rule, spec.build_payload, build_arrays, keep_unmatched, std::move(table));
     auto op = std::make_unique<ProbeOperator>(std::move(spec), probe_rule, std::move(build_arrays), std::move(probe_arrays), std::move(reader));
     return {std::move(sink), std::move(op)};
 }
