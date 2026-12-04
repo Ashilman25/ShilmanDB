@@ -47,7 +47,8 @@ def apply_sql_guard(checks: list, sql: str, manifest: dict) -> list:
     return [guard if c.name == "engine_traps" else c for c in checks]
 
 
-# The analyst check's checks on typed SQL with this result (no claims, question or second answer), then a guard.
+# The analyst check's checks on typed SQL and this result, then a guard.
+# It passes no claims, question or second answer.
 def _checks(sql: str, result: dict, ds: Dataset, guard=apply_sql_guard) -> list:
     record = {
         "primary": {

@@ -374,7 +374,7 @@ void RunPipeline(Pipeline& p, QueryContext& ctx) {
             RunMorsels(p, locals[w], next, stop, morsels, started[w]);
             FinishOperators(p, locals[w], 0, stop);
         });
-        
+
         for (size_t k = 0; k < p.operators.size(); ++k) {
             for (const Phase phase : {Phase::SPILLED, Phase::UNMATCHED}) {
                 const size_t tasks = phase == Phase::SPILLED ? spilled[k] : unmatched[k];

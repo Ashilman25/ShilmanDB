@@ -625,16 +625,16 @@ def test_sql_jobs_end_done_or_error(runners):
     assert "second_phrasing" not in row_names(ran)
     assert runner.csv(ran["id"], "first") == views.csv_text(TYPED_RESULT)
 
-    # Typed LEFT JOIN runs; a RIGHT JOIN is never sent, as the engine refuses it too.
+    # Typed LEFT JOIN runs; RIGHT JOIN is never sent, as the engine refuses it too.
     left = finish(runner, runner.submit("sql", "tpch", LEFT_SQL)["id"])
-    assert left["stage"] == "done" and left["verdict"]["kind"] in ("ran", "warned")
+    assert left["stage"] == "done" and left["verdict"]["kind"] == "warned"
     assert next(r for r in left["checks"] if r["name"] == "engine_traps")["word"] == "Pass"
     assert left["first"]["rows"] == [[r, "5"] for r in REGIONS]
 
     right = SQL.replace(" JOIN ", " RIGHT JOIN ")
     not_run = finish(runner, runner.submit("sql", "tpch", right)["id"])
     assert not_run["stage"] == "done" and not_run["verdict"]["kind"] == "not_run"
-    assert not_run["verdict"]["text"] == f"Not run. {check_views.NOT_LEFT_REASON}"
+    assert not_run["verdict"]["text"] == f"Not run. {check_views.READ_NOT_LEFT_REASON}"
     assert [(r["name"], r["word"]) for r in not_run["checks"]] == [("engine_traps", "Not run")]
     assert not_run["first"] is None and runner.rows(not_run["id"], "first", 0, 10) is None
 

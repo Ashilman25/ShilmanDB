@@ -850,8 +850,8 @@ TEST_F(ParallelThreadsTest, RandomQueriesAtFourThreads2) { RandomShard(2); }
 TEST_F(ParallelThreadsTest, RandomQueriesAtFourThreads3) { RandomShard(3); }
 TEST_F(ParallelThreadsTest, RandomQueriesAtFourThreads4) { RandomShard(4); }
 
-// The same queries over nullable copies of shard 0's tables: 4 threads and the tiny
-// budget must give the 1-thread answer. The reference never reads these tables.
+// Shard 0's seeds over nullable copies of their tables, with LEFT joins drawn: 4 threads
+// and the tiny budget must give the 1-thread answer. The reference never reads these tables.
 TEST_F(ParallelThreadsTest, RandomQueriesWithNullsAgreeAcrossThreads) { RandomShard(0, true); }
 
 }  // namespace shilmandb

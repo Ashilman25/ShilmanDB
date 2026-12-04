@@ -402,11 +402,11 @@ class _Gen:
 
     # LEFT joins
 
-    # A key pair from one of keyed to a table outside used, by the pairs' weights.
+    # A key pair from a table in keyed to one outside used, by weight.
     def pair_from(self, keyed: List[str], used: List[str]) -> Tuple[str, str, str, str]:
         return self.weighted([(p, w) for p, w in WEIGHTED_PAIRS if p[0] in keyed and p[2] not in used])
 
-    # An extra ON term: both sides, the left side only, the right side only, or no column.
+    # An extra ON term: both sides, the left only, the right only, or no column.
     def on_term(self, left: List[Col], right: List[Col]) -> str:
         how = self.weighted([("both", 4), ("left", 3), ("right", 3), ("none", 1)])
         if how == "both":

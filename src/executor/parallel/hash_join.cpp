@@ -592,7 +592,10 @@ public:
             t.spilled_mask |= uint64_t{1} << q;
             t.spilled_rows += rows;
         }
-        if (t.store.rows > kMaxBuildRows) throw DatabaseException("the parallel executor can't build a hash join of more than 4294967294 rows");
+        // Unmatchable rows held in memory are padded by 32-bit row ids too.
+        if (t.store.rows > kMaxBuildRows || t.unmatched.rows > kMaxBuildRows) {
+            throw DatabaseException("the parallel executor can't build a hash join of more than 4294967294 rows");
+        }
 
         const size_t count = JoinPartitionCount(t.store.rows, ctx.threads);
         t.bits = __builtin_ctzll(count);
@@ -871,7 +874,9 @@ private:
                 for (size_t i = 0; i < parts_.size(); ++i) {
                     if (stuck[i] > 0) stuck[i] = Stuck(Part(i));
                 }
+                // With the unmatchable rows gone, what's left may fit the kept cap.
                 pooled = PoolRows(ctx);
+                on_floors = !pooled && KeepRows(ctx);
                 continue;
             }
 
@@ -1115,7 +1120,7 @@ public:
             EmitPadded(probe, out, l, std::exchange(l.pad_waiting, 0));
             return OpResult::NEED_INPUT;
         }
-        
+
         const uint32_t active = in.Active();
         if (!l.pending) {
             if (active == 0 || (t.store.rows == 0 && t.spilled_mask == 0)) {

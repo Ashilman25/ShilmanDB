@@ -41,7 +41,8 @@ TRAP_FALLBACK = "The SQL uses something today's engine runs wrong."
 GUARD_REASON = "The SQL couldn't be checked, and it mentions an outer join, which the analyst isn't tested on yet."
 READ_GUARD_REASON = "The SQL uses an outer join, which the analyst isn't tested on yet."
 LEFT_JOIN_REASON = "The SQL uses LEFT JOIN, and the analyst isn't tested on outer joins yet."
-NOT_LEFT_REASON = "The SQL uses an outer join other than LEFT JOIN, which today's engine doesn't run yet."
+NOT_LEFT_REASON = ("The SQL couldn't be checked, and it mentions an outer join other than LEFT JOIN, which today's engine doesn't run yet.")
+READ_NOT_LEFT_REASON = "The SQL uses an outer join other than LEFT JOIN, which today's engine doesn't run yet."
 
 
 # Raises ValueError unless value is one of the allowed ones.
@@ -98,7 +99,7 @@ def _fallback(result) -> tuple[str, str | None]:
 def trap_reason(result) -> str:
     evidence = result.evidence if result is not None else {}
     if evidence.get("guard") and evidence.get("not_left"):
-        return NOT_LEFT_REASON
+        return READ_NOT_LEFT_REASON if evidence.get("readable") else NOT_LEFT_REASON
     if evidence.get("guard"):
         return READ_GUARD_REASON if evidence.get("readable") else GUARD_REASON
 

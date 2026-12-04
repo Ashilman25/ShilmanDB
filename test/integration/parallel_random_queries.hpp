@@ -532,7 +532,7 @@ private:
     // " LEFT JOIN " or " JOIN ".
     static const char* JoinWords(bool left) { return left ? " LEFT JOIN " : " JOIN "; }
 
-    // Rows a LEFT join of t1 to t2 on these columns gives: each t1 row once at least.
+    // Rows of t1 LEFT JOIN t2 on these columns: every t1 row at least once.
     uint64_t LeftRows(int t1, int c1, int t2, int c2) const {
         const auto right = Counts(t2, c2);
         uint64_t rows = 0;
@@ -543,11 +543,11 @@ private:
         return rows;
     }
 
-    // Rows of the chain l, m, r with either join LEFT, or of its first join if more.
+    // Rows of chain l-m-r with either join LEFT, or of its first join if more.
     // NULL keys count as their placeholders, which only adds rows.
     uint64_t ChainRows(int l, int cl, int m, int cml, int cmr, int r, int cr, bool first_left, bool second_left) const {
         const auto right = Counts(r, cr);
-        // By m's key toward l: how many m rows, and the rows they give once r joins.
+        // By m's key toward l: m's rows, and the rows they give once r joins.
         std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> by_key;
         for (size_t i = 0; i < tables_[m].rows; ++i) {
             const auto it = right.find(KeyOf(m, cmr, i));
@@ -1108,7 +1108,7 @@ private:
 };
 
 // Declares every column nullable and makes about a tenth of the cells NULL.
-// Draws from its own generator, never rng, so the seed's queries don't change.
+// Uses its own generator, never rng, though the queries change: nullable tables draw LEFT joins.
 inline void AddNulls(std::vector<TableData>& tables, int seed) {
     Rng nulls(static_cast<uint64_t>(seed) * 0xD1B54A32D192ED03ULL + 0x632BE59BD9B4E019ULL);
     // text and num keep values under a NULL, so the generator reads the same data.

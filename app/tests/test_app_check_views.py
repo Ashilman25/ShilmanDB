@@ -304,10 +304,15 @@ def test_verdict_not_run_guard():
                 "which the analyst isn't tested on yet.",
     }
     # Typed SQL's own guard: outer joins besides LEFT JOIN, which the engine refuses too.
-    for readable in (True, False):
+    # SQL the checks couldn't read only mentions one, so its sentence says so.
+    texts = {
+        True: "Not run. The SQL uses an outer join other than LEFT JOIN, which today's engine doesn't run yet.",
+        False: "Not run. The SQL couldn't be checked, and it mentions an outer join other than LEFT JOIN, "
+               "which today's engine doesn't run yet.",
+    }
+    for readable, text in texts.items():
         not_left = _r("engine_traps", "refuse", {"guard": True, "readable": readable, "not_left": True})
-        assert verdict(_sql(engine_traps=not_left), "done", "not_run") == {
-            "kind": "not_run", "text": "Not run. The SQL uses an outer join other than LEFT JOIN, which today's engine doesn't run yet."}
+        assert verdict(_sql(engine_traps=not_left), "done", "not_run") == {"kind": "not_run", "text": text}
 
 
 def test_readable_guard_reason():
@@ -352,7 +357,10 @@ def test_outer_join_reasons_say_untested():
         assert problems(reason) == []
 
     not_left = trap_reason(_r("engine_traps", "refuse", {"guard": True, "readable": True, "not_left": True}))
-    assert not_left == cv.NOT_LEFT_REASON and "other than LEFT JOIN" in not_left and problems(not_left) == []
+    assert not_left == cv.READ_NOT_LEFT_REASON and "other than LEFT JOIN" in not_left and problems(not_left) == []
+    unread = trap_reason(_r("engine_traps", "refuse", {"guard": True, "readable": False, "not_left": True}))
+    assert unread == cv.NOT_LEFT_REASON and unread.startswith("The SQL couldn't be checked") and problems(unread) == []
+    assert "other than LEFT JOIN" in unread and " uses " not in unread
 
     # Typed SQL runs LEFT JOIN, so beside another trap only that trap is the reason.
     runs = {**NO_TRAPS, "left_join": True, "left_join_runs": True, "repeated_tables": ["nation"]}

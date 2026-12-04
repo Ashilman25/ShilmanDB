@@ -244,7 +244,7 @@ TEST_F(ForcedJoinOrderTest, ForcedOrderMustBeWrittenWithLeftJoin) {
     Planner cross(&catalog);
     cross.SetParallelPlanning(true);
     cross.SetForcedJoinOrder({0, 1, 2});
-    auto cross_plan = PlanSql(cross, "SELECT a.a_id FROM a, c LEFT JOIN b ON a.a_id = b.b_a");
+    auto cross_plan = PlanSql(cross, "SELECT a.a_id FROM a, c LEFT JOIN b ON c.c_b = b.b_id");
     EXPECT_EQ(LeafTables(cross_plan.get()), (std::vector<std::string>{"a", "c", "b"}));
     EXPECT_EQ(cross.GetJoinOrderInfo().source, JoinOrderSource::WRITTEN);
 }

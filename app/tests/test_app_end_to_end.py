@@ -115,7 +115,7 @@ def test_real_left_join_runs(start):
     done = run_sql(client, LEFT_SQL)
 
     assert done["stage"] == "done" and done["error"] is None
-    assert done["verdict"]["kind"] != "not_run"
+    assert done["verdict"]["kind"] == "warned"
     assert done["first"]["row_count"] == 5
     assert sorted(done["first"]["rows"]) == [[r, "5"] for r in ("AFRICA", "AMERICA", "ASIA", "EUROPE", "MIDDLE EAST")]
     assert bridge.queries == before + 1

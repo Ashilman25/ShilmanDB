@@ -3619,19 +3619,22 @@ TEST_F(ParallelHashJoinTest, LeftProbePreservedChunkedPiece) {
     const std::string dir = TempPath("_left_chunked_dir");
     std::filesystem::remove_all(dir);
     for (const unsigned threads : {1u, kLeftThreads}) {
-        const std::string where = std::to_string(threads) + " threads";
-        EXPECT_EQ(BytesDifference(RunSpillIn(dir, &pool, c.label, Unspilled(threads), [&c] { return OneJoin(c); }).rows, want), "") << where;
-        JoinSpillConfig capped = Everything(threads);
-        capped.load_cap = 300;
-        const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, capped, [&c] { return OneJoin(c); });
-        EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
-        const HashJoinInfo& info = got.Join();
-        EXPECT_EQ(info.spilled_partitions, 1u) << where;
-        EXPECT_EQ(info.splits, 1u) << where;
-        EXPECT_EQ(info.chunked_pieces, 1u) << where;
-        EXPECT_GE(info.loads, 3u) << where << ": a block or two per chunk";
-        EXPECT_EQ(info.probe_rows_diverted, 80u) << where;
-        EXPECT_EQ(info.probe_rows_padded, padded) << where;
+        EXPECT_EQ(BytesDifference(RunSpillIn(dir, &pool, c.label, Unspilled(threads), [&c] { return OneJoin(c); }).rows, want), "")
+            << threads << " threads";
+        // Spilling everything, or squeezed to no room while building.
+        for (JoinSpillConfig capped : {Everything(threads), Squeezed(threads, 0)}) {
+            capped.load_cap = 300;
+            const std::string where = std::to_string(threads) + " threads" + (capped.spill_everything ? ", everything" : ", squeezed");
+            const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, capped, [&c] { return OneJoin(c); });
+            EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+            const HashJoinInfo& info = got.Join();
+            EXPECT_EQ(info.spilled_partitions, 1u) << where;
+            EXPECT_EQ(info.splits, 1u) << where;
+            EXPECT_EQ(info.chunked_pieces, 1u) << where;
+            EXPECT_GE(info.loads, 3u) << where << ": a block or two per chunk";
+            EXPECT_EQ(info.probe_rows_diverted, 80u) << where;
+            EXPECT_EQ(info.probe_rows_padded, padded) << where;
+        }
     }
     std::filesystem::remove_all(dir);
 }
@@ -3662,20 +3665,22 @@ TEST_F(ParallelHashJoinTest, LeftProbePreservedSplitKeepsProbeOnlyPieces) {
     const std::string dir = TempPath("_left_split_dir");
     std::filesystem::remove_all(dir);
     for (const unsigned threads : {1u, kLeftThreads}) {
-        const std::string where = std::to_string(threads) + " threads";
-        EXPECT_EQ(BytesDifference(RunSpillIn(dir, &pool, c.label, Unspilled(threads), [&c] { return OneJoin(c); }).rows, want), "") << where;
-        JoinSpillConfig capped = Everything(threads);
-        capped.load_cap = 1000;
-        const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, capped, [&c] { return OneJoin(c); });
-        EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
-        const HashJoinInfo& info = got.Join();
-        EXPECT_EQ(info.spilled_partitions, 1u) << where;
-        EXPECT_EQ(info.splits, 1u) << where;
-        EXPECT_EQ(info.chunked_pieces, 0u) << where;
-        EXPECT_EQ(info.deepest_level, 1) << where;
-        // One load per level-1 part with probe rows: an odd one loads no build row.
-        EXPECT_EQ(info.loads, static_cast<size_t>(__builtin_popcountll(probe_parts))) << where;
-        EXPECT_EQ(info.probe_rows_padded, padded) << where;
+        EXPECT_EQ(BytesDifference(RunSpillIn(dir, &pool, c.label, Unspilled(threads), [&c] { return OneJoin(c); }).rows, want), "")
+            << threads << " threads";
+        for (JoinSpillConfig capped : {Everything(threads), Squeezed(threads, 0)}) {
+            capped.load_cap = 1000;
+            const std::string where = std::to_string(threads) + " threads" + (capped.spill_everything ? ", everything" : ", squeezed");
+            const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, capped, [&c] { return OneJoin(c); });
+            EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+            const HashJoinInfo& info = got.Join();
+            EXPECT_EQ(info.spilled_partitions, 1u) << where;
+            EXPECT_EQ(info.splits, 1u) << where;
+            EXPECT_EQ(info.chunked_pieces, 0u) << where;
+            EXPECT_EQ(info.deepest_level, 1) << where;
+            // One load per level-1 part with probe rows: an odd one loads no build row.
+            EXPECT_EQ(info.loads, static_cast<size_t>(__builtin_popcountll(probe_parts))) << where;
+            EXPECT_EQ(info.probe_rows_padded, padded) << where;
+        }
     }
     std::filesystem::remove_all(dir);
 }
@@ -3709,9 +3714,10 @@ TEST_F(ParallelHashJoinTest, LeftUnderALimit) {
                 return OneJoin(run, std::move(above), counter);
             };
             for (const unsigned threads : {1u, kLeftThreads}) {
-                for (const JoinSpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
+                for (const JoinSpillConfig& cfg : LeftConfigs(threads)) {
                     const JoinSpillResult got = RunSpillIn(dir, &pool, run.label, cfg, make);
-                    const std::string where = run.label + ", " + std::to_string(threads) + " threads" + (cfg.limit ? ", spilled" : "");
+                    const std::string where = run.label + ", " + std::to_string(threads) + " threads" + (cfg.spill_everything ? ", everything" : "") +
+                                              (cfg.limit && !cfg.spill_everything ? ", squeezed" : "");
                     ASSERT_EQ(got.rows.size(), 5u) << where;
                     for (const std::string& row : got.rows) EXPECT_NE(std::find(every.begin(), every.end(), row), every.end()) << where;
                     // Every row the join gives differs from the others, so none came out twice.
@@ -4052,23 +4058,25 @@ TEST_F(ParallelHashJoinTest, LeftBuildPreservedSplitKeepsBuildOnlyPieces) {
     std::filesystem::remove_all(dir);
     const JoinCase twin = Twin(c);
     for (const unsigned threads : {1u, kLeftThreads}) {
-        const std::string where = std::to_string(threads) + " threads";
-        EXPECT_EQ(BytesDifference(RunSpillIn(dir, &pool, c.label, Unspilled(threads), [&c] { return OneJoin(c); }).rows, want), "") << where;
-        JoinSpillConfig capped = Everything(threads);
-        capped.load_cap = 1000;
-        const JoinSpillResult other = RunSpillIn(dir, &pool, twin.label, capped, [&twin] { return OneJoin(twin); });
-        const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, capped, [&c] { return OneJoin(c); });
-        EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
-        EXPECT_EQ(BytesDifference(got.rows, other.rows), "") << where << ": against the right side built";
-        const HashJoinInfo& info = got.Join();
-        EXPECT_EQ(info.spilled_partitions, 2u) << where;
-        EXPECT_EQ(info.partitions_started, 2u) << where;
-        EXPECT_EQ(info.splits, 1u) << where;
-        EXPECT_EQ(info.chunked_pieces, 1u) << where;
-        EXPECT_EQ(info.deepest_level, 1) << where;
-        // A load per level-1 part with left rows, odd ones too, then partition 9's chunks.
-        EXPECT_GE(info.loads, static_cast<size_t>(__builtin_popcountll(build_parts)) + 1) << where;
-        EXPECT_EQ(info.build_rows_padded, padded) << where;
+        EXPECT_EQ(BytesDifference(RunSpillIn(dir, &pool, c.label, Unspilled(threads), [&c] { return OneJoin(c); }).rows, want), "")
+            << threads << " threads";
+        for (JoinSpillConfig capped : {Everything(threads), Squeezed(threads, 0)}) {
+            capped.load_cap = 1000;
+            const std::string where = std::to_string(threads) + " threads" + (capped.spill_everything ? ", everything" : ", squeezed");
+            const JoinSpillResult other = RunSpillIn(dir, &pool, twin.label, capped, [&twin] { return OneJoin(twin); });
+            const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, capped, [&c] { return OneJoin(c); });
+            EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+            EXPECT_EQ(BytesDifference(got.rows, other.rows), "") << where << ": against the right side built";
+            const HashJoinInfo& info = got.Join();
+            EXPECT_EQ(info.spilled_partitions, 2u) << where;
+            EXPECT_EQ(info.partitions_started, 2u) << where;
+            EXPECT_EQ(info.splits, 1u) << where;
+            EXPECT_EQ(info.chunked_pieces, 1u) << where;
+            EXPECT_EQ(info.deepest_level, 1) << where;
+            // A load per level-1 part with left rows, odd ones too, then partition 9's chunks.
+            EXPECT_GE(info.loads, static_cast<size_t>(__builtin_popcountll(build_parts)) + 1) << where;
+            EXPECT_EQ(info.build_rows_padded, padded) << where;
+        }
     }
     std::filesystem::remove_all(dir);
 }
@@ -4133,19 +4141,154 @@ TEST_F(ParallelHashJoinTest, LeftBuildPreservedUnmatchedRowsReachASpilledJoin) {
     ASSERT_GT(want.rows.size(), 2000u);
     ASSERT_GT(want.Join().probe_rows_padded, 1000u);
     for (const unsigned threads : {1u, kLeftThreads}) {
-        for (const JoinSpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
+        for (const JoinSpillConfig& cfg : LeftConfigs(threads)) {
             const JoinSpillResult got = RunSpillIn(dir, &pool, first.label, cfg, [&] { return make(first); });
-            const std::string where = std::to_string(threads) + " threads" + (cfg.spill_everything ? ", everything" : "");
+            const std::string where = std::to_string(threads) + " threads" + (cfg.spill_everything ? ", everything" : "") +
+                                      (cfg.limit && !cfg.spill_everything ? ", squeezed" : "");
             EXPECT_EQ(BytesDifference(got.rows, want.rows), "") << where << ": against the first join built on its right";
             ASSERT_EQ(got.joins.size(), 2u) << where;
             EXPECT_EQ(got.joins[0].build_rows_padded, want.Join().probe_rows_padded) << where;
-            if (!cfg.spill_everything) continue;
+            if (!cfg.limit) continue;
             EXPECT_GT(got.joins[0].unmatchable_rows, 0u) << where;
             EXPECT_GT(got.joins[1].spilled_partitions, 0u) << where;
             EXPECT_GT(got.joins[1].probe_rows_diverted, 0u) << where;
         }
     }
     std::filesystem::remove_all(dir);
+}
+
+// A LEFT case's padded left rows by where they pad.
+struct PaddedHomes {
+    size_t keyless{0};  // a NULL key pads outside any spilled partition
+    size_t memory{0};   // a key of an in-memory partition
+    size_t disk{0};     // a key of a partition in spilled_mask
+};
+
+// Splits a LEFT case's padded left rows by their int key on slot 0.
+PaddedHomes PaddedByHome(const JoinCase& c, uint64_t spilled_mask) {
+    const SideData& left_side = c.build_left ? c.build : c.probe;
+    const SideData& right_side = c.build_left ? c.probe : c.build;
+    std::unordered_multimap<int64_t, JoinRow> right;
+    for (uint32_t i = 0; i < right_side.rows; ++i) {
+        const JoinRow r = right_side.make(i);
+        if ((r.nulls & 1) == 0) right.emplace(r.k, r);
+    }
+    PaddedHomes padded;
+    for (uint32_t i = 0; i < left_side.rows; ++i) {
+        const JoinRow l = left_side.make(i);
+        if ((l.nulls & 1) != 0) {
+            ++padded.keyless;
+            continue;
+        }
+        const auto range = right.equal_range(l.k);
+        const bool kept = std::any_of(range.first, range.second, [&](const auto& entry) {
+            const JoinRow& r = entry.second;
+            return !c.residual || (((l.nulls | r.nulls) >> 2 & 1) == 0 && l.v < r.v);
+        });
+        if (kept) continue;
+        ++((spilled_mask >> KeyPartition(l.k) & 1) != 0 ? padded.disk : padded.memory);
+    }
+    return padded;
+}
+
+// Build rows with an int key on slot 0 whose partition stayed in memory.
+size_t BuildRowsInMemory(const SideData& build, uint64_t spilled_mask) {
+    size_t n = 0;
+    for (uint32_t i = 0; i < build.rows; ++i) {
+        const JoinRow r = build.make(i);
+        if ((r.nulls & 1) == 0 && (spilled_mask >> KeyPartition(r.k) & 1) == 0) ++n;
+    }
+    return n;
+}
+
+TEST_F(ParallelHashJoinTest, LeftPartlySpilledBuild) {
+    // Build rows of about 700 bytes, 4.5 MB in all. Squeezed to one grant,
+    // one thread keeps some partitions in memory and writes the rest out.
+    // NULL keys on both sides, and the residual's FALSE and NULL. Probe batches
+    // mix pairs from memory, rows sent to disk and padded rows. Built on the left,
+    // in-memory partitions pad in the unmatched phase, spilled ones in the spill phase.
+    const auto big = [](uint32_t i) {
+        JoinRow r = PlainRow(i % 640, i, 700);
+        if (i % 9 == 4) r.nulls |= 1u;       // a NULL key
+        if (i % 7 == 2) r.nulls |= 1u << 2;  // a NULL v, so the residual is NULL
+        return r;
+    };
+    const auto small = [](uint32_t i) {
+        JoinRow r = PlainRow((i * 3) % 800, i);  // keys 640 to 799 match nothing
+        if (i % 11 == 6) r.nulls |= 1u;
+        if (i % 13 == 5) r.nulls |= 1u << 2;
+        return r;
+    };
+    JoinCase probe_kept;
+    probe_kept.label = "LEFT, partly spilled";
+    probe_kept.nullable = true;
+    probe_kept.left_outer = true;
+    probe_kept.residual = true;
+    probe_kept.build = SideData{6400, big, false, kLeftThreads};
+    probe_kept.probe = SideData{3200, small, false, kLeftThreads};
+    JoinCase build_kept = probe_kept;
+    build_kept.label = "LEFT built left, partly spilled";
+    build_kept.build_left = true;
+
+    WorkerPool pool(kLeftThreads);
+    const std::string dir = TempPath("_left_partly_dir");
+    std::filesystem::remove_all(dir);
+    for (const JoinCase& c : {probe_kept, build_kept}) {
+        size_t padded = 0;
+        const std::vector<std::string> want = ExpectedJoin(c, &padded);
+        ASSERT_GT(padded, 0u) << c.label;
+        for (const unsigned threads : {1u, kLeftThreads}) {
+            const JoinSpillResult got = RunSpillIn(dir, &pool, c.label, Squeezed(threads, 1), [&c] { return OneJoin(c); });
+            const std::string where = c.label + ", " + std::to_string(threads) + " threads";
+            EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+            const HashJoinInfo& info = got.Join();
+            EXPECT_EQ(c.build_left ? info.build_rows_padded : info.probe_rows_padded, padded) << where;
+            EXPECT_GT(info.spilled_partitions, 0u) << where;
+            if (threads != 1) continue;
+            // One thread keeps rows of some partitions in memory, and keyed rows
+            // pad from both homes, NULL keys aside.
+            EXPECT_LT(info.spilled_partitions, kSpillPartitions) << where;
+            EXPECT_GT(BuildRowsInMemory(c.build, info.spilled_mask), 0u) << where;
+            const PaddedHomes homes = PaddedByHome(c, info.spilled_mask);
+            EXPECT_EQ(homes.keyless + homes.memory + homes.disk, padded) << where;
+            EXPECT_GT(homes.memory, 0u) << where;
+            EXPECT_GT(homes.disk, 0u) << where;
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(ParallelHashJoinSpillTest, LeftBuildKeepsItsTableOnItsFloorOnceUnmatchableRowsLeave) {
+    // The left side built on one worker with just its floor, so nothing can pool.
+    // Its keyed rows fit the kept cap, but not beside its NULL-key rows. At Finalize
+    // those go to disk, and then the table stays on the floor: no partition spills.
+    JoinCase c;
+    c.label = "LEFT built left, unmatchable rows past the kept cap";
+    c.nullable = true;
+    c.left_outer = true;
+    c.build_left = true;
+    c.build = SideData{6600, [](uint32_t i) {
+                           JoinRow r = PlainRow(i % 500, i);
+                           if (i % 3 != 0) r.nulls |= 1u;  // two rows in three have a NULL key
+                           return r;
+                       }};
+    c.probe = SideData{1000, [](uint32_t i) { return PlainRow((i * 2) % 700, i); }};  // even keys: odd ones pad
+    size_t padded = 0;
+    const std::vector<std::string> want = ExpectedJoin(c, &padded);
+    const size_t unmatchable = c.build.rows - MatchableRows(c.build, 0);
+    ASSERT_GT(padded, unmatchable);
+
+    JoinSpillConfig cfg = Unspilled(1);
+    cfg.limit = kWorkerMinimumBytes;
+    const KeptCapScope cap(512 * 1024);
+    const JoinSpillResult got = RunJoin(c, cfg);
+    EXPECT_EQ(BytesDifference(got.rows, want), "");
+    const HashJoinInfo& info = got.Join();
+    EXPECT_EQ(info.unmatchable_rows, unmatchable);
+    EXPECT_EQ(info.build_rows_padded, padded);
+    EXPECT_EQ(got.files, 1u) << "the unmatchable rows' file, and nothing else";
+    EXPECT_EQ(info.spilled_partitions, 0u);
+    EXPECT_EQ(info.spilled_mask, 0u);
 }
 
 TEST_F(ParallelHashJoinTest, LeftJoinEndToEnd) {

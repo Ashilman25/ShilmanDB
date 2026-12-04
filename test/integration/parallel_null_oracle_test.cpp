@@ -2,8 +2,13 @@
 #include <unistd.h>
 
 #include "engine/database.hpp"
+#include "executor/parallel/compiler.hpp"
 #include "executor/parallel/hash_join.hpp"
+#include "executor/parallel/memory_budget.hpp"
+#include "executor/parallel/parallel_executor.hpp"
+#include "executor/parallel/temp_file.hpp"
 #include "integration/null_oracle.hpp"
+#include "parser/parser.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -32,6 +37,21 @@ public:
     ~BuildSideScope() { parallel::SetHashJoinBuildSideForTest(-1); }
     BuildSideScope(const BuildSideScope&) = delete;
     BuildSideScope& operator=(const BuildSideScope&) = delete;
+};
+
+// Caps every spilled hash join load at `most` build rows while alive; no cap afterwards.
+class LoadCapScope {
+public:
+    explicit LoadCapScope(size_t most) { parallel::SetHashJoinLoadRowsForTest(most); }
+    ~LoadCapScope() { parallel::SetHashJoinLoadRowsForTest(0); }
+    LoadCapScope(const LoadCapScope&) = delete;
+    LoadCapScope& operator=(const LoadCapScope&) = delete;
+};
+
+// Splits and chunked pieces the hash joins of counted runs reached.
+struct Pieces {
+    size_t splits{0};
+    size_t chunked{0};
 };
 
 // True when the case's SQL has a LEFT join.
@@ -68,10 +88,40 @@ protected:
         int spilled{0};   // cases that wrote spill files
     };
 
+    // The case on one thread, run as ExecuteSQL runs it but keeping the compiled plan,
+    // so its hash joins' splits and chunked pieces add to pieces.
+    static QueryResult RunCounting(const OracleCase& c, bool spill_everything, Pieces& pieces, uint64_t& spill_files) {
+        const auto plan = db_->MakePlanner(QueryOptions{}).Plan(std::move(*Parser(c.sql).Parse()));
+        parallel::MemoryBudget budget(db_->GetDefaultMemoryLimit(), 1);
+        parallel::SpillCounters spill;
+        parallel::QueryContext ctx{db_->GetBufferPoolManager(), db_->GetCatalog(), 1};
+        ctx.budget = &budget;
+        ctx.spill = &spill;
+        ctx.temp_dir = &db_->GetTempDirectory();
+        ctx.spill_everything = spill_everything;
+        std::vector<Tuple> tuples;
+        try {
+            parallel::PhysicalPlan physical = parallel::CompilePlan(*plan, ctx);
+            tuples = parallel::RunPhysicalPlan(physical, ctx);
+            for (const auto& op : physical.operators) {
+                if (const auto info = parallel::InspectHashJoin(*op)) {
+                    pieces.splits += info->splits;
+                    pieces.chunked += info->chunked_pieces;
+                }
+            }
+        } catch (...) {
+            parallel::RemoveMadeDirectories(spill);
+            throw;
+        }
+        parallel::RemoveMadeDirectories(spill);
+        spill_files = spill.files.load();
+        return QueryResult{plan->output_schema, std::move(tuples), {}};
+    }
+
     // Runs every case on this many threads, showing the first few disagreements.
     // A case Postgres refused must fail here too; its error text isn't compared.
-    // With only_left, just the cases with a LEFT join run.
-    static Pass RunEveryCase(unsigned threads, bool spill_everything, bool only_left = false) {
+    // With only_left, just the LEFT cases run; with pieces, one-thread runs are counted.
+    static Pass RunEveryCase(unsigned threads, bool spill_everything, bool only_left = false, Pieces* pieces = nullptr) {
         Pass pass;
         for (const OracleCase& c : cases_) {
             if (only_left && !HasLeftJoin(c)) continue;
@@ -80,10 +130,17 @@ protected:
             options.spill_everything = spill_everything;
             std::string why;
             try {
-                const QueryResult got = db_->ExecuteSQL(c.sql, options);
+                QueryResult got;
+                uint64_t spill_files = 0;
+                if (pieces != nullptr && threads == 1) {
+                    got = RunCounting(c, spill_everything, *pieces, spill_files);
+                } else {
+                    got = db_->ExecuteSQL(c.sql, options);
+                    spill_files = db_->LastParallelStats().spill_files;
+                }
                 why = CompareOracle(c, got, kOracleDir);
                 if (why.empty()) ++pass.answered;
-                if (db_->LastParallelStats().spill_files > 0) ++pass.spilled;
+                if (spill_files > 0) ++pass.spilled;
             } catch (const std::exception& e) {
                 if (c.error) ++pass.refused;
                 if (!c.error) why = c.id + " threw: " + e.what();
@@ -141,6 +198,28 @@ TEST_F(ParallelNullOracleTest, LeftCasesMatchWithEachBuildSide) {
         }
     }
     RecordProperty("left_cases", static_cast<int>(left));
+}
+
+// Every LEFT case spilled with each spilled load capped at two build rows, so pieces
+// split and load in chunks: with each build side, on 1 and 18 threads.
+TEST_F(ParallelNullOracleTest, LeftCasesMatchWithCappedLoads) {
+    const auto left = static_cast<size_t>(std::count_if(cases_.begin(), cases_.end(), HasLeftJoin));
+    const LoadCapScope cap(2);
+    for (const int side : {0, 1}) {
+        const BuildSideScope scope(side);
+        for (unsigned threads : kThreadCounts) {
+            Pieces pieces;
+            const Pass pass = RunEveryCase(threads, true, true, &pieces);
+            EXPECT_EQ(pass.failures, 0) << threads << " threads, side " << side << ", capped";
+            EXPECT_EQ(static_cast<size_t>(pass.answered), left) << threads << " threads, side " << side << ", capped";
+            if (threads != 1) continue;
+            // The one-thread runs, counted, really split pieces and loaded some in chunks.
+            EXPECT_GT(pieces.splits, 0u) << "side " << side;
+            EXPECT_GT(pieces.chunked, 0u) << "side " << side;
+            RecordProperty("splits_side_" + std::to_string(side), static_cast<int>(pieces.splits));
+            RecordProperty("chunked_side_" + std::to_string(side), static_cast<int>(pieces.chunked));
+        }
+    }
 }
 
 }  // namespace

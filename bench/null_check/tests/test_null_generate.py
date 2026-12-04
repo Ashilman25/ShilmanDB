@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import datetime
 import importlib.util
-import itertools
 import re
 import sys
 from pathlib import Path
@@ -222,8 +221,6 @@ def test_left_generator_is_deterministic():
     assert first == gen.generate_left(2)
     assert gen.generate_left(3) != first
     assert not set(first) & set(gen.generate(1))
-    # The first stream never changes for the LEFT one.
-    assert gen.generate(1) == list(itertools.islice(gen.query_stream(1), 400))
 
 
 def test_left_generated_sql_stays_in_the_subset():

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <functional>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
@@ -286,19 +287,19 @@ auto BuildJoinSchema(const Schema& left, const Schema& right, bool right_nullabl
     return Schema(std::move(columns));
 }
 
-// The first column in expr naming a slot after `last`, CASE branches included; else nullptr.
-auto ColumnAfter(const Expression* expr, int last, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) -> const ColumnRef* {
+// The first column in expr, left to right and CASE branches included, that `pick` takes.
+auto FirstColumn(const Expression* expr, const std::function<bool(const ColumnRef&)>& pick) -> const ColumnRef* {
     if (!expr) return nullptr;
     const auto first_of = [&](std::initializer_list<const Expression*> parts) -> const ColumnRef* {
         for (const Expression* part : parts) {
-            if (const ColumnRef* col = ColumnAfter(part, last, tables, table_infos)) return col;
+            if (const ColumnRef* col = FirstColumn(part, pick)) return col;
         }
         return nullptr;
     };
     switch (expr->type) {
         case ExprType::COLUMN_REF: {
             const auto* col = static_cast<const ColumnRef*>(expr);
-            return SlotOf(*col, tables, table_infos) > last ? col : nullptr;
+            return pick(*col) ? col : nullptr;
         }
         case ExprType::BINARY_OP: {
             const auto* bin = static_cast<const BinaryOp*>(expr);
@@ -324,6 +325,16 @@ auto ColumnAfter(const Expression* expr, int last, const std::vector<TableRef>& 
     return nullptr;
 }
 
+// The first column in expr naming a slot after `last`, CASE branches included; else nullptr.
+auto ColumnAfter(const Expression* expr, int last, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) -> const ColumnRef* {
+    return FirstColumn(expr, [&](const ColumnRef& col) { return SlotOf(col, tables, table_infos) > last; });
+}
+
+// True when expr reads columns and every one, CASE branches included, reads `slot`.
+bool ReadsOnlySlot(const Expression* expr, int slot, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) {
+    const bool reads_any = FirstColumn(expr, [](const ColumnRef&) { return true; }) != nullptr;
+    return reads_any && FirstColumn(expr, [&](const ColumnRef& col) { return SlotOf(col, tables, table_infos) != slot; }) == nullptr;
+}
 
 // Adds an edge for every pair of tables in `refs`, each as (low, high).
 void AddTableEdges(const std::unordered_set<int>& refs, std::vector<TableEdge>& edges) {
@@ -406,6 +417,60 @@ auto DeriveColumnName(const Expression* expr) -> std::string {
         return prefix + "_expr";
     }
     return "expr";
+}
+
+// The first column name the query reads that more than one of its tables has.
+// A table listed twice counts twice; qualifiers are dropped, as binding drops them.
+auto FirstSharedName(const SelectStatement& stmt, const std::vector<TableInfo*>& table_infos) -> std::optional<std::string> {
+    const auto shared = [&](const std::string& name) {
+        const auto has = [&](const TableInfo* info) {
+            const auto& columns = info->schema.GetColumns();
+            return std::any_of(columns.begin(), columns.end(), [&](const Column& column) { return column.name == name; });
+        };
+        return std::count_if(table_infos.begin(), table_infos.end(), has) > 1;
+    };
+
+    const auto first_in = [&](const Expression* expr) -> std::optional<std::string> {
+        if (const ColumnRef* col = FirstColumn(expr, [&](const ColumnRef& c) { return shared(c.column_name); })) return col->column_name;
+        return std::nullopt;
+    };
+
+    // Fixed order: select list, each ON, WHERE, GROUP BY, HAVING, ORDER BY; left to right.
+    // A star reads every column of every table, table by table.
+    // A bare ORDER BY name matching an output column reads that, not a table.
+    for (const auto& item : stmt.select_list) {
+        if (item.expr && item.expr->type == ExprType::STAR) {
+            for (const TableInfo* info : table_infos) {
+                for (const Column& column : info->schema.GetColumns()) {
+                    if (shared(column.name)) return column.name;
+                }
+            }
+        } else if (auto name = first_in(item.expr.get())) {
+            return name;
+        }
+    }
+
+    for (const auto& join : stmt.joins) {
+        if (auto name = first_in(join.on_condition.get())) return name;
+    }
+
+    if (auto name = first_in(stmt.where_clause.get())) return name;
+    for (const auto& expr : stmt.group_by) {
+        if (auto name = first_in(expr.get())) return name;
+    }
+    if (auto name = first_in(stmt.having.get())) return name;
+    std::unordered_set<std::string> outputs;
+    for (const auto& item : stmt.select_list) {
+        if (!item.expr || item.expr->type == ExprType::STAR) continue;
+        outputs.insert(item.alias.has_value() ? *item.alias : DeriveColumnName(item.expr.get()));
+    }
+    
+    for (const auto& item : stmt.order_by) {
+        const auto* col = dynamic_cast<const ColumnRef*>(item.expr.get());
+        if (col != nullptr && !col->table_name.has_value() && outputs.find(col->column_name) != outputs.end()) continue;
+        if (auto name = first_in(item.expr.get())) return name;
+    }
+    return std::nullopt;
 }
 
 
@@ -777,6 +842,13 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         throw DatabaseException("Empty select list");
     }
 
+    // Binding drops qualifiers, so a name in two tables may read the wrong one.
+    if (has_left_join) {
+        if (auto name = FirstSharedName(stmt, table_infos)) {
+            throw DatabaseException("column '" + *name + "' is in more than one table; a query with LEFT JOIN needs unique column names");
+        }
+    }
+
     auto& info = join_info_;
     for (const auto& tref : tables) {
         info.tables.push_back(tref.table_name);
@@ -847,9 +919,8 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
             if (const ColumnRef* later = ColumnAfter(term.get(), right, tables, table_infos)) {
                 throw DatabaseException("column '" + later->column_name + "' is not bound");
             }
-            std::unordered_set<int> refs;
-            CollectTableIndices(term.get(), tables, table_infos, refs);
-            auto& home = refs.size() == 1 && *refs.begin() == right ? table_predicates[right] : left_join_terms[right];
+            // Only a term reading the right table alone, CASE branches included, filters its scan.
+            auto& home = ReadsOnlySlot(term.get(), right, tables, table_infos) ? table_predicates[right] : left_join_terms[right];
             home.push_back(std::move(term));
         }
     }

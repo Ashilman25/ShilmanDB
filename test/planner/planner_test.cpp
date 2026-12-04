@@ -956,7 +956,7 @@ std::string ErrorOf(const std::function<void()>& fn) {
 
 }  // namespace
 
-// The database's planner plans LEFT JOIN in written order; the executor still refuses it.
+// The database's planner plans LEFT JOIN in written order, and the executor runs it.
 TEST_F(PlannerTest, DatabasePlannerPlansLeftJoin) {
     Database db(test_file_);
     test::LoadColumnarInts(db, "a", Schema({Column("k", TypeId::INTEGER)}), {{1}, {2}});

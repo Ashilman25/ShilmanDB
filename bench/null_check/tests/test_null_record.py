@@ -219,7 +219,7 @@ def test_committed_files_match_the_kit():
     hand = [line for line in lines if line.startswith("h")]
     assert hand == [rec.query_line(c.id, rec.flags_for(c.sql, c.error), c.sql) for c in cases.CASES]
 
-    # The first cases, g001-g400 from the first stream, the LEFT cases, then g401-g600 from the LEFT stream.
+    # First cases, g001-g400 (first stream), LEFT cases, then g401-g600 (LEFT stream).
     first, second = len(cases.FIRST_CASES), len(cases.LEFT_CASES)
     ids = [line.split("|", 1)[0] for line in lines]
     assert ids == ([c.id for c in cases.FIRST_CASES] + [f"g{i:03d}" for i in range(1, 401)] + [c.id for c in cases.LEFT_CASES]

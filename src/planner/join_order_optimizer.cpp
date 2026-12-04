@@ -94,7 +94,7 @@ auto LookupDistinct(const TableStats& stats, const std::string& col_name) -> uin
 }
 
 
-// Walks the join order and calls on_step with the estimated row count after each table joins in.
+// Walks the join order, calling on_step with the estimated rows after each table joins.
 // keeps_left[slot]: joining that slot keeps every row before it (a LEFT join).
 template <typename OnStep>
 void WalkSteps(const std::vector<int>& order, const std::vector<JoinEdge>& edges, const std::vector<TableStats>& stats, const std::vector<bool>& keeps_left, OnStep&& on_step) {

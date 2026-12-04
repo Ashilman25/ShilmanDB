@@ -9,6 +9,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -106,6 +107,41 @@ protected:
         std::vector<bool> out;
         for (const auto& column : node.output_schema.GetColumns()) out.push_back(column.nullable);
         return out;
+    }
+
+    // What fn throws as a DatabaseException, or "no error".
+    static std::string ErrorOf(const std::function<void()>& fn) {
+        try {
+            fn();
+        } catch (const DatabaseException& e) {
+            return e.what();
+        }
+        return "no error";
+    }
+
+    // The query's rows on this many threads, cells joined by '|', NULL as "NULL", sorted.
+    std::vector<std::string> RowsAt(const std::string& sql, unsigned threads = 1) const {
+        QueryOptions options;
+        options.threads = threads;
+        const QueryResult result = db_->ExecuteSQL(sql, options);
+        std::vector<std::string> rows;
+        for (const Tuple& tuple : result.tuples) {
+            std::string row;
+            for (uint32_t c = 0; c < result.schema.GetColumnCount(); ++c) {
+                row += (c > 0 ? "|" : "") + (tuple.IsNull(c) ? std::string("NULL") : tuple.GetValue(result.schema, c).ToString());
+            }
+            rows.push_back(std::move(row));
+        }
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    }
+
+    // Two more tables, p and q, that share the column name id.
+    void LoadSharedId() const {
+        test::LoadColumnarInts(*db_, "p", Schema({Column("id", TypeId::INTEGER), Column("p_v", TypeId::INTEGER)}), {{1, 10}, {2, 20}, {3, 30}});
+        test::LoadColumnarInts(*db_, "q",
+                               Schema({Column("id", TypeId::INTEGER), Column("q_p", TypeId::INTEGER), Column("q_w", TypeId::INTEGER)}),
+                               {{1, 10, 100}, {2, 10, 200}, {3, 30, 300}});
     }
 };
 
@@ -211,7 +247,7 @@ TEST_F(LeftJoinPlacementTest, WhereOnTheRightSideSitsAboveTheJoin) {
     EXPECT_EQ(PredicateOf(*c_above), "(b.b_x@4 = c.c_x@6)");
     EXPECT_EQ(NullableOf(*c_join), (std::vector<bool>{false, false, true, true, true, true, true}));
 
-    // Through a later inner join: that join takes it, as any inner join would, and b stays nullable.
+    // Through a later inner join: that join takes it, and b stays nullable.
     const auto inner = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k JOIN c ON a.a_k = c.c_k WHERE b.b_x = c.c_x");
     const PlanNode* inner_join = ParentOf(*inner.plan, inner.scans[2]);
     ASSERT_NE(inner_join, nullptr);
@@ -220,6 +256,56 @@ TEST_F(LeftJoinPlacementTest, WhereOnTheRightSideSitsAboveTheJoin) {
     EXPECT_EQ(PredicateOf(*inner_join), "((a.a_k@0 = c.c_k@5) AND (b.b_x@4 = c.c_x@6))");
     EXPECT_EQ(ParentOf(*inner.plan, ParentOf(*inner.plan, inner.scans[1])), inner_join);
     EXPECT_EQ(NullableOf(*inner_join), (std::vector<bool>{false, false, true, true, true, false, false}));
+}
+
+TEST_F(LeftJoinPlacementTest, LaterJoinsReadingAnEarlierNullableTable) {
+    // A later LEFT join keyed on b, which the first LEFT join may leave NULL.
+    const std::string keyed = "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k LEFT JOIN c ON b.b_x = c.c_x";
+    const auto k = PlanFor(keyed);
+    const PlanNode* k_b = ParentOf(*k.plan, k.scans[1]);
+    const PlanNode* k_c = ParentOf(*k.plan, k.scans[2]);
+    ASSERT_NE(k_b, nullptr);
+    ASSERT_NE(k_c, nullptr);
+    EXPECT_EQ(ParentOf(*k.plan, k_b), k_c);
+    ASSERT_EQ(k_c->type, PlanNodeType::HASH_JOIN);
+    EXPECT_EQ(TypeOf(*k_c), JoinType::LEFT);
+    EXPECT_EQ(PredicateOf(*k_c), "(b.b_x@4 = c.c_x@6)");
+    EXPECT_EQ(ParentOf(*k.plan, k_c), k.plan.get());
+    EXPECT_EQ(k.scans[1]->type, PlanNodeType::SEQ_SCAN);
+    // a 3 finds no b, so its NULL b_x finds no c either.
+    EXPECT_EQ(RowsAt(keyed), (std::vector<std::string>{"1|10|1|100|5|NULL|NULL", "2|20|2|200|6|1|6", "3|30|NULL|NULL|NULL|NULL|NULL"}));
+
+    // A later ON term reading only b stays in that match, never on b's scan.
+    const std::string on_b = "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k LEFT JOIN c ON a.a_k = c.c_k AND b.b_w < 150";
+    const auto o = PlanFor(on_b);
+    const PlanNode* o_c = ParentOf(*o.plan, o.scans[2]);
+    ASSERT_NE(o_c, nullptr);
+    EXPECT_EQ(TypeOf(*o_c), JoinType::LEFT);
+    EXPECT_EQ(PredicateOf(*o_c), "((a.a_k@0 = c.c_k@5) AND (b.b_w@3 < INTEGER:150))");
+    EXPECT_EQ(ParentOf(*o.plan, o_c), o.plan.get());
+    EXPECT_EQ(o.scans[1]->type, PlanNodeType::SEQ_SCAN);
+    EXPECT_EQ(SkipsOf(*o.scans[1]), "none");
+    EXPECT_EQ(RowsAt(on_b), (std::vector<std::string>{"1|10|1|100|5|1|6", "2|20|2|200|6|NULL|NULL", "3|30|NULL|NULL|NULL|NULL|NULL"}));
+
+    // An inner ON reading only b filters right above b's LEFT join;
+    // c then joins as a cross product.
+    const std::string inner_on_b = "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k JOIN c ON b.b_x = 6";
+    const auto i = PlanFor(inner_on_b);
+    const PlanNode* i_b = ParentOf(*i.plan, i.scans[1]);
+    ASSERT_NE(i_b, nullptr);
+    EXPECT_EQ(TypeOf(*i_b), JoinType::LEFT);
+    EXPECT_EQ(PredicateOf(*i_b), "(a.a_k@0 = b.b_k@2)");
+    const PlanNode* i_above = ParentOf(*i.plan, i_b);
+    ASSERT_NE(i_above, nullptr);
+    ASSERT_EQ(i_above->type, PlanNodeType::FILTER);
+    EXPECT_EQ(PredicateOf(*i_above), "(b.b_x@4 = INTEGER:6)");
+    const PlanNode* i_c = ParentOf(*i.plan, i.scans[2]);
+    ASSERT_NE(i_c, nullptr);
+    EXPECT_EQ(i_c->children[0].get(), i_above);
+    ASSERT_EQ(i_c->type, PlanNodeType::NESTED_LOOP_JOIN);
+    EXPECT_EQ(TypeOf(*i_c), JoinType::INNER);
+    EXPECT_EQ(PredicateOf(*i_c), "none");
+    EXPECT_EQ(RowsAt(inner_on_b), (std::vector<std::string>{"2|20|2|200|6|1|6"}));
 }
 
 TEST_F(LeftJoinPlacementTest, NoSkipCopyOrIndexBoundFromTheNullableSide) {
@@ -232,8 +318,9 @@ TEST_F(LeftJoinPlacementTest, NoSkipCopyOrIndexBoundFromTheNullableSide) {
     ASSERT_NE(inner_index, nullptr);
     EXPECT_EQ(static_cast<const IndexScanPlanNode*>(inner_index)->index_name, "b_w_idx");
 
-    // LEFT, in WHERE: a plain scan of b, no skip copy, the term above the join.
-    const auto where = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k WHERE b.b_w = 100");
+    // LEFT, in WHERE: b's plain scan, no skip copy, the term above the join.
+    const std::string where_sql = "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k WHERE b.b_w = 100";
+    const auto where = PlanFor(where_sql);
     EXPECT_EQ(FindType(*where.plan, PlanNodeType::INDEX_SCAN), nullptr);
     EXPECT_EQ(where.scans[1]->type, PlanNodeType::SEQ_SCAN);
     EXPECT_EQ(SkipsOf(*where.scans[1]), "none");
@@ -243,9 +330,14 @@ TEST_F(LeftJoinPlacementTest, NoSkipCopyOrIndexBoundFromTheNullableSide) {
     ASSERT_NE(where_above, nullptr);
     ASSERT_EQ(where_above->type, PlanNodeType::FILTER);
     EXPECT_EQ(PredicateOf(*where_above), "(b.b_w@3 = INTEGER:100)");
+    // a 2's b row fails the filter; a 3's padded row has a NULL b_w.
+    for (const unsigned threads : {1u, 18u}) {
+        EXPECT_EQ(RowsAt(where_sql, threads), (std::vector<std::string>{"1|10|1|100|5"})) << threads << " threads";
+    }
 
     // LEFT, in ON: the right-only term may bound b's index.
-    const auto on = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k AND b.b_w = 100");
+    const std::string on_sql = "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k AND b.b_w = 100";
+    const auto on = PlanFor(on_sql);
     ASSERT_EQ(on.scans[1]->type, PlanNodeType::INDEX_SCAN);
     const auto* bound = static_cast<const IndexScanPlanNode*>(on.scans[1]);
     EXPECT_EQ(bound->index_name, "b_w_idx");
@@ -255,6 +347,83 @@ TEST_F(LeftJoinPlacementTest, NoSkipCopyOrIndexBoundFromTheNullableSide) {
     ASSERT_NE(on_join, nullptr);
     EXPECT_EQ(PredicateOf(*on_join), "(a.a_k@0 = b.b_k@2)");
     EXPECT_EQ(ParentOf(*on.plan, on_join), on.plan.get());
+    // The index reads only b 1, so a 2 and a 3 go out padded.
+    for (const unsigned threads : {1u, 18u}) {
+        EXPECT_EQ(RowsAt(on_sql, threads), (std::vector<std::string>{"1|10|1|100|5", "2|20|NULL|NULL|NULL", "3|30|NULL|NULL|NULL"}))
+            << threads << " threads";
+    }
+}
+
+TEST_F(LeftJoinPlacementTest, CaseInAnOnTermStaysInTheMatchUnlessItReadsOnlyTheRightTable) {
+    // The CASE reads a's column, so the term decides a match inside the join.
+    const std::string sql = "SELECT a.a_k, b.b_w FROM a LEFT JOIN b ON a.a_k = b.b_k AND b.b_w = CASE WHEN a.a_v > 15 THEN 200 ELSE 999 END";
+    for (const unsigned threads : {1u, 18u}) {
+        EXPECT_EQ(RowsAt(sql, threads), (std::vector<std::string>{"1|NULL", "2|200", "3|NULL"})) << threads << " threads";
+    }
+    const auto p = PlanFor(sql);
+    const PlanNode* join = ParentOf(*p.plan, p.scans[1]);
+    ASSERT_NE(join, nullptr);
+    ASSERT_EQ(join->type, PlanNodeType::HASH_JOIN);
+    EXPECT_EQ(TypeOf(*join), JoinType::LEFT);
+    EXPECT_EQ(PredicateOf(*join), "((a.a_k@0 = b.b_k@2) AND (b.b_w@3 = CASE WHEN (a.a_v@1 > INTEGER:15) THEN INTEGER:200 ELSE INTEGER:999 END))");
+    EXPECT_EQ(p.scans[1]->type, PlanNodeType::SEQ_SCAN);
+    EXPECT_EQ(SkipsOf(*p.scans[1]), "none");
+
+    // A CASE reading only b still filters b's scan.
+    const std::string right_sql = "SELECT a.a_k, b.b_w FROM a LEFT JOIN b ON a.a_k = b.b_k AND b.b_w = CASE WHEN b.b_x > 5 THEN 200 ELSE 0 END";
+    const auto right = PlanFor(right_sql);
+    ASSERT_EQ(right.scans[1]->type, PlanNodeType::FILTER);
+    EXPECT_EQ(PredicateOf(*right.scans[1]), "(b.b_w@1 = CASE WHEN (b.b_x@2 > INTEGER:5) THEN INTEGER:200 ELSE INTEGER:0 END)");
+    const PlanNode* right_join = ParentOf(*right.plan, right.scans[1]);
+    ASSERT_NE(right_join, nullptr);
+    EXPECT_EQ(PredicateOf(*right_join), "(a.a_k@0 = b.b_k@2)");
+    for (const unsigned threads : {1u, 18u}) {
+        EXPECT_EQ(RowsAt(right_sql, threads), (std::vector<std::string>{"1|NULL", "2|200", "3|NULL"})) << threads << " threads";
+    }
+}
+
+TEST_F(LeftJoinPlacementTest, SharedColumnNamesInALeftQueryAreRefused) {
+    LoadSharedId();
+    const std::string refused = "column 'id' is in more than one table; a query with LEFT JOIN needs unique column names";
+    for (const std::string sql : {// The anti-join: q.id would bind to p's id.
+                                  "SELECT p.id FROM p LEFT JOIN q ON p.id = q.q_p WHERE q.id IS NULL",
+                                  // Unqualified.
+                                  "SELECT p_v FROM p LEFT JOIN q ON p_v = q_p WHERE id > 1",
+                                  // A star reads every column of both tables.
+                                  "SELECT * FROM p LEFT JOIN q ON p.p_v = q.q_p",
+                                  // Only in ORDER BY, GROUP BY or an aggregate.
+                                  "SELECT p.p_v FROM p LEFT JOIN q ON p.p_v = q.q_p ORDER BY q.id",
+                                  "SELECT COUNT(*) FROM p LEFT JOIN q ON p.p_v = q.q_p GROUP BY q.id",
+                                  "SELECT COUNT(q.id) FROM p LEFT JOIN q ON p.p_v = q.q_p"}) {
+        EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL(sql); }), refused) << sql;
+        EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(sql); }), refused) << sql;
+    }
+
+    // A self-join shares every name; the select list comes first, so p_v is named.
+    const std::string self = "SELECT t2.p_v FROM p LEFT JOIN p AS t2 ON p.id = t2.id";
+    const std::string refused_p_v = "column 'p_v' is in more than one table; a query with LEFT JOIN needs unique column names";
+    EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL(self); }), refused_p_v);
+    EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(self); }), refused_p_v);
+
+    // A shared name the query never reads is fine.
+    EXPECT_EQ(RowsAt("SELECT p.p_v, q.q_w FROM p LEFT JOIN q ON p.p_v = q.q_p"),
+              (std::vector<std::string>{"10|100", "10|200", "20|NULL", "30|300"}));
+
+    // A bare ORDER BY name matching an output alias sorts that column, so it's fine.
+    const std::string alias = "SELECT p.p_v AS id, q.q_w FROM p LEFT JOIN q ON p.p_v = q.q_p ORDER BY id";
+    EXPECT_EQ(RowsAt(alias), (std::vector<std::string>{"10|100", "10|200", "20|NULL", "30|300"}));
+    EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(alias); }), "no error");
+    // Qualified, it would bind to the alias by its bare name; an aggregate reads q.
+    for (const std::string sql : {"SELECT p.p_v AS id FROM p LEFT JOIN q ON p.p_v = q.q_p ORDER BY q.id",
+                                  "SELECT p.p_v, COUNT(*) FROM p LEFT JOIN q ON p.p_v = q.q_p GROUP BY p.p_v ORDER BY COUNT(q.id)"}) {
+        EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL(sql); }), refused) << sql;
+        EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(sql); }), refused) << sql;
+    }
+
+    // Inner joins are never refused for it.
+    EXPECT_TRUE(RowsAt("SELECT p.id FROM p JOIN q ON p.id = q.q_p WHERE q.id IS NULL").empty());
+    EXPECT_EQ(RowsAt("SELECT * FROM p JOIN q ON p.p_v = q.q_p").size(), 3u);
+    EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder("SELECT * FROM p JOIN q ON p.id = q.id"); }), "no error");
 }
 
 TEST_F(LeftJoinPlacementTest, OrFactoringSkipsTheNullableSide) {
@@ -331,19 +500,11 @@ TEST_F(LeftJoinPlacementTest, CommaTablesBeforeALeftJoin) {
 }
 
 TEST_F(LeftJoinPlacementTest, OnNamingALaterTableIsRefused) {
-    const auto error_of = [](const std::function<void()>& fn) -> std::string {
-        try {
-            fn();
-        } catch (const DatabaseException& e) {
-            return e.what();
-        }
-        return "no error";
-    };
     for (const std::string sql : {"SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k AND b.b_x = c.c_x LEFT JOIN c ON a.a_k = c.c_k",
                                   "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k AND b.b_x = c.c_x JOIN c ON a.a_k = c.c_k",
                                   "SELECT * FROM a LEFT JOIN b ON a_k = b_k AND c_x = 6 JOIN c ON a_k = c_k"}) {
-        EXPECT_EQ(error_of([&] { (void)db_->ExplainJoinOrder(sql); }), "column 'c_x' is not bound") << sql;
-        EXPECT_EQ(error_of([&] { (void)db_->ExecuteSQL(sql); }), "column 'c_x' is not bound") << sql;
+        EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(sql); }), "column 'c_x' is not bound") << sql;
+        EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL(sql); }), "column 'c_x' is not bound") << sql;
     }
 }
 
