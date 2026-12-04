@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -60,6 +61,17 @@ CONFIGS = [
 POLICY_LABEL = {"lru": "LRU", "arc_visit": "ARC", "lirs_visit": "LIRS", "v2": "V2", "belady": "Belady (best possible)"}
 POLICY_SLOT = {"lru": 0, "arc_visit": 1, "lirs_visit": 2, "v2": 3}
 KIND_TITLE = {"index_stream": "stream workload", "index_mixed": "mixed workload"}
+
+# The headline chart: the step whose runs it shows (export_chart_data.py's HEADLINE_TAG).
+HEADLINE_TAG = "8b"
+HEADLINE_ENGINES = ["duckdb", "shilmandb", "postgres"]   # drawing order, left to right on most rows
+HEADLINE_NAMES = {"shilmandb": "ShilmanDB", "duckdb": "DuckDB", "postgres": "Postgres"}
+HEADLINE_LEGEND = {
+    "shilmandb": "ShilmanDB (18 threads, 8 indexes)", 
+    "duckdb": "DuckDB (defaults, all cores)",
+    "postgres": "Postgres (8 indexes, parallel workers)"
+}
+HEADLINE_MARKER = 8.5
 
 
 def read_csv(path: Path) -> List[Dict[str, str]]:
@@ -523,7 +535,121 @@ def chart_analyst(data: Path, out: Path) -> Optional[List[Path]]:
     return both_themes(out, "analyst", draw)
 
 
-CHARTS = [chart_latency, chart_vectorized, chart_eviction, chart_ceilings, chart_analyst]
+# A ratio as the docs print it: 3 decimals, or 2 significant digits below 0.1.
+def ratio_text(x: float) -> str:
+    decimals = 3 if x >= 0.1 else 1 - math.floor(math.log10(x))
+    return f"{x:.{decimals}f}"
+
+
+def geometric_mean(values: Sequence[float]) -> float:
+    return math.exp(sum(math.log(v) for v in values) / len(values))
+
+
+# The panel's two notes: when each engine ran, and ShilmanDB's geometric means against the others.
+def headline_notes(rows: List[Dict[str, str]], times: Dict[tuple, float], queries: List[str]) -> List[str]:
+    dates = {r["engine"]: r["run_date"] for r in rows}
+    if len(set(dates.values())) == 1:
+        when = f"all three run {dates['shilmandb']}"
+    else:
+        when = (f"ShilmanDB run {dates['shilmandb']}, DuckDB and Postgres {dates['duckdb']}: two days, so the ratios are inferred")
+        
+    full = [q for q in queries if all((q, e) in times for e in HEADLINE_ENGINES)]
+    if not full:
+        return [when, "no query with all three answers checked"]
+    vs = {e: geometric_mean([times[(q, "shilmandb")] / times[(q, e)] for q in full]) for e in ("duckdb", "postgres")}
+    means = (f"ShilmanDB takes {ratio_text(vs['duckdb'])}× DuckDB's time and {ratio_text(vs['postgres'])}× Postgres's (geometric means, {len(full)} of {len(queries)} queries)")
+    return [when, means]
+
+
+# Names each engine once, on the top row: the leftmost dot's name to its left, the others above,
+# and the rightmost to its right if its name would touch the middle one's.
+def headline_labels(ax, theme: dict, top: Dict[str, float]) -> None:
+    order = sorted(top, key=top.get)
+    renderer = ax.figure.canvas.get_renderer()
+    placed = []
+    for i, engine in enumerate(order):
+        if i == 0 and len(order) > 1:
+            spot = dict(xytext=(-9, 0), ha="right", va="center")
+        else:
+            spot = dict(xytext=(0, 8), ha="center", va="bottom")
+        text = ax.annotate(HEADLINE_NAMES[engine], (top[engine], 0), textcoords="offset points", fontsize=9, color=theme["ink"], **spot)
+        box = text.get_window_extent(renderer)
+        
+        if any(box.overlaps(other) for other in placed):
+            text.remove()
+            text = ax.annotate(HEADLINE_NAMES[engine], (top[engine], 0), xytext=(9, 0), textcoords="offset points", ha="left", va="center", fontsize=9, color=theme["ink"])
+            box = text.get_window_extent(renderer)
+        placed.append(box)
+
+
+# Chart 6: today's engine against DuckDB and Postgres, one dot per engine and query, one panel per size.
+def chart_headline(data: Path, out: Path) -> Optional[List[Path]]:
+    path = data / f"headline_{HEADLINE_TAG}.csv"
+    if not path.exists():
+        return None
+    rows = read_csv(path)
+    sizes = sorted({r["sf"] for r in rows}, key=float)
+    machine = next((r["machine"] for r in rows if r.get("machine")), "")
+
+    def draw(theme: dict):
+        fig, axes = new_figure(theme, 1, len(sizes), 6.4 * len(sizes), 5.0, value_axis="x")
+        fig.subplots_adjust(wspace=0.16, top=0.78, bottom=0.2)
+        for ax, sf in zip(axes[0], sizes):
+            prows = [r for r in rows if r["sf"] == sf]
+            queries = [q for q in QUERIES if any(r["query"] == q for r in prows)]
+            times = {(r["query"], r["engine"]): float(r["median_ms"]) for r in prows if r["status"] == "PASS" and r["median_ms"]}
+            
+            for qi, q in enumerate(queries):
+                shown = [times[(q, e)] for e in HEADLINE_ENGINES if (q, e) in times]
+                if len(shown) > 1:
+                    ax.plot([min(shown), max(shown)], [qi, qi], color=theme["grid"], linewidth=2.0, zorder=1)
+                    
+            for engine in HEADLINE_ENGINES:
+                pts = [(times[(q, engine)], qi) for qi, q in enumerate(queries) if (q, engine) in times]
+                ax.plot(
+                    [p[0] for p in pts], [p[1] for p in pts], linestyle="none", marker="o",
+                    markersize=HEADLINE_MARKER, markerfacecolor=theme["slots"][ENGINE_SLOT[engine]],
+                    markeredgecolor=theme["surface"], markeredgewidth=2, zorder=3
+                )
+
+            ax.set_xscale("log")
+            if times:
+                ax.set_xlim(min(times.values()) / 3.0, max(times.values()) * 2.0)
+            ax.xaxis.set_major_locator(LogLocator(base=10, subs=(1.0, 3.0)))   # 1-2-5 crowds a narrow panel
+            ax.xaxis.set_minor_locator(NullLocator())
+            ax.xaxis.set_major_formatter(FuncFormatter(ms_label))
+            ax.set_yticks(range(len(queries)))
+            ax.set_yticklabels(queries, color=theme["ink2"], fontsize=10)
+            ax.set_ylim(len(queries) - 0.4, -1.0)
+            ax.set_xlabel("median time per query (log scale)")
+            when, means = headline_notes(prows, times, queries)
+            ax.text(0.0, 1.13, f"SF={sf}", transform=ax.transAxes, ha="left", va="bottom", fontsize=10.5, color=theme["ink"], fontweight="semibold")
+            ax.text(0.0, 1.075, when, transform=ax.transAxes, ha="left", va="bottom", fontsize=8.5, color=theme["ink2"])
+            ax.text(0.0, 1.02, means, transform=ax.transAxes, ha="left", va="bottom", fontsize=8.5, color=theme["ink2"])
+            top = {e: times[(queries[0], e)] for e in HEADLINE_ENGINES if queries and (queries[0], e) in times}
+            fig.canvas.draw()   # label sizes need the final layout
+            headline_labels(ax, theme, top)
+
+        handles = [
+            Line2D([], [], linestyle="none", marker="o", markersize=HEADLINE_MARKER,
+                   markerfacecolor=theme["slots"][ENGINE_SLOT[e]], markeredgecolor=theme["surface"],
+                   markeredgewidth=2, label=HEADLINE_LEGEND[e]
+            ) for e in HEADLINE_ENGINES
+        ]
+        
+        legend = fig.legend(handles=handles, loc="lower center", ncol=3, bbox_to_anchor=(0.5, 0.0), fontsize=9)
+        style_legend(legend, theme)
+        add_titles(
+            fig, theme, "TPC-H query times: ShilmanDB against DuckDB and Postgres",
+            f"{machine + ', ' if machine else ''}median of 5 timed runs after 1 warmup; lower is faster; "
+            "a time is drawn only where its answer matched both DuckDB's and Postgres's"
+        )
+        return fig
+
+    return both_themes(out, f"headline-{HEADLINE_TAG}", draw)
+
+
+CHARTS = [chart_latency, chart_vectorized, chart_eviction, chart_ceilings, chart_analyst, chart_headline]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

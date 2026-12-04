@@ -2,7 +2,7 @@
 
 This page has ShilmanDB's query times against SQLite, DuckDB and Postgres, all running the same 8 TPC-H queries on one Mac. It covers how they were run, every time at SF=1, SF=10 and (since 14c) SF=100, and how to run them again.
 
-Since 14d (2026-12-01) ShilmanDB is one engine: every table is columnar and every query runs in the parallel executor. The row store and the two older executors (one row at a time, and a vectorized one) are removed, and every answer is byte-identical to before. "14d: one engine" has today's numbers, at SF=10 with DuckDB and Postgres run the same day and at SF=100.
+Since 14d (2026-12-01) ShilmanDB is one engine: every table is columnar and every query runs in the parallel executor. The row store and the two older executors (one row at a time, and a vectorized one) are removed, and every answer is byte-identical to before. Since 8b (merged 2026-12-04) it handles NULLs and runs `LEFT JOIN`, with the same TPC-H answers. "8b: NULLs and LEFT JOIN" has today's numbers at SF=10, with DuckDB and Postgres run the same day; "14d: one engine" has the latest SF=100 run.
 
 The older sections are history, kept as measured. Step 7's sections ("Results at SF=1" to "Where the gap comes from") measured the engine as of 2026-11-14, a single-threaded row store, in configs 14d removed; they are the starting point later work is compared with. "14b: the parallel executor" (2026-11-21) added a second executor for columnar tables, measured at SF=1 and SF=10, and "14c: out of core" (2026-11-27 to 2026-11-29) gave it a memory limit and spilling to disk, measured at SF=10 and SF=100, each with DuckDB and Postgres run again the same day. The engine's design is in [architecture.md](architecture.md).
 
@@ -10,15 +10,20 @@ Numbers are marked by how we know them: *measured* (we ran it), *from docs* (cop
 
 ## Summary
 
-**Today** (14d, 2026-12-01; P = `columnar+parallel`, 18 threads, with 8 indexes):
+**Today** (8b, 2026-12-04 at SF=10; 14d's run, 2026-12-01, at SF=100; P = `columnar+parallel`, 18 threads, with 8 indexes):
 
-- **SF=10, with DuckDB and Postgres run the same day:** P is faster than `postgres` on all 8 queries (0.024-0.128 of its time, geometric mean 0.042) and takes 1.889-2.801× `duckdb`'s time (2.334), inside the 10× goal on every query. Every answer PASS against both, with no DRIFT. *measured* ([14d: one engine](#14d-one-engine))
-- **SF=100, ShilmanDB only** (the 80.9 GB file on a 64 GiB machine): against DuckDB's and Postgres's times from 14c's run on 2026-11-28, P is faster than `postgres` on all 8 queries (0.0038-0.0195, geometric mean 0.0100) and takes 0.857-2.296× `duckdb` (1.658), faster than DuckDB on Q19 (*inferred*: references from another day). It used under 21 GiB of memory, the 16 GiB buffer pool included, and every answer PASS against those references with no DRIFT. Times and memory *measured*.
-- **Answers and cost of the switch:** every answer file is byte-identical to the engine's answers before the switch, from SF=0.01 to SF=100, and SF=1 takes about 0.94 of the time of the code just before the switch in an A/B run the same day both ways round (0.948, and 1.067 the other way). *measured*
-- **Under a 256 MiB limit at SF=100:** five queries spill 0.76-35.48 GB per run and take 1.800-18.410× P's time (Q5 31.0 s against 1.68 s), with answers byte-identical to P's. *measured*
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/headline-8b-dark.png">
+  <img src="images/headline-8b-light.png" alt="Today's engine (8b): median time for each of the 8 TPC-H queries on a log scale, one dot each for ShilmanDB, DuckDB and Postgres, at SF=10 (all three run 2026-12-04) and SF=100 (ShilmanDB 2026-12-01, DuckDB and Postgres 2026-11-28). DuckDB is fastest on every query but one, ShilmanDB close behind (2.185 times DuckDB's time at SF=10 and 1.658 times at SF=100, geometric means), and Postgres far slower than both; at SF=100 ShilmanDB is faster than DuckDB on Q19.">
+</picture>
+
+- **SF=10, with DuckDB and Postgres run the same day:** P is faster than `postgres` on all 8 queries (0.020-0.111 of its time, geometric mean 0.039) and takes 1.707-2.780× `duckdb`'s time (2.185), inside the 10× goal on every query. Every answer PASS against both, with no DRIFT. *measured* ([8b: NULLs and LEFT JOIN](#8b-nulls-and-left-join))
+- **SF=100, ShilmanDB only** (14d's run; the 80.9 GB file on a 64 GiB machine): against DuckDB's and Postgres's times from 14c's run on 2026-11-28, P is faster than `postgres` on all 8 queries (0.0038-0.0195, geometric mean 0.0100) and takes 0.857-2.296× `duckdb` (1.658), faster than DuckDB on Q19 (*inferred*: references from another day). It used under 21 GiB of memory, the 16 GiB buffer pool included, and every answer PASS against those references with no DRIFT. Times and memory *measured*. 8b changed no TPC-H answer, and its timings stayed within 1.05 of the code before it, so this run still stands for today's engine (*inferred*). ([14d at SF=100](#14d-at-sf100))
+- **Under a 256 MiB limit at SF=100** (14d's run): five queries spill 0.76-35.48 GB per run and take 1.800-18.410× P's time (Q5 31.0 s against 1.68 s), with answers byte-identical to P's. *measured*
 
 **History:**
 
+- **14d (2026-12-01), one engine:** at SF=10, with DuckDB and Postgres run the same day, P was faster than `postgres` on all 8 queries (0.024-0.128 of its time, geometric mean 0.042) and took 1.889-2.801× `duckdb`'s time (2.334). Every answer file was byte-identical to the engine's answers before the switch, from SF=0.01 to SF=100, and SF=1 took about 0.94 of the time of the code just before the switch in an A/B run the same day both ways round (0.948, and 1.067 the other way). *measured* ([14d: one engine](#14d-one-engine))
 - **Step 7's baseline (2026-11-14, configs removed in 14d), against SQLite (SF=1):** `+vectorized` beat SQLite on disk on all 8 queries (ratio 0.30-0.98). It beat SQLite in memory on 5 of 8 and was slower on Q3, Q5 and Q6 (1.17-1.37). *measured*
 - **Step 7, against Postgres:** `+vectorized` was slower than `postgres` (memory settings tuned for this machine, parallel workers on) on all 8 queries: 2.29-14.5× at SF=1 and 2.20-23.6× at SF=10. Step 7's engine didn't meet the goal of being faster than Postgres; the parallel executor does (14b to 14d, below). Against `postgres_1worker` (one process, like ShilmanDB then), it was faster on Q1 at both sizes (0.92, 0.88) and on Q12 at SF=10 (0.85). *measured*
 - **Step 7, against DuckDB:** `+vectorized` was 24.1-385× slower than `duckdb` at SF=1 and 66.4-1,836× slower at SF=10. Even against `duckdb_1thread` it was 7.59-104× slower at SF=1 and 7.68-208× slower at SF=10. *measured*
@@ -563,6 +568,61 @@ done
 
 The `columnar+parallel_direct` run's `us_per_read` (in its `run_info_sf100.csv`) says whether its reads reached the drive: tens of µs means the drive, 1-3 µs the OS file cache. `report_bar.py --sf 100` leaves the direct-I/O columns empty, with a note, when it is under 10 µs. If a file-format change ever makes the kept files stale, delete the `.loaded` markers in `bench/tpch_data/sf100_db/` so the runner loads again.
 
+## 8b: NULLs and LEFT JOIN
+
+8b taught the engine NULLs by the SQL standard (three-valued logic, `IS NULL`, aggregates over no rows giving NULL) in its first part, and `LEFT JOIN` in its second; both merged on 2026-12-04. None of the 8 TPC-H queries reads a NULL or has a `LEFT JOIN`, and their columns are declared NOT NULL, so they run the same code as before, and this run checks that nothing moved. The answers to the new SQL are checked against Postgres's answers committed in the repo (`test/integration/data/null_oracle/`), not here.
+
+### What is run
+
+The same configs as 14d at SF=10 ("14d: one engine" below): P, P1, PS and the thread sweep (2, 4, 6, 12) on a fresh indexed file, step 7's pool (8,192 pages) and the default 16 GiB limit, with `duckdb`, `duckdb_1thread`, `postgres` and `postgres_1worker` in the same run, on 8b's final code on 2026-12-04 (`bench/results/left_join_sf10/`). Median ms of 5 timed runs after 1 warmup. The table is `bench/tpch/report_bar.py`'s `bar_sf10.csv`, rounded. Every time and ratio is *measured*. SF=100 didn't run again; its latest run is 14d's ("14d at SF=100" below).
+
+| Query | P | P1 | `duckdb` | `duckdb_1thread` | `postgres` | `postgres_1worker` | P ÷ `postgres` | P ÷ `duckdb` | speed per core | ShilmanDB speedup | DuckDB speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1 | 87.4 | 1,080.4 | 36.6 | 403.9 | 2,644.4 | 7,010.4 | 0.033 | 2.390 | 2.675 | 12.37 | 11.05 |
+| Q3 | 66.5 | 597.9 | 31.7 | 217.7 | 1,770.6 | 4,819.8 | 0.038 | 2.099 | 2.747 | 8.99 | 6.87 |
+| Q5 | 121.2 | 1,264.1 | 52.0 | 425.1 | 2,571.9 | 6,974.1 | 0.047 | 2.331 | 2.973 | 10.43 | 8.17 |
+| Q6 | 33.2 | 202.8 | 11.9 | 115.9 | 1,152.7 | 1,361.8 | 0.029 | 2.780 | 1.750 | 6.11 | 9.71 |
+| Q10 | 101.1 | 733.1 | 44.4 | 330.8 | 1,931.1 | 4,204.7 | 0.052 | 2.276 | 2.216 | 7.25 | 7.44 |
+| Q12 | 44.2 | 346.8 | 25.9 | 216.6 | 2,234.0 | 5,908.2 | 0.020 | 1.707 | 1.601 | 7.85 | 8.37 |
+| Q14 | 51.9 | 189.0 | 23.1 | 197.9 | 465.5 | 678.6 | 0.111 | 2.246 | 0.955 | 3.64 | 8.56 |
+| Q19 | 37.3 | 199.9 | 20.4 | 169.2 | 1,432.8 | 3,729.3 | 0.026 | 1.830 | 1.181 | 5.36 | 8.30 |
+
+- **Faster than `postgres` on all 8 queries:** 0.020-0.111 of its time (geometric mean 0.039), so 9.0-50.6× faster; the closest is Q14. Against `postgres_1worker` it's 0.0075-0.0765 (0.0178). On one thread ShilmanDB is faster than `postgres` on all 8 (0.140-0.491).
+- **At most 10× `duckdb` on all 8 queries:** 1.707-2.780× (geometric mean 2.185). Speed per core is 0.955-2.973 (1.876), and Q14 is again faster per core than DuckDB. From 1 to 18 threads ShilmanDB gains 3.642-12.366× (7.278) and DuckDB 6.868-11.050× (8.478).
+- **Answers:** the 7 ShilmanDB configs PASS 56 of 56 against DuckDB and 56 of 56 against Postgres, with no DRIFT. P's answer files are byte-identical to those of the run after 8b's first part (2026-12-03, `bench/results/null_values_sf10/`), and the other six configs' to P's (48 of 48).
+- **What 8b cost:** nothing measurable. Each part was timed in pairs against the code before it, the two binaries back to back with the order flipping, on one file: every query stayed within 1.05, with geometric means of 0.997 for the first part and 0.993 for the second at SF=10 (*measured*). Against the run after the first part (2026-12-03) this run's P takes 0.937 of its time (geometric mean) and P1 0.917, but `duckdb` itself took 0.906 of its time that day, so the machine was faster, not the code (*inferred*, across days).
+- **The sweep:** 18 threads is fastest on 6 queries; Q6 is fastest at 12 (30.6 ms against 33.2 at 18) and Q14 at 6 (49.0 against 51.9).
+- **The spill config:** PS spills only Q10, 304,206,039-319,875,105 bytes per run, and takes 2.253× P there; the other seven take 0.928-1.125× P and spill nothing.
+- **The buffer pool's lock** (*measured*): at 18 threads, waiting for it takes 7.4-45.7% of the worker threads' time (Q19 45.7%, Q6 35.9%, Q14 34.8%, Q12 28.7%; the median summed wait ÷ (P × 18)).
+- **The load:** P's call loaded 78,586,082 rows in 4.3 s (18 loader threads), then built the 8 indexes in 167.6 s. P's peak resident set was 1,020,559,360 bytes with the load; the others 553,943,040-1,043,021,824.
+
+### Reproducing the 8b run
+
+As run on 2026-12-04, after the build and data steps in "How to reproduce" below; `caffeinate -i` keeps the Mac awake.
+
+```bash
+bash bench/tpch/pg_baseline_server.sh start
+caffeinate -i .venv/bin/python bench/tpch/run_benchmarks.py --sf 10 \
+  --configs columnar+parallel,columnar+parallel_1thread,columnar+parallel_spill \
+  --parallel-threads 2,4,6,12 --duckdb --postgres --skip-sqlite --skip-correctness \
+  --output-dir bench/results/left_join_sf10
+for ref in duckdb:DuckDB postgres:Postgres; do
+  .venv/bin/python scripts/compare_results.py --sf 10 \
+    --shilmandb-dir bench/results/left_join_sf10/shilmandb_results \
+    --reference-dir bench/results/left_join_sf10/${ref%%:*}_results \
+    --reference-config ${ref%%:*} --reference-name ${ref##*:}
+done
+.venv/bin/python bench/tpch/report_bar.py --results-dir bench/results/left_join_sf10 --sf 10
+bash bench/tpch/pg_baseline_server.sh stop
+
+# The headline chart: P, duckdb and postgres from this run and 14d's SF=100 run (checked again against both references)
+.venv/bin/python bench/charts/export_chart_data.py \
+    --headline-sf10 bench/results/left_join_sf10 \
+    --headline-sf100 bench/results/columnar_switch_sf100 \
+    --headline-sf100-refs bench/results/out_of_core_sf100 --headline-sf100-date 2026-12-01
+.venv/bin/python bench/charts/make_charts.py
+```
+
 ## 14d: one engine
 
 14d makes the columnar core the only engine: every table is stored in the columnar file and every query runs in the parallel executor. The row store and the row-at-a-time and vectorized executors are removed with their configs (a frozen copy of the row-at-a-time executor stays under `test/reference/`, used only by tests as a second answer), and one speed change came with it: dictionary codes and bit-packed integers are unpacked eight at a time. 14d came in two parts, the tight-budget fix (merged on 2026-11-30, in "The spill run" above) and then the switch itself, which this section measures; "before the switch" below means the code with the fix and without the switch.
@@ -762,10 +822,11 @@ bash bench/tpch/pg_baseline_server.sh start
 bash bench/tpch/pg_baseline_server.sh stop
 
 # 7. Tables and charts: results -> docs/data/*.csv -> docs/images/*.png
+#    (the headline chart's flags are in "Reproducing the 8b run" above)
 .venv/bin/python bench/charts/export_chart_data.py \
     --baseline-dir-sf1 bench/results/baseline_sf1 \
     --baseline-dir-sf10 bench/results/baseline_sf10
 .venv/bin/python bench/charts/make_charts.py
 ```
 
-Each run writes `latencies.csv`, `correctness.csv` (one PASS / DRIFT / FAIL per cell), `reference_checks.csv` (every check against every reference) and `environment.csv` into its output folder. The runner exits with code 3 if DuckDB or Postgres fails. [bench/charts/export_chart_data.py](../bench/charts/export_chart_data.py) copies only checked times into [docs/data/baseline_sf1.csv](data/baseline_sf1.csv) and [baseline_sf10.csv](data/baseline_sf10.csv). [bench/charts/make_charts.py](../bench/charts/make_charts.py) reads only `docs/data/`, so the charts can be redrawn from a fresh clone without running anything.
+Each run writes `latencies.csv`, `correctness.csv` (one PASS / DRIFT / FAIL per cell), `reference_checks.csv` (every check against every reference) and `environment.csv` into its output folder. The runner exits with code 3 if DuckDB or Postgres fails. [bench/charts/export_chart_data.py](../bench/charts/export_chart_data.py) copies only checked times into [docs/data/baseline_sf1.csv](data/baseline_sf1.csv) and [baseline_sf10.csv](data/baseline_sf10.csv). The headline chart's [docs/data/headline_8b.csv](data/headline_8b.csv) keeps a time only where P's answer matches both DuckDB's and Postgres's with no DRIFT, and the two references agree. [bench/charts/make_charts.py](../bench/charts/make_charts.py) reads only `docs/data/`, so the charts can be redrawn from a fresh clone without running anything.

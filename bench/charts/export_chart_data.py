@@ -8,20 +8,26 @@ only when its input exists, so a fresh clone without bench/results/ skips them.
   eviction_misses.csv   SF=1.0 +index stream/mixed misses (LRU, ARC, LIRS, V2, Belady)
   ceilings.csv          join order ÷ best (SF=1.0) and eviction ÷ Belady (SF=0.01)
   analyst_bars.csv      the three bars from the analyst check's report.md
+  headline_<tag>.csv    P, duckdb and postgres per query from bar runs (report_bar.py's folders)
 
 Usage:
   .venv/bin/python bench/charts/export_chart_data.py --out docs/data \
       [--results-dir bench/results] [--join-dir DIR] \
-      [--baseline-dir-sf1 DIR] [--baseline-dir-sf10 DIR]
+      [--baseline-dir-sf1 DIR] [--baseline-dir-sf10 DIR] \
+      [--headline-sf10 DIR] [--headline-sf100 DIR --headline-sf100-refs DIR \
+       [--headline-sf100-date YYYY-MM-DD]]
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import importlib.util
 import re
 import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Dict, Iterable, List, Optional, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -37,6 +43,11 @@ EVICTION_POLICIES = ["lru", "arc_visit", "lirs_visit", "v2", "belady"]
 EVICTION_WORKLOADS = ["stream", "mixed"]
 DECISION_POOLS = ["10%", "25%"]
 SHILMANDB_CONFIGS = {"baseline", "+index", "+vectorized", "+learned"}
+
+# The headline chart: the step whose runs it shows names its files, so older ones stay.
+HEADLINE_TAG = "8b"
+HEADLINE_COLUMNS = ["sf", "query", "engine", "config", "median_ms", "status", "run_date", "machine", "source"]
+HEADLINE_CONFIGS = [("shilmandb", "columnar+parallel"), ("duckdb", "duckdb"), ("postgres", "postgres")]
 
 
 def read_csv(path: Path) -> List[Dict[str, str]]:
@@ -231,6 +242,96 @@ def export_analyst(out: Path, results_dir: Path = RESULTS_DIR) -> Path:
     return path
 
 
+# One headline panel: ShilmanDB's bar run, and the folder with DuckDB's and Postgres's runs.
+@dataclass
+class HeadlinePanel:
+    sf: str
+    ours: Path
+    refs: Path
+    date: Optional[str] = None   # ShilmanDB's run date when its folder has no environment.csv
+
+
+def bar_report() -> ModuleType:
+    if "report_bar" in sys.modules:
+        return sys.modules["report_bar"]
+    
+    spec = importlib.util.spec_from_file_location("report_bar", REPO_ROOT / "bench" / "tpch" / "report_bar.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["report_bar"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def environment(folder: Path) -> Dict[str, str]:
+    path = folder / "environment.csv"
+    return {r["key"]: r["value"] for r in read_csv(path)} if path.exists() else {}
+
+
+def shown_path(folder: Path) -> str:
+    try:
+        return str(folder.resolve().relative_to(REPO_ROOT))
+    except ValueError:
+        return str(folder)
+
+
+# True when the candidate's answer matches the reference's with no drift allowed; unreadable is False.
+def same_answer(bar: ModuleType, reference: Path, candidate: Path, config: str, sf: str, query: str) -> bool:
+    name = f"{query}_sf{sf}.csv"
+    try:
+        result = bar.compare.compare_one(str(reference / name), str(candidate / name), config, sf, query, bar.compare.DEFAULT_TOLERANCE, no_drift=True)
+    except Exception:
+        return False
+    return result.status == "PASS"
+
+
+# P, duckdb and postgres per query. A time is kept only when the two references agree
+# and, for ShilmanDB, when its answer matches both of them.
+def export_headline(panels: Sequence[HeadlinePanel], out: Path) -> Path:
+    bar = bar_report()
+    dirs = bar.runner.RESULTS_DIRS
+    rows: List[Dict[str, object]] = []
+    for panel in panels:
+        ours_env, refs_env = environment(panel.ours), environment(panel.refs)
+        ours_date = ours_env.get("date") or panel.date
+        refs_date = refs_env.get("date") or (ours_date if panel.refs == panel.ours else None)
+        if not ours_date or not refs_date:
+            raise ValueError(f"SF={panel.sf}: no run date for {panel.ours if not ours_date else panel.refs} (no environment.csv; pass the date)")
+        machine = ours_env.get("chip") or refs_env.get("chip") or ""
+
+        ours, queries = bar.read_ours(panel.ours / "latencies.csv", panel.sf)
+        medians = {
+            **ours, 
+            **bar.read_engine(panel.refs / "duckdb_latencies.csv", panel.sf),
+            **bar.read_engine(panel.refs / "postgres_latencies.csv", panel.sf)
+        }
+        
+        answers = {engine: (panel.ours if engine == "shilmandb" else panel.refs) / dirs[engine] / config for engine, config in HEADLINE_CONFIGS}
+
+        for query in queries:
+            refs_agree = same_answer(bar, answers["postgres"], answers["duckdb"], "duckdb", panel.sf, query)
+            ours_ok = refs_agree and all(
+                same_answer(bar, answers[ref], answers["shilmandb"], "columnar+parallel", panel.sf, query)
+                for ref in ("duckdb", "postgres")
+            )
+            
+            for engine, config in HEADLINE_CONFIGS:
+                passed = ours_ok if engine == "shilmandb" else refs_agree
+                ms = medians.get((query, config))
+                rows.append({
+                    "sf": panel.sf, "query": query, "engine": engine, "config": config,
+                    "median_ms": ms if passed and ms is not None else "",
+                    "status": "PASS" if passed else "FAIL",
+                    "run_date": ours_date if engine == "shilmandb" else refs_date,
+                    "machine": machine,
+                    "source": shown_path(panel.ours if engine == "shilmandb" else panel.refs),
+                })
+
+    path = out / f"headline_{HEADLINE_TAG}.csv"
+    write_csv(path, HEADLINE_COLUMNS, rows)
+    return path
+
+
 # The input folder that out falls inside (results, bench/results/ or an extra), else None.
 def out_under_results(out: Path, results_dir: Path, extra: Sequence[Path] = ()) -> Optional[Path]:
     target = out.resolve()
@@ -247,11 +348,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--join-dir", type=Path, default=None, help="join_headroom output (default <results-dir>/headroom/join_output_after)")
     parser.add_argument("--baseline-dir-sf1", type=Path, default=None)
     parser.add_argument("--baseline-dir-sf10", type=Path, default=None)
+    parser.add_argument("--headline-sf10", type=Path, default=None, help="SF=10 bar run with DuckDB and Postgres in it")
+    parser.add_argument("--headline-sf100", type=Path, default=None, help="SF=100 bar run (ShilmanDB's configs)")
+    parser.add_argument("--headline-sf100-refs", type=Path, default=None, help="the SF=100 run that holds DuckDB's and Postgres's times and answers")
+    parser.add_argument("--headline-sf100-date", default=None, help="the SF=100 ShilmanDB run's date, when its folder has no environment.csv")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "docs" / "data")
     args = parser.parse_args(argv)
 
+    if args.headline_sf100 and not args.headline_sf100_refs:
+        print("error: --headline-sf100 needs --headline-sf100-refs (DuckDB's and Postgres's run)", file=sys.stderr)
+        return 2
+
     results = args.results_dir
-    inputs = [d for d in (args.baseline_dir_sf1, args.baseline_dir_sf10, args.join_dir) if d]
+    inputs = [d for d in (args.baseline_dir_sf1, args.baseline_dir_sf10, args.join_dir, args.headline_sf10, args.headline_sf100, args.headline_sf100_refs) if d]
     bad = out_under_results(args.out, results, inputs)
     if bad:
         print(f"error: --out {args.out} is under {bad}; I never write into result folders", file=sys.stderr)
@@ -266,6 +375,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"error: {e}", file=sys.stderr)
                 return 2
 
+    panels = []
+    if args.headline_sf10:
+        panels.append(HeadlinePanel("10", args.headline_sf10, args.headline_sf10))
+    if args.headline_sf100:
+        panels.append(HeadlinePanel("100", args.headline_sf100, args.headline_sf100_refs, args.headline_sf100_date))
+
     join_dir = args.join_dir or results / "headroom" / "join_output_after"
     jobs = [
         ("baseline SF=1", args.baseline_dir_sf1 and args.baseline_dir_sf1 / "latencies.csv", lambda: export_baseline(args.baseline_dir_sf1, "1", args.out)),
@@ -273,6 +388,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ("eviction", eviction_csv(results), lambda: export_eviction(args.out, results)),
         ("ceilings", join_dir / "summary.csv", lambda: export_ceilings(args.out, results, join_dir)),
         ("analyst", results / "analyst_check" / "report.md", lambda: export_analyst(args.out, results)),
+        ("headline", panels and panels[0].ours / "latencies.csv", lambda: export_headline(panels, args.out)),
     ]
     for name, needed, run in jobs:
         if not needed:

@@ -19,7 +19,7 @@ CONFIGS = [("baseline", "shilmandb"), ("+index", "shilmandb"), ("+vectorized", "
            ("duckdb_1thread", "duckdb"), ("postgres", "postgres"),
            ("postgres_1worker", "postgres")]
 QUERIES = ["Q1", "Q3", "Q5", "Q6", "Q10", "Q12", "Q14", "Q19"]
-NAMES = ["latency", "vectorized", "eviction", "ceilings", "analyst"]
+NAMES = ["latency", "vectorized", "eviction", "ceilings", "analyst", f"headline-{mod.HEADLINE_TAG}"]
 SF1_SCALE, SF10_SCALE = 10.0, 100.0   # make_data's time scale per panel
 
 
@@ -74,7 +74,25 @@ def make_data(root: Path, with_sf10: bool = True) -> Path:
         '"keep, refusals (bar 2): right shown answers refused",0,227,0.000,0.000,0.017,at most 0.10\n'
         '"keep, warnings (bar 3): right shown answers warned or refused",18,227,0.079,0.051,0.122,at most 0.25\n'
     )
+    write_headline(d / f"headline_{mod.HEADLINE_TAG}.csv")
     return d
+
+
+# Headline rows: DuckDB 10 ms x (query + 1), ShilmanDB twice that, Postgres 50x ShilmanDB.
+# SF=10 is one day; SF=100 (times x 10) has DuckDB and Postgres from another day.
+def write_headline(path: Path, fail=None) -> None:
+    lines = ["sf,query,engine,config,median_ms,status,run_date,machine,source"]
+    for sf, scale in (("10", 1.0), ("100", 10.0)):
+        for qi, q in enumerate(QUERIES):
+            duck = 10.0 * (qi + 1) * scale
+            for engine, config, ms in (("shilmandb", "columnar+parallel", 2 * duck),
+                                       ("duckdb", "duckdb", duck), ("postgres", "postgres", 100 * duck)):
+                date = "2026-12-01" if sf == "100" and engine == "shilmandb" else ("2026-11-28" if sf == "100" else "2026-12-04")
+                status, shown = "PASS", f"{ms}"
+                if fail == (sf, q, engine):
+                    status, shown = "FAIL", ""
+                lines.append(f"{sf},{q},{engine},{config},{shown},{status},{date},Apple M5 Max,bench/results/x")
+    path.write_text("\n".join(lines) + "\n")
 
 
 def test_make_charts_writes_light_and_dark(tmp_path: Path) -> None:
@@ -241,3 +259,86 @@ def test_latency_neighbouring_drift_rings_do_not_overlap(tmp_path: Path, monkeyp
             step = min(b - a for a, b in zip(slots, slots[1:]))
             for ring in (ln for ln in lines if ln.get_markerfacecolor() == "none"):
                 assert ring.get_markersize() + ring.get_markeredgewidth() <= step, (ring.get_markersize(), step)
+
+
+# The headline chart's figures (light, dark), captured instead of saved.
+def headline_figures(tmp_path: Path, monkeypatch, fail=None) -> list:
+    data = tmp_path / "data"
+    data.mkdir()
+    write_headline(data / f"headline_{mod.HEADLINE_TAG}.csv", fail)
+    figs = []
+    monkeypatch.setattr(mod, "save", lambda fig, out, name, theme: figs.append(fig) or out / name)
+    mod.chart_headline(data, tmp_path / "images")
+    for fig in figs:
+        fig.canvas.draw()
+    return figs
+
+
+def headline_markers(ax) -> int:
+    return sum(len(ln.get_xdata()) for ln in ax.get_lines() if ln.get_linestyle() == "None")
+
+
+def test_headline_chart_writes_light_and_dark(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    write_headline(data / f"headline_{mod.HEADLINE_TAG}.csv")
+    written = mod.chart_headline(data, tmp_path / "images")
+    assert sorted(p.name for p in written) == [f"headline-{mod.HEADLINE_TAG}-dark.png", f"headline-{mod.HEADLINE_TAG}-light.png"]
+    assert mod.chart_headline(tmp_path / "nothing", tmp_path / "images") is None
+
+
+def test_headline_draws_every_checked_time(tmp_path: Path, monkeypatch) -> None:
+    for fig in headline_figures(tmp_path, monkeypatch):
+        panels = [ax for ax in fig.axes if ax.get_lines()]
+        assert len(panels) == 2
+        assert [headline_markers(ax) for ax in panels] == [3 * len(QUERIES)] * 2
+
+
+def test_headline_never_draws_a_failed_answer(tmp_path: Path, monkeypatch) -> None:
+    for fig in headline_figures(tmp_path, monkeypatch, fail=("10", "Q5", "shilmandb")):
+        sf10, sf100 = [ax for ax in fig.axes if ax.get_lines()]
+        assert headline_markers(sf10) == 3 * len(QUERIES) - 1
+        assert headline_markers(sf100) == 3 * len(QUERIES)
+        notes = " ".join(t.get_text() for t in sf10.texts)
+        assert "7 of 8 queries" in notes   # the means leave the failed query out
+
+
+def test_headline_notes_give_means_and_mark_other_days_inferred(tmp_path: Path, monkeypatch) -> None:
+    for fig in headline_figures(tmp_path, monkeypatch):
+        sf10, sf100 = [" ".join(t.get_text() for t in ax.texts) for ax in fig.axes if ax.get_lines()]
+        assert "SF=10" in sf10 and "2026-12-04" in sf10 and "inferred" not in sf10
+        assert "2.000×" in sf10 and "0.020×" in sf10
+        assert "SF=100" in sf100 and "2026-12-01" in sf100 and "2026-11-28" in sf100
+        assert "inferred" in sf100
+
+
+def test_headline_direct_labels_do_not_overlap(tmp_path: Path, monkeypatch) -> None:
+    for fig in headline_figures(tmp_path, monkeypatch):
+        renderer = fig.canvas.get_renderer()
+        for ax in (a for a in fig.axes if a.get_lines()):
+            names = [t for t in ax.texts if t.get_text() in mod.HEADLINE_NAMES.values()]
+            assert len(names) == 3
+            boxes = [t.get_window_extent(renderer) for t in names]
+            for i, a in enumerate(boxes):
+                for b in boxes[i + 1:]:
+                    assert not a.overlaps(b), (a, b)
+
+
+def test_ratio_text_keeps_two_significant_digits_below_point_one() -> None:
+    assert mod.ratio_text(2.18497) == "2.185"
+    assert mod.ratio_text(0.857) == "0.857"
+    assert mod.ratio_text(0.03871) == "0.039"
+    assert mod.ratio_text(0.0100) == "0.010"
+    assert mod.ratio_text(0.0038) == "0.0038"
+
+
+def test_headline_tick_labels_do_not_overlap(tmp_path: Path, monkeypatch) -> None:
+    for fig in headline_figures(tmp_path, monkeypatch):
+        renderer = fig.canvas.get_renderer()
+        for ax in (a for a in fig.axes if a.get_lines()):
+            lo, hi = ax.get_xlim()
+            labels = [t for t in ax.get_xticklabels() if t.get_text() and lo <= t.get_position()[0] <= hi]
+            assert len(labels) >= 3
+            boxes = sorted((t.get_window_extent(renderer) for t in labels), key=lambda b: b.x0)
+            for a, b in zip(boxes, boxes[1:]):
+                assert a.x1 + 4 <= b.x0, (a, b)
