@@ -110,7 +110,7 @@ What is left is mostly speed per core (P1 takes 1.832× `duckdb_1thread`'s time 
 
 **Main limits today:**
 
-- `LEFT JOIN`, `RIGHT JOIN` and `FULL JOIN` are refused with a clear error. NULLs follow the SQL standard (aggregates over no rows give NULL, `COUNT` gives 0); a real `LEFT JOIN` comes next.
+- `RIGHT JOIN` and `FULL JOIN` are refused with a clear error. `LEFT JOIN` works, but a query with one runs its joins in the order it writes them and can't read a column name that two of its tables share. NULLs follow the SQL standard (aggregates over no rows give NULL, `COUNT` gives 0).
 - No functions (`extract`, `substring`, casts) and no subqueries, `DISTINCT` or `WITH`.
 - A query's result is collected in memory, outside the memory limit.
 - A tight memory limit is correct but slow where queries spill: at SF=100 with 256 MiB, Q5 took 31.0 s against 1.68 s, writing 28.2-35.5 GB to disk per run (*measured*).
@@ -124,7 +124,7 @@ Three tracks, in plain words. Step labels (such as 14a) are the names the code h
 
 - **Docs** (done, release `v0.1.0`): this README, the baseline above, CI and the GitHub page.
 - **App:** a first slice of the app is built: a SQL runner and the AI analyst on the built-in data (6e-1, [below](#the-app)). Later the app on your own CSV and Postgres data (6e-2), a second measured check of the analyst (6d-2), and packaging as GitHub Releases and a Homebrew tap (6e-3).
-- **Engine:** first the columnar core, now built: the file format (14a), the parallel vectorized executor (14b), out-of-core execution (14c), and the switch-over that made it the only engine once TPC-H answers matched on it (14d). NULLs are built too (8b's first half). Next a real `LEFT JOIN` (8b's second half), Postgres's SQL and all 22 TPC-H queries (step 12), a speed pass on all 22 against DuckDB (14e), writes and keys (8c), importing from Postgres and CSV (10a), the Postgres wire server (9a-9d), crash safety and many users (8d, 13a-13b), and Linux, Docker and SF=1000 (10d).
+- **Engine:** first the columnar core, now built: the file format (14a), the parallel vectorized executor (14b), out-of-core execution (14c), and the switch-over that made it the only engine once TPC-H answers matched on it (14d). NULLs and `LEFT JOIN` are built too (8b). Next Postgres's SQL and all 22 TPC-H queries (step 12), a speed pass on all 22 against DuckDB (14e), writes and keys (8c), importing from Postgres and CSV (10a), the Postgres wire server (9a-9d), crash safety and many users (8d, 13a-13b), and Linux, Docker and SF=1000 (10d).
 
 Every engine step keeps TPC-H answers matching the reference and measures its speed changes. From 14b on, each one also reports its ratios to DuckDB and Postgres.
 

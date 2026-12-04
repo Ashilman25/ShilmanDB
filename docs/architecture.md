@@ -232,7 +232,7 @@ Every planner the database makes (`Database::MakePlanner`) plans with **parallel
 
 ### Splitting the WHERE clause
 
-The `WHERE` clause is split at its top-level `AND`s. A condition on one table goes down to that table's scan. A condition on two or more tables waits for the join that brings in its last table. For an `OR` of `AND`s, the planner also adds what every branch shares and, for each table, the `OR` of each branch's own conditions on it, below the joins (`FactorOrConjuncts`); the original condition stays where it was.
+The `WHERE` clause is split at its top-level `AND`s. A condition on one table goes down to that table's scan. A condition on two or more tables waits for the join that brings in its last table. For an `OR` of `AND`s, the planner also adds what every branch shares and, for each table, the `OR` of each branch's own conditions on it, below the joins (`FactorOrConjuncts`); the original condition stays where it was. A condition that reads a `LEFT` join's right table is the exception: it waits in a `Filter` right above that join, and never becomes a scan filter, a zone-map skip, an index bound or an implied `OR` filter, since filtering that table early would drop rows the join should pad.
 
 ### Filtered row counts
 
@@ -251,6 +251,7 @@ The `WHERE` clause is split at its top-level `AND`s. A condition on one table go
 `JoinOrderOptimizer::FindBestOrder` tries every order of the tables (up to 6 tables, at most 720 orders) and keeps the cheapest. Above 6 tables it keeps the order the query wrote.
 
 - **Connected orders only.** Two tables are linked when an `ON` or a two-table `WHERE` condition ties them. Only orders where each new table links to one already joined compete, so the search never picks a cross product the query didn't ask for. If no order is connected, it tries them all. The learned path's check counts only `ON` links, so a query joined only in `WHERE` always gets the classical order.
+- **A query with a `LEFT` join keeps its written order** (`FROM` tables, then each `JOIN`): a `LEFT` join's answer depends on what was joined before it, so there is no search and no learned model, and `JoinOrderInfo::source` says `written`. A forced order must equal the written one.
 - **The cost** of an order is the estimated row count after each join, added up. Each join multiplies the rows so far by the new table's filtered rows and by `1 / max(distinct values)` for each pair of columns it compares. With parallel planning a two-table `WHERE` equality counts as a join condition here, like an `ON`.
 
 ### Building each join
@@ -262,6 +263,8 @@ At each join, every pending condition that uses the new table, at least one tabl
 - If there is no equality condition, the join is a `NestedLoopJoin` with the conditions as its predicate.
 
 Keep this split. Putting a non-equality condition inside the hash join condition once made TPC-H Q19 drastically slower. Each join node also records both inputs' row estimates; the hash join builds its table from the smaller one.
+
+A `LEFT` join is built from its own `ON` only, split at its `AND`s. A condition on its right table alone filters that table's scan; every other condition decides a match inside the join node (`join_type` `LEFT`): a column equality between the two sides is the hash key and the rest is checked per pair, or with no equality the join is a nested loop. None of them goes into a `Filter` above the join, which would drop the padded rows. Because table qualifiers are ignored when binding (below), a query with a `LEFT` join refuses a column name that two of its tables share. The test reference's planner refuses `LEFT JOIN`.
 
 ### Scan choice and scan costs
 
@@ -298,7 +301,7 @@ The model is simple on purpose: one price for hits and misses, and positions ass
 
 ### What the planner reports
 
-`JoinOrderInfo` records the last join decision: the tables, the links between them, the order, who chose it (`JoinOrderSource`: `SINGLE_TABLE`, `CLASSICAL`, `LEARNED`, `LEARNED_REJECTED` or `FORCED`), and the row estimates per table and per join. `Database::ExplainJoinOrder` plans a query without running it and returns this. `QueryOptions::forced_join_order` makes the planner use a given order (it throws if that order would need a cross product).
+`JoinOrderInfo` records the last join decision: the tables, the links between them, the order, who chose it (`JoinOrderSource`: `SINGLE_TABLE`, `CLASSICAL`, `LEARNED`, `LEARNED_REJECTED`, `FORCED` or `WRITTEN`, the last for a query with a `LEFT` join), and the row estimates per table and per join. `Database::ExplainJoinOrder` plans a query without running it and returns this. `QueryOptions::forced_join_order` makes the planner use a given order (it throws if that order would need a cross product, or, with a `LEFT` join, if it isn't the written order).
 
 ## Parallel Executor (`src/executor/parallel/`)
 
@@ -332,8 +335,8 @@ Rows move in **batches** of up to 2,048 (`kBatchSize`). A batch holds one typed 
 | Columnar scan (`ScanSource`) | Source | One row group per morsel: skips row groups the zone maps rule out, runs the fused filters, decodes only the columns the plan reads |
 | Index scan (`MakeIndexScanSource`) | Source | Walks a B+tree key range (cut into pieces walked on the worker pool), sorts the positions into row-group morsels; rows come out in position order |
 | Filter, Projection, Limit | Operator | Narrow the selection, compute output columns, stop after N rows |
-| Hash join | Sink (build), then operator (probe) | Builds a hash table from the input with the smaller row estimate, probes with the other; output is left columns then right |
-| Nested-loop join | Sink (right side), then operator | Keeps the right side in memory and checks every pair |
+| Hash join | Sink (build), then operator (probe) | Builds a hash table from the input with the smaller row estimate, probes with the other; output is left columns then right. A `LEFT` join pads each left row nothing matched with NULLs: building the right side, per probe batch; building the left side, from a matched flag per build row, in an unmatched phase after the probe (and after any spilled partitions) |
+| Nested-loop join | Sink (right side), then operator | Keeps the right side in memory and checks every pair; a `LEFT` join pads each left row nothing matched, also when the right side is empty |
 | Hash aggregate | Sink, then source | Groups and accumulates COUNT, SUM, AVG, MIN, MAX |
 | Sort, top-n | Sink, then source | Sorts every row, or keeps only the first n with a heap |
 | Result sink (`ResultSink`) | Sink | Turns batches into the result's `Tuple`s |
@@ -389,7 +392,7 @@ Planner::Plan, with a model loaded
   -> model throws?             use the classical order
 ```
 
-The classical search always runs too, as the safety check, so a bad prediction can cost at most 1.5× the classical plan's estimated cost. The `Database` owns the model and gives the planner a non-owning pointer per query.
+The classical search always runs too, as the safety check, so a bad prediction can cost at most 1.5× the classical plan's estimated cost. The `Database` owns the model and gives the planner a non-owning pointer per query. A query with a `LEFT` join never reaches the model: it keeps its written order.
 
 ### Learned eviction
 
@@ -404,10 +407,10 @@ Each falls back to a simple choice if inference fails. On the row store V2 spent
 
 The main gaps today (all from the code):
 
-- **Outer joins are refused.** `LEFT JOIN` throws `LEFT JOIN isn't supported yet` until it is built (8b's second half); `RIGHT` and `FULL JOIN` are parse errors. NULLs themselves follow the SQL standard: queries read them, three-valued logic, aggregates that skip them (NULL over no rows, `COUNT` 0), one NULL group, NULLs last when sorting ascending, and indexes over the non-NULL keys.
+- **Only `LEFT` outer joins.** `LEFT [OUTER] JOIN` works with either build side, spilled or not, but a query with one runs its joins in written order (a query mixing inner and `LEFT` joins can get a slower plan) and refuses a column name two of its tables share. `RIGHT` and `FULL JOIN` are parse errors. NULLs themselves follow the SQL standard: queries read them, three-valued logic, aggregates that skip them (NULL over no rows, `COUNT` 0), one NULL group, NULLs last when sorting ascending, and indexes over the non-NULL keys.
 - **No NULL statistics.** `IS NULL` and `IS NOT NULL` are priced at flat rates, zone maps don't skip on them, and `IS NULL` scans the table.
 - **No functions** (`extract`, `substring`, casts), no `DISTINCT`, subqueries, `WITH`, set operations or window functions. A few shapes the parser accepts are refused when the plan is compiled, such as `GROUP BY` on an expression and `HAVING` with an aggregate.
-- **Table qualifiers are ignored when binding**, so two joined tables with the same column name read the wrong column. TPC-H's prefixed names (`l_`, `o_`, ...) avoid it.
+- **Table qualifiers are ignored when binding**, so two joined tables with the same column name read the wrong column (a query with a `LEFT` join refuses such a name instead). TPC-H's prefixed names (`l_`, `o_`, ...) avoid it.
 - **Joins written in `WHERE`** are priced as joins, but the learned path's check counts only `ON` links, so such a query always gets the classical order.
 - **Read-only SQL.** No `CREATE`, `INSERT`, `UPDATE` or `DELETE`; tables are bulk-loaded.
 - **One query at a time,** and the buffer pool's single latch limits scaling past about 6-8 threads.
