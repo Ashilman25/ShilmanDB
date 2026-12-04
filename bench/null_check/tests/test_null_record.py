@@ -92,13 +92,16 @@ def _fake_run(refuse):
 
 def test_collect_drops_refused_generated_queries():
     stream = list(itertools.islice(gen.query_stream(1), 410))
-    refuse = {stream[3], stream[10]}
+    left = list(itertools.islice(gen.left_query_stream(2), 60))
+    refuse = {stream[3], stream[10], left[5]}
     dropped = []
-    answers = rec.collect(_fake_run(refuse | {c.sql for c in cases.CASES if c.error}), seed=1, count=400, dropped=dropped)
-    assert dropped == [stream[3], stream[10]]
+    answers = rec.collect(_fake_run(refuse | {c.sql for c in cases.CASES if c.error}), seed=1, count=400, dropped=dropped,
+                          left_seed=2, left_count=50)
+    assert dropped == [stream[3], stream[10], left[5]]
     generated = [a for a in answers if a.id.startswith("g")]
-    assert [a.id for a in generated] == [f"g{i:03d}" for i in range(1, 401)]
-    assert [a.sql for a in generated] == [s for s in stream[:402] if s not in refuse]
+    assert [a.id for a in generated] == [f"g{i:03d}" for i in range(1, 451)]
+    assert [a.sql for a in generated[:400]] == [s for s in stream[:402] if s not in refuse]
+    assert [a.sql for a in generated[400:]] == [s for s in left[:51] if s not in refuse]
     assert all("e" not in a.flags and a.rows is not None for a in generated)
 
     hand = [a for a in answers if a.id.startswith("h")]
@@ -107,20 +110,32 @@ def test_collect_drops_refused_generated_queries():
         assert ("e" in answer.flags) == case.error
         assert (answer.rows is None) == case.error
 
+    # The first set, then the LEFT set, so the files only grow.
+    first, second = len(cases.FIRST_CASES), len(cases.LEFT_CASES)
+    assert [a.id for a in answers[:first]] == [c.id for c in cases.FIRST_CASES]
+    assert answers[first].id == "g001" and answers[first + 399].id == "g400"
+    assert [a.id for a in answers[first + 400:first + 400 + second]] == [c.id for c in cases.LEFT_CASES]
+    assert answers[first + 400 + second].id == "g401"
+
 
 def test_collect_stops_after_a_run_of_refusals():
     stream = list(itertools.islice(gen.query_stream(1), 500))
     errors = {c.sql for c in cases.CASES if c.error}
     run_of = rec.MAX_STRAIGHT_REFUSALS
     with pytest.raises(RuntimeError, match="in a row"):
-        rec.collect(_fake_run(errors | set(stream[5:5 + run_of])), seed=1, count=400)
+        rec.collect(_fake_run(errors | set(stream[5:5 + run_of])), seed=1, count=400, left_count=5)
 
     # One short of the limit goes on, and an answer starts the count again.
     one_short = set(stream[5:5 + run_of - 1]) | set(stream[5 + run_of:5 + 2 * run_of - 1])
     dropped = []
-    answers = rec.collect(_fake_run(errors | one_short), seed=1, count=400, dropped=dropped)
+    answers = rec.collect(_fake_run(errors | one_short), seed=1, count=400, dropped=dropped, left_count=5)
     assert len(dropped) == 2 * (run_of - 1)
-    assert sum(a.id.startswith("g") for a in answers) == 400
+    assert sum(a.id.startswith("g") for a in answers) == 405
+
+    # The LEFT stream stops the same way.
+    left = list(itertools.islice(gen.left_query_stream(2), 100))
+    with pytest.raises(RuntimeError, match="in a row"):
+        rec.collect(_fake_run(errors | set(left[2:2 + run_of])), seed=1, count=5, left_count=50)
 
 
 # A stand-in for psycopg: its error classes, as the recorder catches them.
@@ -168,14 +183,20 @@ def test_missing_psycopg_says_how_to_start_the_server(monkeypatch, capsys):
 def test_collect_stops_on_an_unexpected_hand_written_answer():
     ok = cases.CASES[0]
     with pytest.raises(RuntimeError, match=ok.id):
-        rec.collect(_fake_run({ok.sql}), seed=1, count=5)
+        rec.collect(_fake_run({ok.sql}), seed=1, count=5, left_count=5)
     if any(c.error for c in cases.CASES):
         with pytest.raises(RuntimeError, match="answered"):
-            rec.collect(_fake_run(set()), seed=1, count=5)
+            rec.collect(_fake_run(set()), seed=1, count=5, left_count=5)
+
+    # A LEFT case is held to the same rule.
+    left_case = cases.LEFT_CASES[0]
+    errors = {c.sql for c in cases.CASES if c.error}
+    with pytest.raises(RuntimeError, match=left_case.id):
+        rec.collect(_fake_run(errors | {left_case.sql}), seed=1, count=5, left_count=5)
 
 
 def test_written_oracle_diffs_against_itself(tmp_path):
-    answers = rec.collect(_fake_run({c.sql for c in cases.CASES if c.error}), seed=1, count=20)
+    answers = rec.collect(_fake_run({c.sql for c in cases.CASES if c.error}), seed=1, count=20, left_count=20)
     a, b = tmp_path / "a", tmp_path / "b"
     rec.write_oracle(a, answers)
     rec.write_oracle(b, answers)
@@ -198,12 +219,18 @@ def test_committed_files_match_the_kit():
     hand = [line for line in lines if line.startswith("h")]
     assert hand == [rec.query_line(c.id, rec.flags_for(c.sql, c.error), c.sql) for c in cases.CASES]
 
+    # First cases, g001-g400 (first stream), LEFT cases, then g401-g600 (LEFT stream).
+    first, second = len(cases.FIRST_CASES), len(cases.LEFT_CASES)
+    ids = [line.split("|", 1)[0] for line in lines]
+    assert ids == ([c.id for c in cases.FIRST_CASES] + [f"g{i:03d}" for i in range(1, 401)] + [c.id for c in cases.LEFT_CASES]
+                   + [f"g{i:03d}" for i in range(401, 601)])
     generated = [line.split("|", 2) for line in lines if line.startswith("g")]
-    assert [g[0] for g in generated] == [f"g{i:03d}" for i in range(1, 401)]
-    stream = itertools.islice(gen.query_stream(1), 1000)
-    for _, flags, sql in generated:
-        assert flags == rec.flags_for(sql, False)
-        assert any(s == sql for s in stream), f"not from the generator: {sql}"
+    for part, stream in ((generated[:400], itertools.islice(gen.query_stream(1), 1000)),
+                         (generated[400:], itertools.islice(gen.left_query_stream(2), 1000))):
+        for _, flags, sql in part:
+            assert flags == rec.flags_for(sql, False)
+            assert any(s == sql for s in stream), f"not from the generator: {sql}"
+    assert first + second + 600 == len(lines)
 
     answered = {line.split("|", 1)[0] for line in lines if "e" not in line.split("|", 2)[1]}
     assert {p.stem for p in (DATA / "expected").iterdir()} == answered

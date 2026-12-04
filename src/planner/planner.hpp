@@ -16,7 +16,8 @@ class LearnedJoinOptimizer;
 #endif
 
 // Who picked the join order. LEARNED_REJECTED means the model ran but its order wasn't used.
-enum class JoinOrderSource { SINGLE_TABLE, CLASSICAL, LEARNED, LEARNED_REJECTED, FORCED };
+// WRITTEN: a LEFT join keeps the order the query is written in.
+enum class JoinOrderSource { SINGLE_TABLE, CLASSICAL, LEARNED, LEARNED_REJECTED, FORCED, WRITTEN };
 
 [[nodiscard]] constexpr auto ToString(JoinOrderSource s) -> const char* {
     switch (s) {
@@ -25,6 +26,7 @@ enum class JoinOrderSource { SINGLE_TABLE, CLASSICAL, LEARNED, LEARNED_REJECTED,
         case JoinOrderSource::LEARNED:          return "learned";
         case JoinOrderSource::LEARNED_REJECTED: return "learned_rejected";
         case JoinOrderSource::FORCED:           return "forced";
+        case JoinOrderSource::WRITTEN:          return "written";
     }
     return "unknown";
 }
@@ -53,6 +55,7 @@ public:
 
     // Join tables in exactly this order instead of picking one. Plan() throws if the order
     // doesn't list every table once or would need a cross product.
+    // With a LEFT join it must be the written order.
     void SetForcedJoinOrder(std::vector<int> order) { forced_order_ = std::move(order); }
 
     // What scans cost when choosing between a table scan and an index (default: cached reads).

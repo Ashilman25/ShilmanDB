@@ -137,6 +137,7 @@ struct TpchColumns {
     if (tag == "Q12") return TpchColumns{{kText, kDec, kDec}, {}};
     if (tag == "Q14") return TpchColumns{{kDec}, {0}};  // a ratio, not money
     if (tag == "Q19") return TpchColumns{{kDec}, {}};
+    if (tag == "Q13_inner") return TpchColumns{{kBig, kBig}, {}};  // Q13's inner LEFT join, outside the 8
     return std::nullopt;
 }
 

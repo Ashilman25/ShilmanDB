@@ -368,8 +368,83 @@ _MORE: List[str] = [
     "SELECT r_id AS o1, r_v AS o2 FROM rt WHERE r_v NOT BETWEEN 10 AND NULL ORDER BY o1, o2",
 ]
 
-CASES: List[Case] = (
+# LEFT joins: padding, NULL keys on either side, ON terms of every kind, and nesting.
+# An ON names only its table and those before it, back to the last comma.
+_LEFT: List[str] = [
+    # ON terms on one side or both, and WHERE terms above the join.
+    "SELECT n_id AS o1, j_id AS o2, j_w AS o3 FROM nt LEFT JOIN jt ON n_k = j_k ORDER BY o1, o2, o3",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND j_w > 150 ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND n_i > 20 ORDER BY o1, o2",
+    "SELECT n_id AS o1, n_k AS o2 FROM nt LEFT JOIN jt ON n_k = j_k WHERE j_id IS NULL ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k WHERE j_w IS NULL ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k WHERE n_i > 30 OR j_w > 300 ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k WHERE j_w >= 200 ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k WHERE n_i > 20 ORDER BY o1, o2",
+    "SELECT r_id AS o1, n_id AS o2, j_id AS o3 FROM rt, nt LEFT JOIN jt ON n_k = j_k AND n_c = j_c WHERE r_k = n_k ORDER BY o1, o2, o3",
+    "SELECT r_id AS o1, n_id AS o2, j_t AS o3 FROM rt, nt LEFT JOIN jt ON n_d = j_d WHERE r_id = 4 ORDER BY o1, o2, o3",
+
+    # NULL keys, empty sides, residuals that are FALSE or NULL, and a LIMIT.
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_c = j_c ORDER BY o1, o2",
+    "SELECT j_id AS o1, n_id AS o2 FROM jt LEFT JOIN nt ON j_k = n_k ORDER BY o1, o2",
+    "SELECT n_id AS o1, e_id AS o2, e_v AS o3 FROM nt LEFT JOIN et ON n_k = e_k ORDER BY o1, o2, o3",
+    "SELECT COUNT(*) AS o1, COUNT(e_id) AS o2, SUM(e_v) AS o3, MAX(e_s) AS o4 FROM nt LEFT JOIN et ON n_k = e_k",
+    "SELECT e_id AS o1, n_id AS o2 FROM et LEFT JOIN nt ON e_k = n_k ORDER BY o1, o2",
+    "SELECT COUNT(*) AS o1, COUNT(j_id) AS o2, SUM(j_w) AS o3 FROM nt LEFT JOIN jt ON n_k = j_k WHERE n_id > 100",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND n_i < j_w - 150 ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND 1 = 0 ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND NULL = 1 ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND j_t = NULL ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k ORDER BY o1 DESC, o2 LIMIT 7",
+
+    # Inner joins before and after, and two LEFT joins.
+    "SELECT n_id AS o1, r_id AS o2, j_id AS o3 FROM nt JOIN rt ON n_k = r_k LEFT JOIN jt ON r_k = j_k ORDER BY o1, o2, o3",
+    "SELECT n_id AS o1, j_id AS o2, f_id AS o3 FROM nt LEFT JOIN jt ON n_k = j_k JOIN ft ON n_k = f_k ORDER BY o1, o2, o3",
+    "SELECT n_id AS o1, j_id AS o2, f_id AS o3 FROM nt LEFT JOIN jt ON n_k = j_k JOIN ft ON j_k = f_k ORDER BY o1, o2, o3",
+    "SELECT n_id AS o1, j_id AS o2, f_id AS o3 FROM nt LEFT JOIN jt ON n_k = j_k LEFT JOIN ft ON j_k = f_k ORDER BY o1, o2, o3",
+    "SELECT n_k AS o1, COUNT(*) AS o2, COUNT(j_id) AS o3, COUNT(r_id) AS o4 FROM nt LEFT JOIN jt ON n_k = j_k "
+    "LEFT JOIN rt ON j_k = r_k AND r_v > 50 GROUP BY n_k ORDER BY o1, o2, o3, o4",
+
+    # Aggregates, groups and sorts over padded columns.
+    "SELECT n_id AS o1, COUNT(*) AS o2, COUNT(j_id) AS o3, COUNT(j_t) AS o4 FROM nt LEFT JOIN jt ON n_k = j_k "
+    "GROUP BY n_id ORDER BY o1, o2, o3, o4",
+    "SELECT n_k AS o1, SUM(j_w) AS o2, MIN(j_t) AS o3, MAX(j_d) AS o4, AVG(j_m) AS o5 FROM nt LEFT JOIN jt ON n_k = j_k "
+    "GROUP BY n_k ORDER BY o1, o2, o3, o4, o5",
+    "SELECT COUNT(*) AS o1, COUNT(r_id) AS o2, SUM(r_v) AS o3, MIN(r_s) AS o4, MAX(r_d) AS o5, AVG(r_f) AS o6 "
+    "FROM nt LEFT JOIN rt ON n_k = r_k",
+    "SELECT j_c AS o1, COUNT(*) AS o2, SUM(n_i) AS o3 FROM nt LEFT JOIN jt ON n_k = j_k GROUP BY j_c ORDER BY o1, o2, o3",
+    "SELECT r_s AS o1, COUNT(*) AS o2 FROM nt LEFT JOIN rt ON n_k = r_k GROUP BY r_s ORDER BY o1, o2",
+    "SELECT n_k AS o1, j_k AS o2, COUNT(*) AS o3 FROM nt LEFT JOIN jt ON n_k = j_k GROUP BY n_k, j_k HAVING j_k IS NULL "
+    "ORDER BY o1, o2, o3",
+    "SELECT n_id AS o1, j_w AS o2 FROM nt LEFT JOIN jt ON n_k = j_k ORDER BY o2, o1",
+    "SELECT n_id AS o1, j_t AS o2 FROM nt LEFT JOIN jt ON n_k = j_k ORDER BY o2 DESC, o1",
+
+    # Nested loops: no column equality, an ON reading only the right table, a column-free ON.
+    "SELECT n_id AS o1, r_id AS o2 FROM nt LEFT JOIN rt ON n_i > r_v ORDER BY o1, o2",
+    "SELECT n_id AS o1, r_id AS o2 FROM nt LEFT JOIN rt ON n_i < r_v AND n_k <> r_k ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON j_w BETWEEN 100 AND 150 ORDER BY o1, o2",
+    "SELECT n_id AS o1, e_id AS o2 FROM nt LEFT JOIN et ON e_v > 0 ORDER BY o1, o2",
+    "SELECT n_id AS o1, r_id AS o2 FROM nt LEFT JOIN rt ON 1 = 0 ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_k = j_k OR n_i IS NULL ORDER BY o1, o2",
+
+    # LEFT OUTER spelled out, keys of other types, a NOT NULL left side, padded values.
+    "SELECT f_id AS o1, j_id AS o2 FROM ft LEFT OUTER JOIN jt ON f_k = j_k AND f_s IS NOT NULL ORDER BY o1, o2",
+    "SELECT n_id AS o1, j_id AS o2, j_b AS o3 FROM nt LEFT JOIN jt ON n_b = j_b ORDER BY o1, o2, o3",
+    "SELECT n_id AS o1, j_id AS o2 FROM nt LEFT JOIN jt ON n_d = j_d ORDER BY o1, o2",
+    "SELECT r_id AS o1, n_id AS o2, n_s AS o3 FROM rt LEFT JOIN nt ON r_k = n_k AND n_s LIKE 'a%' ORDER BY o1, o2, o3",
+    "SELECT n_id AS o1, r_v + 1 AS o2, r_v IS NULL AS o3, j_w > 100 AS o4 FROM nt LEFT JOIN rt ON n_k = r_k "
+    "LEFT JOIN jt ON r_k = j_k ORDER BY o1, o2, o3, o4",
+    "SELECT * FROM jt LEFT JOIN et ON j_k = e_k WHERE j_id < 4",
+    "SELECT n_i AS o1, j_w AS o2 FROM nt LEFT JOIN jt ON n_k = j_k AND n_i < j_w",
+]
+
+# The first set of cases, h001 to h174.
+FIRST_CASES: List[Case] = (
     [Case(f"h{i:03d}", sql) for i, sql in enumerate(_SQL, start=1)]
     + [Case(f"h{len(_SQL) + i:03d}", sql, error=True) for i, sql in enumerate(_ERRORS, start=1)]
     + [Case(f"h{len(_SQL) + len(_ERRORS) + i:03d}", sql) for i, sql in enumerate(_MORE, start=1)]
 )
+
+# The LEFT cases, numbered on from the first set.
+LEFT_CASES: List[Case] = [Case(f"h{len(FIRST_CASES) + i:03d}", sql) for i, sql in enumerate(_LEFT, start=1)]
+
+CASES: List[Case] = FIRST_CASES + LEFT_CASES

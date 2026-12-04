@@ -77,6 +77,10 @@ void Gather(const ColumnBuffer& buf, const uint32_t* rows, uint32_t n, Vector& o
 // Strings come out plain, pointing where from's strings point; a NULL one is empty.
 void Gather(const Vector& from, const uint32_t* rows, uint32_t n, Vector& out);
 
+// Fills out's rows 0..n-1 with NULLs: each holds its type's placeholder, flagged.
+// A string vector ends up plain, its rows empty.
+void FillNulls(Vector& out, uint32_t n);
+
 // Moves from's values and NULL flags after to's; strings keep pointing where they did.
 void Extend(ColumnBuffer& to, ColumnBuffer&& from);
 

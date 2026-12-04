@@ -109,6 +109,8 @@ struct JoinLocal : LocalState {
     size_t next_right{0};              // the first right row not yet paired with this batch
     std::vector<uint32_t> left_rows;   // per candidate: its left batch row
     std::vector<uint32_t> right_rows;  // per candidate: its right row
+    std::vector<uint8_t> matched;      // LEFT: per left batch row, 1 once a pair passed
+    uint32_t pad_waiting{0};           // LEFT: the batch's unmatched rows in left_rows, going out next
     EvalScratch scratch;
 
     JoinLocal() : left_rows(kBatchSize), right_rows(kBatchSize) {}
@@ -126,18 +128,32 @@ public:
     [[nodiscard]] std::unique_ptr<LocalState> MakeLocal() const override { return std::make_unique<JoinLocal>(); }
 
     // Candidate b * active + k: active left row k, right row next + b.
-    // HAVE_MORE_OUTPUT while right rows remain for this batch; in is left untouched.
+    // HAVE_MORE_OUTPUT while right rows, or a LEFT join's padded rows, remain
+    // for this batch; in is left untouched.
     OpResult Execute(Batch& in, Batch& out, LocalState* local) const override {
         assert(right_->ready && "the right side must be finalized before the join runs");
         auto& l = static_cast<JoinLocal&>(*local);
         ShapeBatch(out, spec_.types);
+        if (l.pad_waiting > 0) {
+            EmitPadded(in, out, l, std::exchange(l.pad_waiting, 0));
+            return OpResult::NEED_INPUT;
+        }
         const uint32_t active = in.Active();
         const size_t right = right_->store.rows;
         if (active == 0 || right == 0) {
-            out.Reset(0);
             l.next_right = 0;
+            // With no right row, a LEFT join pads every left row.
+            if (!spec_.left_outer) {
+                out.Reset(0);
+                return OpResult::NEED_INPUT;
+            }
+            for (uint32_t k = 0; k < active; ++k) l.left_rows[k] = in.sel[k];
+            EmitPadded(in, out, l, active);
             return OpResult::NEED_INPUT;
         }
+        // A LEFT join with a predicate tracks which left rows paired; without one, all do.
+        const bool tracks = spec_.left_outer && spec_.predicate != nullptr;
+        if (tracks && l.next_right == 0) l.matched.assign(kBatchSize, 0);
 
         const auto block = static_cast<uint32_t>(std::min<size_t>(std::max(1u, kBatchSize / active), right - l.next_right));
         const uint32_t n = block * active;
@@ -154,10 +170,25 @@ public:
         for (size_t s = 0; s < lefts; ++s) Gather(in.slots[spec_.left_slots[s]], l.left_rows.data(), n, out.slots[s]);
         for (size_t s = 0; s < spec_.right_slots.size(); ++s) Gather(right_->store.columns[s], l.right_rows.data(), n, out.slots[lefts + s]);
         if (spec_.predicate) spec_.predicate->Select(out, out.sel, l.scratch);
+        if (tracks) {
+            for (uint32_t i = 0; i < out.Active(); ++i) l.matched[l.left_rows[out.sel[i]]] = 1;
+        }
 
         l.next_right += block;
         if (l.next_right < right) return OpResult::HAVE_MORE_OUTPUT;
         l.next_right = 0;
+        if (!tracks) return OpResult::NEED_INPUT;
+
+        // The rows no pair passed go out next, now if no pair is waiting.
+        uint32_t unmatched = 0;
+        for (uint32_t k = 0; k < active; ++k) {
+            if (l.matched[in.sel[k]] == 0) l.left_rows[unmatched++] = in.sel[k];
+        }
+        if (unmatched > 0 && out.Active() > 0) {
+            l.pad_waiting = unmatched;
+            return OpResult::HAVE_MORE_OUTPUT;
+        }
+        if (unmatched > 0) EmitPadded(in, out, l, unmatched);
         return OpResult::NEED_INPUT;
     }
 
@@ -165,6 +196,15 @@ public:
     void PipelineDone() override { right_.reset(); }
 
 private:
+    // LEFT: writes m padded rows, left rows left_rows[0..m) beside NULL right slots.
+    void EmitPadded(const Batch& in, Batch& out, JoinLocal& l, uint32_t m) const {
+        out.Reset(m);
+        if (m == 0) return;
+        const size_t lefts = spec_.left_slots.size();
+        for (size_t s = 0; s < lefts; ++s) Gather(in.slots[spec_.left_slots[s]], l.left_rows.data(), m, out.slots[s]);
+        for (size_t s = 0; s < spec_.right_slots.size(); ++s) FillNulls(out.slots[lefts + s], m);
+    }
+
     NestedLoopSpec spec_;
     std::shared_ptr<const RightRows> right_;
 };

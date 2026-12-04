@@ -18,11 +18,13 @@ struct NestedLoopSpec {
     std::vector<uint32_t> left_slots;         // left batch slots, copied to candidate slots 0..
     std::vector<uint32_t> right_slots;        // right batch slots the sink keeps, placed after the left ones
     std::vector<VType> types;                 // one per candidate slot
+    bool left_outer{false};                   // LEFT: left rows no pair passes go out with NULL right slots
 };
 
 // The sink keeps the whole right side, strings and NULL flags in its own buffers.
 // Once it's finalized, the operator pairs each left batch with it, one block per
-// call, keeping the pairs whose predicate is TRUE (never NULL).
+// call, keeping the pairs whose predicate is TRUE (never NULL). A LEFT join then
+// hands out each left row no pair kept, once, beside NULL right slots.
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeNestedLoopJoin(NestedLoopSpec spec);
 
 }  // namespace shilmandb::parallel

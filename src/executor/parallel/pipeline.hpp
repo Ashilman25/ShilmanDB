@@ -115,11 +115,11 @@ public:
     // Const, since workers share the operator; their own state goes in local.
     virtual OpResult Execute(Batch& in, Batch& out, LocalState* local) const = 0;
 
-    // After this worker's last morsel (and after each
-    // spill phase): flush what it buffered for later.
+    // After this worker's last morsel (and after each earlier
+    // operator's phase): flush what it buffered for later.
     virtual void FinishMorsels(LocalState* local) const;
 
-    // Spilled partitions waiting after the source's morsels and earlier spill phases.
+    // Spilled partitions waiting after the source's morsels and earlier operators' phases.
     // Known before the pipeline starts.
     [[nodiscard]] virtual size_t SpilledPartitionCount() const;
 
@@ -127,6 +127,15 @@ public:
     // Strings in a batch stay valid until this worker's next NextSpilledBatch or StartSpilledPartition.
     virtual void StartSpilledPartition(size_t p, LocalState* local) const;
     virtual bool NextSpilledBatch(LocalState* local, Batch& out) const;
+
+    // Tasks of rows no probe row matched, run after this operator's spill phase.
+    // Known before the pipeline starts.
+    [[nodiscard]] virtual size_t UnmatchedTaskCount() const;
+
+    // Starts unmatched task `task` for this worker; NextUnmatchedBatch then hands out its batches.
+    // Strings in a batch stay valid until this worker's next NextUnmatchedBatch or StartUnmatchedTask.
+    virtual void StartUnmatchedTask(size_t task, LocalState* local) const;
+    virtual bool NextUnmatchedBatch(LocalState* local, Batch& out) const;
 
     // After Combine, before the sink's Finalize: frees what the operator still holds (a build table).
     virtual void PipelineDone();
@@ -175,9 +184,10 @@ struct Pipeline {
 // Every slot comes out with no NULLs.
 void ShapeBatch(Batch& batch, const std::vector<VType>& types);
 
-// Runs one pipeline: morsels through the operators into the sink, then each spilled operator's
-// partitions, then Combine, the source's and every operator's PipelineDone, then Finalize.
-// Several workers run with a pool, 2+ threads and 2+ morsels or spilled partitions; the
+// Runs one pipeline: morsels through the operators into the sink, then per operator in order
+// its spilled partitions and its unmatched tasks, each phase's rows through the operators after it,
+// then Combine, the source's and every operator's PipelineDone, then Finalize.
+// Several workers run with a pool, 2+ threads and 2+ morsels or phase tasks; the
 // buffer pool is concurrent only while they run. With ctx.op_stats set, steps charge their nodes.
 void RunPipeline(Pipeline& p, QueryContext& ctx);
 

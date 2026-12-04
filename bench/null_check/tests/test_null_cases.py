@@ -168,17 +168,78 @@ def test_ordered_hand_cases_order_by_exactly_their_outputs():
     assert _select_items("SELECT a AS o1, b IN (1, 2) AS o2, 'x, y' AS o3 FROM t") == ["a AS o1", "b IN (1, 2) AS o2", "'x, y' AS o3"]
 
 
+OWNER = {c.name: t.name for t in cases.TABLES for c in t.columns}
+JOIN = re.compile(r" (LEFT OUTER JOIN|LEFT JOIN|JOIN) (\w+) ON ")
+
+
+# Join rules sql breaks ([] for none): LEFT only in LEFT [OUTER] JOIN <table> ON,
+# OUTER only after LEFT, no RIGHT or FULL, and an ON names only its table
+# and earlier ones back to the last comma, the way Postgres binds it.
+def join_problems(sql: str) -> list:
+    problems = []
+    bare = re.sub(r"'[^']*'", "''", sql)
+    if re.search(r"\b(RIGHT|FULL)\b", bare):
+        problems.append("RIGHT or FULL")
+    for m in re.finditer(r"\bOUTER\b", bare):
+        if not bare[:m.start()].endswith("LEFT "):
+            problems.append("OUTER outside LEFT OUTER JOIN")
+    for m in re.finditer(r"\bLEFT\b", bare):
+        if not re.match(r"LEFT (OUTER )?JOIN \w+ ON ", bare[m.start():]):
+            problems.append("LEFT outside LEFT [OUTER] JOIN <table> ON")
+
+    source = re.split(r" WHERE | GROUP BY | ORDER BY | LIMIT ", bare.split(" FROM ", 1)[1])[0]
+    parts = JOIN.split(source)
+    chain = [parts[0].split(", ")[-1]]
+    for _, table, on in zip(parts[1::3], parts[2::3], parts[3::3]):
+        named = {OWNER[n] for n in re.findall(r"\b[a-z]_[a-z]+\b", on) if n in OWNER}
+        outside = named - set(chain) - {table}
+        if outside:
+            problems.append(f"ON {on!r} names {sorted(outside)}, outside its join")
+        chain.append(table)
+    return problems
+
+
+def test_join_problems_catch_each_form():
+    assert join_problems("SELECT n_id FROM nt LEFT JOIN jt ON n_k = j_k AND n_s LIKE 'a_b'") == []
+    assert join_problems("SELECT n_id FROM nt LEFT OUTER JOIN jt ON n_k = j_k JOIN ft ON n_k = f_k") == []
+    assert join_problems("SELECT n_id FROM rt, nt LEFT JOIN jt ON n_k = j_k WHERE r_k = n_k") == []
+    assert join_problems("SELECT n_id FROM nt LEFT JOIN jt ON j_w > 1") == []
+    assert join_problems("SELECT n_id FROM nt RIGHT JOIN jt ON n_k = j_k")
+    assert join_problems("SELECT n_id FROM nt FULL OUTER JOIN jt ON n_k = j_k")
+    assert join_problems("SELECT n_id FROM nt OUTER JOIN jt ON n_k = j_k")
+    assert join_problems("SELECT n_id FROM nt LEFT jt ON n_k = j_k")
+    assert join_problems("SELECT n_id FROM rt, nt LEFT JOIN jt ON r_k = j_k")
+    assert join_problems("SELECT n_id FROM nt LEFT JOIN jt ON n_k = f_k JOIN ft ON n_k = f_k")
+    assert join_problems("SELECT n_id FROM nt WHERE n_s = 'LEFT'") == []
+
+
 def test_hand_cases_stay_in_the_subset():
     ids = [c.id for c in cases.CASES]
     assert len(ids) == len(set(ids)) and len(ids) >= 100
     assert all(re.fullmatch(r"h\d{3}", i) for i in ids)
+    assert ids == [f"h{i:03d}" for i in range(1, len(ids) + 1)]
     for c in cases.CASES:
         sql = c.sql
         assert sql.startswith("SELECT ") and " FROM " in sql, c.id
-        for banned in ("/", "--", ";", "|", "DISTINCT", "COALESCE", "NULLIF", " OUTER ", "LEFT ", "RIGHT ", "FULL "):
+        for banned in ("/", "--", ";", "|", "DISTINCT", "COALESCE", "NULLIF"):
             assert banned not in sql, f"{c.id}: {banned!r}"
+        assert not join_problems(sql), f"{c.id}: {join_problems(sql)}"
         if " HAVING " in sql:
             having = sql.split(" HAVING ")[1].split(" ORDER BY ")[0]
             assert not re.search(r"\b(COUNT|SUM|AVG|MIN|MAX)\s*\(", having), c.id
         if " LIMIT " in sql:
             assert " ORDER BY " in sql, c.id
+
+
+def test_left_cases_follow_the_first_set():
+    assert cases.CASES == cases.FIRST_CASES + cases.LEFT_CASES
+    assert [c.id for c in cases.FIRST_CASES][-1] == "h174"
+    assert len(cases.LEFT_CASES) >= 40
+    assert not any(" LEFT " in c.sql for c in cases.FIRST_CASES)
+    assert all(" LEFT " in c.sql and not c.error for c in cases.LEFT_CASES)
+
+    text = "\n".join(c.sql for c in cases.LEFT_CASES)
+    for pattern in (r"LEFT OUTER JOIN", r"LEFT JOIN \w+ ON \w+ = \w+ LEFT JOIN", r"JOIN \w+ ON \w+ = \w+ LEFT JOIN",
+                    r"LEFT JOIN \w+ ON \w+ = \w+ JOIN", r"FROM \w+, \w+ LEFT JOIN", r"LEFT JOIN et ", r"FROM et LEFT JOIN",
+                    r" AND 1 = 0", r"ON 1 = 0", r" IS NULL ORDER BY", r"COUNT\(j_id\)", r" LIMIT ", r"GROUP BY j_c"):
+        assert re.search(pattern, text), pattern

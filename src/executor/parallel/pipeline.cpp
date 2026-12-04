@@ -126,32 +126,50 @@ void FinishOperators(const Pipeline& p, Worker& w, size_t first, const std::atom
     }
 }
 
-// Operator k's next spilled batch, timed and counted into its step when profiling.
-bool NextSpilledBatch(const Pipeline& p, Worker& w, size_t k) {
+// An operator's phases after the morsels: its spilled partitions, then its unmatched rows.
+enum class Phase { SPILLED, UNMATCHED };
+
+// Starts one task of an operator's phase.
+void StartTask(const Operator& op, Phase phase, size_t task, LocalState* local) {
+    if (phase == Phase::SPILLED) {
+        op.StartSpilledPartition(task, local);
+    } else {
+        op.StartUnmatchedTask(task, local);
+    }
+}
+
+// The next batch of the operator's current phase task.
+bool NextTaskBatch(const Operator& op, Phase phase, LocalState* local, Batch& out) {
+    return phase == Phase::SPILLED ? op.NextSpilledBatch(local, out) : op.NextUnmatchedBatch(local, out);
+}
+
+// Operator k's next batch in a phase, timed and counted into its step when profiling.
+bool NextPhaseBatch(const Pipeline& p, Worker& w, size_t k, Phase phase) {
     Batch& out = w.batches[k + 1];
-    if (w.profile == nullptr) return p.operators[k]->NextSpilledBatch(w.operators[k].get(), out);
+    if (w.profile == nullptr) return NextTaskBatch(*p.operators[k], phase, w.operators[k].get(), out);
     const auto start = Clock::now();
-    const bool more = p.operators[k]->NextSpilledBatch(w.operators[k].get(), out);
+    const bool more = NextTaskBatch(*p.operators[k], phase, w.operators[k].get(), out);
     w.profile->time[k + 1] += Clock::now() - start;
     if (more) w.profile->rows[k + 1] += out.Active();
     return more;
 }
 
-// Takes operator k's spilled partitions until none are left, the sink is done, or another
-// worker failed. Each batch goes through the operators after k, as a morsel's would.
-void RunSpilled(Pipeline& p, Worker& w, size_t k, std::atomic<size_t>& next, const std::atomic<bool>& stop, size_t parts) {
+// Takes operator k's tasks of a phase until none are left, the sink
+// is done, or another worker failed. Each batch goes through the operators
+// after k, as a morsel's would.
+void RunPhase(Pipeline& p, Worker& w, size_t k, Phase phase, std::atomic<size_t>& next, const std::atomic<bool>& stop, size_t tasks) {
     const Operator& op = *p.operators[k];
     while (!stop.load(std::memory_order_relaxed) && !p.sink->Done()) {
-        const size_t part = next.fetch_add(1, std::memory_order_relaxed);
-        if (part >= parts) return;
+        const size_t task = next.fetch_add(1, std::memory_order_relaxed);
+        if (task >= tasks) return;
         if (w.profile == nullptr) {
-            op.StartSpilledPartition(part, w.operators[k].get());
+            StartTask(op, phase, task, w.operators[k].get());
         } else {
             const auto start = Clock::now();
-            op.StartSpilledPartition(part, w.operators[k].get());
+            StartTask(op, phase, task, w.operators[k].get());
             w.profile->time[k + 1] += Clock::now() - start;
         }
-        while (!stop.load(std::memory_order_relaxed) && !p.sink->Done() && NextSpilledBatch(p, w, k)) Push(p, w, k + 1);
+        while (!stop.load(std::memory_order_relaxed) && !p.sink->Done() && NextPhaseBatch(p, w, k, phase)) Push(p, w, k + 1);
     }
 }
 
@@ -287,6 +305,19 @@ bool Operator::NextSpilledBatch(LocalState*, Batch&) const {
     return false;
 }
 
+// Most operators keep no rows to hand out after their probe.
+size_t Operator::UnmatchedTaskCount() const {
+    return 0;
+}
+
+// Never called on an operator with no unmatched tasks.
+void Operator::StartUnmatchedTask(size_t, LocalState*) const {}
+
+// No unmatched tasks, so no batches.
+bool Operator::NextUnmatchedBatch(LocalState*, Batch&) const {
+    return false;
+}
+
 // Most operators hold nothing past their pipeline.
 void Operator::PipelineDone() {}
 
@@ -307,8 +338,9 @@ void ShapeBatch(Batch& batch, const std::vector<VType>& types) {
     for (const VType& t : types) batch.slots.emplace_back(t);
 }
 
-// Morsels, then each spilled operator's partitions, shared by atomic counters; a phase
-// starts once every worker finishes the last. Combine goes in worker order, as before.
+// Morsels, then per operator its spilled partitions and its unmatched tasks, shared by atomic
+// counters; a phase starts once every worker finishes the last. Each phase's rows pass the
+// later operators before their own phases start. Combine goes in worker order, as before.
 void RunPipeline(Pipeline& p, QueryContext& ctx) {
     // Pool tasks inside Prepare (an index walk) add thread time beyond the caller's wall time.
     OperatorStatsMap* stats = ctx.op_stats;
@@ -317,13 +349,15 @@ void RunPipeline(Pipeline& p, QueryContext& ctx) {
     p.source->Prepare(ctx);
     if (stats != nullptr) ChargeTime(*stats, p.source_node, Clock::now() - start + ctx.task_extra);
 
-    // Spilled partitions are known up front, so the workers are sized once for both.
+    // Every phase's task count is known up front, so workers are sized once.
     const size_t morsels = p.source->MorselCount();
     std::vector<size_t> spilled(p.operators.size(), 0);
+    std::vector<size_t> unmatched(p.operators.size(), 0);
     size_t most = morsels;
     for (size_t k = 0; k < p.operators.size(); ++k) {
         spilled[k] = p.operators[k]->SpilledPartitionCount();
-        most = std::max(most, spilled[k]);
+        unmatched[k] = p.operators[k]->UnmatchedTaskCount();
+        most = std::max({most, spilled[k], unmatched[k]});
     }
     const unsigned workers = WorkersFor(ctx, most);
     std::vector<Worker> locals;
@@ -340,13 +374,17 @@ void RunPipeline(Pipeline& p, QueryContext& ctx) {
             RunMorsels(p, locals[w], next, stop, morsels, started[w]);
             FinishOperators(p, locals[w], 0, stop);
         });
+
         for (size_t k = 0; k < p.operators.size(); ++k) {
-            if (spilled[k] == 0) continue;
-            std::atomic<size_t> next_part{0};
-            OnWorkers(ctx, workers, stop, [&](unsigned w) {
-                RunSpilled(p, locals[w], k, next_part, stop, spilled[k]);
-                FinishOperators(p, locals[w], k + 1, stop);
-            });
+            for (const Phase phase : {Phase::SPILLED, Phase::UNMATCHED}) {
+                const size_t tasks = phase == Phase::SPILLED ? spilled[k] : unmatched[k];
+                if (tasks == 0) continue;
+                std::atomic<size_t> next_task{0};
+                OnWorkers(ctx, workers, stop, [&](unsigned w) {
+                    RunPhase(p, locals[w], k, phase, next_task, stop, tasks);
+                    FinishOperators(p, locals[w], k + 1, stop);
+                });
+            }
         }
     }
 

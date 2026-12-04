@@ -16,8 +16,11 @@ namespace shilmandb {
 // the OR of each branch's own filters on it. Every original conjunct stays.
 // tables_of marks a column it can't place with -1; such parts stay put.
 // Nothing equal to a conjunct already there is added again.
+// Nothing is added that reads an unfiltered table (a LEFT join's right side).
 [[nodiscard]] std::vector<std::unique_ptr<Expression>> FactorOrConjuncts(
     std::vector<std::unique_ptr<Expression>> conjuncts,
-    const std::function<std::unordered_set<int>(const Expression&)>& tables_of);
+    const std::function<std::unordered_set<int>(const Expression&)>& tables_of,
+    const std::unordered_set<int>& unfiltered = {}
+);
 
 }  // namespace shilmandb

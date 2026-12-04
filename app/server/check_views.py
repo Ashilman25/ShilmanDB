@@ -38,9 +38,11 @@ PENDING_TEXT = "Verdict once the second answer is back."
 REASK_LINE = "Re-asked with a reading named. Not part of the test, so its rates don't apply here."
 UNREAD = "Not checked, because the SQL couldn't be read."
 TRAP_FALLBACK = "The SQL uses something today's engine runs wrong."
-GUARD_REASON = "The SQL couldn't be checked, and it mentions an outer join, which today's engine doesn't run yet."
-READ_GUARD_REASON = "The SQL uses an outer join, which today's engine doesn't run yet."
-LEFT_JOIN_REASON = "The SQL uses LEFT JOIN, and today's engine doesn't run outer joins yet."
+GUARD_REASON = "The SQL couldn't be checked, and it mentions an outer join, which the analyst isn't tested on yet."
+READ_GUARD_REASON = "The SQL uses an outer join, which the analyst isn't tested on yet."
+LEFT_JOIN_REASON = "The SQL uses LEFT JOIN, and the analyst isn't tested on outer joins yet."
+NOT_LEFT_REASON = ("The SQL couldn't be checked, and it mentions an outer join other than LEFT JOIN, which today's engine doesn't run yet.")
+READ_NOT_LEFT_REASON = "The SQL uses an outer join other than LEFT JOIN, which today's engine doesn't run yet."
 
 
 # Raises ValueError unless value is one of the allowed ones.
@@ -93,12 +95,15 @@ def _fallback(result) -> tuple[str, str | None]:
 
 
 # Plain reasons the checks refuse this SQL, from the engine traps evidence.
+# Typed SQL runs LEFT JOIN (left_join_runs): only its other traps and outer joins count.
 def trap_reason(result) -> str:
     evidence = result.evidence if result is not None else {}
+    if evidence.get("guard") and evidence.get("not_left"):
+        return READ_NOT_LEFT_REASON if evidence.get("readable") else NOT_LEFT_REASON
     if evidence.get("guard"):
         return READ_GUARD_REASON if evidence.get("readable") else GUARD_REASON
 
-    reasons = [LEFT_JOIN_REASON] if evidence.get("left_join") else []
+    reasons = [LEFT_JOIN_REASON] if evidence.get("left_join") and not evidence.get("left_join_runs") else []
 
     repeated = evidence.get("repeated_tables") or []
     if repeated:

@@ -400,6 +400,108 @@ class _Gen:
         tail = self.order_tail(len(exprs), grouped and self.chance(0.8))
         return f"SELECT {self.select_list(exprs)} FROM {source}{where}{group}{tail}"
 
+    # LEFT joins
+
+    # A key pair from a table in keyed to one outside used, by weight.
+    def pair_from(self, keyed: List[str], used: List[str]) -> Tuple[str, str, str, str]:
+        return self.weighted([(p, w) for p, w in WEIGHTED_PAIRS if p[0] in keyed and p[2] not in used])
+
+    # An extra ON term: both sides, the left only, the right only, or no column.
+    def on_term(self, left: List[Col], right: List[Col]) -> str:
+        how = self.weighted([("both", 4), ("left", 3), ("right", 3), ("none", 1)])
+        if how == "both":
+            return self.cross_term(left, right)
+        if how == "left":
+            return self.leaf(left)
+        if how == "right":
+            return self.leaf(right)
+        return self.pick(["1 = 0", "1 = 1", "NULL = 1"])
+
+    # "LEFT JOIN", now and then spelled with OUTER.
+    def left_words(self) -> str:
+        return "LEFT OUTER JOIN" if self.chance(0.15) else "LEFT JOIN"
+
+    # "ON key = key", maybe with one more term.
+    def left_on(self, key: str, left: List[Col], right: List[Col]) -> str:
+        return key + (" AND " + self.on_term(left, right) if self.chance(0.4) else "")
+
+    # One or two LEFT joins, inner joins around them, or a comma table in front.
+    # Gives the source, every column, the columns a LEFT join may pad, and WHERE terms.
+    def from_left(self) -> Tuple[str, List[Col], List[Col], List[str]]:
+        shape = self.weighted([("left", 30), ("loop", 8), ("inner_left", 14), ("left_inner", 14), ("left_left", 20), ("comma", 14)])
+        a, ka, b, kb = self.weighted(WEIGHTED_PAIRS)
+        ab = TABLE_COLS[a] + TABLE_COLS[b]
+        if shape == "inner_left":
+            _, kx, c, kc = self.pair_from([a, b], [a, b])
+            on = self.left_on(f"{kx} = {kc}", ab, TABLE_COLS[c])
+            source = f"{a} JOIN {b} ON {ka} = {kb} {self.left_words()} {c} ON {on}"
+            return source, ab + TABLE_COLS[c], list(TABLE_COLS[c]), []
+
+        key = self.cross_term(TABLE_COLS[a], TABLE_COLS[b]) if shape == "loop" else f"{ka} = {kb}"
+        source = f"{a} {self.left_words()} {b} ON {self.left_on(key, TABLE_COLS[a], TABLE_COLS[b])}"
+        cols, padded, terms = ab, list(TABLE_COLS[b]), []
+        if shape in ("left_inner", "left_left"):
+            keyed = [b] if shape == "left_left" and self.chance(0.6) else [a, b]
+            _, kx, c, kc = self.pair_from(keyed, [a, b])
+            join = "JOIN" if shape == "left_inner" else self.left_words()
+            source += f" {join} {c} ON {kx} = {kc}"
+            cols = cols + TABLE_COLS[c]
+            if shape == "left_left":
+                padded = padded + TABLE_COLS[c]
+                
+        elif shape == "comma":
+            z, kz, _, kw = self.weighted([(p, w) for p, w in WEIGHTED_PAIRS if p[2] == a and p[0] not in (a, b)])
+            source = f"{z}, {source}"
+            cols = TABLE_COLS[z] + cols
+            if self.chance(0.7):
+                terms.append(f"{kz} = {kw}")
+                
+        return source, cols, padded, terms
+
+    # A WHERE of the terms, maybe with one more: an anti-join (padded IS NULL),
+    # a condition on the padded columns, or one on every column.
+    def left_where(self, terms: List[str], cols: List[Col], padded: List[Col], p: float) -> str:
+        terms = list(terms)
+        if self.chance(p):
+            how = self.weighted([("anti", 2), ("padded", 4), ("any", 4)])
+            if how == "anti":
+                terms.append(f"{self.pick(padded).name} IS {'NOT ' if self.chance(0.3) else ''}NULL")
+            else:
+                terms.append(self.predicate(padded if how == "padded" else cols, 2))
+                
+        return " WHERE " + " AND ".join(terms) if terms else ""
+
+    # One query over LEFT joins: plain rows, a global aggregate or groups.
+    def left_query(self) -> str:
+        source, cols, padded, terms = self.from_left()
+        shape = self.weighted([("filter", 45), ("global", 20), ("grouped", 35)])
+        if shape == "filter":
+            exprs = [self.value(cols).sql for _ in range(self.rng.randint(1, 3))]
+            if self.chance(0.3):
+                exprs.append(self.pick(padded).name)
+                
+            where = self.left_where(terms, cols, padded, 0.6)
+            return f"SELECT {self.select_list(exprs)} FROM {source}{where}{self.order_tail(len(exprs), self.chance(0.7))}"
+
+        grouped = shape == "grouped"
+        keys = []
+        if grouped:
+            keys = [self.pick(padded if self.chance(0.4) else cols).name]
+            if self.chance(0.3):
+                second = self.pick(cols).name
+                if second not in keys:
+                    keys.append(second)
+
+        aggs = [self.aggregate(cols).sql for _ in range(self.rng.randint(1, 3))]
+        if self.chance(0.5):
+            aggs.append(f"COUNT({self.pick(padded).name})")
+            
+        exprs = keys + aggs
+        where = self.left_where(terms, cols, padded, 0.4)
+        group = f" GROUP BY {', '.join(keys)}" if keys else ""
+        tail = self.order_tail(len(exprs), grouped and self.chance(0.8))
+        return f"SELECT {self.select_list(exprs)} FROM {source}{where}{group}{tail}"
+
 
 # Queries forever, each new one once; the same seed gives the same stream.
 def query_stream(seed: int) -> Iterator[str]:
@@ -415,6 +517,23 @@ def query_stream(seed: int) -> Iterator[str]:
 # The first count queries of seed's stream.
 def generate(seed: int = 1, count: int = 400) -> List[str]:
     stream = query_stream(seed)
+    return [next(stream) for _ in range(count)]
+
+
+# LEFT join queries forever, each new one once, from their own seeded stream.
+def left_query_stream(seed: int) -> Iterator[str]:
+    g = _Gen(seed)
+    seen = set()
+    while True:
+        sql = g.left_query()
+        if sql not in seen:
+            seen.add(sql)
+            yield sql
+
+
+# The first count queries of seed's LEFT stream.
+def generate_left(seed: int = 2, count: int = 200) -> List[str]:
+    stream = left_query_stream(seed)
     return [next(stream) for _ in range(count)]
 
 

@@ -120,6 +120,8 @@ target_include_directories(or_factoring_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 target_compile_definitions(or_factoring_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
 shilmandb_add_test(columnar_scan_cost_test planner/columnar_scan_cost_test.cpp)
 shilmandb_add_test(nullability_test planner/nullability_test.cpp)
+shilmandb_add_test(left_join_placement_test planner/left_join_placement_test.cpp)
+target_compile_definitions(left_join_placement_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt")
 
 # Parallel executor tests
 shilmandb_add_test(parallel_vector_test executor/parallel/vector_test.cpp)
@@ -185,6 +187,9 @@ shilmandb_add_test(null_oracle_reader_test integration/null_oracle_reader_test.c
 target_compile_definitions(null_oracle_reader_test PRIVATE NULL_ORACLE_DIR="${NULL_ORACLE_DIR}")
 shilmandb_add_test(parallel_null_oracle_test integration/parallel_null_oracle_test.cpp)
 target_compile_definitions(parallel_null_oracle_test PRIVATE NULL_ORACLE_DIR="${NULL_ORACLE_DIR}")
+shilmandb_add_test(parallel_left_join_tpch_test integration/parallel_left_join_tpch_test.cpp)
+target_include_directories(parallel_left_join_tpch_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(parallel_left_join_tpch_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
 shilmandb_add_test(eviction_sim_test integration/eviction_sim_test.cpp)
 target_include_directories(eviction_sim_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 if(APPLE)

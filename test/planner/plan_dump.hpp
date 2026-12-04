@@ -153,6 +153,7 @@ inline std::string ReadColumnsText(const std::optional<std::vector<uint32_t>>& c
 inline std::string KeyText(const std::optional<Value>& key) { return key ? ValueText(*key) : "none"; }
 
 // One node and its subtree: header, "| " detail lines, children two spaces deeper.
+// A LEFT join's header says LEFT; an inner join's says nothing more.
 inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
     const std::string pad(static_cast<size_t>(depth) * 2, ' ');
     const auto line = [&](const std::string& text) { out += pad + text + "\n"; };
@@ -185,14 +186,14 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
         }
         case PlanNodeType::HASH_JOIN: {
             const auto& n = static_cast<const HashJoinPlanNode&>(node);
-            line("HashJoin");
+            line(n.join_type == JoinType::LEFT ? "HashJoin LEFT" : "HashJoin");
             detail("schema", SchemaText(n.output_schema));
             detail("predicate", ExprText(n.join_predicate.get()));
             break;
         }
         case PlanNodeType::NESTED_LOOP_JOIN: {
             const auto& n = static_cast<const NestedLoopJoinPlanNode&>(node);
-            line("NestedLoopJoin");
+            line(n.join_type == JoinType::LEFT ? "NestedLoopJoin LEFT" : "NestedLoopJoin");
             detail("schema", SchemaText(n.output_schema));
             detail("predicate", ExprText(n.predicate.get()));
             break;

@@ -203,3 +203,75 @@ def test_generator_covers_every_shape():
     assert sum(" CASE WHEN " in q and " ELSE " not in q.split("CASE WHEN", 1)[1].split(" END")[0] for q in queries) >= 5
     for table in cases.TABLES:
         assert sum(re.search(rf"\b{table.name}\b", q) is not None for q in queries) >= 10, table.name
+
+
+# The join rules, from the cases tests.
+def _join_problems(sql: str) -> List[str]:
+    spec = importlib.util.spec_from_file_location("nc_test_null_cases", HERE / "test_null_cases.py")
+    if "nc_test_null_cases" not in sys.modules:
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["nc_test_null_cases"] = module
+        spec.loader.exec_module(module)
+    return sys.modules["nc_test_null_cases"].join_problems(sql)
+
+
+def test_left_generator_is_deterministic():
+    first = gen.generate_left(2)
+    assert len(first) == 200 and len(set(first)) == 200
+    assert first == gen.generate_left(2)
+    assert gen.generate_left(3) != first
+    assert not set(first) & set(gen.generate(1))
+
+
+def test_left_generated_sql_stays_in_the_subset():
+    for sql in gen.generate_left(2):
+        assert sql.startswith("SELECT ") and " FROM " in sql and " LEFT " in sql, sql
+        for banned in ("/", "--", ";", "|", "COALESCE", "NULLIF", "DISTINCT", "HAVING", "SELECT *", "\n"):
+            assert banned not in sql, f"{banned!r} in {sql}"
+        assert not _join_problems(sql), f"{_join_problems(sql)} in {sql}"
+        for word in re.findall(r"([A-Za-z_][A-Za-z_0-9]*)\s*\(", sql):
+            assert word.upper() in NOT_FUNCTIONS, f"function {word} in {sql}"
+        for literal in re.findall(r"(?<![\w.'])(\d+)(?![\w.'])", sql):
+            assert int(literal) < 2**31, sql
+
+        outputs = _outputs(sql)
+        assert outputs == [f"o{i + 1}" for i in range(len(outputs))] and outputs, sql
+        if " ORDER BY " in sql:
+            keys = [item.split()[0] for item in _clause(sql, " ORDER BY ", [" LIMIT "]).split(", ")]
+            assert sorted(keys) == sorted(outputs), sql
+        else:
+            assert " LIMIT " not in sql, sql
+
+        assert "CASE" not in _clause(sql, " WHERE ", [" GROUP BY ", " ORDER BY "]), sql
+        group = _clause(sql, " GROUP BY ", [" ORDER BY "])
+        if group:
+            assert all(key in OWNER for key in group.split(", ")), sql
+        source = re.split(r" WHERE | GROUP BY | ORDER BY | LIMIT ", sql.split(" FROM ", 1)[1])[0]
+        tables = re.split(r" (?:LEFT (?:OUTER )?)?JOIN ", source)[0].split(", ") + re.findall(r"JOIN (\w+) ON ", source)
+        assert all(t in {x.name for x in cases.TABLES} for t in tables) and len(tables) == len(set(tables)), f"{tables} in {sql}"
+        assert not _shape_problems(sql), f"{_shape_problems(sql)} in {sql}"
+
+
+def test_left_generator_covers_every_shape():
+    queries = gen.generate_left(2)
+    text = "\n".join(queries)
+
+    def count(pattern: str) -> int:
+        return len(re.findall(pattern, text))
+
+    wanted = {
+        "one LEFT join": r"FROM \w+ LEFT (?:OUTER )?JOIN \w+ ON [^\n]*?(?: WHERE | GROUP BY | ORDER BY |\n|$)",
+        "two LEFT joins": r"LEFT (?:OUTER )?JOIN [^\n]* LEFT (?:OUTER )?JOIN ",
+        "inner join first": r"FROM \w+ JOIN \w+ ON \w+ = \w+ LEFT ",
+        "inner join after": r"LEFT (?:OUTER )?JOIN [^\n]*? JOIN (?!\w+ ON \w+ = \w+ LEFT)",
+        "comma table in front": r"FROM \w+, \w+ LEFT ",
+        "LEFT OUTER": r"LEFT OUTER JOIN", "extra ON term": r" ON \w+ = \w+ AND ", "column-free ON term": r" AND (?:1 = 0|1 = 1|NULL = 1)",
+        "nested loop": r"LEFT (?:OUTER )?JOIN \w+ ON \w+ (?:<>|<=|>=|<|>) ",
+        "IS NULL in WHERE": r" WHERE [^\n]*IS NULL", "GROUP BY": r" GROUP BY ", "ORDER BY": r" ORDER BY ",
+        "LIMIT": r" LIMIT ", "COUNT(col)": r"COUNT\([a-z]_[a-z]+\)", "COUNT(*)": r"COUNT\(\*\)", "SUM": r"SUM\(", "AVG": r"AVG\(",
+    }
+    for name, pattern in wanted.items():
+        assert count(pattern) >= 5, f"{name}: {count(pattern)}"
+    assert sum(" ORDER BY " not in q for q in queries) >= 20
+    for table in cases.TABLES:
+        assert sum(re.search(rf"LEFT (?:OUTER )?JOIN {table.name}\b", q) is not None for q in queries) >= 5, table.name
