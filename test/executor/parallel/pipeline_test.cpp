@@ -281,16 +281,22 @@ public:
 
 // Passes batches on; after the morsels hands out `parts` spilled partitions of
 // one batch each. Partition p's batch holds base + 10 * p
-// and base + 10 * p + 1. Safe from any thread.
+// and base + 10 * p + 1. Then `tasks` unmatched tasks of one batch:
+// task t's holds base + kUnmatchedOffset + 10 * t
+// and that plus one. Safe from any thread.
 class SpillingOperator : public Operator {
 public:
+    static constexpr int64_t kUnmatchedOffset = 500000;
+
     struct Local : LocalState {
         unsigned worker{0};
         size_t part{0};
         bool batch_left{false};
+        size_t task{0};
+        bool task_batch_left{false};
     };
 
-    SpillingOperator(size_t parts, int64_t base, std::atomic<int>& clock) : parts_(parts), base_(base), clock_(clock) {}
+    SpillingOperator(size_t parts, int64_t base, std::atomic<int>& clock, size_t tasks = 0) : parts_(parts), base_(base), clock_(clock), tasks_(tasks) {}
 
     std::unique_ptr<LocalState> MakeWorkerLocal(const QueryContext&, unsigned worker) const override {
         auto local = std::make_unique<Local>();
@@ -323,17 +329,37 @@ public:
         out.slots[0].I64()[1] = base_ + static_cast<int64_t>(10 * l.part) + 1;
         return true;
     }
+    size_t UnmatchedTaskCount() const override { return tasks_; }
+    void StartUnmatchedTask(size_t t, LocalState* local) const override {
+        auto& l = *static_cast<Local*>(local);
+        l.task = t;
+        l.task_batch_left = true;
+        const std::lock_guard<std::mutex> lock(mutex_);
+        task_starts.push_back({static_cast<unsigned>(t), clock_.fetch_add(1)});
+    }
+    bool NextUnmatchedBatch(LocalState* local, Batch& out) const override {
+        auto& l = *static_cast<Local*>(local);
+        if (!l.task_batch_left) return false;
+        l.task_batch_left = false;
+        ShapeBatch(out, {VType{}});
+        out.Reset(2);
+        out.slots[0].I64()[0] = base_ + kUnmatchedOffset + static_cast<int64_t>(10 * l.task);
+        out.slots[0].I64()[1] = base_ + kUnmatchedOffset + static_cast<int64_t>(10 * l.task) + 1;
+        return true;
+    }
     void PipelineDone() override { done_at.push_back(clock_.fetch_add(1)); }
 
-    // (worker or partition, time) per call, in the order they happened.
+    // (worker, partition or task, time) per call, in the order they happened.
     mutable std::vector<std::pair<unsigned, int>> finishes;
     mutable std::vector<std::pair<unsigned, int>> starts;
+    mutable std::vector<std::pair<unsigned, int>> task_starts;
     std::vector<int> done_at;
 
 private:
     size_t parts_;
     int64_t base_;
     std::atomic<int>& clock_;
+    size_t tasks_;
     mutable std::mutex mutex_;
 };
 
@@ -821,6 +847,85 @@ TEST(ParallelPipelineTest, SpillPhasesRunAfterTheMorsels) {
         ASSERT_EQ(second.done_at.size(), 1u);
         EXPECT_LT(first.done_at[0], sink.finalized_at);
         EXPECT_LT(second.done_at[0], sink.finalized_at);
+    }
+}
+
+TEST(ParallelPipelineTest, UnmatchedPhaseRunsAfterSpillPhase) {
+    constexpr unsigned kThreads = 6;
+    WorkerPool pool(kThreads);
+    for (const unsigned threads : {1u, kThreads}) {
+        for (const bool analyze : {false, true}) {
+            const std::string where = std::to_string(threads) + " threads" + (analyze ? ", analyze" : "");
+            std::atomic<int> clock{0};
+            FakeSource source(1, 2);
+            SpillingOperator first(2, 1000000, clock, 5);
+            SpillingOperator second(3, 2000000, clock, 4);
+            ValueSink sink(clock);
+            const FilterPlanNode first_node(Schema(), nullptr);
+            const FilterPlanNode second_node(Schema(), nullptr);
+            Pipeline p{&source, {&first, &second}, &sink, {}};
+            OperatorStatsMap stats;
+            QueryContext ctx = NoDatabase();
+            ctx.threads = threads;
+            ctx.pool = threads > 1 ? &pool : nullptr;
+            if (analyze) {
+                p.operator_nodes = {&first_node, &second_node};
+                ctx.op_stats = &stats;
+            }
+            RunPipeline(p, ctx);
+
+            // One morsel, but five unmatched tasks: five workers run, and all are combined.
+            const size_t workers = threads == 1 ? 1 : 5;
+            EXPECT_EQ(sink.combines, static_cast<int>(workers)) << where;
+
+            // The first operator's spilled and unmatched rows pass through the second.
+            std::vector<int64_t> want = SourceValues(1, 2);
+            const auto add = [&want](int64_t base, size_t count) {
+                for (size_t i = 0; i < count; ++i) want.insert(want.end(), {base + static_cast<int64_t>(10 * i), base + static_cast<int64_t>(10 * i) + 1});
+            };
+            add(1000000, 2);
+            add(1000000 + SpillingOperator::kUnmatchedOffset, 5);
+            add(2000000, 3);
+            add(2000000 + SpillingOperator::kUnmatchedOffset, 4);
+            EXPECT_EQ(Sorted(sink.values), Sorted(want)) << where;
+            EXPECT_EQ(Parts(first.task_starts), (std::vector<unsigned>{0, 1, 2, 3, 4})) << where;
+            EXPECT_EQ(Parts(second.task_starts), (std::vector<unsigned>{0, 1, 2, 3})) << where;
+
+            // The first operator finishes its morsels once per worker. The second finishes
+            // after the morsels, after the first's spill phase and after the first's unmatched phase.
+            ASSERT_EQ(first.finishes.size(), workers) << where;
+            ASSERT_EQ(second.finishes.size(), 3 * workers) << where;
+            const auto earliest = [](const std::vector<std::pair<unsigned, int>>& log) {
+                const std::vector<int> t = Times(log);
+                return *std::min_element(t.begin(), t.end());
+            };
+            const auto latest = [](const std::vector<std::pair<unsigned, int>>& log) {
+                const std::vector<int> t = Times(log);
+                return *std::max_element(t.begin(), t.end());
+            };
+            const auto finished_before = [&](int t) {
+                const std::vector<int> f = Times(second.finishes);
+                return static_cast<size_t>(std::count_if(f.begin(), f.end(), [t](int x) { return x < t; }));
+            };
+            EXPECT_GT(earliest(first.starts), latest(first.finishes)) << where;
+            EXPECT_GT(earliest(first.task_starts), latest(first.starts)) << where << ": the first's unmatched phase follows its spill phase";
+            EXPECT_EQ(finished_before(earliest(first.task_starts)), 2 * workers) << where;
+            // The first's unmatched rows reached the second before its spill phase read anything.
+            EXPECT_EQ(finished_before(earliest(second.starts)), 3 * workers) << where;
+            EXPECT_GT(earliest(second.starts), latest(first.task_starts)) << where;
+            EXPECT_GT(earliest(second.task_starts), latest(second.starts)) << where;
+
+            // PipelineDone once per operator, before Finalize.
+            ASSERT_EQ(first.done_at.size(), 1u) << where;
+            ASSERT_EQ(second.done_at.size(), 1u) << where;
+            EXPECT_LT(first.done_at[0], sink.finalized_at) << where;
+            EXPECT_LT(second.done_at[0], sink.finalized_at) << where;
+
+            // Analyze charges each phase's rows to its operator's step.
+            if (!analyze) continue;
+            EXPECT_EQ(stats[&first_node].rows, 200u + 2 * 2 + 5 * 2) << where;
+            EXPECT_EQ(stats[&second_node].rows, 214u + 3 * 2 + 4 * 2) << where;
+        }
     }
 }
 
