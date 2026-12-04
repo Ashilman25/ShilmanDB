@@ -9,7 +9,7 @@ Numbers on this page are marked by how we know them: *measured* (we ran it), *fr
 
 ## Status
 
-**Today** ShilmanDB is one engine: every table is stored column by column in one database file (14a), and every query runs in a parallel executor that spreads it over every core (14b) and keeps it inside a memory limit (14c). Since 14d these are the only paths: the original row store and its two older executors (one row at a time, and a vectorized one) are removed, and the answers to its TPC-H queries are byte-identical to before, from SF=0.01 to SF=100 (*measured*). It runs 8 of the 22 TPC-H queries (8 *measured*; TPC-H has 22, *from docs*), and it has been measured on one Mac at SF=1 against SQLite, DuckDB and Postgres, and at SF=10 and SF=100 against DuckDB and Postgres. Every layer is written here, from page I/O up: a buffer pool, B+tree indexes, a hand-written SQL parser, a cost-based planner and the executor. The executor keeps each column as a typed vector from the scan to the result. Its joins, aggregates and sorts share a memory limit per query; past it they spill: they write part of their work to temporary files on disk and read it back later, so the query is slower but gives the same answer. It answers its 8 TPC-H queries at SF=100, whose 80.9 GB database file is bigger than this Mac's 64 GiB of memory.
+**Today** ShilmanDB is one engine: every table is stored column by column in one database file (14a), and every query runs in a parallel executor that spreads it over every core (14b) and keeps it inside a memory limit (14c). Since 14d these are the only paths: the original row store and its two older executors (one row at a time, and a vectorized one) are removed, and the answers to its TPC-H queries are byte-identical to before, from SF=0.01 to SF=100 (*measured*). It runs 8 of the 22 TPC-H queries (8 *measured*; TPC-H has 22, *from docs*), and it has been measured on one Mac at SF=1 against SQLite, DuckDB and Postgres, and at SF=10 and SF=100 against DuckDB and Postgres. Every layer is written here, from page I/O up: a buffer pool, B+tree indexes, a hand-written SQL parser, a cost-based planner and the executor. The executor keeps each column as a typed vector from the scan to the result. Its joins, aggregates and sorts share a memory limit per query; past it they spill: they write part of their work to temporary files on disk and read it back later, so the query is slower but gives the same answer. It answers its 8 TPC-H queries at SF=100, whose 80.9 GB database file is bigger than this Mac's 64 GiB of memory. Since 8b it handles NULLs by the SQL standard and runs `LEFT JOIN`, and its TPC-H answers and speed didn't change (*measured*).
 
 **What it is becoming (in progress; only a first slice of the app is built so far):**
 
@@ -21,36 +21,36 @@ Numbers on this page are marked by how we know them: *measured* (we ran it), *fr
 
 The bar and the ladder are goals, not stops. A step that misses them still finishes, and the gap is reported as it is. As I put it when I set them: *"if it doesnt hit the production bar that wont be a stop just get the best we can but yes the production bars are the goals"*.
 
-The speed goal past Postgres is DuckDB's class. DuckDB is a team's years of work, so that is the hardest bar this project has set. Step 7's engine was far from it. Today's engine takes 1.889-2.801× DuckDB's time on these 8 TPC-H queries at SF=10, on this Mac. At SF=100 it takes 0.857-2.296× DuckDB's times from an earlier run (*inferred*, across days), and is faster than DuckDB on one of them, Q19 (next section).
+The speed goal past Postgres is DuckDB's class. DuckDB is a team's years of work, so that is the hardest bar this project has set. Step 7's engine was far from it. Today's engine takes 1.707-2.780× DuckDB's time on these 8 TPC-H queries at SF=10, on this Mac (2026-12-04). At SF=100 it takes 0.857-2.296× DuckDB's times from an earlier run (*inferred*, across days), and is faster than DuckDB on one of them, Q19 (next section).
 
 ## Where it stands
 
 The 8 queries are ShilmanDB's versions of TPC-H Q1, Q3, Q5, Q6, Q10, Q12, Q14 and Q19, close to the official texts but not word for word. Every run here is on one Apple M5 Max: 1 warmup and 5 timed runs, median, query time only (not the load). A ratio is ShilmanDB's time ÷ the other engine's, so above 1 means ShilmanDB is slower. Times and ratios in this section are *measured* unless marked *inferred*.
 
-**Today** (after 14d, the switch to one engine; run on 2026-12-01 at `b2b2aa7`): P is `columnar+parallel`, every query on 18 threads, with 8 indexes; P1 is the same on one thread. `postgres` has the same 8 indexes, memory settings for a 64 GB machine and parallel workers on; `duckdb` runs its defaults, all cores, no indexes. At SF=10 DuckDB and Postgres ran the same day, and ShilmanDB had step 7's buffer pool (8,192 pages). At SF=100 only ShilmanDB ran, with a 16 GiB buffer pool and a 4 GiB memory limit, so its first three ratios use DuckDB's and Postgres's times from 14c's run on 2026-11-28, on the same data and machine: they compare two days, so they are *inferred*. Each speedup is one engine's own (DuckDB's at SF=100 from 2026-11-28).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/headline-8b-dark.png">
+  <img src="docs/images/headline-8b-light.png" alt="Today's engine (8b): median time for each of the 8 TPC-H queries on a log scale, one dot each for ShilmanDB, DuckDB and Postgres, at SF=10 (all three run 2026-12-04) and SF=100 (ShilmanDB 2026-12-01, DuckDB and Postgres 2026-11-28). DuckDB is fastest on every query but one, ShilmanDB close behind (2.185 times DuckDB's time at SF=10 and 1.658 times at SF=100, geometric means), and Postgres far slower than both; at SF=100 ShilmanDB is faster than DuckDB on Q19.">
+</picture>
+
+**Today** (after 8b, NULLs and `LEFT JOIN`; SF=10 run on 2026-12-04 on 8b's final code): P is `columnar+parallel`, every query on 18 threads, with 8 indexes; P1 is the same on one thread. `postgres` has the same 8 indexes, memory settings for a 64 GB machine and parallel workers on; `duckdb` runs its defaults, all cores, no indexes. At SF=10 DuckDB and Postgres ran the same day, and ShilmanDB had step 7's buffer pool (8,192 pages). SF=100 is 14d's run (2026-12-01; 8b changed no TPC-H answer, and its per-query timings stayed within 1.05 of before), with a 16 GiB buffer pool and a 4 GiB memory limit; only ShilmanDB ran, so its first three ratios use DuckDB's and Postgres's times from 14c's run on 2026-11-28, on the same data and machine: they compare two days, so they are *inferred*. Each speedup is one engine's own (DuckDB's at SF=100 from 2026-11-28).
 
 | Ratio | SF=10, range | SF=10, geometric mean | SF=100, range | SF=100, geometric mean |
 |---|---:|---:|---:|---:|
-| P ÷ `postgres` | 0.024-0.128 | 0.042 | 0.0038-0.0195 | 0.0100 |
-| P ÷ `duckdb` | 1.889-2.801 | 2.334 | 0.857-2.296 | 1.658 |
-| speed per core: P1 ÷ `duckdb_1thread` | 0.932-2.924 | 1.832 | 0.662-2.540 | 1.567 |
-| ShilmanDB's speedup, 1 to 18 threads (P1 ÷ P) | 2.845-10.438 | 6.465 | 4.108-13.120 | 8.256 |
-| DuckDB's speedup, 1 to 18 threads | 6.976-10.972 | 8.237 | 7.897-9.972 | 8.737 |
+| P ÷ `postgres` | 0.020-0.111 | 0.039 | 0.0038-0.0195 | 0.0100 |
+| P ÷ `duckdb` | 1.707-2.780 | 2.185 | 0.857-2.296 | 1.658 |
+| speed per core: P1 ÷ `duckdb_1thread` | 0.955-2.973 | 1.876 | 0.662-2.540 | 1.567 |
+| ShilmanDB's speedup, 1 to 18 threads (P1 ÷ P) | 3.642-12.366 | 7.278 | 4.108-13.120 | 8.256 |
+| DuckDB's speedup, 1 to 18 threads | 6.868-11.050 | 8.478 | 7.897-9.972 | 8.737 |
 
-- **Postgres:** faster on all 8 queries at both sizes: 7.8-41.8× faster at SF=10, and 51-264× at SF=100 (*inferred*).
-- **DuckDB:** inside the 10× goal on every query at both sizes, and faster than DuckDB on Q19 at SF=100 (186.1 against 217.2 ms, *inferred*). Most of the gap left is speed per core. At SF=10 ShilmanDB also gains less from its cores than DuckDB, most of all on Q6, Q12, Q14 and Q19, the queries that wait most for the buffer pool's one lock (*inferred*).
-- **Answers:** every answer matches DuckDB and Postgres at both sizes, with no DRIFT (at SF=100, their answers from 2026-11-28). Every answer file is byte-identical to the engine's answers before the switch, from SF=0.01 to SF=100.
-- **What the switch cost:** nothing in speed. At SF=1 today's engine takes about 0.94 of the time of the code just before the switch, in an A/B run the same day both ways round (0.948, and 1.067 the other way). The gain comes from the switch's one speed change, which unpacks packed column values eight at a time (the cause *inferred* from the code).
+- **Postgres:** faster on all 8 queries at both sizes: 9.0-50.6× faster at SF=10, and 51-264× at SF=100 (*inferred*).
+- **DuckDB:** inside the 10× goal on every query at both sizes, and faster than DuckDB on Q19 at SF=100 (186.1 against 217.2 ms, *inferred*). Most of the gap left is speed per core. At SF=10 ShilmanDB also gains less from its cores than DuckDB on 5 of 8 queries, most of all on Q6, Q14 and Q19, the queries that wait most for the buffer pool's one lock (*inferred*).
+- **Answers:** at SF=10 every config's answers match same-day DuckDB and Postgres (56 of 56 against each), with no DRIFT, and P's answer files are byte-identical to those of the run after 8b's first part (2026-12-03). At SF=100 every answer matches DuckDB's and Postgres's from 2026-11-28. From SF=0.01 to SF=100 the answer files are byte-identical to the engine's before 14d's switch.
+- **What 8b cost:** nothing in speed on these queries, none of which has a NULL or a `LEFT JOIN`. Timed in pairs against the code before each of 8b's two parts, every query stayed within 1.05 (geometric means 0.993 and 0.997 at SF=10).
 - **SF=100 memory:** under 21 GiB, the 16 GiB buffer pool included, on an 80.9 GB database file; nothing spilled under the 4 GiB limit.
 
-Every 14d table, the spill runs and the commands: [docs/benchmarks.md](docs/benchmarks.md#14d-one-engine).
+The 8b run's full table and its commands: [docs/benchmarks.md](docs/benchmarks.md#8b-nulls-and-left-join); every 14d table, the spill runs and the SF=100 commands: [docs/benchmarks.md](docs/benchmarks.md#14d-one-engine).
 
-**Step 7's baseline** (2026-11-14, configs removed in 14d). The chart and the table below are history: they measured the row store under the row-at-a-time executor (`baseline`, `+index`) and the vectorized executor (`+vectorized`), all three removed in 14d. They stay as the starting point later steps are compared with.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/latency-dark.png">
-  <img src="docs/images/latency-light.png" alt="Step 7's baseline (2026-11-14): median query time for the 8 TPC-H queries on a log scale, at SF=1 and SF=10, for ShilmanDB, SQLite, DuckDB and Postgres. DuckDB is fastest on every query, then Postgres; ShilmanDB and SQLite are slowest, with ShilmanDB mostly ahead of SQLite on disk at SF=1.">
-</picture>
+**Step 7's baseline** (2026-11-14, configs removed in 14d). The table below is history: it measured the row store under the row-at-a-time executor (`baseline`, `+index`) and the vectorized executor (`+vectorized`), all three removed in 14d. It stays as the starting point later steps are compared with; its chart is in [docs/benchmarks.md](docs/benchmarks.md#results-at-sf1).
 
 Step 7's headline compared ShilmanDB's headline config then, `+vectorized` (8 indexes; fastest on 6 of 8 queries at SF=1 and 7 of 8 at SF=10), with `postgres` and `duckdb`:
 
@@ -104,9 +104,10 @@ Every 14c table, the cold-read and spill runs, the load times and the commands: 
 - **14a (done, 2026-11-17):** a columnar file format, with exact decimal storage. It loads TPC-H SF=10 in 4.2 s and every answer still matched (*measured*), but queries weren't faster under the original executors, which rebuild rows from the columns (*inferred*); the speed came from 14b.
 - **14b (built and measured, 2026-11-21):** a parallel vectorized executor for columnar tables, target SF=10. At SF=10 it beat Postgres on all 8 queries and took 2.74-4.85× DuckDB's time (*measured*, above).
 - **14c (built and measured, 2026-11-22 to 2026-11-29):** out-of-core execution, target SF=100: a memory limit per query, with joins, aggregates and sorts that spill to disk past it. At SF=100 it beat Postgres on all 8 queries and took 0.86-2.34× DuckDB's time, in under 21 GiB of memory (*measured*, above).
-- **14d (built and measured, 2026-11-30 to 2026-12-01):** the switch-over. The columnar core became the only engine, the row store and the two older executors were removed, and every answer stayed byte-identical. At SF=10 it beats Postgres on all 8 queries and takes 1.889-2.801× DuckDB's time (*measured*, above).
+- **14d (built and measured, 2026-11-30 to 2026-12-01):** the switch-over. The columnar core became the only engine, the row store and the two older executors were removed, and every answer stayed byte-identical. At SF=10 it beat Postgres on all 8 queries and took 1.889-2.801× DuckDB's time (*measured*).
+- **8b (built and measured, 2026-12-02 to 2026-12-04):** NULLs by the SQL standard and `LEFT JOIN`, with TPC-H's answers and speed unchanged. At SF=10 it beats Postgres on all 8 queries and takes 1.707-2.780× DuckDB's time (*measured*, above).
 
-What is left is mostly speed per core (P1 takes 1.832× `duckdb_1thread`'s time at SF=10, geometric mean, *measured*) and, past 6-8 threads, the buffer pool's one lock: at SF=10 with step 7's small pool, waiting for it takes 6.7-51.2% of the worker threads' time at 18 threads (*measured* waits; the cause *inferred*).
+What is left is mostly speed per core (P1 takes 1.876× `duckdb_1thread`'s time at SF=10, geometric mean, *measured*) and, past 6-8 threads, the buffer pool's one lock: at SF=10 with step 7's small pool, waiting for it takes 7.4-45.7% of the worker threads' time at 18 threads (*measured* waits; the cause *inferred*).
 
 **Main limits today:**
 

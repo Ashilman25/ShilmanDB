@@ -344,3 +344,149 @@ def test_main_refuses_out_under_input_dirs(tmp_path: Path, flag: str, capsys) ->
                      "--out", str(out)]) == 2
     assert not out.exists()
     assert "under" in capsys.readouterr().err
+
+
+# The headline chart's inputs: a bar-run folder per scale factor.
+
+HEADLINE_QUERIES = ["Q1", "Q3"]
+ANSWER = "a,b\n1,2.50\n"
+
+
+def write_answers(folder: Path, sf: str, text: str = ANSWER, queries=HEADLINE_QUERIES) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    for q in queries:
+        (folder / f"{q}_sf{sf}.csv").write_text(text)
+
+
+# ShilmanDB's medians and answers (P at 10 ms, Q3 20 ms; P1 too, to be left out).
+def write_ours(d: Path, sf: str, scale: float = 1.0) -> None:
+    lat = [LAT_HEADER]
+    for qi, q in enumerate(HEADLINE_QUERIES):
+        lat.append(f"{sf},{q},columnar+parallel,{10.0 * (qi + 1) * scale},4,,\n")
+        lat.append(f"{sf},{q},columnar+parallel_1thread,{99.0 * scale},4,,\n")
+    (d / "latencies.csv").write_text("".join(lat))
+    write_answers(d / "shilmandb_results" / "columnar+parallel", sf)
+
+
+# DuckDB at 4, 5, 9 ms a run (median 5) and Postgres at 300, 400, 500 (median 400), times scale.
+def write_refs(d: Path, sf: str, scale: float = 1.0) -> None:
+    for engine, runs in (("duckdb", (4.0, 9.0, 5.0)), ("postgres", (300.0, 500.0, 400.0))):
+        lines = ["sf,query,config,run,latency_ms\n"]
+        for q in HEADLINE_QUERIES:
+            lines += [f"{sf},{q},{engine},{i + 1},{ms * scale}\n" for i, ms in enumerate(runs)]
+            lines += [f"{sf},{q},{engine}_1thread,1,9999\n"]
+        (d / f"{engine}_latencies.csv").write_text("".join(lines))
+        write_answers(d / f"{engine}_results" / engine, sf)
+
+
+def make_headline_dirs(root: Path):
+    sf10 = root / "sf10"
+    sf10.mkdir(parents=True)
+    write_ours(sf10, "10")
+    write_refs(sf10, "10")
+    (sf10 / "environment.csv").write_text("key,value\ndate,2026-12-04\nchip,Apple M5 Max\n")
+    sf100 = root / "sf100"            # ShilmanDB only, no environment record
+    sf100.mkdir()
+    write_ours(sf100, "100", scale=10.0)
+    refs = root / "refs100"
+    refs.mkdir()
+    write_refs(refs, "100", scale=10.0)
+    (refs / "environment.csv").write_text("key,value\ndate,2026-11-28\nchip,Apple M5 Max\n")
+    return sf10, sf100, refs
+
+
+def headline_panels(sf10: Path, sf100: Path, refs: Path):
+    return [mod.HeadlinePanel("10", sf10, sf10), mod.HeadlinePanel("100", sf100, refs, date="2026-12-01")]
+
+
+def by_cell(rows):
+    return {(r["sf"], r["query"], r["engine"]): r for r in rows}
+
+
+def test_export_headline_rows_dates_and_medians(tmp_path: Path) -> None:
+    sf10, sf100, refs = make_headline_dirs(tmp_path)
+    path = mod.export_headline(headline_panels(sf10, sf100, refs), tmp_path / "out")
+    assert path.name == f"headline_{mod.HEADLINE_TAG}.csv"
+    rows = read_rows(path)
+    assert list(rows[0].keys()) == mod.HEADLINE_COLUMNS
+    assert len(rows) == 2 * 2 * 3                  # 2 sizes x 2 queries x 3 engines
+    cells = by_cell(rows)
+    assert cells[("10", "Q3", "shilmandb")]["median_ms"] == "20.0"
+    assert cells[("10", "Q3", "shilmandb")]["config"] == "columnar+parallel"
+    assert cells[("10", "Q1", "duckdb")]["median_ms"] == "5.0"        # median of the runs
+    assert cells[("100", "Q1", "postgres")]["median_ms"] == "4000.0"
+    assert {r["status"] for r in rows} == {"PASS"}
+    assert {r["machine"] for r in rows} == {"Apple M5 Max"}
+    assert cells[("10", "Q1", "postgres")]["run_date"] == "2026-12-04"
+    assert cells[("100", "Q1", "shilmandb")]["run_date"] == "2026-12-01"
+    assert cells[("100", "Q1", "duckdb")]["run_date"] == "2026-11-28"
+    assert cells[("100", "Q1", "shilmandb")]["source"].endswith("sf100")
+    assert cells[("100", "Q1", "duckdb")]["source"].endswith("refs100")
+
+
+def test_export_headline_wrong_answer_has_no_time(tmp_path: Path) -> None:
+    sf10, sf100, refs = make_headline_dirs(tmp_path)
+    write_answers(sf10 / "shilmandb_results" / "columnar+parallel", "10", "a,b\n1,2.75\n", ["Q3"])
+    rows = by_cell(read_rows(mod.export_headline(headline_panels(sf10, sf100, refs), tmp_path / "out")))
+    bad = rows[("10", "Q3", "shilmandb")]
+    assert (bad["status"], bad["median_ms"]) == ("FAIL", "")
+    assert rows[("10", "Q1", "shilmandb")]["status"] == "PASS"
+    assert rows[("10", "Q3", "duckdb")]["status"] == "PASS"   # the references still agree
+
+
+def test_export_headline_drift_is_not_a_pass(tmp_path: Path) -> None:
+    sf10, sf100, refs = make_headline_dirs(tmp_path)
+    for engine in ("duckdb", "postgres"):
+        write_answers(sf10 / f"{engine}_results" / engine, "10", "a,b\n1,1000000000000.00\n", ["Q1"])
+    write_answers(sf10 / "shilmandb_results" / "columnar+parallel", "10", "a,b\n1,1000000000000.02\n", ["Q1"])
+    rows = by_cell(read_rows(mod.export_headline(headline_panels(sf10, sf100, refs), tmp_path / "out")))
+    assert rows[("10", "Q1", "shilmandb")]["median_ms"] == ""
+
+
+def test_export_headline_references_that_disagree_have_no_time(tmp_path: Path) -> None:
+    sf10, sf100, refs = make_headline_dirs(tmp_path)
+    write_answers(refs / "postgres_results" / "postgres", "100", "a,b\n1,9.00\n", ["Q1"])
+    rows = by_cell(read_rows(mod.export_headline(headline_panels(sf10, sf100, refs), tmp_path / "out")))
+    for engine in ("duckdb", "postgres", "shilmandb"):
+        assert rows[("100", "Q1", engine)]["median_ms"] == "", engine
+    assert rows[("100", "Q3", "shilmandb")]["median_ms"] == "200.0"
+
+
+def test_export_headline_missing_answer_file_is_a_fail(tmp_path: Path) -> None:
+    sf10, sf100, refs = make_headline_dirs(tmp_path)
+    (sf10 / "shilmandb_results" / "columnar+parallel" / "Q1_sf10.csv").unlink()
+    rows = by_cell(read_rows(mod.export_headline(headline_panels(sf10, sf100, refs), tmp_path / "out")))
+    assert rows[("10", "Q1", "shilmandb")]["status"] == "FAIL"
+
+
+def test_export_headline_needs_a_date(tmp_path: Path) -> None:
+    sf10, sf100, refs = make_headline_dirs(tmp_path)
+    with pytest.raises(ValueError, match="date"):
+        mod.export_headline([mod.HeadlinePanel("100", sf100, refs)], tmp_path / "out")
+
+
+def test_main_writes_headline_and_never_under_its_inputs(tmp_path: Path, capsys) -> None:
+    sf10, sf100, refs = make_headline_dirs(tmp_path / "in")
+    out = tmp_path / "out"
+    flags = ["--results-dir", str(tmp_path / "nothing"), "--headline-sf10", str(sf10),
+             "--headline-sf100", str(sf100), "--headline-sf100-refs", str(refs),
+             "--headline-sf100-date", "2026-12-01"]
+    set_tree_mode(tmp_path / "in", writable=False)
+    try:
+        assert mod.main(flags + ["--out", str(out)]) == 0
+    finally:
+        set_tree_mode(tmp_path / "in", writable=True)
+    assert len(read_rows(out / f"headline_{mod.HEADLINE_TAG}.csv")) == 12
+    for inside in (sf10, sf100, refs):
+        assert mod.main(flags + ["--out", str(inside / "charts")]) == 2
+        assert not (inside / "charts").exists()
+    assert "under" in capsys.readouterr().err
+
+
+def test_main_headline_sf100_needs_its_refs(tmp_path: Path, capsys) -> None:
+    sf10, sf100, _ = make_headline_dirs(tmp_path / "in")
+    out = tmp_path / "out"
+    assert mod.main(["--results-dir", str(tmp_path / "nothing"), "--headline-sf10", str(sf10),
+                     "--headline-sf100", str(sf100), "--out", str(out)]) == 2
+    assert "--headline-sf100-refs" in capsys.readouterr().err
+    assert not out.exists()
