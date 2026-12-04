@@ -2,8 +2,8 @@
 // The NULL oracle: small tables with NULLs, queries over them and Postgres 17's answers,
 // committed under test/integration/data/null_oracle/ by bench/null_check/record_postgres.py.
 // Reads the cases, loads the tables, and checks a result under the oracle's answer rule:
-// NULL equals only NULL; integers, text and dates exactly; numbers within 1e-9 relative
-// (absolute below 1) or half a unit of the answer's last decimal place;
+// NULL equals only NULL; text, dates and integers below 2^53 exactly; other numbers
+// within half a unit of the answer's last decimal place or 1e-12 relative, the larger;
 // rows in order only when the query orders.
 
 #include "catalog/schema.hpp"
