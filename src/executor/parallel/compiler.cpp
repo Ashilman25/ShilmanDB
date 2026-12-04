@@ -215,6 +215,21 @@ JoinOutput LayOutJoin(const JoinSides& sides, uint32_t join_count, uint32_t left
     return out;
 }
 
+// A LEFT join pads its right columns with NULLs, so their slots may hold one;
+// the plan's nullability comes along too.
+void MarkLeftJoinNullable(InputLayout& layout, const Schema& schema, const JoinSides& sides, uint32_t left_count) {
+    for (uint32_t c : sides.left) layout.slot_nullable[static_cast<size_t>(layout.slot_of_column[c])] |= schema.GetColumn(c).nullable ? 1 : 0;
+    for (uint32_t c : sides.right) layout.slot_nullable[static_cast<size_t>(layout.slot_of_column[c + left_count])] = 1;
+}
+
+// The smaller known estimate builds; a tie or an unknown builds the right.
+// Tests may pick the side instead.
+bool BuildsLeft(const HashJoinPlanNode& join) {
+    const int side = HashJoinBuildSideForTest();
+    if (side >= 0) return side == 1;
+    return join.est_left_rows >= 0 && join.est_right_rows >= 0 && join.est_left_rows < join.est_right_rows;
+}
+
 // A pipeline being built, the limits inside it, and its operators that may
 // answer HAVE_MORE_OUTPUT.
 struct Building {
@@ -497,9 +512,9 @@ private:
 
     // The right side runs first, into the join's sink; left batches stream through
     // the join. Candidate slots: the needed and predicate columns, left ones first.
+    // A LEFT join pads each left row no pair passed with NULL right columns.
     InputLayout NestedLoopJoin(const NestedLoopJoinPlanNode& join, const std::vector<uint32_t>& needed) {
-        // Outer joins can't run here yet.
-        if (join.join_type == JoinType::LEFT) throw DatabaseException("LEFT JOIN isn't supported yet");
+        const bool left_outer = join.join_type == JoinType::LEFT;
         const PlanNode& left = *join.children[0];
         const PlanNode& right = *join.children[1];
         const uint32_t left_count = left.output_schema.GetColumnCount();
@@ -517,11 +532,13 @@ private:
         const InputLayout left_in = Build(left, sides.left);
 
         JoinOutput out = LayOutJoin(sides, join.output_schema.GetColumnCount(), left_count, left_in, right_in);
+        if (left_outer) MarkLeftJoinNullable(out.layout, join.output_schema, sides, left_count);
         NestedLoopSpec spec;
         spec.left_slots = std::move(out.left_slots);
         spec.right_slots = std::move(out.right_slots);
         spec.types = out.layout.slot_types;
         if (join.predicate) spec.predicate = CompiledExpr::Compile(*join.predicate, out.layout);
+        spec.left_outer = left_outer;
 
         auto parts = MakeNestedLoopJoin(std::move(spec));
         ctx_.nested_loop_join = true;  // its right side can't spill, so no breaker keeps the floors
@@ -533,10 +550,10 @@ private:
 
     // The build child runs first, into the join's sink; probe batches stream through
     // the join. The smaller known estimate builds; a tie or an unknown builds the right.
+    // A LEFT join builds the right, padding left rows no pair kept with NULLs.
     // Output slots: the needed and residual columns, left ones first.
     InputLayout HashJoin(const HashJoinPlanNode& join, const std::vector<uint32_t>& needed) {
-        // Outer joins can't run here yet.
-        if (join.join_type == JoinType::LEFT) throw DatabaseException("LEFT JOIN isn't supported yet");
+        const bool left_outer = join.join_type == JoinType::LEFT;
         const PlanNode& left = *join.children[0];
         const PlanNode& right = *join.children[1];
         const uint32_t left_count = left.output_schema.GetColumnCount();
@@ -561,7 +578,7 @@ private:
         InsertSorted(right_read, key->right);
 
         // The build side gets a pipeline of its own, closed once the join is made.
-        const bool build_left = join.est_left_rows >= 0 && join.est_right_rows >= 0 && join.est_left_rows < join.est_right_rows;
+        const bool build_left = !left_outer && BuildsLeft(join);
         Building outer = std::exchange(current_, Building{});
         const InputLayout build_in = Build(build_left ? left : right, build_left ? left_read : right_read);
         Building build_side = std::exchange(current_, std::move(outer));
@@ -570,6 +587,7 @@ private:
         const InputLayout& right_in = build_left ? probe_in : build_in;
 
         JoinOutput out = LayOutJoin(sides, join_count, left_count, left_in, right_in);
+        if (left_outer) MarkLeftJoinNullable(out.layout, join.output_schema, sides, left_count);
         JoinSpec spec;
         auto left_expr = CompiledExpr::Compile(left_key, ShiftLayout(left_in, 0, join_count));
         auto right_expr = CompiledExpr::Compile(right_key, ShiftLayout(right_in, left_count, join_count));
@@ -580,6 +598,7 @@ private:
         spec.types = out.layout.slot_types;
         spec.residual = CompiledExpr::CompileAnd(rest, out.layout);
         spec.build_left = build_left;
+        spec.left_outer = left_outer;
 
         auto parts = MakeHashJoin(std::move(spec));
         current_.pipeline.depends_on.push_back(Close(std::move(build_side), Own(std::move(parts.first)), &join));

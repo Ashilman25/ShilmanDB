@@ -1,4 +1,5 @@
 #include "executor/parallel/column_buffer.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -179,6 +180,21 @@ void Gather(const Vector& from, const uint32_t* rows, uint32_t n, Vector& out) {
     } else {
         GatherArray(nulls, kBatchSize, rows, n, out.MutableNulls());
     }
+}
+
+// One switch per call, then a plain fill.
+void FillNulls(Vector& out, uint32_t n) {
+    assert(n <= kBatchSize && "filled more rows than a vector holds");
+    switch (ArrayOf(out.Type())) {
+        case ValueArray::STR:
+            out.SetDictionary(nullptr);
+            std::fill_n(out.Str(), n, kNullString);
+            break;
+        case ValueArray::F64: std::fill_n(out.F64(), n, 0.0); break;
+        case ValueArray::I128: std::fill_n(out.I128(), n, __int128{0}); break;
+        case ValueArray::I64: std::fill_n(out.I64(), n, int64_t{0}); break;
+    }
+    std::fill_n(out.MutableNulls(), n, uint8_t{1});
 }
 
 // Only one array is in use; moving all four is just as simple.

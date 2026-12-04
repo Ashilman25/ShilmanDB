@@ -12,6 +12,7 @@
 #include "integration/columnar_rows.hpp"
 #include "reference/reference.hpp"
 #include "tpch/tpch_workload.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -963,21 +964,37 @@ TEST_F(PlannerTest, DatabasePlannerPlansLeftJoin) {
     test::LoadColumnarInts(db, "c", Schema({Column("m", TypeId::INTEGER)}), {{2}});
 
     const std::string refused = "LEFT JOIN isn't supported yet";
-    const std::vector<std::pair<std::string, std::vector<int>>> cases = {
-        {"SELECT * FROM a LEFT JOIN b ON a.k = b.j", {0, 1}},
-        {"SELECT k FROM a LEFT OUTER JOIN b ON k = j", {0, 1}},
-        {"SELECT k FROM a JOIN b ON k = j LEFT JOIN c ON k = m", {0, 1, 2}},
+    struct Case {
+        std::string sql;
+        std::vector<int> written;
+        std::vector<std::string> rows;  // sorted, cells joined by '|'
+    };
+    const std::vector<Case> cases = {
+        {"SELECT * FROM a LEFT JOIN b ON a.k = b.j", {0, 1}, {"1|1", "2|NULL"}},
+        {"SELECT k FROM a LEFT OUTER JOIN b ON k = j", {0, 1}, {"1", "2"}},
+        {"SELECT k FROM a JOIN b ON k = j LEFT JOIN c ON k = m", {0, 1, 2}, {"1"}},
+    };
+    // A result's rows as text, NULL cells as NULL, sorted.
+    const auto rows_of = [](const QueryResult& r) {
+        std::vector<std::string> rows;
+        for (const Tuple& t : r.tuples) {
+            std::string row;
+            for (uint32_t c = 0; c < r.schema.GetColumnCount(); ++c) row += (c > 0 ? "|" : "") + (t.IsNull(c) ? "NULL" : t.GetValue(r.schema, c).ToString());
+            rows.push_back(row);
+        }
+        std::sort(rows.begin(), rows.end());
+        return rows;
     };
     for (const auto& c : cases) {
-        const std::string& sql = c.first;
-        const std::vector<int>& written = c.second;
+        const std::string& sql = c.sql;
+        const std::vector<int>& written = c.written;
         const JoinOrderInfo info = db.ExplainJoinOrder(sql);
         EXPECT_EQ(info.source, JoinOrderSource::WRITTEN) << sql;
         EXPECT_EQ(info.order, written) << sql;
 
-        // The frozen reference never meets one, and the executor can't run one yet.
+        // The frozen reference never meets one; the executor runs it.
         EXPECT_EQ(ErrorOf([&] { (void)reference::Plan(db, sql); }), refused) << sql;
-        EXPECT_EQ(ErrorOf([&] { (void)db.ExecuteSQL(sql); }), refused) << sql;
+        EXPECT_EQ(rows_of(db.ExecuteSQL(sql)), c.rows) << sql;
 
         QueryOptions forced;
         forced.forced_join_order = written;

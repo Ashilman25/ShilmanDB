@@ -905,5 +905,150 @@ TEST_F(ParallelNestedLoopJoinTest, NullPredicateDoesNotPair) {
     }
 }
 
+TEST_F(ParallelNestedLoopJoinTest, LeftPadsUnmatchedAndEmptyRight) {
+    // Hand-fed: left x, one NULL; right k. Pairs where x < k, then each
+    // left row no pair passed goes out once with a NULL k. A NULL test
+    // is no pair, and with no right row at all every left row is padded.
+    using Out = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
+    InputLayout cand;
+    cand.slot_of_column = {0, 1};
+    cand.slot_types = {kInt, kInt};
+    cand.slot_precision = {0, 0};
+    cand.slot_nullable = {1, 1};
+    const auto run = [&](const std::vector<int64_t>& right, const std::vector<std::optional<int64_t>>& left, bool predicate, int* calls) {
+        NestedLoopSpec spec;
+        spec.left_slots = {0};
+        spec.right_slots = {0};
+        spec.types = {kInt, kInt};
+        if (predicate) spec.predicate = CompiledExpr::Compile(*Less(RefTo(0), RefTo(1)), cand);
+        spec.left_outer = true;
+        auto made = MakeNestedLoopJoin(std::move(spec));
+        QueryContext ctx{nullptr, nullptr};
+        Batch r = IntBatch(0, static_cast<uint32_t>(right.size()));
+        for (size_t i = 0; i < right.size(); ++i) r.slots[0].I64()[i] = right[i];
+        auto sink_local = made.first->MakeLocal();
+        if (!right.empty()) made.first->Consume(r, *sink_local);
+        made.first->Combine(std::move(sink_local));
+        made.first->Finalize(ctx);
+
+        Batch l = IntBatch(0, static_cast<uint32_t>(left.size()));
+        uint8_t* nulls = l.slots[0].MutableNulls();
+        for (size_t i = 0; i < left.size(); ++i) {
+            l.slots[0].I64()[i] = left[i].value_or(1);
+            nulls[i] = left[i] ? 0 : 1;
+        }
+        auto local = made.second->MakeLocal();
+        std::vector<Out> got;
+        Batch out;
+        for (OpResult result = OpResult::HAVE_MORE_OUTPUT; result == OpResult::HAVE_MORE_OUTPUT;) {
+            result = made.second->Execute(l, out, local.get());
+            ++*calls;
+            for (uint32_t k = 0; k < out.Active(); ++k) {
+                const uint32_t i = out.sel[k];
+                const auto cell = [&](size_t s) { return out.slots[s].IsNullAt(i) ? std::nullopt : std::optional<int64_t>(out.slots[s].I64()[i]); };
+                got.emplace_back(cell(0), cell(1));
+            }
+        }
+        std::sort(got.begin(), got.end());
+        return got;
+    };
+    // Every pair whose test is TRUE, then each left row with none beside a NULL.
+    const auto expected = [](const std::vector<int64_t>& right, const std::vector<std::optional<int64_t>>& left, bool predicate) {
+        std::vector<Out> want;
+        for (const auto& x : left) {
+            size_t kept = 0;
+            for (const int64_t k : right) {
+                if (predicate && !(x && *x < k)) continue;
+                want.emplace_back(x, k);
+                ++kept;
+            }
+            if (kept == 0) want.emplace_back(x, std::nullopt);
+        }
+        std::sort(want.begin(), want.end());
+        return want;
+    };
+
+    const std::vector<int64_t> right = {3, 5, 10};
+    const std::vector<std::optional<int64_t>> left = {0, 4, 7, 12, std::nullopt};
+    for (const bool predicate : {true, false}) {
+        int calls = 0;
+        EXPECT_EQ(run(right, left, predicate, &calls), expected(right, left, predicate)) << "predicate " << predicate;
+        // Without a predicate every left row pairs, so nothing is padded.
+        EXPECT_EQ(calls, predicate ? 2 : 1) << "the pairs, then the padded rows";
+        calls = 0;
+        const auto all_padded = run({}, left, predicate, &calls);
+        EXPECT_EQ(all_padded, expected({}, left, predicate));
+        EXPECT_EQ(all_padded.size(), left.size());
+        EXPECT_EQ(calls, 1);
+    }
+
+    // A full left batch against 4 right rows: a block of pairs per right row,
+    // then the 1,048 rows no right row passed.
+    std::vector<std::optional<int64_t>> full;
+    for (int64_t x = 0; x < kBatchSize; ++x) full.emplace_back(x);
+    int calls = 0;
+    const auto got = run({3, 5, 10, 1000}, full, true, &calls);
+    EXPECT_EQ(got, expected({3, 5, 10, 1000}, full, true));
+    EXPECT_EQ(got.size(), 1018u + 1048u);
+    EXPECT_EQ(calls, 5);
+
+    // Through SQL at 1 and 18 threads, against the rows SetUp writes.
+    std::vector<std::pair<int64_t, std::optional<int64_t>>> want;
+    std::vector<std::pair<int64_t, std::optional<int64_t>>> want_empty;
+    for (uint32_t ra = 0; ra < 300; ++ra) {
+        const int64_t x = (ra * 37) % 500;
+        size_t kept = 0;
+        for (uint32_t rb = 0; rb < 200; ++rb) {
+            const int64_t y = (rb * 53) % 400;
+            if (x >= y) continue;
+            want.emplace_back(x, y);
+            ++kept;
+        }
+        if (kept == 0) want.emplace_back(x, std::nullopt);
+        want_empty.emplace_back(x, std::nullopt);
+    }
+    std::sort(want.begin(), want.end());
+    std::sort(want_empty.begin(), want_empty.end());
+    ASSERT_LT(want.size(), 60000u);
+
+    // Two row groups on the left, so two workers run it.
+    std::string big;
+    for (uint32_t r = 0; r < kBigRows; ++r) big += std::to_string(r) + "|\n";
+    Load("big", Schema({Column("big_x", ColumnType::Integer())}), big);
+    std::vector<std::pair<int64_t, std::optional<int64_t>>> want_big;
+    for (int64_t x = 0; x < kBigRows; ++x) {
+        size_t kept = 0;
+        for (uint32_t r = 0; r < 50; ++r) {
+            const int64_t z = (r * 9) % 450;
+            if (x >= z) continue;
+            want_big.emplace_back(x, z);
+            ++kept;
+        }
+        if (kept == 0) want_big.emplace_back(x, std::nullopt);
+    }
+    std::sort(want_big.begin(), want_big.end());
+
+    const std::vector<std::pair<std::string, const std::vector<std::pair<int64_t, std::optional<int64_t>>>*>> queries = {
+        {"SELECT a_x, b_y FROM a LEFT JOIN b ON a_x < b_y", &want},
+        // The right-only term filters b's scan, leaving it empty.
+        {"SELECT a_x, b_y FROM a LEFT JOIN b ON a_x < b_y AND b_y > 100000", &want_empty},
+        {"SELECT big_x, c_z FROM big LEFT JOIN c ON big_x < c_z", &want_big},
+    };
+    for (const auto& [sql, expect] : queries) {
+        for (const unsigned threads : {1u, 18u}) {
+            QueryOptions options;
+            options.threads = threads;
+            const QueryResult result = db_->ExecuteSQL(sql, options);
+            std::vector<std::pair<int64_t, std::optional<int64_t>>> rows;
+            for (const Tuple& t : result.tuples) {
+                rows.emplace_back(t.GetValue(result.schema, 0).integer_,
+                                  t.IsNull(1) ? std::nullopt : std::optional<int64_t>(t.GetValue(result.schema, 1).integer_));
+            }
+            std::sort(rows.begin(), rows.end());
+            EXPECT_EQ(rows, *expect) << sql << ", " << threads << " threads";
+        }
+    }
+}
+
 }  // namespace
 }  // namespace shilmandb::parallel

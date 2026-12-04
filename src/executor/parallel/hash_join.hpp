@@ -14,7 +14,7 @@ namespace shilmandb::parallel {
 // About this many build rows per hash partition; a smaller build is one partition.
 inline constexpr size_t kJoinRowsPerPartition = 65536;
 
-// An inner equi-join on one key pair. The build side goes into the sink first;
+// An equi-join on one key pair. The build side goes into the sink first;
 // probe batches then stream through the operator, which writes the left side's
 // slots, then the right side's, in the join's output column order.
 struct JoinSpec {
@@ -25,6 +25,7 @@ struct JoinSpec {
     std::vector<VType> types;                 // one per output slot: the left side's, then the right side's
     std::unique_ptr<CompiledExpr> residual;   // the rest of the join predicate, over the output; may be null
     bool build_left{false};                   // the build side is the join's left child
+    bool left_outer{false};                   // LEFT: probe rows no pair passes go out with NULL build slots
 };
 
 // The sink keeps each worker's keys and payload, strings copied; Finalize builds one
@@ -32,6 +33,8 @@ struct JoinSpec {
 // Keys compare by value: integers and decimals exactly, doubles as doubles. Other mixes
 // throw "the parallel executor can't join keys of types <left> and <right>".
 // A NULL key matches nothing, so its build rows aren't kept; NULL payloads come along.
+// A LEFT join builds its right side; a probe row no pair kept goes out
+// once, beside NULL build slots: after its batch's pairs, or its spilled piece's.
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeHashJoin(JoinSpec spec);
 
 // Partitions for this many build rows: 1 up to kJoinRowsPerPartition, else a power of two.
@@ -53,6 +56,7 @@ struct HashJoinInfo {
     int deepest_level{0};          // the deepest split level a piece of the spill phase reached
     uint64_t probe_rows_diverted{0};  // probe rows sent to disk for the spill phase
     uint64_t probe_rows_invalid{0};   // probe rows whose key matches nothing: NULL, NaN, too wide once rescaled
+    uint64_t probe_rows_padded{0};    // LEFT: probe rows that went out with NULL build slots
 };
 
 // For tests: a hash join probe operator's info; nullopt for any other operator.
@@ -61,5 +65,12 @@ struct HashJoinInfo {
 // Tests only: a spilled load past `most` build rows splits, or ends
 // its chunk; 0 turns it off. Read when the build side finalizes.
 void SetHashJoinLoadRowsForTest(size_t most);
+
+// Tests only: the child a hash join builds, read when it compiles:
+// -1 by estimate, 0 the right child, 1 the left child.
+void SetHashJoinBuildSideForTest(int side);
+
+// The side tests asked for; -1 unless they set one.
+[[nodiscard]] int HashJoinBuildSideForTest();
 
 }  // namespace shilmandb::parallel
