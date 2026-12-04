@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from app.answers.analyst import PENDING, analyst_events, has_outer_join_words
-from app.answers.sql_runner import sql_events
+from app.answers.sql_runner import pre_run_traps, sql_events
 from app.core import analyst_check
 from app.core.datasets import load_dataset
 # check_views is reached as a module: pytest collects any test* name imported into a test module.
@@ -248,27 +248,60 @@ def test_outer_join_words():
         assert not has_outer_join_words(sql), sql
 
 
-def test_sql_left_join_never_sent(wide_ds):
+def test_sql_runner_runs_left_join(wide_ds):
     left = "SELECT c_name FROM customer LEFT JOIN orders ON c_custkey = o_custkey"
+    outer = "SELECT c_name FROM customer left outer join orders ON c_custkey = o_custkey"
     bridge = FakeBridge({}, default=BY_REGION)
-    events = list(sql_events(left, wide_ds, bridge))
+    for sql in (left, outer):
+        events = list(sql_events(sql, wide_ds, bridge))
+        assert [e.stage for e in events] == ["ran"], sql
+        assert check(events[0].checks, "engine_traps").level != "refuse", sql
+    assert bridge.sent == [left, outer]
 
+    # A LEFT JOIN the checks read: their refusal of it alone becomes a pass.
+    traps = check(list(sql_events(left, wide_ds, bridge))[0].checks, "engine_traps")
+    assert traps.level == "pass" and traps.evidence["left_join"] is True and traps.evidence["left_join_runs"] is True
+    # They can't read LEFT OUTER JOIN, so the engine checks just didn't run.
+    assert not analyst_check.sf.facts(outer, wide_ds.manifest).ok
+    assert check(list(sql_events(outer, wide_ds, bridge))[0].checks, "engine_traps").level == "note"
+
+    # Another trap beside the LEFT JOIN still refuses, and the reason names only that trap.
+    repeated = "SELECT n_name FROM nation LEFT JOIN nation ON n_nationkey = n_regionkey"
+    events = list(sql_events(repeated, wide_ds, bridge))
     assert [e.stage for e in events] == ["not_run"]
-    assert [c.name for c in events[0].checks] == ["engine_traps"]
-    traps = events[0].checks[0]
-    assert traps.level == "refuse" and traps.evidence["left_join"] is True
-    assert traps.evidence["few_table_ons"] == []  # the trap itself, not a missing table
-    assert events[0].record == {"sql": left, "result": None}
-    assert bridge.sent == []
+    traps = check(events[0].checks, "engine_traps")
+    assert traps.level == "refuse" and traps.evidence["left_join"] is True and traps.evidence["repeated_tables"] == ["nation"]
+    reason = check_views.trap_reason(traps)
+    assert "joins nation twice" in reason and "LEFT JOIN" not in reason and "outer join" not in reason
+    assert "LEFT JOIN" not in traps.message
+    assert bridge.sent == [left, outer, left, outer]
 
-    # sql_facts can't read this one, so the outer-join guard stops it.
+    # RIGHT and FULL joins, read or not, are never sent: the engine refuses them too.
     right = "SELECT c_name FROM customer c RIGHT JOIN orders o ON c.c_custkey = o.o_custkey"
     assert not analyst_check.sf.facts(right, wide_ds.manifest).ok
     events = list(sql_events(right, wide_ds, bridge))
     assert [e.stage for e in events] == ["not_run"]
     assert [(c.name, c.level, c.evidence) for c in events[0].checks] == [
-        ("engine_traps", "refuse", {"guard": True, "readable": False})]
-    assert bridge.sent == []
+        ("engine_traps", "refuse", {"guard": True, "readable": False, "not_left": True})]
+    assert check_views.trap_reason(events[0].checks[0]) == check_views.NOT_LEFT_REASON
+    assert bridge.sent == [left, outer, left, outer]
+
+
+# The analyst refuses every outer join as untested, never saying the engine can't run it.
+def test_analyst_refuses_outer_join_untested(ds):
+    right = SQL.replace(" JOIN ", " RIGHT JOIN ")
+    for sql in (LEFT_SQL, OUTER_SQL, right):
+        events, model, _ = run(ds, script(first_sql=sql), {**REPLIES, right: BY_REGION})
+        done = events[-1]
+        assert [e.stage for e in events] == ["writing", "done"], sql
+        assert check(done.checks, "engine_traps").level == "refuse", sql
+        assert not rephrase_asked(model), sql
+
+        text = check_views.verdict(done.checks, "done", "shown")["text"]
+        assert text.startswith("Can't answer this yet. The SQL "), text
+        assert "the analyst isn't tested on" in text and "outer join" in text, text
+        assert "doesn't run" not in text and "inner join" not in text and "engine" not in text, text
+    assert check_views.trap_reason(check(run(ds, script(first_sql=LEFT_SQL))[0][-1].checks, "engine_traps")) == check_views.LEFT_JOIN_REASON
 
 
 def test_guard_withholds_readable_right_join(ds):
@@ -295,22 +328,26 @@ def test_sql_readable_outer_joins_never_sent(wide_ds):
 
         assert [e.stage for e in events] == ["not_run"], sql
         assert [(c.name, c.level, c.evidence) for c in events[0].checks] == [
-            ("engine_traps", "refuse", {"guard": True, "readable": True})]
+            ("engine_traps", "refuse", {"guard": True, "readable": True, "not_left": True})]
+        assert events[0].checks[0].message == "the SQL mentions an outer join other than LEFT JOIN"
     assert bridge.sent == []
 
 
 def test_readable_left_join_keeps_6d_refusal(ds, wide_ds):
     left = "SELECT c_name FROM customer LEFT JOIN orders ON c_custkey = o_custkey"
-    events = list(sql_events(left, wide_ds, FakeBridge({})))
     record = {"primary": {"final": "shown", "sql": left, "result": {}, "claims": {}}, "rephrase": {}}
     own = check(ck.run_checks(record, {"question": ""}, wide_ds.spec, wide_ds.manifest), "engine_traps")
-    assert events[0].checks == [own]
-    assert own.evidence["left_join"] is True and "guard" not in own.evidence
+    assert own.level == "refuse" and own.evidence["left_join"] is True and "guard" not in own.evidence
 
+    # The analyst keeps the analyst check's own refusal as it is.
     answer, _, _ = run(ds, script(first_sql=LEFT_SQL))
     traps = check(answer[-1].checks, "engine_traps")
-    assert traps.evidence["left_join"] is True and "guard" not in traps.evidence
+    assert traps.evidence["left_join"] is True and "guard" not in traps.evidence and "left_join_runs" not in traps.evidence
     assert traps.message == "the engine runs this wrong: LEFT JOIN runs as an inner join"
+
+    # So does the second answer's check, which the analyst runs under its own guard.
+    assert pre_run_traps(left, wide_ds) == own
+    assert pre_run_traps(left.replace("LEFT JOIN", "LEFT OUTER JOIN"), wide_ds).evidence == {"guard": True, "readable": False}
 
 
 def test_sql_runner_engine_evidence_only(ds):

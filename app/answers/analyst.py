@@ -27,8 +27,8 @@ def has_outer_join_words(sql: str) -> bool:
     return OUTER_JOIN.search(sql) is not None
 
 
-# The checks with engine_traps refusing when the SQL mentions an outer join, read or not.
-# A refusal already there (a LEFT JOIN the checks read) stays as it is.
+# The checks with engine_traps refusing any SQL that mentions an outer join, read or not:
+# the analyst isn't tested on them yet. A refusal already there stays as it is.
 def apply_guard(checks: list, sql: str, manifest: dict) -> list:
     if not has_outer_join_words(sql) or any(c.name == "engine_traps" and c.level == "refuse" for c in checks):
         return list(checks)

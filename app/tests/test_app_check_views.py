@@ -285,7 +285,7 @@ def test_verdict_refused_left_join():
     trap = _r("engine_traps", "refuse", {**NO_TRAPS, "left_join": True})
     assert verdict(_answer(engine_traps=trap), "done", "shown") == {
         "kind": "refused",
-        "text": "Can't answer this yet. The SQL uses LEFT JOIN, and today's engine doesn't run outer joins yet.",
+        "text": "Can't answer this yet. The SQL uses LEFT JOIN, and the analyst isn't tested on outer joins yet.",
     }
 
 
@@ -301,12 +301,17 @@ def test_verdict_not_run_guard():
     assert verdict(_sql(engine_traps=guard), "done", "not_run") == {
         "kind": "not_run",
         "text": "Not run. The SQL couldn't be checked, and it mentions an outer join, "
-                "which today's engine doesn't run yet.",
+                "which the analyst isn't tested on yet.",
     }
+    # Typed SQL's own guard: outer joins besides LEFT JOIN, which the engine refuses too.
+    for readable in (True, False):
+        not_left = _r("engine_traps", "refuse", {"guard": True, "readable": readable, "not_left": True})
+        assert verdict(_sql(engine_traps=not_left), "done", "not_run") == {
+            "kind": "not_run", "text": "Not run. The SQL uses an outer join other than LEFT JOIN, which today's engine doesn't run yet."}
 
 
 def test_readable_guard_reason():
-    sentence = "The SQL uses an outer join, which today's engine doesn't run yet."
+    sentence = "The SQL uses an outer join, which the analyst isn't tested on yet."
     readable = _r("engine_traps", "refuse", {"guard": True, "readable": True})
     assert trap_reason(readable) == cv.READ_GUARD_REASON == sentence
     assert problems(sentence) == []
@@ -334,15 +339,24 @@ def test_trap_reason_other_traps():
         assert text.startswith("The SQL") and text.endswith(".")
 
 
-# Outer joins are refused now: no reason may say they run as inner joins.
-def test_outer_join_reasons_say_refused():
+# The analyst refuses outer joins as untested, never saying the engine can't run them;
+# typed SQL is refused only outer joins besides LEFT JOIN, which the engine refuses too.
+def test_outer_join_reasons_say_untested():
     reasons = [trap_reason(_r("engine_traps", "refuse", evidence))
                for evidence in ({**NO_TRAPS, "left_join": True}, {"guard": True, "readable": True}, {"guard": True})]
     assert reasons == [cv.LEFT_JOIN_REASON, cv.READ_GUARD_REASON, cv.GUARD_REASON]
     for reason in reasons:
         assert "inner join" not in reason and "alias" not in reason and "drop out" not in reason
-        assert "outer join" in reason and "doesn't run" in reason and reason.endswith("yet.")
+        assert "outer join" in reason and "the analyst isn't tested on" in reason and reason.endswith("yet.")
+        assert "engine" not in reason and "doesn't run" not in reason
         assert problems(reason) == []
+
+    not_left = trap_reason(_r("engine_traps", "refuse", {"guard": True, "readable": True, "not_left": True}))
+    assert not_left == cv.NOT_LEFT_REASON and "other than LEFT JOIN" in not_left and problems(not_left) == []
+
+    # Typed SQL runs LEFT JOIN, so beside another trap only that trap is the reason.
+    runs = {**NO_TRAPS, "left_join": True, "left_join_runs": True, "repeated_tables": ["nation"]}
+    assert trap_reason(_r("engine_traps", "refuse", runs)) == trap_reason(_r("engine_traps", "refuse", {**NO_TRAPS, "repeated_tables": ["nation"]}))
 
 
 # The engine applies a column-free WHERE term now; the analyst, untested on one, refuses.
