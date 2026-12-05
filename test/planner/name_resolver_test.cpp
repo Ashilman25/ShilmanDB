@@ -185,7 +185,7 @@ TEST_F(NameResolverTest, UnknownColumn) {
     EXPECT_EQ(ErrorOf("SELECT zz FROM t"), "42703 column \"zz\" does not exist");
     EXPECT_EQ(ErrorOf("SELECT t.zz FROM t"), "42703 column t.zz does not exist");
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE e = 1"), "42703 column \"e\" does not exist");
-    // An ORDER BY column that isn't selected is still refused, now with Postgres's code for it.
+    // Postgres sorts by a column that isn't selected; it's refused with 42703 until it's supported.
     EXPECT_EQ(ErrorOf("SELECT id FROM t ORDER BY k"), "42703 column 'k' is not bound");
 }
 
@@ -405,6 +405,11 @@ TEST_F(NameResolverTest, QualifiedStarInsideAnExpressionIsRefused) {
     EXPECT_EQ(ErrorOf("SELECT COUNT(zz.*) FROM t"), "42P01 missing FROM-clause entry for table \"zz\"");
     EXPECT_EQ(ErrorOf("SELECT COUNT(t.*) FROM t x"), "42P01 invalid reference to FROM-clause entry for table \"t\"");
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t JOIN u ON w.* IS NULL JOIN w ON w.k = t.k"), "42P01 missing FROM-clause entry for table \"w\"");
+
+    // A whole select item in parentheses still lists the item's columns, as in Postgres.
+    EXPECT_EQ(NamesOf("SELECT (w.*) FROM w"), (std::vector<std::string>{"k", "b", "z"}));
+    EXPECT_EQ(NamesOf("SELECT id, ((t.*)) FROM t"), (std::vector<std::string>{"id", "id", "k", "b"}));
+    EXPECT_EQ(ErrorOf("SELECT (zz.*) FROM t"), "42P01 missing FROM-clause entry for table \"zz\"");
 }
 
 TEST_F(NameResolverTest, OrderByMatchesTheVisibleOutputNames) {
@@ -418,6 +423,41 @@ TEST_F(NameResolverTest, OrderByMatchesTheVisibleOutputNames) {
     EXPECT_EQ(OrderedRowsOf("SELECT k + 1, id AS expr FROM t ORDER BY expr DESC"), (std::vector<std::string>{"4|4", "3|3", "2|2", "2|1"}));
     // A plain column's name and an alias, as Postgres names them, can be ambiguous.
     EXPECT_EQ(ErrorOf("SELECT id, k AS id FROM t ORDER BY id"), "42702 ORDER BY \"id\" is ambiguous");
+}
+
+TEST_F(NameResolverTest, LiteralsOfAnotherTypeAreAnotherExpression) {
+    const auto literal = [](Value value, std::optional<std::string> text = std::nullopt) {
+        auto lit = std::make_unique<Literal>();
+        lit->value = std::move(value);
+        lit->text = std::move(text);
+        return lit;
+    };
+    EXPECT_TRUE(ExpressionEquals(literal(Value(int32_t{2})).get(), literal(Value(int32_t{2})).get()));
+    EXPECT_FALSE(ExpressionEquals(literal(Value(int32_t{2})).get(), literal(Value(2.0), "2.0").get()));
+    EXPECT_FALSE(ExpressionEquals(literal(Value(2.0), "2.0").get(), literal(Value(2.0), "2.00").get()));
+    EXPECT_TRUE(ExpressionEquals(literal(Value()).get(), literal(Value()).get()));
+    EXPECT_FALSE(ExpressionEquals(literal(Value()).get(), literal(Value(int32_t{0})).get()));
+    EXPECT_FALSE(ExpressionEquals(literal(Value(int32_t{1})).get(), literal(Value(std::string("x"))).get()));
+    EXPECT_FALSE(ExpressionEquals(literal(Value(int32_t{1})).get(), nullptr));
+    EXPECT_TRUE(ExpressionEquals(nullptr, nullptr));
+
+    // Stars compare by the item they name.
+    StarExpr all;
+    StarExpr of_t;
+    of_t.table = "t";
+    StarExpr of_u;
+    of_u.table = "u";
+    EXPECT_TRUE(ExpressionEquals(&of_t, of_t.Clone().get()));
+    EXPECT_FALSE(ExpressionEquals(&of_t, &of_u));
+    EXPECT_FALSE(ExpressionEquals(&of_t, &all));
+
+    // Two aggregates that differ only in a literal's type are two outputs.
+    EXPECT_EQ(RowsOf("SELECT SUM(id / 2), SUM(id / 2.0) FROM t"), (std::vector<std::string>{"4.0|5.0"}));
+    EXPECT_EQ(RowsOf("SELECT COUNT(CASE WHEN k = 1 THEN 1 END), COUNT(CASE WHEN k = 1 THEN 'x' END) FROM t"),
+              (std::vector<std::string>{"2|2"}));
+    // So are two outputs sharing a name.
+    EXPECT_EQ(ErrorOf("SELECT 1 AS a, 'x' AS a FROM t ORDER BY a"), "42702 ORDER BY \"a\" is ambiguous");
+    EXPECT_EQ(ErrorOf("SELECT id / 2 AS a, id / 2.0 AS a FROM t ORDER BY a"), "42702 ORDER BY \"a\" is ambiguous");
 }
 
 TEST_F(NameResolverTest, SortKeysKeepTheirWrittenNames) {

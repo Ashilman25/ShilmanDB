@@ -209,6 +209,25 @@ HashJoinPlanNode* TopHashJoin(PlanNode* node) {
     return nullptr;
 }
 
+// a = b over two of the schema's columns, bound to them by index and id.
+std::unique_ptr<Expression> BoundEquality(const Schema& schema, const std::string& a, const std::string& b) {
+    const auto ref = [&](const std::string& name) {
+        auto col = std::make_unique<ColumnRef>();
+        col->column_name = name;
+        for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) {
+            if (schema.GetColumn(i).name != name) continue;
+            col->column_id = schema.GetColumn(i).id;
+            col->bound_index = i;
+        }
+        return col;
+    };
+    auto eq = std::make_unique<BinaryOp>();
+    eq->op = BinaryOp::Op::EQ;
+    eq->left = ref(a);
+    eq->right = ref(b);
+    return eq;
+}
+
 // True when a scan of table sits somewhere under node.
 bool Holds(const PlanNode& node, const std::string& table) {
     if (node.type == PlanNodeType::SEQ_SCAN && static_cast<const SeqScanPlanNode&>(node).table_name == table) return true;
@@ -709,18 +728,33 @@ TEST_F(ParallelHashJoinTest, ResidualPredicate) {
     EXPECT_FALSE(RunPlan(*Plan("SELECT l_k, r_t FROM l JOIN r ON l_k = r_k")).top.has_residual);
 }
 
-TEST_F(ParallelHashJoinTest, SameSideEqualityIsSkippedAnIntendedDifference) {
-    // The ON's first equality names two l columns. Today's executor can't pick
-    // a key from it and throws; this one skips it, joins on l_k = r_k
-    // and keeps it in the residual.
+TEST_F(ParallelHashJoinTest, SameSideEqualityIsSkipped) {
+    // An ON term naming two l columns filters l's scan, as in WHERE, so both
+    // planners answer it. Before, it stayed in the ON and the reference refused it.
     const std::string sql = "SELECT l_k, l_j, l_m, r_t FROM l JOIN r ON l_j = l_m AND l_k = r_k";
-    EXPECT_EQ(ErrorOf([&] { (void)Reference(sql); }), "HashJoinExecutor: could not resolve join key columns");
     const QueryResult want = Reference("SELECT l_k, l_j, l_m, r_t FROM l JOIN r ON l_k = r_k WHERE l_j = l_m");
     ASSERT_GT(want.tuples.size(), 100u);
+    EXPECT_EQ(Difference(Reference(sql), want), "");
     for (const std::vector<int>& order : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
         EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL, 1, order), want), "") << "order " << order[0];
     }
-    EXPECT_TRUE(RunPlan(*Plan(sql)).top.has_residual);
+    EXPECT_FALSE(RunPlan(*Plan(sql)).top.has_residual);
+
+    // Put first in the join's predicate by hand, it's skipped for the key
+    // and kept as the residual, with l on either side.
+    for (const std::vector<int>& order : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
+        auto root = Plan("SELECT l_k, l_j, l_m, r_t FROM l JOIN r ON l_k = r_k", order);
+        HashJoinPlanNode* join = TopHashJoin(root.get());
+        ASSERT_NE(join, nullptr) << "order " << order[0];
+        auto both = std::make_unique<BinaryOp>();
+        both->op = BinaryOp::Op::AND;
+        both->left = BoundEquality(join->output_schema, "l_j", "l_m");
+        both->right = std::move(join->join_predicate);
+        join->join_predicate = std::move(both);
+        const Compiled c = RunPlan(*root);
+        EXPECT_TRUE(c.top.has_residual) << "order " << order[0];
+        EXPECT_EQ(Difference(c.result, want), "") << "order " << order[0];
+    }
 }
 
 TEST_F(ParallelHashJoinTest, SharedColumnNameKeysReadTheirOwnTable) {
@@ -762,15 +796,29 @@ TEST_F(ParallelHashJoinTest, SharedColumnNameKeysReadTheirOwnTable) {
 }
 
 TEST_F(ParallelHashJoinTest, NoEquiKeyIsRefused) {
-    // Only the same-side equality left: no key, today's error text.
-    auto root = Plan("SELECT l_k, r_k FROM l JOIN r ON l_j = l_m AND l_k = r_k");
+    // Only a same-side equality in the join's predicate: no key, today's error text.
+    auto root = Plan("SELECT l_k, l_j, l_m, r_k FROM l JOIN r ON l_k = r_k", std::vector<int>{0, 1});
     HashJoinPlanNode* join = TopHashJoin(root.get());
     ASSERT_NE(join, nullptr);
-    auto* both = static_cast<BinaryOp*>(join->join_predicate.get());
-    ASSERT_EQ(both->op, BinaryOp::Op::AND);
-    join->join_predicate = std::move(both->left);
+    join->join_predicate = BoundEquality(join->output_schema, "l_j", "l_m");
     QueryContext ctx{db_->GetBufferPoolManager(), db_->GetCatalog(), 1};
     EXPECT_EQ(ErrorOf([&] { (void)CompilePlan(*root, ctx); }), "HashJoinExecutor: no equi-join predicate found");
+}
+
+TEST_F(ParallelHashJoinTest, KeyWithAnIdIsNeverFoundByName) {
+    // A key column with an id but no binding is refused, never found by name.
+    for (const bool left_side : {true, false}) {
+        auto root = Plan("SELECT l_k, r_t FROM l JOIN r ON l_k = r_k");
+        HashJoinPlanNode* join = TopHashJoin(root.get());
+        ASSERT_NE(join, nullptr);
+        auto& eq = static_cast<BinaryOp&>(*join->join_predicate);
+        ASSERT_EQ(eq.op, BinaryOp::Op::EQ);
+        auto& unbound = static_cast<ColumnRef&>(left_side ? *eq.left : *eq.right);
+        ASSERT_NE(unbound.column_id, 0u);
+        unbound.bound_index.reset();
+        QueryContext ctx{db_->GetBufferPoolManager(), db_->GetCatalog(), 1};
+        EXPECT_EQ(ErrorOf([&] { (void)CompilePlan(*root, ctx); }), "HashJoinExecutor: no equi-join predicate found") << left_side;
+    }
 }
 
 //  Key types

@@ -1,5 +1,6 @@
 #include "planner/name_resolver.hpp"
 #include "common/exception.hpp"
+#include "planner/or_factoring.hpp"
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -218,58 +219,8 @@ std::string NameAggregates(const Expression* expr, std::vector<const Aggregate*>
 }  // namespace
 
 bool ExpressionEquals(const Expression* a, const Expression* b) {
-    if (a == b) return true;
-    if (!a || !b) return false;
-    if (a->type != b->type) return false;
-
-    switch (a->type) {
-        case ExprType::COLUMN_REF: {
-            const auto* ac = static_cast<const ColumnRef*>(a);
-            const auto* bc = static_cast<const ColumnRef*>(b);
-            if (ac->column_id != 0 && bc->column_id != 0) return ac->column_id == bc->column_id;
-            return ac->table_name == bc->table_name && ac->column_name == bc->column_name;
-        }
-        case ExprType::LITERAL: {
-            const auto* al = static_cast<const Literal*>(a);
-            const auto* bl = static_cast<const Literal*>(b);
-            // NULL equals only NULL here; Value's == throws on a NULL beside a typed value.
-            if (al->value.IsNull() || bl->value.IsNull()) return al->value.IsNull() && bl->value.IsNull();
-            return al->value == bl->value;
-        }
-        case ExprType::BINARY_OP: {
-            const auto* ab = static_cast<const BinaryOp*>(a);
-            const auto* bb = static_cast<const BinaryOp*>(b);
-            return ab->op == bb->op && ExpressionEquals(ab->left.get(), bb->left.get()) && ExpressionEquals(ab->right.get(), bb->right.get());
-        }
-        case ExprType::UNARY_OP: {
-            const auto* au = static_cast<const UnaryOp*>(a);
-            const auto* bu = static_cast<const UnaryOp*>(b);
-            return au->op == bu->op && ExpressionEquals(au->operand.get(), bu->operand.get());
-        }
-        case ExprType::IS_NULL: {
-            const auto* an = static_cast<const NullTest*>(a);
-            const auto* bn = static_cast<const NullTest*>(b);
-            return an->negated == bn->negated && ExpressionEquals(an->operand.get(), bn->operand.get());
-        }
-        case ExprType::AGGREGATE: {
-            const auto* aa = static_cast<const Aggregate*>(a);
-            const auto* ba = static_cast<const Aggregate*>(b);
-            return aa->func == ba->func && ExpressionEquals(aa->arg.get(), ba->arg.get());
-        }
-        case ExprType::STAR:
-            return static_cast<const StarExpr*>(a)->table == static_cast<const StarExpr*>(b)->table;
-        case ExprType::CASE: {
-            const auto* ac = static_cast<const CaseExpression*>(a);
-            const auto* bc = static_cast<const CaseExpression*>(b);
-            if (ac->when_clauses.size() != bc->when_clauses.size()) return false;
-            for (size_t i = 0; i < ac->when_clauses.size(); ++i) {
-                if (!ExpressionEquals(ac->when_clauses[i].first.get(), bc->when_clauses[i].first.get())) return false;
-                if (!ExpressionEquals(ac->when_clauses[i].second.get(), bc->when_clauses[i].second.get())) return false;
-            }
-            return ExpressionEquals(ac->else_clause.get(), bc->else_clause.get());
-        }
-    }
-    return false;
+    if (a == nullptr || b == nullptr) return a == b;
+    return SameExpression(*a, *b);
 }
 
 

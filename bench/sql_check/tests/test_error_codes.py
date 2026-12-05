@@ -12,8 +12,10 @@ its code as its first argument, a sqlstate:: constant or a caught exception's St
 `throw;` keeps the caught exception's code. A std:: exception carries no code, so it is refused
 unless ALLOWED_STD lists it with the reason it never reaches a caller as it is; an entry whose
 throw has left its file fails, so the list can't go stale. Any other thrown type is refused too.
-Comments and string literals are blanked first, and a throw runs to its `;` over as many lines as
-it takes.
+An exception made without a throw is held to the same rule: make_exception_ptr's argument is
+checked as a thrown one, and throw_with_nested is refused (it wraps what it's given in a type that
+carries no code). Comments and string literals are blanked first, and a throw runs to its `;` over
+as many lines as it takes.
 """
 from __future__ import annotations
 
@@ -33,6 +35,8 @@ ALLOWED_STD = {
 }
 
 THROW = re.compile(r"\bthrow\b")
+MAKE_POINTER = re.compile(r"\bmake_exception_ptr\s*\(")
+THROW_NESTED = re.compile(r"\bthrow_with_nested\s*\(")
 THROWN_TYPE = re.compile(r"^((?:\w+::)*\w+)\s*[({]")
 CODE_ARGUMENT = re.compile(r"^(?:(?:shilmandb::)?sqlstate::k[A-Z]\w*|\w+(?:\.|->)State\(\))$")
 HEADER_CONSTANT = re.compile(r'inline constexpr SqlState (k\w+)\{"([^"]*)"\};')
@@ -140,11 +144,20 @@ def problem(file: str, expr: str) -> Optional[str]:
 
 # Every problem in one source text, as "file:line: what".
 def problems_in(file: str, source: str) -> List[str]:
+    code = blank_comments_and_strings(source)
     found = []
-    for line, expr in throw_expressions(blank_comments_and_strings(source)):
+    for line, expr in throw_expressions(code):
         what = problem(file, expr)
         if what:
             found.append(f"{file}:{line}: {what}")
+    for m in MAKE_POINTER.finditer(code):
+        line = code.count("\n", 0, m.start()) + 1
+        what = problem(file, " ".join(first_argument(code[m.end() - 1:]).split()))
+        if what:
+            found.append(f"{file}:{line}: make_exception_ptr: {what}")
+    for m in THROW_NESTED.finditer(code):
+        line = code.count("\n", 0, m.start()) + 1
+        found.append(f"{file}:{line}: throw_with_nested's wrapper carries no SQLSTATE")
     return found
 
 
@@ -204,6 +217,21 @@ def test_scanner_catches_untagged_throws():
     assert problems_in("x.cpp", 'throw DatabaseException("x", sqlstate::kDivisionByZero);')
     assert problems_in("x.cpp", 'throw DatabaseException("uses sqlstate::kDivisionByZero");')
     assert problems_in("x.cpp", 'throw DatabaseException(kDivisionByZero, "x");')
+
+
+def test_scanner_catches_exceptions_made_without_a_throw():
+    # An exception_ptr made from a std:: exception, or an uncoded one, carries no SQLSTATE.
+    assert problems_in("x.cpp", 'error = std::make_exception_ptr(std::runtime_error("x"));')
+    assert problems_in("x.cpp", "auto e = make_exception_ptr(\n    std::logic_error(what));")
+    assert problems_in("x.cpp", 'push(std::make_exception_ptr(DatabaseException("no code")));')
+    # throw_with_nested wraps what it's given in a type that isn't one of the engine's.
+    assert problems_in("x.cpp", 'std::throw_with_nested(DatabaseException(sqlstate::kInternalError, "x"));')
+    assert problems_in("x.cpp", "throw_with_nested(e);")
+    # A coded exception made into an exception_ptr is fine; comments and strings don't count.
+    assert problems_in("x.cpp", 'push(std::make_exception_ptr(DatabaseException(sqlstate::kInternalError, "x")));') == []
+    assert problems_in("x.cpp", '// std::throw_with_nested(e);\nconst char* s = "std::make_exception_ptr(std::bad_alloc())";') == []
+    found = problems_in("x.cpp", "int a;\nerror = std::make_exception_ptr(std::runtime_error(\"x\"));")
+    assert len(found) == 1 and found[0].startswith("x.cpp:2: "), found
 
 
 def test_scanner_reports_a_stale_allowance():

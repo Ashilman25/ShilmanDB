@@ -395,8 +395,10 @@ TEST_F(LeftJoinPlacementTest, SharedColumnNamesInALeftQueryResolve) {
     // In GROUP BY or an aggregate.
     EXPECT_EQ(RowsAt("SELECT COUNT(*) FROM p LEFT JOIN q ON p.p_v = q.q_p GROUP BY q.id"), (std::vector<std::string>{"1", "1", "1", "1"}));
     EXPECT_EQ(RowsAt("SELECT COUNT(q.id) FROM p LEFT JOIN q ON p.p_v = q.q_p"), (std::vector<std::string>{"3"}));
-    // A self-join shares every name; each alias reads its own.
-    EXPECT_EQ(RowsAt("SELECT t2.p_v FROM p LEFT JOIN p AS t2 ON p.id = t2.id"), (std::vector<std::string>{"10", "20", "30"}));
+    // A self-join shares every name; each alias reads its own. Each p row meets the
+    // next one, so the two p_v columns differ, and the last row finds none.
+    EXPECT_EQ(RowsAt("SELECT p.p_v, t2.p_v FROM p LEFT JOIN p AS t2 ON p.id = t2.id - 1"),
+              (std::vector<std::string>{"10|20", "20|30", "30|NULL"}));
     // A shared name the query never reads changes nothing.
     EXPECT_EQ(RowsAt("SELECT p.p_v, q.q_w FROM p LEFT JOIN q ON p.p_v = q.q_p"),
               (std::vector<std::string>{"10|100", "10|200", "20|NULL", "30|300"}));

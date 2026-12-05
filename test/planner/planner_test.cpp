@@ -1032,6 +1032,35 @@ TEST_F(PlannerTest, BarePlannerStillRefusesLeftJoin) {
     }
 }
 
+// ORDER BY a bare integer names a select position, which neither planner builds yet.
+TEST_F(PlannerTest, OrderByPositionIsRefused) {
+    Database db(test_file_);
+    test::LoadColumnarInts(db, "t", Schema({Column("id", TypeId::INTEGER), Column("k", TypeId::INTEGER)}), {{1, 20}, {2, 10}, {3, 30}});
+    const auto state_of = [](const std::function<void()>& fn) -> std::string {
+        try {
+            fn();
+        } catch (const DatabaseException& e) {
+            return std::string(e.State().Code()) + " " + e.what();
+        }
+        return "no error";
+    };
+
+    const std::string refused = "0A000 ORDER BY position isn't supported yet";
+    for (const std::string sql : {"SELECT id FROM t ORDER BY 1 DESC", "SELECT id, k FROM t ORDER BY 2 DESC, 1", "SELECT id FROM t ORDER BY id, (1)"}) {
+        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), refused) << sql;
+        EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), refused) << sql;
+        Planner bare(db.GetCatalog());
+        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
+    }
+
+    // A bad name comes first, as in Postgres, and other constant keys still sort.
+    EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL("SELECT zz FROM t ORDER BY 1"); }), "42703 column \"zz\" does not exist");
+    const QueryResult constant = db.ExecuteSQL("SELECT id, k FROM t ORDER BY 1 + 0, k DESC");
+    ASSERT_EQ(constant.tuples.size(), 3u);
+    EXPECT_EQ(constant.tuples[0].GetValue(constant.schema, 0).integer_, 3);
+    EXPECT_EQ(constant.tuples[2].GetValue(constant.schema, 0).integer_, 2);
+}
+
 // With a LEFT join anywhere the joins run as written: no search, no model.
 TEST_F(PlannerTest, LeftJoinKeepsWrittenOrder) {
     auto bundle = MakeBPM(test_file_);

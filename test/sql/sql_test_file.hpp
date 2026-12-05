@@ -22,12 +22,13 @@
 namespace shilmandb::test {
 
 // One block of a .test file. A query case has rows; an error case has
-// the code Postgres refused it with. A differs case must still differ.
+// the code Postgres refused it with. A differs case pins what ShilmanDB does instead.
 struct SqlCase {
     std::string file, label, sql;
     bool ordered{false};
     std::optional<std::string> error_state;
-    std::optional<std::string> differs;
+    std::optional<std::string> differs;          // "<step> <outcome>: <reason>"
+    std::optional<std::string> differs_outcome;  // what the mark pins: a SQLSTATE, or "answers"
     std::vector<std::vector<std::optional<std::string>>> rows;
     int line{0};
     std::optional<uint32_t> columns;  // a query case's column count, from "---- <n>"
@@ -58,6 +59,11 @@ inline const std::string kEmptyRow = "\\E";  // a row of one empty string
            std::isspace(static_cast<unsigned char>(text.back())) == 0;
 }
 
+// Five digits or capital letters, as a SQLSTATE is written.
+[[nodiscard]] inline bool IsSqlState(const std::string& text) {
+    return text.size() == 5 && std::all_of(text.begin(), text.end(), [](char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z'); });
+}
+
 // Reads "query o|u [label]" or "error <code> [label]" into c; false when it's neither.
 [[nodiscard]] inline bool ReadHeader(const std::string& line, SqlCase& c) {
     std::string rest;
@@ -66,9 +72,7 @@ inline const std::string kEmptyRow = "\\E";  // a row of one empty string
         rest = line.substr(7);
     } else if (StartsWith(line, "error ") && line.size() >= 11) {
         const std::string code = line.substr(6, 5);
-        for (const char ch : code) {
-            if (!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z'))) return false;
-        }
+        if (!IsSqlState(code)) return false;
         c.error_state = code;
         rest = line.substr(11);
     } else {
@@ -80,16 +84,22 @@ inline const std::string kEmptyRow = "\\E";  // a row of one empty string
     return true;
 }
 
-// Reads "differs <step>: <reason>" into c; false when the line is malformed.
+// Reads "differs <step> <outcome>: <reason>" into c; false when the line is malformed.
+// The outcome is the SQLSTATE ShilmanDB refuses with today, or "answers".
 [[nodiscard]] inline bool ReadDiffers(const std::string& line, SqlCase& c) {
     const std::string rest = line.substr(std::string("differs ").size());
+    const size_t space = rest.find(' ');
     const size_t colon = rest.find(": ");
-    if (colon == std::string::npos || colon == 0 || !GoodLabel(rest.substr(colon + 2))) return false;
-    for (size_t i = 0; i < colon; ++i) {
+    if (space == std::string::npos || space == 0 || colon == std::string::npos || colon < space) return false;
+    if (!GoodLabel(rest.substr(colon + 2))) return false;
+    for (size_t i = 0; i < space; ++i) {
         const char ch = rest[i];
         if (!(std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '.' || ch == '-')) return false;
     }
+    const std::string outcome = rest.substr(space + 1, colon - space - 1);
+    if (outcome != "answers" && !IsSqlState(outcome)) return false;
     c.differs = rest;
+    c.differs_outcome = outcome;
     return true;
 }
 
@@ -133,7 +143,10 @@ inline const std::string kEmptyRow = "\\E";  // a row of one empty string
     size_t i = begin + 1;
     if (i < end && StartsWith(lines[i], "differs")) {
         if (!StartsWith(lines[i], "differs ") || !ReadDiffers(lines[i], c)) {
-            throw std::runtime_error(where + ": a differs line reads 'differs <step>: <reason>'");
+            throw std::runtime_error(where + ": a differs line reads 'differs <step> <SQLSTATE or answers>: <reason>'");
+        }
+        if (c.error_state && c.differs_outcome == c.error_state) {
+            throw std::runtime_error(where + ": the differs mark pins " + *c.error_state + ", the code Postgres refuses it with");
         }
         ++i;
     }
@@ -246,12 +259,21 @@ inline void LoadSqlFixtures(Database& db, const std::string& dir) { LoadOracleTa
     return CompareOracleFields(where, c.ordered, got.rows, want);
 }
 
-// "" when the case passes: it matches Postgres, or, marked differs, it still doesn't.
+// "" when the case passes: it matches Postgres, or, marked differs, ShilmanDB does
+// exactly what the mark pins and still doesn't match.
 [[nodiscard]] inline std::string JudgeSqlOutcome(const SqlCase& c, const SqlOutcome& got) {
     const std::string mismatch = CompareSqlOutcome(c, got);
     if (!c.differs) return mismatch;
-    if (!mismatch.empty()) return "";
-    return sql_file_detail::Where(c) + ": marked 'differs " + *c.differs + "', but it now matches Postgres; remove the mark";
+    const std::string where = sql_file_detail::Where(c);
+    if (!c.differs_outcome) return where + ": the differs mark pins no outcome";
+    const std::string& pinned = *c.differs_outcome;
+    const bool as_pinned = pinned == "answers" ? !got.failed : got.failed && got.state == pinned;
+    if (!as_pinned) {
+        const std::string now = !got.failed ? "now answers" : got.state.empty() ? "now fails with no SQLSTATE" : "now refuses with " + got.state;
+        return where + ": " + now + "; the mark pins " + pinned + (got.failed ? " (" + got.message + ")" : "");
+    }
+    if (mismatch.empty()) return where + ": marked 'differs " + *c.differs + "', but it now matches Postgres; remove the mark";
+    return "";
 }
 
 // Runs a case and judges it; "" when it passes.

@@ -85,7 +85,7 @@ TEST(SqlTestFileReaderTest, ReadsEveryBlockKind) {
         "3|\n"
         "\n"
         "query u\n"
-        "differs x1: the engine refuses this literal\n"
+        "differs x1 0A000: the engine refuses this literal\n"
         "SELECT name\n"
         "  FROM t\n"
         "---- 1\n"
@@ -97,7 +97,7 @@ TEST(SqlTestFileReaderTest, ReadsEveryBlockKind) {
         "SELECT id FROM t, u\n"
         "\n"
         "error 22003\n"
-        "differs x1: Postgres answers it as a bigint\n"
+        "differs x1 answers: the engine reads it as a bigint\n"
         "SELECT 3000000000 FROM u\n"
         "\n"
         "query o no rows\n"
@@ -112,6 +112,7 @@ TEST(SqlTestFileReaderTest, ReadsEveryBlockKind) {
     EXPECT_TRUE(cases[0].ordered);
     EXPECT_FALSE(cases[0].error_state.has_value());
     EXPECT_FALSE(cases[0].differs.has_value());
+    EXPECT_FALSE(cases[0].differs_outcome.has_value());
     EXPECT_EQ(cases[0].sql, "SELECT id, name FROM t ORDER BY id");
     EXPECT_EQ(cases[0].rows, (Cells{{"1", "apple"}, {"2", std::nullopt}, {"3", ""}}));
     EXPECT_EQ(cases[0].columns, std::optional<uint32_t>(2));
@@ -119,7 +120,8 @@ TEST(SqlTestFileReaderTest, ReadsEveryBlockKind) {
     EXPECT_EQ(cases[1].label, "");
     EXPECT_EQ(cases[1].line, 10);
     EXPECT_FALSE(cases[1].ordered);
-    EXPECT_EQ(cases[1].differs, std::optional<std::string>("x1: the engine refuses this literal"));
+    EXPECT_EQ(cases[1].differs, std::optional<std::string>("x1 0A000: the engine refuses this literal"));
+    EXPECT_EQ(cases[1].differs_outcome, std::optional<std::string>("0A000"));
     EXPECT_EQ(cases[1].sql, "SELECT name\n  FROM t");
     EXPECT_EQ(cases[1].rows, (Cells{{""}, {std::nullopt}}));
     EXPECT_EQ(cases[1].columns, std::optional<uint32_t>(1));
@@ -131,7 +133,8 @@ TEST(SqlTestFileReaderTest, ReadsEveryBlockKind) {
     EXPECT_FALSE(cases[2].columns.has_value());
 
     EXPECT_EQ(cases[3].error_state, std::optional<std::string>("22003"));
-    EXPECT_EQ(cases[3].differs, std::optional<std::string>("x1: Postgres answers it as a bigint"));
+    EXPECT_EQ(cases[3].differs, std::optional<std::string>("x1 answers: the engine reads it as a bigint"));
+    EXPECT_EQ(cases[3].differs_outcome, std::optional<std::string>("answers"));
     EXPECT_EQ(cases[3].sql, "SELECT 3000000000 FROM u");
 
     EXPECT_EQ(cases[4].label, "no rows");
@@ -150,6 +153,13 @@ TEST(SqlTestFileReaderTest, RefusesWhatTheRecorderNeverWrites) {
         "query u\n---- 1\n1\n",                             // no SQL
         "query u\nSELECT 1 FROM t\n",                       // not recorded yet
         "query u\ndiffers x1\nSELECT 1 FROM t\n---- 1\n",   // a differs line with no reason
+        "query u\ndiffers x1: a reason\nSELECT 1 FROM t\n---- 1\n",          // no outcome
+        "query u\ndiffers x1 0a000: a reason\nSELECT 1 FROM t\n---- 1\n",    // a lowercase code
+        "query u\ndiffers x1 0A00: a reason\nSELECT 1 FROM t\n---- 1\n",     // a code of four characters
+        "query u\ndiffers x1 answer: a reason\nSELECT 1 FROM t\n---- 1\n",   // not the word answers
+        "query u\ndiffers x1  0A000: a reason\nSELECT 1 FROM t\n---- 1\n",   // two spaces
+        "query u\ndiffers x1 0A000 a reason\nSELECT 1 FROM t\n---- 1\n",     // no colon after the outcome
+        "error 22012\ndiffers x1 22012: a reason\nSELECT 1 FROM t\n",          // pins the block's own code
         "query u\nSELECT a, b FROM t\n---- 2\n1|2\n3\n",    // a row narrower than the count
         "query u\nSELECT a FROM t\n---- 2\n1\n",            // rows narrower than the count
         "query u\nSELECT a FROM t\n---- 0\n\\E\n",          // a row under a count of 0
@@ -229,24 +239,51 @@ TEST(SqlTestFileReaderTest, ErrorCasesCompareCodes) {
     EXPECT_NE(CompareSqlOutcome(QueryCase(false, {}), SqlFailure(DatabaseException(sqlstate::kDivisionByZero, "x"))), "");
 }
 
-TEST(SqlTestFileReaderTest, DiffersMustStillDiffer) {
-    SqlCase answered = QueryCase(true, {{"1"}});
-    answered.differs = "x1: a reason";
+TEST(SqlTestFileReaderTest, DiffersPinsTheOutcome) {
     const SqlOutcome same = Answer({{Value(int32_t{1})}});
-    const SqlOutcome refused = SqlFailure(DatabaseException(sqlstate::kNumericValueOutOfRange, "Integer literal out of range"));
+    const SqlOutcome other = Answer({{Value(int32_t{2})}});
+    const SqlOutcome refused = SqlFailure(DatabaseException(sqlstate::kFeatureNotSupported, "x isn't supported yet"));
+    const SqlOutcome undefined = SqlFailure(DatabaseException(sqlstate::kUndefinedColumn, "column 'x' is not bound"));
+    const SqlOutcome no_code = SqlFailure(std::runtime_error("stoi"));
+    // A copy of c marked to pin this outcome.
+    const auto marked = [](SqlCase c, const std::string& outcome) {
+        c.differs = "x1 " + outcome + ": a reason";
+        c.differs_outcome = outcome;
+        return c;
+    };
 
-    // The plain comparison ignores the mark; the judgment needs a difference.
-    EXPECT_EQ(CompareSqlOutcome(answered, same), "");
-    const std::string stale = JudgeSqlOutcome(answered, same);
-    EXPECT_NE(stale.find("differs"), std::string::npos) << stale;
-    EXPECT_EQ(JudgeSqlOutcome(answered, refused), "");
-    EXPECT_EQ(JudgeSqlOutcome(answered, Answer({{Value(int32_t{2})}})), "");
+    // A query case pinned to a refusal passes only with that code.
+    const SqlCase query_refused = marked(QueryCase(true, {{"1"}}), "0A000");
+    EXPECT_NE(CompareSqlOutcome(query_refused, refused), "");  // the plain comparison ignores the mark
+    EXPECT_EQ(JudgeSqlOutcome(query_refused, refused), "");
+    const std::string now_answers = JudgeSqlOutcome(query_refused, same);
+    EXPECT_NE(now_answers.find("now answers; the mark pins 0A000"), std::string::npos) << now_answers;
+    EXPECT_NE(JudgeSqlOutcome(query_refused, other).find("now answers; the mark pins 0A000"), std::string::npos);
+    const std::string now_other = JudgeSqlOutcome(query_refused, undefined);
+    EXPECT_NE(now_other.find("now refuses with 42703; the mark pins 0A000"), std::string::npos) << now_other;
+    EXPECT_NE(JudgeSqlOutcome(query_refused, no_code).find("the mark pins 0A000"), std::string::npos);
 
-    SqlCase error = ErrorCase("22P02");
-    error.differs = "x1: a reason";
-    EXPECT_NE(JudgeSqlOutcome(error, SqlFailure(DatabaseException(sqlstate::kInvalidTextRepresentation, "x"))), "");
-    EXPECT_EQ(JudgeSqlOutcome(error, SqlFailure(DatabaseException(sqlstate::kUndefinedFunction, "x"))), "");
-    EXPECT_EQ(JudgeSqlOutcome(error, same), "");
+    // A query case pinned to answering passes only with an answer that doesn't match.
+    const SqlCase query_answers = marked(QueryCase(true, {{"1"}}), "answers");
+    EXPECT_EQ(JudgeSqlOutcome(query_answers, other), "");
+    const std::string now_matches = JudgeSqlOutcome(query_answers, same);
+    EXPECT_NE(now_matches.find("now matches Postgres; remove the mark"), std::string::npos) << now_matches;
+    const std::string now_refuses = JudgeSqlOutcome(query_answers, undefined);
+    EXPECT_NE(now_refuses.find("now refuses with 42703; the mark pins answers"), std::string::npos) << now_refuses;
+
+    // An error case pinned to another code passes only with that code.
+    const SqlCase error_other = marked(ErrorCase("22P02"), "42883");
+    EXPECT_EQ(JudgeSqlOutcome(error_other, SqlFailure(DatabaseException(sqlstate::kUndefinedFunction, "x"))), "");
+    EXPECT_NE(JudgeSqlOutcome(error_other, SqlFailure(DatabaseException(sqlstate::kInvalidTextRepresentation, "x"))).find("now refuses with 22P02; the mark pins 42883"),
+              std::string::npos);
+    EXPECT_NE(JudgeSqlOutcome(error_other, same).find("now answers; the mark pins 42883"), std::string::npos);
+
+    // An error case pinned to answering passes with any answer, never a refusal.
+    const SqlCase error_answers = marked(ErrorCase("22012"), "answers");
+    EXPECT_EQ(JudgeSqlOutcome(error_answers, same), "");
+    EXPECT_EQ(JudgeSqlOutcome(error_answers, Answer({}, 1)), "");
+    EXPECT_NE(JudgeSqlOutcome(error_answers, SqlFailure(DatabaseException(sqlstate::kDivisionByZero, "x"))).find("now refuses with 22012; the mark pins answers"),
+              std::string::npos);
 
     // Without a mark, the judgment is the comparison.
     EXPECT_EQ(JudgeSqlOutcome(QueryCase(true, {{"1"}}), same), "");

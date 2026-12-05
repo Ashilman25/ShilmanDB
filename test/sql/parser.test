@@ -5,7 +5,7 @@
 # BETWEEN, IN and LIKE on the left of a comparison
 
 query o BETWEEN then equals
-SELECT id FROM t WHERE id BETWEEN 1 AND 3 = (k = 1) ORDER BY 1
+SELECT id FROM t WHERE id BETWEEN 1 AND 3 = (k = 1) ORDER BY id
 ---- 1
 1
 2
@@ -18,7 +18,7 @@ SELECT id FROM t WHERE id BETWEEN 1 AND 3 = (k = 1) ORDER BY 1
 12
 
 query o IN then equals
-SELECT id FROM t WHERE k IN (1, 2) = (b > 0) ORDER BY 1
+SELECT id FROM t WHERE k IN (1, 2) = (b > 0) ORDER BY id
 ---- 1
 1
 4
@@ -26,7 +26,7 @@ SELECT id FROM t WHERE k IN (1, 2) = (b > 0) ORDER BY 1
 11
 
 query o LIKE then equals
-SELECT id FROM t WHERE name LIKE 'a%' = (k = 1) ORDER BY 1
+SELECT id FROM t WHERE name LIKE 'a%' = (k = 1) ORDER BY id
 ---- 1
 1
 3
@@ -39,7 +39,7 @@ SELECT id FROM t WHERE name LIKE 'a%' = (k = 1) ORDER BY 1
 # On the right of a comparison
 
 query o equals then BETWEEN
-SELECT id FROM t WHERE (k = 1) = id BETWEEN 1 AND 3 ORDER BY 1
+SELECT id FROM t WHERE (k = 1) = id BETWEEN 1 AND 3 ORDER BY id
 ---- 1
 1
 2
@@ -52,7 +52,7 @@ SELECT id FROM t WHERE (k = 1) = id BETWEEN 1 AND 3 ORDER BY 1
 12
 
 query o not equals then IN
-SELECT id FROM t WHERE (b > 0) <> k IN (1, 2) ORDER BY 1
+SELECT id FROM t WHERE (b > 0) <> k IN (1, 2) ORDER BY id
 ---- 1
 2
 5
@@ -60,7 +60,7 @@ SELECT id FROM t WHERE (b > 0) <> k IN (1, 2) ORDER BY 1
 10
 
 query o equals then LIKE
-SELECT id FROM t WHERE (k = 1) = name LIKE 'a%' ORDER BY 1
+SELECT id FROM t WHERE (k = 1) = name LIKE 'a%' ORDER BY id
 ---- 1
 1
 3
@@ -71,7 +71,7 @@ SELECT id FROM t WHERE (k = 1) = name LIKE 'a%' ORDER BY 1
 12
 
 query o BETWEEN on both sides of a comparison
-SELECT id FROM t WHERE id BETWEEN 1 AND 3 = k BETWEEN 1 AND 1 ORDER BY 1
+SELECT id FROM t WHERE id BETWEEN 1 AND 3 = k BETWEEN 1 AND 1 ORDER BY id
 ---- 1
 1
 2
@@ -86,12 +86,12 @@ SELECT id FROM t WHERE id BETWEEN 1 AND 3 = k BETWEEN 1 AND 1 ORDER BY 1
 # The NOT forms
 
 query o NOT BETWEEN then equals
-SELECT id FROM t WHERE id NOT BETWEEN 1 AND 3 = (k = 1) ORDER BY 1
+SELECT id FROM t WHERE id NOT BETWEEN 1 AND 3 = (k = 1) ORDER BY id
 ---- 1
 3
 
 query o NOT IN then equals
-SELECT id FROM t WHERE k NOT IN (1, 2) = (b > 0) ORDER BY 1
+SELECT id FROM t WHERE k NOT IN (1, 2) = (b > 0) ORDER BY id
 ---- 1
 2
 5
@@ -99,13 +99,13 @@ SELECT id FROM t WHERE k NOT IN (1, 2) = (b > 0) ORDER BY 1
 10
 
 query o NOT LIKE then equals
-SELECT id FROM t WHERE name NOT LIKE 'a%' = (k = 1) ORDER BY 1
+SELECT id FROM t WHERE name NOT LIKE 'a%' = (k = 1) ORDER BY id
 ---- 1
 2
 11
 
 query o equals then NOT LIKE
-SELECT id FROM t WHERE (k = 1) = name NOT LIKE 'a%' ORDER BY 1
+SELECT id FROM t WHERE (k = 1) = name NOT LIKE 'a%' ORDER BY id
 ---- 1
 2
 11
@@ -113,7 +113,7 @@ SELECT id FROM t WHERE (k = 1) = name NOT LIKE 'a%' ORDER BY 1
 # Arithmetic binds tighter than BETWEEN and IN
 
 query o a sum as the upper bound of BETWEEN
-SELECT id FROM t WHERE id BETWEEN 1 AND 1 + 2 = (k = 1) ORDER BY 1
+SELECT id FROM t WHERE id BETWEEN 1 AND 1 + 2 = (k = 1) ORDER BY id
 ---- 1
 1
 2
@@ -126,7 +126,7 @@ SELECT id FROM t WHERE id BETWEEN 1 AND 1 + 2 = (k = 1) ORDER BY 1
 12
 
 query o a sum on the left of IN
-SELECT id FROM t WHERE k + 1 IN (2, 3) = (b > 0) ORDER BY 1
+SELECT id FROM t WHERE k + 1 IN (2, 3) = (b > 0) ORDER BY id
 ---- 1
 1
 4
@@ -136,18 +136,18 @@ SELECT id FROM t WHERE k + 1 IN (2, 3) = (b > 0) ORDER BY 1
 # IS and NOT bind looser than the comparison
 
 query o IS NULL over the comparison
-SELECT id FROM t WHERE id BETWEEN 1 AND 3 = (k = 1) IS NULL ORDER BY 1
+SELECT id FROM t WHERE id BETWEEN 1 AND 3 = (k = 1) IS NULL ORDER BY id
 ---- 1
 6
 9
 
 query o NOT over the comparison
-SELECT id FROM t WHERE NOT id BETWEEN 1 AND 3 = (k = 1) ORDER BY 1
+SELECT id FROM t WHERE NOT id BETWEEN 1 AND 3 = (k = 1) ORDER BY id
 ---- 1
 3
 
 query o the comparison inside an AND
-SELECT id FROM t WHERE k IN (1, 2) = (b > 0) AND id > 1 ORDER BY 1
+SELECT id FROM t WHERE k IN (1, 2) = (b > 0) AND id > 1 ORDER BY id
 ---- 1
 4
 8

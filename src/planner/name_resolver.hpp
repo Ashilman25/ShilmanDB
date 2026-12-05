@@ -23,7 +23,7 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope);
 // The output names the planner gives a resolved select list: each alias, else the derived
 [[nodiscard]] std::vector<std::string> OutputNames(const std::vector<SelectItem>& select_list);
 
-// True when two trees are the same expression: resolved columns by id, literals by value.
+// SameExpression for pointers: both missing, or both there and the same.
 [[nodiscard]] bool ExpressionEquals(const Expression* a, const Expression* b);
 
 }  // namespace shilmandb

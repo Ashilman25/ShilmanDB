@@ -272,6 +272,13 @@ bool ReadsOnlySlot(const Expression* expr, int slot, const ScanColumns& ids) {
     return reads_any && FirstColumn(expr, [&](const ColumnRef& col) { return ids.SlotOf(col) != slot; }) == nullptr;
 }
 
+// True when some term of expr's AND chain passes `pick`.
+bool AnyConjunct(const Expression* expr, const std::function<bool(const Expression*)>& pick) {
+    const auto* bin = dynamic_cast<const BinaryOp*>(expr);
+    if (bin != nullptr && bin->op == BinaryOp::Op::AND) return AnyConjunct(bin->left.get(), pick) || AnyConjunct(bin->right.get(), pick);
+    return expr != nullptr && pick(expr);
+}
+
 // Adds an edge for every pair of tables in `refs`, each as (low, high).
 void AddTableEdges(const std::unordered_set<int>& refs, std::vector<TableEdge>& edges) {
     std::vector<int> slots(refs.begin(), refs.end());
@@ -692,6 +699,12 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         scope.push_back(ScopeItem{tables[i].alias.value_or(tables[i].table_name), tables[i].table_name, Schema(std::move(columns))});
     }
     ResolveNames(stmt, scope);
+    for (const auto& item : stmt.order_by) {
+        const auto* lit = dynamic_cast<const Literal*>(item.expr.get());
+        if (lit != nullptr && (lit->value.type_ == TypeId::INTEGER || lit->value.type_ == TypeId::BIGINT)) {
+            throw DatabaseException(sqlstate::kFeatureNotSupported, "ORDER BY position isn't supported yet");
+        }
+    }
 #ifndef NDEBUG
     // ORDER BY matched these names; the projection below must give exactly them.
     const std::vector<std::string> visible_names = OutputNames(stmt.select_list);
@@ -714,6 +727,24 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     const auto reads_nullable = [&](const std::unordered_set<int>& refs) {
         return std::any_of(refs.begin(), refs.end(), [&](int r) { return nullable_slot[static_cast<size_t>(r)]; });
     };
+
+    // An inner join's ON terms reading fewer than two tables filter as WHERE terms do.
+    // An ON with no such term stays exactly as written.
+    const auto under_two_tables = [&](const Expression* term) {
+        std::unordered_set<int> refs;
+        CollectTableIndices(term, ids, refs);
+        return refs.size() < 2;
+    };
+
+    std::vector<std::unique_ptr<Expression>> on_filters;
+    for (auto& join : stmt.joins) {
+        if (join.join_type == JoinType::LEFT || !AnyConjunct(join.on_condition.get(), under_two_tables)) continue;
+        std::vector<std::unique_ptr<Expression>> kept;
+        for (auto& term : SplitConjuncts(std::move(join.on_condition))) {
+            (under_two_tables(term.get()) ? on_filters : kept).push_back(std::move(term));
+        }
+        join.on_condition = CombinePredicates(kept);
+    }
 
     // Explicit edges come from JOIN ... ON only. The full edges in info.edges also count
     // WHERE predicates on exactly two tables. One on three or more tables only gets
@@ -747,6 +778,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         for (const auto& item : stmt.select_list) reads.Add(item.expr.get());
         reads.Add(stmt.where_clause.get());
         for (const auto& join : stmt.joins) reads.Add(join.on_condition.get());
+        for (const auto& term : on_filters) reads.Add(term.get());
         for (const auto& expr : stmt.group_by) reads.Add(expr.get());
         reads.Add(stmt.having.get());
         // An ORDER BY item naming an output reads what that select item reads.
@@ -776,7 +808,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         }
     }
 
-    if (stmt.where_clause) {
+    if (stmt.where_clause || !on_filters.empty()) {
         auto conjuncts = SplitConjuncts(std::move(stmt.where_clause));
         // Parallel planning also pushes filters implied by an OR below the joins.
         if (parallel_planning_) {
@@ -787,6 +819,8 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
             };
             conjuncts = FactorOrConjuncts(std::move(conjuncts), tables_of, nullable_tables);
         }
+        // The inner ONs' terms on fewer than two tables go where these would.
+        for (auto& term : on_filters) conjuncts.push_back(std::move(term));
 
         for (auto& conj : conjuncts) {
             std::unordered_set<int> refs;

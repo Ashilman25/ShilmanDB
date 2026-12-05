@@ -234,7 +234,7 @@ SELECT w.*, v.* FROM v, w WHERE v.k = w.k
 4|\N|4|\N
 
 query o a table's star inside COUNT, over a LEFT join's padded rows
-differs 12a: a whole-row value is a composite type; a qualified star inside an expression is refused (0A000)
+differs 12a 0A000: a whole-row value is a composite type; a qualified star inside an expression is refused (0A000)
 SELECT t.id, COUNT(u.*) FROM t LEFT JOIN u ON t.id = u.id GROUP BY t.id ORDER BY t.id
 ---- 2
 1|1
@@ -252,6 +252,16 @@ SELECT t.id, COUNT(u.*) FROM t LEFT JOIN u ON t.id = u.id GROUP BY t.id ORDER BY
 
 error 42P01 a star inside COUNT naming no table
 SELECT COUNT(zz.*) FROM t
+
+query u a whole select item's star in parentheses still lists the columns
+SELECT (w.*) FROM w
+---- 2
+1|a
+2|b
+2|x
+4|\N
+5|e
+\N|\N
 
 # Clauses
 
@@ -297,7 +307,7 @@ SELECT t.id FROM t, u WHERE 1 = 0
 ---- 1
 
 query u WHERE false
-differs 12c: TRUE and FALSE aren't keywords yet, so false is an unknown column (42703)
+differs 12c 42703: TRUE and FALSE aren't keywords yet, so false is an unknown column (42703)
 SELECT id FROM t WHERE false
 ---- 1
 
@@ -316,7 +326,7 @@ SELECT k + 1, COUNT(*), SUM(b), k FROM t GROUP BY k
 \N|2|0|\N
 
 error 42803 an ungrouped column
-differs 12c: an ungrouped column is refused as unbound (42703)
+differs 12c 42703: an ungrouped column is refused as unbound (42703)
 SELECT id, k FROM t GROUP BY id
 
 # ORDER BY names
@@ -387,7 +397,7 @@ SELECT u.id AS n, u.qty FROM u ORDER BY u.id
 10|6
 
 query o ORDER BY a column that isn't selected
-differs 12c: an ORDER BY column that isn't selected is refused (42703)
+differs 12c 42703: an ORDER BY column that isn't selected is refused (42703)
 SELECT id FROM t ORDER BY k, id
 ---- 1
 1
@@ -490,3 +500,73 @@ SELECT t.id FROM t, u JOIN w ON u.k = w.k WHERE t.k = w.k AND t.id < 4 ORDER BY 
 3
 3
 3
+
+# Expressions that differ only in a literal's type are different expressions
+
+query u two sums that differ only in a literal's type
+SELECT SUM(id / 2), SUM(id / 2.0) FROM t
+---- 2
+36|39.00000000000000000000
+
+query u two counts whose CASE results differ in type
+SELECT COUNT(CASE WHEN k = 1 THEN 1 END), COUNT(CASE WHEN k = 1 THEN 'x' END) FROM t
+---- 2
+2|2
+
+error 42702 an ORDER BY name two outputs of different types share
+SELECT 1 AS a, 'x' AS a FROM t ORDER BY a
+
+error 42702 an ORDER BY name two outputs share that differ only in a literal's type
+SELECT id / 2 AS a, id / 2.0 AS a FROM t ORDER BY a
+
+# ORDER BY a position
+
+query o ORDER BY positions
+differs 12c 0A000: ORDER BY a position is refused until it's supported
+SELECT id, k FROM t ORDER BY 2 DESC, 1
+---- 2
+6|\N
+9|\N
+10|5
+8|4
+12|4
+5|3
+7|3
+3|2
+4|2
+11|2
+1|1
+2|1
+
+# An inner join's ON term reading fewer than two tables filters as it would in WHERE
+
+query u an ON term on the new table alone
+SELECT COUNT(*) FROM t JOIN u ON u.k = 1
+---- 1
+24
+
+query o an ON term on the earlier table
+SELECT t.id, u.name FROM t JOIN u ON t.id = u.id AND t.k = 1 ORDER BY t.id
+---- 2
+1|apple
+2|kiwi
+
+query u an ON term reading no column
+SELECT COUNT(*) FROM t JOIN u ON 1 = 0
+---- 1
+0
+
+query o an ON term on the nullable table of an earlier LEFT join
+SELECT t.id, u.qty, w.s FROM t LEFT JOIN u ON t.k = u.id JOIN w ON w.k = t.id AND u.qty > 4 ORDER BY t.id, w.s
+---- 3
+1|5|a
+2|5|b
+2|5|x
+5|8|e
+
+query o a self-join's qualified ON term on one alias
+SELECT x.id, y.id FROM t x JOIN t y ON x.k = y.k AND y.id = 3 ORDER BY x.id
+---- 2
+3|3
+4|3
+11|3

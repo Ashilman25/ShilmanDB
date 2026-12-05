@@ -127,11 +127,12 @@ std::optional<uint32_t> FirstNamed(const Schema& schema, const std::string& name
     return std::nullopt;
 }
 
-// Resolved columns go by their binding to the join's row: one each side, else none.
+// With an id on either, both go by their binding: one each side, never by name.
 // Otherwise a column found on one side only decides its side; else a qualified
 // column, a before b, is taken as the left one; else a left, b right.
 std::optional<std::pair<uint32_t, uint32_t>> ResolveKeyColumns(const ColumnRef& a, const ColumnRef& b, const Schema& left, const Schema& right) {
-    if (a.column_id != 0 && b.column_id != 0 && a.bound_index && b.bound_index) {
+    if (a.column_id != 0 || b.column_id != 0) {
+        if (!a.bound_index || !b.bound_index) return std::nullopt;
         const uint32_t split = left.GetColumnCount();
         const uint32_t ai = *a.bound_index;
         const uint32_t bi = *b.bound_index;

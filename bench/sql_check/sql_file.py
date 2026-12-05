@@ -11,7 +11,7 @@ SEPARATOR = "----"  # then a space and the column count
 
 QUERY_HEADER = re.compile(r"query ([ou])(?: (\S(?:.*\S)?))?")
 ERROR_HEADER = re.compile(r"error ([0-9A-Z]{5})(?: (\S(?:.*\S)?))?")
-DIFFERS_LINE = re.compile(r"differs ([0-9A-Za-z.-]+: \S(?:.*\S)?)")
+DIFFERS_LINE = re.compile(r"differs ([0-9A-Za-z.-]+ ([0-9A-Z]{5}|answers): \S(?:.*\S)?)")  # step, outcome, reason
 SEPARATOR_LINE = re.compile(r"---- (0|[1-9][0-9]*)")
 
 Row = List[Optional[str]]
@@ -28,7 +28,7 @@ class Case:
     ordered: bool = False  # query blocks only
     state: Optional[str] = None  # error blocks only: the SQLSTATE Postgres gives
     label: Optional[str] = None
-    differs: Optional[str] = None  # "<step>: <reason>"
+    differs: Optional[str] = None  # "<step> <outcome>: <reason>"; the outcome is a SQLSTATE or "answers"
     rows: Optional[List[Row]] = None  # query blocks only; None until recorded
     columns: Optional[int] = None  # the answer's column count, recorded with the rows
     line: int = field(default=0, compare=False)  # the block's first line, 1-based
@@ -140,7 +140,9 @@ def _block(lines: List[str], first: int, name: str) -> Case:
     if body and body[0].startswith("differs"):
         m = DIFFERS_LINE.fullmatch(body[0])
         if not m:
-            raise FormatError(f"{where}: a differs line reads 'differs <step>: <reason>', not {body[0]!r}")
+            raise FormatError(f"{where}: a differs line reads 'differs <step> <SQLSTATE or answers>: <reason>', not {body[0]!r}")
+        if case.kind == "error" and m.group(2) == case.state:
+            raise FormatError(f"{where}: the differs mark pins {case.state}, the code Postgres refuses it with")
         case.differs = m.group(1)
         body = body[1:]
 
@@ -206,6 +208,12 @@ def read(path: Union[str, Path]) -> List[Item]:
 
 def write(path: Union[str, Path], items: Sequence[Item]) -> None:
     Path(path).write_text(render(items), encoding="utf-8")
+
+
+# What a case's differs mark pins: the SQLSTATE ShilmanDB refuses with, "answers", or None.
+def differs_outcome(case: Case) -> Optional[str]:
+    m = DIFFERS_LINE.fullmatch(f"differs {case.differs}") if case.differs is not None else None
+    return m.group(2) if m else None
 
 
 # Only the blocks of a file's items.

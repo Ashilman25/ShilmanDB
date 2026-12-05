@@ -43,7 +43,7 @@ SELECT id, name FROM t ORDER BY id
 3|
 
 query u
-differs x1: the engine refuses this literal
+differs x1 0A000: the engine refuses this literal
 SELECT name
   FROM t
 ---- 1
@@ -59,7 +59,7 @@ error 42702 ambiguous
 SELECT id FROM t, u
 
 error 22003
-differs x1: Postgres answers it as a bigint
+differs x1 answers: the engine reads it as a bigint
 SELECT 3000000000 FROM u
 
 query o no rows
@@ -82,10 +82,12 @@ def test_file_round_trips():
     assert first.rows == [["1", "apple"], ["2", None], ["3", ""]]  # \N is NULL, an empty cell is ""
     assert second.rows == [[""], [None]]  # \E is one empty string
     assert second.sql == "SELECT name\n  FROM t"
-    assert second.differs == "x1: the engine refuses this literal"
+    assert second.differs == "x1 0A000: the engine refuses this literal"
+    assert sf.differs_outcome(second) == "0A000"
     assert unrecorded.rows is None
     assert ambiguous.state == "42702" and ambiguous.rows is None and ambiguous.differs is None
-    assert wide.state == "22003" and wide.differs == "x1: Postgres answers it as a bigint"
+    assert wide.state == "22003" and wide.differs == "x1 answers: the engine reads it as a bigint"
+    assert sf.differs_outcome(wide) == "answers" and sf.differs_outcome(first) is None
     assert empty.rows == []
 
     # Between blocks: comments and blank lines stay where they were.
@@ -115,7 +117,14 @@ def test_files_round_trip_on_disk(tmp_path):
     ("error 4270\nSELECT 1 FROM t\n", "a block starts"),
     ("error 42702\nSELECT 1 FROM t\n---- 0\n", "no rows"),
     ("query u\n---- 1\n1\n", "no SQL"),
-    ("query u\ndiffers x1\nSELECT 1 FROM t\n", "differs <step>: <reason>"),
+    ("query u\ndiffers x1\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>: <reason>"),
+    ("query u\ndiffers x1: no outcome\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("query u\ndiffers x1 0a000: a lowercase code\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("query u\ndiffers x1 0A00: four characters\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("query u\ndiffers x1 answer: not the word\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("query u\ndiffers x1  0A000: two spaces\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("query u\ndiffers x1 0A000 no colon\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("error 22012\ndiffers x1 22012: its own code\nSELECT 1 FROM t\n", "pins 22012, the code Postgres refuses it with"),
     ("query u\nSELECT 1 FROM t\ndiffers x1: late\n", "right after"),
     ("query u\n# a comment\nSELECT 1 FROM t\n", "comment inside a block"),
     ("query u\nSELECT a, b FROM t\n---- 2\n1|2\n3\n", "isn't the block's 2 columns"),
@@ -148,6 +157,8 @@ def _query(sql="SELECT a FROM t", **kw):
     ([_query(label=" padded")], "starts"),
     ([sf.Case("error", "SELECT a FROM t", state="4270")], "starts"),
     ([_query(differs="no reason")], "differs line"),
+    ([_query(differs="x1: no outcome")], "differs line"),
+    ([sf.Case("error", "SELECT a FROM t", state="22012", differs="x1 22012: its own code")], "pins 22012"),
     (["not a comment", _query()], "a block starts"),
     ([_query(), ""], "ends with a blank line"),
     ([sf.Case("error", "SELECT a FROM t", state="42703", ordered=True)], "read back"),
@@ -175,7 +186,7 @@ def _fake_run(answers, refusals=None):
 
 def test_recorder_fills_rows_and_checks_codes():
     text = ("# fixtures\n\nquery u\nSELECT k, name FROM t\n\nquery o old rows go\nSELECT f FROM t ORDER BY f\n---- 1\nstale\n\n"
-            "error 42703\ndiffers x2: today it binds by bare name\nSELECT zz FROM t\n")
+            "error 42703\ndiffers x2 answers: today it binds by bare name\nSELECT zz FROM t\n")
     items = sf.parse(text, "x.test")
     run = _fake_run({
         "SELECT k, name FROM t": ([INT4, VARCHAR], [["2", None], ["1", "b"], [None, ""]]),
@@ -186,12 +197,19 @@ def test_recorder_fills_rows_and_checks_codes():
     cases = sf.cases_of(out)
     assert cases[0].rows == [["1", "b"], ["2", None], [None, ""]]  # unordered rows are sorted
     assert cases[1].rows == [["0.10000000000000001"], ["1.5000000000000000"]]  # doubles in 17 digits
-    assert cases[2].rows is None and cases[2].differs == "x2: today it binds by bare name"
+    assert cases[2].rows is None and cases[2].differs == "x2 answers: today it binds by bare name"
     assert [c.columns for c in cases] == [2, 1, None]
     assert sf.render(out) == ("# fixtures\n\nquery u\nSELECT k, name FROM t\n---- 2\n1|b\n2|\\N\n\\N|\n\n"
                               "query o old rows go\nSELECT f FROM t ORDER BY f\n---- 1\n0.10000000000000001\n1.5000000000000000\n\n"
-                              "error 42703\ndiffers x2: today it binds by bare name\nSELECT zz FROM t\n")
+                              "error 42703\ndiffers x2 answers: today it binds by bare name\nSELECT zz FROM t\n")
     assert sf.cases_of(items)[1].rows == [["stale"]]  # the input is left alone
+
+
+def test_recorder_keeps_marks_as_written():
+    text = "query o\ndiffers 12c 0A000: ORDER BY a position is refused\nSELECT id FROM t ORDER BY 1\n---- 1\nold\n"
+    run = _fake_run({"SELECT id FROM t ORDER BY 1": ([INT4], [["1"], ["2"]])})
+    out = rec.record_items(run, sf.parse(text, "m.test"), "m.test")
+    assert sf.render(out) == "query o\ndiffers 12c 0A000: ORDER BY a position is refused\nSELECT id FROM t ORDER BY 1\n---- 1\n1\n2\n"
 
 
 def test_recorder_refuses_a_flipped_block():

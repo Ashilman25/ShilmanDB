@@ -175,7 +175,7 @@ bool SameExpression(const Expression& a, const Expression& b) {
             return aa.func == ba.func && SameChild(aa.arg.get(), ba.arg.get());
         }
         case ExprType::STAR:
-            return true;
+            return static_cast<const StarExpr&>(a).table == static_cast<const StarExpr&>(b).table;
         case ExprType::CASE: {
             const auto& ac = static_cast<const CaseExpression&>(a);
             const auto& bc = static_cast<const CaseExpression&>(b);

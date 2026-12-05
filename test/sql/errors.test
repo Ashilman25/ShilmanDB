@@ -1,6 +1,6 @@
 # Errors a query can reach, each with the SQLSTATE Postgres 17 gives it.
-# A differs line marks a case where ShilmanDB still answers or refuses differently,
-# with the roadmap step that closes the gap.
+# A differs line marks a case where ShilmanDB still answers or refuses differently:
+# the roadmap step that closes the gap, then what ShilmanDB does today, its SQLSTATE or answers.
 
 # 42601: syntax errors
 
@@ -64,7 +64,7 @@ SELECT t.id, u.qty FROM t LEFT JOIN u ON t.id = u.id ORDER BY t.id
 # 0A000: shapes Postgres answers that ShilmanDB doesn't run yet
 
 query o RIGHT JOIN
-differs 12d: RIGHT JOIN is refused with 0A000
+differs 12d 0A000: RIGHT JOIN is refused with 0A000
 SELECT t.id, u.id FROM t RIGHT JOIN u ON t.k = u.id WHERE u.id < 4 ORDER BY u.id, t.id
 ---- 2
 1|1
@@ -76,7 +76,7 @@ SELECT t.id, u.id FROM t RIGHT JOIN u ON t.k = u.id WHERE u.id < 4 ORDER BY u.id
 7|3
 
 query o FULL JOIN
-differs 12d: FULL JOIN is refused with 0A000
+differs 12d 0A000: FULL JOIN is refused with 0A000
 SELECT v.k, w.s FROM v FULL JOIN w ON v.s = w.s ORDER BY v.k, w.s
 ---- 2
 1|a
@@ -95,7 +95,7 @@ SELECT v.k, w.s FROM v FULL JOIN w ON v.s = w.s ORDER BY v.k, w.s
 \N|\N
 
 query o GROUP BY an expression
-differs 12c: grouping only by plain columns, refused with 0A000
+differs 12c 0A000: grouping only by plain columns, refused with 0A000
 SELECT k + 1 FROM t GROUP BY k + 1 ORDER BY k + 1
 ---- 1
 2
@@ -106,7 +106,7 @@ SELECT k + 1 FROM t GROUP BY k + 1 ORDER BY k + 1
 \N
 
 query o HAVING over an aggregate
-differs 12c: HAVING with an aggregate is refused with 0A000
+differs 12c 0A000: HAVING with an aggregate is refused with 0A000
 SELECT k, COUNT(*) FROM t GROUP BY k HAVING COUNT(*) > 1 ORDER BY k
 ---- 2
 1|2
@@ -118,7 +118,7 @@ SELECT k, COUNT(*) FROM t GROUP BY k HAVING COUNT(*) > 1 ORDER BY k
 # 22003, 22012: numbers
 
 query u integer literal past 32 bits
-differs 12a: integer literals are 32-bit, so this is refused with 22003
+differs 12a 22003: integer literals are 32-bit, so this is refused with 22003
 SELECT 3000000000 FROM u WHERE id = 1
 ---- 1
 3000000000
@@ -127,14 +127,14 @@ error 22003 LIMIT past 64 bits
 SELECT id FROM t LIMIT 99999999999999999999
 
 error 22003 double literal out of range
-differs 12a: a number with an exponent doesn't lex, so this is a syntax error (42601)
+differs 12a 42601: a number with an exponent doesn't lex, so this is a syntax error (42601)
 SELECT id FROM t WHERE f = 1e400
 
 error 22003 a 310-digit literal against a double column
 SELECT id FROM t WHERE f = 1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0
 
 error 22003 integer overflow
-differs 12a: INTEGER arithmetic wraps around instead of failing
+differs 12a answers: INTEGER arithmetic wraps around instead of failing
 SELECT qty * 2147483647 FROM u
 
 error 22012 integer division by zero
@@ -144,11 +144,11 @@ error 22012 division by zero in a filter
 SELECT id FROM t WHERE k / 0 = 1
 
 error 22012 numeric division by zero
-differs 12a: NUMERIC division by zero gives infinity
+differs 12a answers: NUMERIC division by zero gives infinity
 SELECT m / 0 FROM t
 
 error 22012 double division by zero
-differs 12a: DOUBLE division by zero gives infinity
+differs 12a answers: DOUBLE division by zero gives infinity
 SELECT f / 0 FROM t
 
 # 22008, 22007, 22P02: text that isn't a value of its type
@@ -160,7 +160,7 @@ error 22008 month 0 against a date column
 SELECT id FROM t WHERE d < '2024-00-10'
 
 error 22008 February 30
-differs 12a: a date's day isn't checked, so '2024-02-30' reads as March 1
+differs 12a answers: a date's day isn't checked, so '2024-02-30' reads as March 1
 SELECT id FROM t WHERE d = DATE '2024-02-30'
 
 error 22007 a date that isn't one
@@ -170,7 +170,7 @@ error 22007 text against a date column
 SELECT id FROM t WHERE d > 'later'
 
 error 22P02 text against an integer column
-differs 12a: a string against a number is a type mismatch (42883), not a cast that fails
+differs 12a 42883: a string against a number is a type mismatch (42883), not a cast that fails
 SELECT id FROM t WHERE k = 'abc'
 
 # 42804, 42883: types that don't mix

@@ -43,7 +43,7 @@ error 42702 a bare name in two tables
 SELECT id FROM t, u
 
 error 22012 numeric division by zero
-differs 12a: NUMERIC division by zero gives infinity
+differs 12a answers: NUMERIC division by zero gives infinity
 SELECT m / 0 FROM t
 ```
 
@@ -57,7 +57,14 @@ SELECT m / 0 FROM t
 
 ### `differs`
 
-A `differs <step>: <reason>` line right after the first line marks a case where ShilmanDB still answers or fails differently, on purpose, until the roadmap step named closes the gap (`docs/ToDo/00-roadmap.md`). The test then checks the case **still differs**: once the engine matches Postgres, the test fails until the mark is removed, so a mark can't outlive its cause. The recorded part (rows or code) is always Postgres's.
+A `differs <step> <outcome>: <reason>` line right after the first line marks a case where ShilmanDB still answers or fails differently, on purpose, until the roadmap step named closes the gap (`docs/ToDo/00-roadmap.md`). `<outcome>` pins what ShilmanDB does today: the five-character SQLSTATE it refuses the query with, or the word `answers`. The recorded part (rows or code) is always Postgres's.
+
+The test then checks the case **does exactly what the mark pins and still differs**:
+
+- pinned to a code, ShilmanDB must refuse with that code;
+- pinned to `answers`, it must answer, and on a `query` block with rows that don't match Postgres's.
+
+Anything else fails and says what changed, such as `now answers; the mark pins 0A000` or `now refuses with 42703; the mark pins answers`. So a step that lands with a wrong answer can't hide behind an old mark, and once the engine matches Postgres the test fails until the mark is removed. An `error` block's mark can't pin the block's own code (that case doesn't differ), and both readers refuse a mark with no outcome or a malformed one. The recorder keeps marks exactly as written.
 
 ## Adding cases
 
@@ -70,7 +77,7 @@ A `differs <step>: <reason>` line right after the first line marks a case where 
    bash bench/tpch/pg_baseline_server.sh stop
    ```
    The recorder loads `fixtures/` into a scratch database (`sql_check_<pid>`, C collation), fills every query block's column count and rows and checks every error block's code. If Postgres refuses a block marked `query`, answers a block marked `error`, or refuses with another code, it stops and names the block; it never changes a block's kind. With no files it records every `test/sql/**/*.test`. `--check` records into temporary copies and must print `0 differences`.
-3. Run the test (below). Where ShilmanDB differs on purpose, add a `differs` line with the step that closes it. **Never edit a recorded answer to match ShilmanDB.**
+3. Run the test (below). Where ShilmanDB differs on purpose, add a `differs` line with the step that closes it and the outcome the test reports for it today. **Never edit a recorded answer to match ShilmanDB.**
 
 Seeded files: `.venv/bin/python bench/sql_check/generate.py --topic <name> --seed <n> --count <n>` writes `generated/<name>.test` (`--out` writes elsewhere); then record it as above. Don't edit a generated file by hand.
 
