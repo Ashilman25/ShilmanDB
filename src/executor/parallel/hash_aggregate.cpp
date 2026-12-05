@@ -64,7 +64,7 @@ StateKind StateKindOf(Aggregate::Func func, const VType& arg) {
         case Aggregate::Func::MIN: return StateKind::MIN;
         case Aggregate::Func::MAX: return StateKind::MAX;
     }
-    throw DatabaseException("Unknown aggregate function");
+    throw DatabaseException(sqlstate::kInternalError, "Unknown aggregate function");
 }
 
 // One aggregate: how it keeps state, its argument's type, what it emits.
@@ -481,7 +481,7 @@ uint32_t FindOrAdd(GroupTable& t, uint64_t h, Equal equal, Add add, bool& added)
     for (size_t slot = h & mask;; slot = (slot + 1) & mask) {
         const uint32_t entry = t.index[slot];
         if (entry == 0) {
-            if (t.size >= kMaxGroups) throw DatabaseException("the parallel executor can't group into more than 4294967294 groups");
+            if (t.size >= kMaxGroups) throw DatabaseException(sqlstate::kProgramLimitExceeded, "the parallel executor can't group into more than 4294967294 groups");
             const auto g = static_cast<uint32_t>(t.size);
             add();
             t.hashes.push_back(h);
@@ -1490,7 +1490,7 @@ private:
         Vector& v = l.arg_values[a];
         spec_.args[a]->Evaluate(in, in.sel, v, l.scratch);
         assert((info.nullable || v.Nulls() == nullptr) && "a NULL in an argument that can't be NULL");
-        if (info.kind == StateKind::NOT_NUMERIC) throw DatabaseException("Cannot aggregate non-numeric type");
+        if (info.kind == StateKind::NOT_NUMERIC) throw DatabaseException(sqlstate::kUndefinedFunction, "Cannot aggregate non-numeric type");
         const Selection* rows = &in.sel;
         if (v.Nulls() != nullptr) {
             n = KeepValues(v.Nulls(), in.sel, n, group, l.with_value, l.value_group_of.data());
@@ -1952,7 +1952,7 @@ private:
 // Parallel plans type COUNT BIGINT, SUM and AVG DECIMAL, MIN / MAX as the argument.
 VType AggregateOutputType(Aggregate::Func func, const CompiledExpr* arg) {
     if (func == Aggregate::Func::COUNT) return VType{Kind::INTEGER, 0, false, TypeId::BIGINT};
-    if (arg == nullptr) throw DatabaseException("the parallel executor needs an argument for this aggregate");
+    if (arg == nullptr) throw DatabaseException(sqlstate::kInternalError, "the parallel executor needs an argument for this aggregate");
     const VType t = arg->Type();
     const VType real{Kind::DOUBLE, 0, false, TypeId::DECIMAL};
     switch (func) {
@@ -1983,13 +1983,13 @@ size_t MergePartitionCount(size_t summed_groups, unsigned threads) {
 // Sink and source share the shape and merged groups, so neither outlives what it reads.
 std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeHashAggregate(AggregateSpec spec) {
     if (spec.args.size() != spec.funcs.size() || spec.out_types.size() != spec.keys.size() + spec.funcs.size()) {
-        throw DatabaseException("the parallel executor's aggregate spec has mismatched lists");
+        throw DatabaseException(sqlstate::kInternalError, "the parallel executor's aggregate spec has mismatched lists");
     }
-    if (spec.global && !spec.keys.empty()) throw DatabaseException("the parallel executor's global aggregate has keys");
+    if (spec.global && !spec.keys.empty()) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's global aggregate has keys");
 
     if ((!spec.arg_nullable.empty() && spec.arg_nullable.size() != spec.funcs.size()) ||
         (!spec.key_nullable.empty() && spec.key_nullable.size() != spec.keys.size())) {
-        throw DatabaseException("the parallel executor's aggregate spec has mismatched lists");
+        throw DatabaseException(sqlstate::kInternalError, "the parallel executor's aggregate spec has mismatched lists");
     }
     // A flag, or an expression that may give NULL, makes it nullable.
     const auto nullable = [](const std::vector<uint8_t>& flags, size_t i, const CompiledExpr* e) {
@@ -2002,7 +2002,7 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeHashAggregate(Aggr
         shape->keys.push_back(spec.keys[k]->Type());
         shape->key_nullable.push_back(nullable(spec.key_nullable, k, spec.keys[k].get()) ? 1 : 0);
         if (shape->key_nullable.back() != 0) shape->any_key_nullable = true;
-        if (spec.out_types[k] != shape->keys.back()) throw DatabaseException("the parallel executor's aggregate key types don't match");
+        if (spec.out_types[k] != shape->keys.back()) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's aggregate key types don't match");
         if (ArrayOf(shape->keys.back()) == ValueArray::F64) shape->double_keys.push_back(k);
     }
     for (size_t a = 0; a < spec.funcs.size(); ++a) {
@@ -2013,7 +2013,7 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeHashAggregate(Aggr
         info.kind = StateKindOf(spec.funcs[a], info.arg);
         info.nullable = spec.args[a] != nullptr && nullable(spec.arg_nullable, a, spec.args[a].get());
         info.out_nullable = info.kind != StateKind::COUNT && (info.nullable || spec.global);
-        if (spec.out_types[spec.keys.size() + a] != info.out) throw DatabaseException("the parallel executor's aggregate output types don't match");
+        if (spec.out_types[spec.keys.size() + a] != info.out) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's aggregate output types don't match");
         if (info.kind == StateKind::COUNT && !info.nullable) spec.args[a].reset();  // COUNT(*) never reads an argument
         shape->aggs.push_back(info);
     }
@@ -2028,14 +2028,14 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeHashAggregate(Aggr
 // Only an aggregate's sink has counts to offset.
 void OffsetCountsForTest(Sink& aggregate_sink, int64_t offset) {
     auto* sink = dynamic_cast<AggregateSink*>(&aggregate_sink);
-    if (sink == nullptr) throw DatabaseException("OffsetCountsForTest needs an aggregate's sink");
+    if (sink == nullptr) throw DatabaseException(sqlstate::kInternalError, "OffsetCountsForTest needs an aggregate's sink");
     sink->OffsetCounts(offset);
 }
 
 // What Recount left after the state's last batch.
 size_t AggregateCountedBytesForTest(const LocalState& sink_local) {
     const auto* local = dynamic_cast<const AggLocal*>(&sink_local);
-    if (local == nullptr) throw DatabaseException("AggregateCountedBytesForTest needs an aggregate sink's state");
+    if (local == nullptr) throw DatabaseException(sqlstate::kInternalError, "AggregateCountedBytesForTest needs an aggregate sink's state");
     return local->counted;
 }
 

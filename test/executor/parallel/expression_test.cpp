@@ -23,7 +23,6 @@
 #include <memory>
 #include <optional>
 #include <random>
-#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -803,12 +802,25 @@ TEST(ParallelExpressionTest, IntendedCompileTimeRejections) {
     // LIKE on a side that isn't text (today compares ToString() texts).
     EXPECT_NE(error(Bin(Op::LIKE, Col("i", i), Str("1%"))).find("LIKE"), std::string::npos);
 
-    // A DATE against a string that isn't a constant.
-    EXPECT_EQ(error(Bin(Op::EQ, Col("dt", dt), Col("s", s))), "a DATE can only be compared with a constant string");
+    // A DATE against a string that isn't a constant: no such operator, as in Postgres.
+    auto date_vs_column = Bin(Op::EQ, Col("dt", dt), Col("s", s));
+    try {
+        (void)Compile(*date_vs_column, t);
+        ADD_FAILURE() << "compiled";
+    } catch (const DatabaseException& e) {
+        EXPECT_EQ(e.State().Code(), "42883");
+        EXPECT_STREQ(e.what(), "a DATE can only be compared with a constant string");
+    }
 
-    // A malformed date literal throws today's parse error once, at compile time.
+    // A malformed date literal is refused once, at compile time, with 22007.
     auto bad_date = Bin(Op::LT, Col("dt", dt), Str("not-a-date"));
-    EXPECT_THROW((void)Compile(*bad_date, t), std::invalid_argument);
+    try {
+        (void)Compile(*bad_date, t);
+        ADD_FAILURE() << "compiled";
+    } catch (const DatabaseException& e) {
+        EXPECT_EQ(e.State().Code(), "22007");
+        EXPECT_STREQ(e.what(), "invalid date: 'not-a-date'");
+    }
 
     // A CASE mixing strings and numbers, or dates and a string that isn't a constant.
     auto mixed = std::make_unique<CaseExpression>();

@@ -299,7 +299,7 @@ bool ExactBoundsOnly(const TableInfo& table, const ColumnarScanCosts* columnar) 
 TableInfo& TableOrThrow(Catalog* catalog, const std::string& table_name) {
     auto* table_info = catalog->GetTable(table_name);
     if (!table_info) {
-        throw DatabaseException("IndexSelector: table not found: " + table_name);
+        throw DatabaseException(sqlstate::kUndefinedTable, "IndexSelector: table not found: " + table_name);
     }
     return *table_info;
 }

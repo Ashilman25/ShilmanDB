@@ -292,8 +292,7 @@ def test_verdict_refused_left_join():
 def test_verdict_refused_repeated_table():
     trap = _r("engine_traps", "refuse", {**NO_TRAPS, "repeated_tables": ["nation"]})
     assert verdict(_answer(engine_traps=trap), "done", "shown")["text"] == (
-        "Can't answer this yet. The SQL joins nation twice, and today's engine ignores table qualifiers, "
-        "so it would read the wrong columns.")
+        "Can't answer this yet. The SQL joins nation twice, and the analyst isn't tested on a table joined to itself yet.")
 
 
 def test_verdict_not_run_guard():
@@ -365,6 +364,9 @@ def test_outer_join_reasons_say_untested():
     # Typed SQL runs LEFT JOIN, so beside another trap only that trap is the reason.
     runs = {**NO_TRAPS, "left_join": True, "left_join_runs": True, "repeated_tables": ["nation"]}
     assert trap_reason(_r("engine_traps", "refuse", runs)) == trap_reason(_r("engine_traps", "refuse", {**NO_TRAPS, "repeated_tables": ["nation"]}))
+    # It runs self-joins too, so with both fixed only the other traps are reasons.
+    fixed = {**runs, "self_joins_run": True, "text_arithmetic": True}
+    assert trap_reason(_r("engine_traps", "refuse", fixed)) == trap_reason(_r("engine_traps", "refuse", {**NO_TRAPS, "text_arithmetic": True}))
 
 
 # The engine applies a column-free WHERE term now; the analyst, untested on one, refuses.

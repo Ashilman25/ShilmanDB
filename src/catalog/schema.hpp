@@ -32,6 +32,7 @@ struct Column {
     uint32_t fixed_length;
     bool nullable;
     ColumnType storage_type;   // what a columnar file stores
+    uint32_t id{0};            // unique within one plan, so references find it; 0 = none
 
     // Storage type is the default for this TypeId (ColumnType{} for INVALID)
     Column(std::string name, TypeId type, bool nullable = false);

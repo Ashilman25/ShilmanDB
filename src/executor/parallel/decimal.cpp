@@ -95,7 +95,7 @@ namespace detail {
 
 // One shared throw, so the inline checks stay small.
 void ThrowTooWide() {
-    throw DatabaseException("NUMERIC result is too wide");
+    throw DatabaseException(sqlstate::kNumericValueOutOfRange, "NUMERIC result is too wide");
 }
 
 }  // namespace detail

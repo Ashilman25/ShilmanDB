@@ -89,7 +89,7 @@ std::pair<KeyRule, KeyRule> KeyRules(const VType& left, const VType& right) {
         const bool as_is = ScaleOf(left) == ScaleOf(right) && !left.wide && !right.wide;
         set(as_is ? KeyForm::I64 : KeyForm::I128, std::max(ScaleOf(left), ScaleOf(right)));
     } else {
-        throw DatabaseException(std::string("the parallel executor can't join keys of types ") + KindName(left.kind) + " and " + KindName(right.kind));
+        throw DatabaseException(sqlstate::kUndefinedFunction, std::string("the parallel executor can't join keys of types ") + KindName(left.kind) + " and " + KindName(right.kind));
     }
     return {l, r};
 }
@@ -594,7 +594,7 @@ public:
         }
         // Unmatchable rows held in memory are padded by 32-bit row ids too.
         if (t.store.rows > kMaxBuildRows || t.unmatched.rows > kMaxBuildRows) {
-            throw DatabaseException("the parallel executor can't build a hash join of more than 4294967294 rows");
+            throw DatabaseException(sqlstate::kProgramLimitExceeded, "the parallel executor can't build a hash join of more than 4294967294 rows");
         }
 
         const size_t count = JoinPartitionCount(t.store.rows, ctx.threads);
@@ -1178,7 +1178,7 @@ public:
         if (!l.writer) return;
         std::optional<SpillFile> file = l.writer->TakeFile();
         if (!file) return;
-        if (l.worker >= probe_files_.size()) throw DatabaseException("the hash join's probe has no spill file slot for worker " + std::to_string(l.worker));
+        if (l.worker >= probe_files_.size()) throw DatabaseException(sqlstate::kInternalError, "the hash join's probe has no spill file slot for worker " + std::to_string(l.worker));
         probe_files_[l.worker].push_back(std::move(*file));
     }
 
@@ -1871,9 +1871,9 @@ private:
 // The sink and operator share the built table, so neither outlives what it reads.
 // Spilled rows share one layout: the key in the shared form, its hash, kept slots.
 std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeHashJoin(JoinSpec spec) {
-    if (spec.build_key == nullptr || spec.probe_key == nullptr) throw DatabaseException("the parallel executor's hash join needs both keys");
+    if (spec.build_key == nullptr || spec.probe_key == nullptr) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's hash join needs both keys");
     if (spec.types.size() != spec.build_payload.size() + spec.probe_slots.size()) {
-        throw DatabaseException("the parallel executor's hash join spec has mismatched lists");
+        throw DatabaseException(sqlstate::kInternalError, "the parallel executor's hash join spec has mismatched lists");
     }
     const VType build = spec.build_key->Type();
     const VType probe = spec.probe_key->Type();

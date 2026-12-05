@@ -64,7 +64,7 @@ public:
         l.store.rows += in.Active();
         const size_t held = l.store.rows * row_bytes_ + l.store.arena.BytesUsed() + NullFlagBytes(l.store.columns);
         if (held > l.reservation.Bytes() && !l.reservation.Grow(held - l.reservation.Bytes())) {
-            throw DatabaseException("the nested-loop join's right side needs more than the memory limit (" + std::to_string(l.limit) + " bytes)");
+            throw DatabaseException(sqlstate::kOutOfMemory, "the nested-loop join's right side needs more than the memory limit (" + std::to_string(l.limit) + " bytes)");
         }
     }
 
@@ -91,7 +91,7 @@ public:
         }
         parts_.clear();
         if (out.store.rows > std::numeric_limits<uint32_t>::max()) {
-            throw DatabaseException("the parallel executor can't join against more than 4294967295 rows");
+            throw DatabaseException(sqlstate::kProgramLimitExceeded, "the parallel executor can't join against more than 4294967295 rows");
         }
         out.ready = true;
         SharedOutput<RightRows> done = std::move(out_);  // the operator's reference is the last
@@ -216,7 +216,7 @@ private:
 std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeNestedLoopJoin(NestedLoopSpec spec) {
     const bool sizes_match = spec.types.size() == spec.left_slots.size() + spec.right_slots.size();
     assert(sizes_match && "one type per candidate slot");
-    if (!sizes_match) throw DatabaseException("the parallel executor's nested-loop join spec has mismatched lists");
+    if (!sizes_match) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's nested-loop join spec has mismatched lists");
     SharedOutput<RightRows> right;
     std::shared_ptr<const RightRows> reader = right.Reader();
     const std::vector<VType> right_types(spec.types.begin() + static_cast<std::ptrdiff_t>(spec.left_slots.size()), spec.types.end());

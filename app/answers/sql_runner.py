@@ -14,7 +14,11 @@ ck, sf = analyst_check.ck, analyst_check.sf
 NOT_FOR_SQL = ("second_phrasing", "terms")
 
 LEFT_JOIN = re.compile(r"\bLEFT(?:\s+OUTER)?\s+JOIN\b", re.IGNORECASE)
-LEFT_TRAP = "LEFT JOIN runs as an inner join"  # how the analyst check names this trap
+# How the analyst check words the traps the engine has fixed, and its message's start.
+TRAPS_PREFIX = "the engine runs this wrong: "
+LEFT_TRAP = "LEFT JOIN runs as an inner join"
+REPEATED_TRAP = "{} appears twice, and table qualifiers are ignored"
+OTHER_TRAPS = ("constant_conjuncts", "few_table_ons", "text_arithmetic")
 NOT_LEFT_MESSAGES = {
     False: "the SQL couldn't be read and mentions an outer join other than LEFT JOIN",
     True: "the SQL mentions an outer join other than LEFT JOIN"
@@ -26,19 +30,36 @@ def has_other_outer_join_words(sql: str) -> bool:
     return has_outer_join_words(LEFT_JOIN.sub("JOIN", sql))
 
 
-# The engine traps result without its LEFT JOIN trap, as the engine runs LEFT joins:
-# a pass when that was its only trap, else a refusal for the rest.
-def _without_left_trap(result):
-    evidence = {**result.evidence, "left_join_runs": True}
-    if not any(evidence.get(k) for k in ("repeated_tables", "constant_conjuncts", "few_table_ons", "text_arithmetic")):
+# True when the engine traps result names a trap the engine has since fixed.
+def _has_fixed_trap(result) -> bool:
+    return result.name == "engine_traps" and bool(result.evidence.get("left_join") or result.evidence.get("repeated_tables"))
+
+
+# The engine traps result without the traps the engine has fixed: LEFT JOIN runs, and
+# names resolve to their table, so a table joined twice reads the right columns.
+# A pass when those were its only traps, else a refusal for the rest.
+# They come first in the message, so they leave as its head.
+def _without_fixed_traps(result):
+    evidence = dict(result.evidence)
+    fixed = []
+    if evidence.get("left_join"):
+        evidence["left_join_runs"] = True
+        fixed.append(LEFT_TRAP)
+        
+    if evidence.get("repeated_tables"):
+        evidence["self_joins_run"] = True
+        fixed += [REPEATED_TRAP.format(t) for t in evidence["repeated_tables"]]
+        
+    if not any(evidence.get(k) for k in OTHER_TRAPS):
         return ck.CheckResult(result.name, "pass", "no engine traps", evidence)
-    
-    return replace(result, message=result.message.replace(LEFT_TRAP + "; ", ""), evidence=evidence)
+
+    head = TRAPS_PREFIX + "; ".join(fixed) + "; "
+    return replace(result, message=result.message.replace(head, TRAPS_PREFIX, 1), evidence=evidence)
 
 
-# Typed SQL's guard: LEFT JOIN runs, so only other outer joins and other traps refuse.
+# Typed SQL's guard: LEFT JOIN and self-joins run, so other outer joins and traps refuse.
 def apply_sql_guard(checks: list, sql: str, manifest: dict) -> list:
-    checks = [_without_left_trap(c) if c.name == "engine_traps" and c.evidence.get("left_join") else c for c in checks]
+    checks = [_without_fixed_traps(c) if _has_fixed_trap(c) else c for c in checks]
     if not has_other_outer_join_words(sql) or any(c.name == "engine_traps" and c.level == "refuse" for c in checks):
         return checks
 

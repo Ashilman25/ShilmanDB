@@ -101,6 +101,7 @@ file(GLOB_RECURSE CORE_SOURCES
     src/planner/index_selector.cpp
     src/planner/or_factoring.cpp
     src/planner/nullability.cpp
+    src/planner/name_resolver.cpp
     src/executor/*.cpp
     src/engine/*.cpp
 )

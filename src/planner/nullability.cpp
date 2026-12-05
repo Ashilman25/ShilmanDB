@@ -4,12 +4,14 @@ namespace shilmandb {
 
 namespace {
 
-// Bound columns read their position; unbound ones read the first column with their name.
+// Bound columns read their position; unbound ones their id's column,
+// else the first column with their name.
 bool ColumnMayBeNull(const ColumnRef& col, const Schema& input) {
     const auto& columns = input.GetColumns();
     if (col.bound_index) return *col.bound_index < columns.size() && columns[*col.bound_index].nullable;
     for (const auto& column : columns) {
-        if (column.name == col.column_name) return column.nullable;
+        const bool match = col.column_id != 0 ? column.id == col.column_id : column.name == col.column_name;
+        if (match) return column.nullable;
     }
     return false;  // an unknown name never runs
 }

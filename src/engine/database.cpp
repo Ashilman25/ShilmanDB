@@ -104,7 +104,7 @@ Database::Database(const std::string& db_file, size_t buffer_pool_size, Eviction
 #ifndef SHILMANDB_HAS_LIBTORCH
     // Checked first, so nothing is created
     if (!join_model_path.empty()) {
-        throw DatabaseException("a learned join model needs a build with LibTorch (SHILMANDB_ENABLE_ML=ON)");
+        throw DatabaseException(sqlstate::kFeatureNotSupported, "a learned join model needs a build with LibTorch (SHILMANDB_ENABLE_ML=ON)");
     }
 #endif
 
@@ -132,7 +132,7 @@ Database::Database(const std::string& db_file, size_t buffer_pool_size, bool use
     : Database(db_file, buffer_pool_size, EvictionKindFor(use_learned_eviction, eviction_version), eviction_model_path, use_learned_join ? join_model_path : std::string()) {
     // Learned join with no model path has always been an error here
     if (use_learned_join && join_model_path.empty()) {
-        throw DatabaseException("Failed to load join optimizer model: no model path given");
+        throw DatabaseException(sqlstate::kInvalidParameterValue, "Failed to load join optimizer model: no model path given");
     }
 }
 #endif
@@ -156,7 +156,7 @@ QueryResult Database::ExecuteSQL(const std::string& sql, const QueryOptions& opt
         try {
             worker_pool_ = std::make_unique<parallel::WorkerPool>(threads);
         } catch (const std::system_error& e) {
-            throw DatabaseException("couldn't start " + std::to_string(threads - 1) + " worker threads: " + e.what());
+            throw DatabaseException(sqlstate::kInsufficientResources, "couldn't start " + std::to_string(threads - 1) + " worker threads: " + e.what());
         }
     }
 

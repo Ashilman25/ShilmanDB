@@ -350,12 +350,12 @@ TEST_F(ParallelBasicTest, ColumnFreeWhereOnOneTable) {
         EXPECT_EQ(counted.tuples[0].GetValue(counted.schema, 0).bigint_, 0) << threads;
     }
 
-    // A term with columns only inside a CASE looks column-free; it filters too.
+    // A term with columns only inside a CASE filters too.
     const std::string in_case = "SELECT a FROM t WHERE CASE WHEN a < 10 THEN 1 ELSE 0 END = 1";
     EXPECT_EQ(Run(in_case, ExecutionMode::PARALLEL, 3).tuples.size(), 10u);
 
-    // An unknown column fails when the query runs; it's never dropped.
-    EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT a FROM t WHERE nosuch = 5", ExecutionMode::PARALLEL); }), "column 'nosuch' is not bound");
+    // An unknown column is refused by name resolution, with Postgres's text; it's never dropped.
+    EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT a FROM t WHERE nosuch = 5", ExecutionMode::PARALLEL); }), "column \"nosuch\" does not exist");
 
     // The reference plans the same filter.
     for (const std::string& sql : {std::string("SELECT a FROM t WHERE 1 = 0"), std::string("SELECT a, i FROM t WHERE c < 100 AND 1 < 2"), in_case}) {
@@ -451,11 +451,10 @@ TEST_F(ParallelBasicTest, IntendedDifferenceIntegerBigintCaseIsBigint) {
     }
 }
 
-TEST_F(ParallelBasicTest, IntendedDifferenceSelectStarJoinColumnOrder) {
-    // SELECT * over a join lists columns in the join's order. The cross-product
-    // pricing today's planning gives WHERE joins starts with ja and jb (10 x 1,000
-    // beats 1,000 x 100); parallel planning counts the keys and starts with jb and
-    // jc (100 rows beat ja and jb's 10,000). Same columns and rows, another order.
+// SELECT * lists columns in FROM order, Postgres's, whatever order the joins run in.
+// The reference's cross-product pricing starts with ja and jb; parallel planning counts
+// the keys and starts with jb and jc. Before names resolved, * followed each join order.
+TEST_F(ParallelBasicTest, SelectStarJoinColumnsInFromOrder) {
     std::string ja;
     std::string jb;
     std::string jc;
@@ -476,21 +475,11 @@ TEST_F(ParallelBasicTest, IntendedDifferenceSelectStarJoinColumnOrder) {
         for (const auto& c : s.GetColumns()) out.push_back(c.name);
         return out;
     };
-    std::vector<std::string> got_names = names(got.schema);
-    std::vector<std::string> want_names = names(want.schema);
-    EXPECT_NE(got_names, want_names) << "the two modes now list the columns alike";
-    std::sort(got_names.begin(), got_names.end());
-    std::sort(want_names.begin(), want_names.end());
-    ASSERT_EQ(got_names, want_names);
-
-    // Matched by name, the answers are the same.
-    QueryResult reordered{want.schema, {}, {}};
-    for (const Tuple& t : got.tuples) {
-        std::vector<Value> values;
-        for (const auto& column : want.schema.GetColumns()) values.push_back(t.GetValue(got.schema, got.schema.GetColumnIndex(column.name)));
-        reordered.tuples.emplace_back(std::move(values), want.schema);
-    }
-    EXPECT_EQ(Difference(reordered, want), "");
+    const std::vector<std::string> from_order = {"ja_k", "ja_v", "jb_k", "jb_s", "jc_s", "jc_v"};
+    EXPECT_EQ(names(got.schema), from_order);
+    EXPECT_EQ(names(want.schema), from_order);
+    EXPECT_NE(db_->ExplainJoinOrder(sql).order, reference::Plan(*db_, sql).join.order);
+    EXPECT_EQ(Difference(got, want), "");
 }
 
 TEST_F(ParallelBasicTest, NullsRead) {

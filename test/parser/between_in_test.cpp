@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 #include "parser/parser.hpp"
 #include "parser/parse_exception.hpp"
+#include "planner/plan_dump.hpp"
 #include "types/value.hpp"
 #include <algorithm>
+#include <array>
 #include <functional>
+#include <string>
 #include <vector>
 #include <cstdint>
 
@@ -366,6 +369,145 @@ TEST(BetweenInTest, Q19FragmentParses) {
     auto* second_eq = As<BinaryOp>(in_tree->right.get());
     ASSERT_NE(second_eq, nullptr);
     EXPECT_EQ(second_eq->op, BinaryOp::Op::EQ);
+}
+
+// -----------------------------------------------------------------------
+// BETWEEN, IN and LIKE bind tighter than comparisons, as in Postgres
+// -----------------------------------------------------------------------
+namespace {
+
+// The parsed WHERE clause as the plan dump prints it.
+std::string WhereText(const std::string& where) {
+    Parser parser("SELECT * FROM t WHERE " + where);
+    return test::ExprText(parser.Parse()->where_clause.get());
+}
+
+// The six comparison operators, as SQL writes them and as the dump prints them.
+constexpr std::array<const char*, 6> kComparisons = {"=", "<>", "<", ">", "<=", ">="};
+
+const std::string kBetweenA = "((a@? >= INTEGER:1) AND (a@? <= INTEGER:2))";
+const std::string kBetweenB = "((b@? >= INTEGER:1) AND (b@? <= INTEGER:2))";
+
+}  // namespace
+
+TEST(BetweenInTest, BetweenThenComparisonComparesTheBetween) {
+    Parser parser("SELECT * FROM t WHERE a BETWEEN 1 AND 2 = b");
+    auto stmt = parser.Parse();
+
+    auto* eq = As<BinaryOp>(stmt->where_clause.get());
+    ASSERT_NE(eq, nullptr);
+    EXPECT_EQ(eq->op, BinaryOp::Op::EQ);
+
+    auto* between = As<BinaryOp>(eq->left.get());
+    ASSERT_NE(between, nullptr);
+    EXPECT_EQ(between->op, BinaryOp::Op::AND);
+    auto* gte = As<BinaryOp>(between->left.get());
+    ASSERT_NE(gte, nullptr);
+    EXPECT_EQ(gte->op, BinaryOp::Op::GTE);
+    auto* lte = As<BinaryOp>(between->right.get());
+    ASSERT_NE(lte, nullptr);
+    EXPECT_EQ(lte->op, BinaryOp::Op::LTE);
+
+    auto* b = As<ColumnRef>(eq->right.get());
+    ASSERT_NE(b, nullptr);
+    EXPECT_EQ(b->column_name, "b");
+}
+
+TEST(BetweenInTest, BetweenBindsTighterThanComparison) {
+    EXPECT_EQ(WhereText("a BETWEEN 1 AND 2 = b"), "(" + kBetweenA + " = b@?)");
+    EXPECT_EQ(WhereText("a = b BETWEEN 1 AND 2"), "(a@? = " + kBetweenB + ")");
+    EXPECT_EQ(WhereText("a NOT BETWEEN 1 AND 2 = b"), "(NOT(" + kBetweenA + ") = b@?)");
+    EXPECT_EQ(WhereText("a = b NOT BETWEEN 1 AND 2"), "(a@? = NOT(" + kBetweenB + "))");
+
+    // On both sides at once.
+    EXPECT_EQ(WhereText("a BETWEEN 1 AND 2 = b BETWEEN 1 AND 2"), "(" + kBetweenA + " = " + kBetweenB + ")");
+
+    for (const char* name : kComparisons) {
+        const std::string op = name;
+        EXPECT_EQ(WhereText("a BETWEEN 1 AND 2 " + op + " b"), "(" + kBetweenA + " " + op + " b@?)") << op;
+        EXPECT_EQ(WhereText("a " + op + " b BETWEEN 1 AND 2"), "(a@? " + op + " " + kBetweenB + ")") << op;
+    }
+}
+
+TEST(BetweenInTest, InBindsTighterThanComparison) {
+    EXPECT_EQ(WhereText("a IN (1, 2) = b"), "(((a@? = INTEGER:1) OR (a@? = INTEGER:2)) = b@?)");
+    EXPECT_EQ(WhereText("a = b IN (1, 2)"), "(a@? = ((b@? = INTEGER:1) OR (b@? = INTEGER:2)))");
+    EXPECT_EQ(WhereText("a NOT IN (1, 2) = b"), "(((a@? <> INTEGER:1) AND (a@? <> INTEGER:2)) = b@?)");
+    EXPECT_EQ(WhereText("a = b NOT IN (1, 2)"), "(a@? = ((b@? <> INTEGER:1) AND (b@? <> INTEGER:2)))");
+
+    for (const char* name : kComparisons) {
+        const std::string op = name;
+        EXPECT_EQ(WhereText("a IN (1) " + op + " b"), "((a@? = INTEGER:1) " + op + " b@?)") << op;
+        EXPECT_EQ(WhereText("a " + op + " b NOT IN (1)"), "(a@? " + op + " (b@? <> INTEGER:1))") << op;
+    }
+}
+
+TEST(BetweenInTest, LikeBindsTighterThanComparison) {
+    EXPECT_EQ(WhereText("a LIKE 'x%' = b"), "((a@? LIKE VARCHAR:'x%') = b@?)");
+    EXPECT_EQ(WhereText("a = b LIKE 'x%'"), "(a@? = (b@? LIKE VARCHAR:'x%'))");
+    EXPECT_EQ(WhereText("a NOT LIKE 'x%' = b"), "(NOT((a@? LIKE VARCHAR:'x%')) = b@?)");
+    EXPECT_EQ(WhereText("a = b NOT LIKE 'x%'"), "(a@? = NOT((b@? LIKE VARCHAR:'x%')))");
+
+    for (const char* name : kComparisons) {
+        const std::string op = name;
+        EXPECT_EQ(WhereText("a NOT LIKE 'x' " + op + " b"), "(NOT((a@? LIKE VARCHAR:'x')) " + op + " b@?)") << op;
+        EXPECT_EQ(WhereText("a " + op + " b LIKE 'x'"), "(a@? " + op + " (b@? LIKE VARCHAR:'x'))") << op;
+    }
+}
+
+TEST(BetweenInTest, ArithmeticBindsTighterThanBetweenInAndLike) {
+    EXPECT_EQ(WhereText("a + 1 BETWEEN 1 AND 2 + 3 = b"),
+              "((((a@? + INTEGER:1) >= INTEGER:1) AND ((a@? + INTEGER:1) <= (INTEGER:2 + INTEGER:3))) = b@?)");
+    EXPECT_EQ(WhereText("a * 2 IN (1, 2) = b"),
+              "((((a@? * INTEGER:2) = INTEGER:1) OR ((a@? * INTEGER:2) = INTEGER:2)) = b@?)");
+    EXPECT_EQ(WhereText("a = b - 1 LIKE 'x'"), "(a@? = ((b@? - INTEGER:1) LIKE VARCHAR:'x'))");
+}
+
+TEST(BetweenInTest, IsNotAndOrStayLooser) {
+    // IS NULL tests the whole comparison, and the test may be compared again.
+    EXPECT_EQ(WhereText("a BETWEEN 1 AND 2 = b IS NULL"), "((" + kBetweenA + " = b@?) IS NULL)");
+    EXPECT_EQ(WhereText("a IS NULL = b IN (1)"), "((a@? IS NULL) = (b@? = INTEGER:1))");
+
+    // A leading NOT takes the whole comparison.
+    EXPECT_EQ(WhereText("NOT a IN (1, 2) = b"), "NOT((((a@? = INTEGER:1) OR (a@? = INTEGER:2)) = b@?))");
+
+    EXPECT_EQ(WhereText("a LIKE 'x' = b AND c BETWEEN 1 AND 2"),
+              "(((a@? LIKE VARCHAR:'x') = b@?) AND ((c@? >= INTEGER:1) AND (c@? <= INTEGER:2)))");
+    EXPECT_EQ(WhereText("c = 1 OR a = b NOT IN (1)"),
+              "((c@? = INTEGER:1) OR (a@? = (b@? <> INTEGER:1)))");
+}
+
+TEST(BetweenInTest, NotAfterAnOperatorTakesTheComparison) {
+    // The NOT takes the rest of its comparison, as in Postgres.
+    EXPECT_EQ(WhereText("a < NOT b IN (1) < c"), "(a@? < NOT(((b@? = INTEGER:1) < c@?)))");
+    EXPECT_EQ(WhereText("a = NOT b IN (1) = c"), "(a@? = NOT(((b@? = INTEGER:1) = c@?)))");
+    EXPECT_EQ(WhereText("a = NOT b BETWEEN 1 AND 2 = c"), "(a@? = NOT((" + kBetweenB + " = c@?)))");
+    EXPECT_EQ(WhereText("a = NOT b LIKE 'x'"), "(a@? = NOT((b@? LIKE VARCHAR:'x')))");
+    EXPECT_EQ(WhereText("a = NOT b NOT LIKE 'x' AND c = 1"),
+              "((a@? = NOT(NOT((b@? LIKE VARCHAR:'x')))) AND (c@? = INTEGER:1))");
+}
+
+TEST(BetweenInTest, BetweenInAndLikeDoNotChain) {
+    // As in Postgres, nothing at this level follows a BETWEEN or LIKE without parentheses.
+    for (const char* where : {"a LIKE 'x' LIKE 'y'", "a BETWEEN 1 AND 2 BETWEEN 3 AND 4", "a LIKE 'x' NOT IN (1)",
+                              "a BETWEEN 1 AND 2 NOT LIKE 'x'", "a LIKE 'x' BETWEEN 1 AND 2", "a BETWEEN 1 AND 2 IN (1)"}) {
+        EXPECT_THROW((void)WhereText(where), ParseException) << where;
+    }
+
+    // A NOT after an operator took the first one; the second can't follow it.
+    for (const char* where : {"a = NOT b BETWEEN 1 AND 2 BETWEEN 3 AND 4", "a = NOT b LIKE 'x' LIKE 'y'",
+                              "a < NOT b LIKE 'x' NOT IN (1)", "a = 1 + NOT b LIKE 'x' LIKE 'y'",
+                              "1 + NOT b BETWEEN 1 AND 2 BETWEEN 3 AND 4"}) {
+        EXPECT_THROW((void)WhereText(where), ParseException) << where;
+    }
+
+    // Postgres takes these after a closed IN list; here they stay parse errors.
+    for (const char* where : {"a IN (1) IN (1)", "a NOT IN (1) BETWEEN 1 AND 2", "a IN (1) LIKE 'x'",
+                              "a = NOT b IN (1) IN (2)"}) {
+        EXPECT_THROW((void)WhereText(where), ParseException) << where;
+    }
+
+    EXPECT_EQ(WhereText("(a LIKE 'x') LIKE 'y'"), "((a@? LIKE VARCHAR:'x') LIKE VARCHAR:'y')");
 }
 
 }  // namespace shilmandb

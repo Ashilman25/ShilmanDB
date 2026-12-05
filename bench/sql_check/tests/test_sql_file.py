@@ -1,0 +1,348 @@
+"""Tests for the SQL harness's file format and recorder, without a Postgres server."""
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+KIT = HERE.parent
+REPO = KIT.parents[1]
+SQL_DIR = REPO / "test" / "sql"
+FIXTURES = SQL_DIR / "fixtures"
+
+
+# Load a module by path under an sc_ name, clear of other bench tests.
+def _load(module_name: str, file_name: str):
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    spec = importlib.util.spec_from_file_location(module_name, KIT / file_name)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+sf = _load("sc_sql_file", "sql_file.py")
+rec = _load("sc_record_postgres", "record_postgres.py")
+
+INT4, INT8, NUMERIC, FLOAT8, VARCHAR, DATE, BOOL = 23, 20, 1700, 701, 1043, 1082, 16
+
+SAMPLE = """\
+# Every block kind, with comments and blank lines between.
+#
+
+query o first label
+SELECT id, name FROM t ORDER BY id
+---- 2
+1|apple
+2|\\N
+3|
+
+query u
+differs x1 0A000: the engine refuses this literal
+SELECT name
+  FROM t
+---- 1
+\\E
+\\N
+
+# an unrecorded block
+
+query u not recorded
+SELECT id FROM t
+
+error 42702 ambiguous
+SELECT id FROM t, u
+
+error 22003
+differs x1 answers: the engine reads it as a bigint
+SELECT 3000000000 FROM u
+
+query o no rows
+SELECT id FROM t WHERE id < 0 ORDER BY id
+---- 1
+"""
+
+
+def test_file_round_trips():
+    items = sf.parse(SAMPLE, "sample.test")
+    assert sf.render(items) == SAMPLE
+    cases = sf.cases_of(items)
+    assert [c.kind for c in cases] == ["query", "query", "query", "error", "error", "query"]
+    assert [c.label for c in cases] == ["first label", None, "not recorded", "ambiguous", None, "no rows"]
+    assert [c.line for c in cases] == [4, 11, 21, 24, 27, 31]
+
+    first, second, unrecorded, ambiguous, wide, empty = cases
+    assert [c.columns for c in cases] == [2, 1, None, None, None, 1]
+    assert first.ordered and not second.ordered
+    assert first.rows == [["1", "apple"], ["2", None], ["3", ""]]  # \N is NULL, an empty cell is ""
+    assert second.rows == [[""], [None]]  # \E is one empty string
+    assert second.sql == "SELECT name\n  FROM t"
+    assert second.differs == "x1 0A000: the engine refuses this literal"
+    assert sf.differs_outcome(second) == "0A000"
+    assert unrecorded.rows is None
+    assert ambiguous.state == "42702" and ambiguous.rows is None and ambiguous.differs is None
+    assert wide.state == "22003" and wide.differs == "x1 answers: the engine reads it as a bigint"
+    assert sf.differs_outcome(wide) == "answers" and sf.differs_outcome(first) is None
+    assert empty.rows == []
+
+    # Between blocks: comments and blank lines stay where they were.
+    assert [i for i in items if isinstance(i, str)] == ["# Every block kind, with comments and blank lines between.", "#", "",
+                                                       "# an unrecorded block", ""]
+
+    # Writing what was read gives the same bytes; so does a write after a change.
+    second.rows = [[""], [None], ["x"]]
+    again = sf.parse(sf.render(items), "again.test")
+    assert sf.cases_of(again)[1].rows == [[""], [None], ["x"]]
+    assert sf.render(again) == sf.render(items)
+
+
+def test_files_round_trip_on_disk(tmp_path):
+    path = tmp_path / "sample.test"
+    path.write_text(SAMPLE)
+    sf.write(path, sf.read(path))
+    assert path.read_text() == SAMPLE
+
+
+@pytest.mark.parametrize("text, why", [
+    ("query o\nSELECT 1 FROM t\n---- 1\n1\n\n", "ends with a blank line"),
+    ("query o\nSELECT 1 FROM t", "no newline"),
+    ("query o\r\nSELECT 1 FROM t\r\n", "carriage return"),
+    ("query x\nSELECT 1 FROM t\n", "a block starts"),
+    ("query o \nSELECT 1 FROM t\n", "a block starts"),
+    ("error 4270\nSELECT 1 FROM t\n", "a block starts"),
+    ("error 42702\nSELECT 1 FROM t\n---- 0\n", "no rows"),
+    ("query u\n---- 1\n1\n", "no SQL"),
+    ("query u\ndiffers x1\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>: <reason>"),
+    ("query u\ndiffers x1: no outcome\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("query u\ndiffers x1 0a000: a lowercase code\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("query u\ndiffers x1 0A00: four characters\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("query u\ndiffers x1 answer: not the word\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("query u\ndiffers x1  0A000: two spaces\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("query u\ndiffers x1 0A000 no colon\nSELECT 1 FROM t\n", "differs <step> <SQLSTATE or answers>"),
+    ("error 22012\ndiffers x1 22012: its own code\nSELECT 1 FROM t\n", "pins 22012, the code Postgres refuses it with"),
+    ("query u\nSELECT 1 FROM t\ndiffers x1: late\n", "right after"),
+    ("query u\n# a comment\nSELECT 1 FROM t\n", "comment inside a block"),
+    ("query u\nSELECT a, b FROM t\n---- 2\n1|2\n3\n", "isn't the block's 2 columns"),
+    ("query u\nSELECT a FROM t\n---- 2\n1\n", "isn't the block's 2 columns"),
+    ("query u\nSELECT a FROM t\n---- 0\n\\E\n", "isn't the block's 0 columns"),
+    ("query u\nSELECT a FROM t\n----\n1\n", "column count"),
+    ("query u\nSELECT a FROM t\n---- 01\n1\n", "column count"),
+    ("query u\nSELECT a FROM t\n----x\n1\n", "column count"),
+    ("query u\nSELECT a, b FROM t\n---- 2\n1|\\E\n", "backslash"),
+    ("SELECT 1 FROM t\n", "a block starts"),
+])
+def test_reader_refuses_what_the_writer_never_writes(text, why):
+    with pytest.raises(sf.FormatError, match=why):
+        sf.parse(text, "bad.test")
+
+
+def _query(sql="SELECT a FROM t", **kw):
+    return sf.Case("query", sql, **kw)
+
+
+@pytest.mark.parametrize("items, why", [
+    ([_query(rows=[[]], columns=0)], "no columns"),
+    ([_query(rows=[["1"]], columns=2)], "isn't the block's 2 columns"),
+    ([_query(rows=[["1"]])], "column count"),
+    ([sf.Case("error", "SELECT a FROM t", state="42703", rows=[["1"]], columns=1)], "column count"),
+    ([_query("SELECT a\n\nFROM t")], "SQL line"),
+    ([_query("SELECT a\n# FROM t")], "SQL line"),
+    ([_query("differs x1: not a mark\nSELECT a FROM t")], "SQL line"),
+    ([_query("SELECT a FROM t\n---- 1")], "SQL line"),
+    ([_query(label=" padded")], "starts"),
+    ([sf.Case("error", "SELECT a FROM t", state="4270")], "starts"),
+    ([_query(differs="no reason")], "differs line"),
+    ([_query(differs="x1: no outcome")], "differs line"),
+    ([sf.Case("error", "SELECT a FROM t", state="22012", differs="x1 22012: its own code")], "pins 22012"),
+    (["not a comment", _query()], "a block starts"),
+    ([_query(), ""], "ends with a blank line"),
+    ([sf.Case("error", "SELECT a FROM t", state="42703", ordered=True)], "read back"),
+])
+def test_writer_refuses_what_the_reader_cant_read_back(items, why):
+    with pytest.raises(sf.FormatError, match=why):
+        sf.render(items)
+
+
+def test_writer_takes_rows_as_tuples():
+    assert sf.render([_query(rows=[("1",)], columns=1)]) == "query u\nSELECT a FROM t\n---- 1\n1\n"
+
+
+# A stand-in for Postgres: answers[sql] is (OIDs, rows); refusals[sql] is a SQLSTATE.
+def _fake_run(answers, refusals=None):
+    refusals = refusals or {}
+
+    def run(sql):
+        if sql in refusals:
+            raise rec.nc.Refused("refused on purpose", refusals[sql])
+        return answers[sql]
+
+    return run
+
+
+def test_recorder_fills_rows_and_checks_codes():
+    text = ("# fixtures\n\nquery u\nSELECT k, name FROM t\n\nquery o old rows go\nSELECT f FROM t ORDER BY f\n---- 1\nstale\n\n"
+            "error 42703\ndiffers x2 answers: today it binds by bare name\nSELECT zz FROM t\n")
+    items = sf.parse(text, "x.test")
+    run = _fake_run({
+        "SELECT k, name FROM t": ([INT4, VARCHAR], [["2", None], ["1", "b"], [None, ""]]),
+        "SELECT f FROM t ORDER BY f": ([FLOAT8], [["0.1"], ["1.5"]]),
+    }, {"SELECT zz FROM t": "42703"})
+    out = rec.record_items(run, items, "x.test")
+
+    cases = sf.cases_of(out)
+    assert cases[0].rows == [["1", "b"], ["2", None], [None, ""]]  # unordered rows are sorted
+    assert cases[1].rows == [["0.10000000000000001"], ["1.5000000000000000"]]  # doubles in 17 digits
+    assert cases[2].rows is None and cases[2].differs == "x2 answers: today it binds by bare name"
+    assert [c.columns for c in cases] == [2, 1, None]
+    assert sf.render(out) == ("# fixtures\n\nquery u\nSELECT k, name FROM t\n---- 2\n1|b\n2|\\N\n\\N|\n\n"
+                              "query o old rows go\nSELECT f FROM t ORDER BY f\n---- 1\n0.10000000000000001\n1.5000000000000000\n\n"
+                              "error 42703\ndiffers x2 answers: today it binds by bare name\nSELECT zz FROM t\n")
+    assert sf.cases_of(items)[1].rows == [["stale"]]  # the input is left alone
+
+
+def test_recorder_keeps_marks_as_written():
+    text = "query o\ndiffers 12c 0A000: ORDER BY a position is refused\nSELECT id FROM t ORDER BY 1\n---- 1\nold\n"
+    run = _fake_run({"SELECT id FROM t ORDER BY 1": ([INT4], [["1"], ["2"]])})
+    out = rec.record_items(run, sf.parse(text, "m.test"), "m.test")
+    assert sf.render(out) == "query o\ndiffers 12c 0A000: ORDER BY a position is refused\nSELECT id FROM t ORDER BY 1\n---- 1\n1\n2\n"
+
+
+def test_recorder_refuses_a_flipped_block():
+    answered = {"SELECT id FROM t": ([INT4], [["1"]])}
+    # Postgres answers what the author marked as an error.
+    items = sf.parse("query u\nSELECT id FROM t\n\nerror 42702 should fail\nSELECT id FROM t\n", "f.test")
+    with pytest.raises(rec.Stop, match=r"f\.test:4 \(should fail\): Postgres answered"):
+        rec.record_items(_fake_run(answered), items, "f.test")
+
+    # Postgres refuses what the author marked as a query.
+    items = sf.parse("query u meant to answer\nSELECT zz FROM t\n", "f.test")
+    with pytest.raises(rec.Stop, match=r"f\.test:1 \(meant to answer\): Postgres refused it with 42703"):
+        rec.record_items(_fake_run({}, {"SELECT zz FROM t": "42703"}), items, "f.test")
+
+    # Postgres refuses with another code than the block names.
+    items = sf.parse("error 42702\nSELECT zz FROM t\n", "f.test")
+    with pytest.raises(rec.Stop, match=r"f\.test:1: Postgres refused it with 42703 \(refused on purpose\), the block says 42702"):
+        rec.record_items(_fake_run({}, {"SELECT zz FROM t": "42703"}), items, "f.test")
+
+
+def test_recorder_wants_order_by_for_ordered_blocks():
+    items = sf.parse("query o\nSELECT id FROM t\n", "o.test")
+    with pytest.raises(rec.Stop, match="ORDER BY"):
+        rec.record_items(_fake_run({"SELECT id FROM t": ([INT4], [["1"]])}), items, "o.test")
+
+
+def test_check_lists_each_changed_block(tmp_path):
+    a = tmp_path / "a.test"
+    a.write_text("query u one\nSELECT id FROM t\n---- 1\n1\n\nquery u two\nSELECT k FROM t\n---- 1\n5\n\nerror 42703\nSELECT zz FROM t\n")
+    b = tmp_path / "sub" / "b.test"
+    b.parent.mkdir()
+    b.write_text("query u\nSELECT id FROM u\n---- 1\n7\n\nquery u no rows\nSELECT k FROM e\n---- 0\n")
+    run = _fake_run({"SELECT id FROM t": ([INT4], [["1"]]), "SELECT k FROM t": ([INT4], [["6"]]),
+                     "SELECT id FROM u": ([INT4], [["7"]]), "SELECT k FROM e": ([INT4], [])}, {"SELECT zz FROM t": "42703"})
+    recorded = rec.record_files(run, [a, b])
+    # A changed row, and a changed column count with no rows on either side.
+    assert rec.differences(recorded) == [f"differs: {a}:6 (two)", f"differs: {b}:6 (no rows)"]
+
+    # Recording writes the new rows; then nothing differs.
+    for path, items in recorded:
+        sf.write(path, items)
+    assert rec.differences(rec.record_files(run, [a, b])) == []
+
+
+def test_fixtures_follow_the_rules():
+    tables = rec.read_fixtures(FIXTURES)
+    by_name = {t.name: t for t in tables}
+    assert len(tables) == 6
+    for table in tables:
+        assert len(table.rows) <= 40, table.name  # one row group
+        for row in table.rows:
+            assert len(row) == len(table.columns), table.name
+            for value, column in zip(row, table.columns):
+                assert value is not None or column.nullable, f"{table.name}.{column.name} is NOT NULL"
+
+    # Every engine type: INTEGER, BIGINT, DECIMAL (NUMERIC and DOUBLE), VARCHAR, DATE.
+    types = {c.type.split("(")[0] for t in tables for c in t.columns}
+    assert types == {"INTEGER", "BIGINT", "NUMERIC", "DOUBLE", "VARCHAR", "DATE"}
+
+    # Two tables share id, k and name.
+    names = {t.name: {c.name for c in t.columns} for t in tables}
+    assert {"id", "k", "name"} <= names["t"] & names["u"]
+
+    # One holds a NULL in every nullable column, of every type.
+    t = by_name["t"]
+    nullable = [i for i, c in enumerate(t.columns) if c.nullable]
+    assert {t.columns[i].type.split("(")[0] for i in nullable} == types
+    assert all(any(row[i] is None for row in t.rows) for i in nullable)
+
+    # One has duplicate rows (NULL rows among them), one is empty.
+    v = by_name["v"]
+    assert len(set(v.rows)) < len(v.rows)
+    assert sum(row == (None, None) for row in v.rows) >= 2
+    assert by_name["e"].rows == []
+
+    # The .tbl text the loader sends Postgres is the committed file, byte for byte.
+    for table in tables:
+        assert rec.nc.cases.tbl_text(table) == (FIXTURES / f"{table.name}.tbl").read_text(), table.name
+
+
+def test_committed_files_are_recorded():
+    files = rec.default_files()
+    assert files, "no .test files under test/sql"
+    for path in files:
+        text = path.read_text()
+        items = sf.parse(text, str(path))
+        assert sf.render(items) == text, path
+        for case in sf.cases_of(items):
+            assert case.kind == "error" or case.rows is not None, f"{path}:{case.line} isn't recorded"
+
+
+def test_missing_psycopg_says_how_to_start_the_server(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "psycopg", None)  # import psycopg raises ImportError
+    assert rec.main(["--check"]) == 1
+    out = capsys.readouterr().out
+    assert rec.nc.START_COMMAND in out
+    assert "psycopg" in out
+
+
+def test_recorder_refuses_rows_of_no_columns():
+    # Postgres answers SELECT FROM t with rows of no columns; a file can't hold them.
+    items = sf.parse("query u no columns\nSELECT FROM t\n", "z.test")
+    with pytest.raises(rec.Stop, match=r"z\.test:1 \(no columns\): Postgres answered 2 rows of no columns"):
+        rec.record_items(_fake_run({"SELECT FROM t": ([], [[], []])}), items, "z.test")
+    # No columns and no rows is fine.
+    out = rec.record_items(_fake_run({"SELECT FROM t": ([], [])}), items, "z.test")
+    assert sf.render(out) == "query u no columns\nSELECT FROM t\n---- 0\n"
+
+
+# Two recorded files, the second one that can't be written.
+def _one_bad_file(tmp_path):
+    a, b = tmp_path / "a.test", tmp_path / "b.test"
+    a.write_text("query u\nSELECT id FROM t\n")
+    b.write_text("query u\nSELECT k FROM t\n")
+    good = [sf.Case("query", "SELECT id FROM t", rows=[["1"]], columns=1)]
+    bad = [sf.Case("query", "SELECT k FROM t", rows=[[]], columns=0)]
+    return a, b, [(a, good), (b, bad)]
+
+
+def test_writing_renders_every_file_first(tmp_path):
+    a, b, recorded = _one_bad_file(tmp_path)
+    with pytest.raises(sf.FormatError):
+        rec.write_files(recorded)
+    assert a.read_text() == "query u\nSELECT id FROM t\n"  # nothing written
+    rec.write_files(recorded[:1])
+    assert a.read_text() == "query u\nSELECT id FROM t\n---- 1\n1\n"
+
+
+def test_main_stops_without_writing_or_a_traceback(tmp_path, monkeypatch, capsys):
+    a, b, recorded = _one_bad_file(tmp_path)
+    monkeypatch.setattr(rec.nc, "server_problems", lambda port: [])
+    monkeypatch.setattr(rec, "record", lambda port, files: recorded)
+    for argv in ([str(a), str(b)], ["--check", str(a), str(b)]):
+        assert rec.main(argv) == 1
+        assert capsys.readouterr().out.startswith("Stopped: ")
+        assert a.read_text() == "query u\nSELECT id FROM t\n"

@@ -418,9 +418,9 @@ private:
         try {
             for (const ColumnVector& col : cols) result.group.chunks.push_back(WriteChunk(disk_, col));
         } catch (const IOException& e) {
-            throw IOException(WriteContext(batch) + e.what());
+            throw IOException(e.State(), WriteContext(batch) + e.what());
         } catch (const DatabaseException& e) {
-            throw DatabaseException(WriteContext(batch) + e.what());
+            throw DatabaseException(e.State(), WriteContext(batch) + e.what());
         }
         return result;
     }

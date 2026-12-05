@@ -95,7 +95,8 @@ def _fallback(result) -> tuple[str, str | None]:
 
 
 # Plain reasons the checks refuse this SQL, from the engine traps evidence.
-# Typed SQL runs LEFT JOIN (left_join_runs): only its other traps and outer joins count.
+# Typed SQL runs LEFT JOIN and self-joins (left_join_runs, self_joins_run): only its other
+# traps and outer joins count. The analyst refuses self-joins as untested.
 def trap_reason(result) -> str:
     evidence = result.evidence if result is not None else {}
     if evidence.get("guard") and evidence.get("not_left"):
@@ -105,10 +106,10 @@ def trap_reason(result) -> str:
 
     reasons = [LEFT_JOIN_REASON] if evidence.get("left_join") and not evidence.get("left_join_runs") else []
 
-    repeated = evidence.get("repeated_tables") or []
+    repeated = [] if evidence.get("self_joins_run") else evidence.get("repeated_tables") or []
     if repeated:
         times = "twice" if len(repeated) == 1 else "twice each"
-        reasons.append(f"The SQL joins {_join(repeated)} {times}, and today's engine ignores table qualifiers, so it would read the wrong columns.")
+        reasons.append(f"The SQL joins {_join(repeated)} {times}, and the analyst isn't tested on a table joined to itself yet.")
 
     constants = evidence.get("constant_conjuncts") or []
     if len(constants) == 1:

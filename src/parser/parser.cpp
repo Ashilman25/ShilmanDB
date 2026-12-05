@@ -14,7 +14,7 @@ void Parser::Advance() {
 
 void Parser::Expect(TokenType type) {
     if (current_token_.type != type) {
-        throw ParseException(
+        throw ParseException(sqlstate::kSyntaxError,
             "Expected token type " + std::to_string(static_cast<int>(type)) +
             " but got " + std::to_string(static_cast<int>(current_token_.type)) +
             " ('" + current_token_.value + "')",
@@ -148,7 +148,7 @@ std::vector<JoinClause> Parser::ParseJoins() {
             Advance();
             (void)Match(TokenType::OUTER);
             Expect(TokenType::JOIN);
-            throw ParseException(kind + " JOIN isn't supported yet", word.line, word.column);
+            throw ParseException(sqlstate::kFeatureNotSupported, kind + " JOIN isn't supported yet", word.line, word.column);
         }
 
         Expect(TokenType::JOIN);
@@ -238,56 +238,22 @@ std::unique_ptr<Expression> Parser::ParseIsNull() {
         node->negated = Match(TokenType::NOT);
         Expect(TokenType::NULL_LITERAL);
         node->operand = std::move(expr);
+        ends_in_not_ = false;  // IS NULL closes its operand
         expr = ParseComparisonTail(std::move(node));
     }
 
     return expr;
 }
 
-//comparisons like <, >, =, <=, >=, !=
+// Comparisons like <, >, =, <=, >=, <>
 std::unique_ptr<Expression> Parser::ParseComparison() {
     return ParseComparisonTail(ParseAddSub());
 }
 
-// The comparison, BETWEEN, IN or LIKE that may follow a left operand
+// Comparisons after a left operand. BETWEEN, IN and LIKE bind tighter, as in Postgres:
+// a LIKE 'x' = b reads as (a LIKE 'x') = b
 std::unique_ptr<Expression> Parser::ParseComparisonTail(std::unique_ptr<Expression> left) {
-    if (current_token_.type == TokenType::NOT) {
-        Token peek = lexer_.PeekToken();
-        if (peek.type == TokenType::BETWEEN) {
-            Advance();  // consume NOT (returns cached BETWEEN)
-            Advance();  // consume BETWEEN (reads next token from input)
-            return ParseBetweenTail(std::move(left), /*negated=*/true);
-        }
-        if (peek.type == TokenType::IN) {
-            Advance();  // consume NOT (returns cached IN)
-            Advance();  // consume IN (reads next token from input)
-            return ParseInTail(std::move(left), /*negated=*/true);
-        }
-        if (peek.type == TokenType::LIKE) {
-            Advance();  // consume NOT (returns cached LIKE)
-            Advance();  // consume LIKE (reads next token from input)
-            return ParseLikeTail(std::move(left), /*negated=*/true);
-        }
-
-    }
-
-    // BETWEEN —
-    if (current_token_.type == TokenType::BETWEEN) {
-        Advance();
-        return ParseBetweenTail(std::move(left), /*negated=*/false);
-    }
-
-    // IN
-    if (current_token_.type == TokenType::IN) {
-        Advance();
-        return ParseInTail(std::move(left), /*negated=*/false);
-    }
-
-    // LIKE
-    if (current_token_.type == TokenType::LIKE) {
-        Advance();
-        return ParseLikeTail(std::move(left), /*negated=*/false);
-    }
+    left = ParseBetweenInLikeTail(std::move(left));
 
     while (true) {
         BinaryOp::Op op;
@@ -315,13 +281,41 @@ std::unique_ptr<Expression> Parser::ParseComparisonTail(std::unique_ptr<Expressi
         }
         Advance();
 
-        auto right = ParseAddSub();
+        auto right = ParseBetweenInLikeTail(ParseAddSub());
         auto node = std::make_unique<BinaryOp>();
 
         node->op = op;
         node->left = std::move(left);
         node->right = std::move(right);
         left = std::move(node);
+    }
+}
+
+// The [NOT] BETWEEN, IN or LIKE that may follow an operand.
+// One never follows another without parentheses (Postgres takes one after an IN list)
+std::unique_ptr<Expression> Parser::ParseBetweenInLikeTail(std::unique_ptr<Expression> lhs) {
+    if (ends_in_not_) return lhs;
+
+    bool negated = false;
+    if (current_token_.type == TokenType::NOT) {
+        const TokenType next = lexer_.PeekToken().type;
+        if (next != TokenType::BETWEEN && next != TokenType::IN && next != TokenType::LIKE) return lhs;
+        Advance();  // consume NOT; the peeked keyword becomes current
+        negated = true;
+    }
+
+    switch (current_token_.type) {
+        case TokenType::BETWEEN:
+            Advance();
+            return ParseBetweenTail(std::move(lhs), negated);
+        case TokenType::IN:
+            Advance();
+            return ParseInTail(std::move(lhs), negated);
+        case TokenType::LIKE:
+            Advance();
+            return ParseLikeTail(std::move(lhs), negated);
+        default:
+            return lhs;
     }
 }
 
@@ -373,6 +367,7 @@ std::unique_ptr<Expression> Parser::ParseUnary() {
         auto node = std::make_unique<UnaryOp>();
         node->op = UnaryOp::Op::NOT;
         node->operand = ParseNot();
+        ends_in_not_ = true;
         return node;
     }
 
@@ -387,7 +382,9 @@ std::unique_ptr<Expression> Parser::ParseUnary() {
         return node;
     }
 
-    return ParsePrimary();
+    auto primary = ParsePrimary();
+    ends_in_not_ = false;
+    return primary;
 }
 
 
@@ -408,7 +405,7 @@ static Aggregate::Func ToAggregateFunc(TokenType type) {
         case TokenType::MAX:   
             return Aggregate::Func::MAX;
         default: 
-            throw std::logic_error("Not an aggregate function");
+            throw DatabaseException(sqlstate::kInternalError, "Not an aggregate function");
     }
 }
 
@@ -421,7 +418,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         try {
             node->value = Value(static_cast<int32_t>(std::stoi(current_token_.value)));
         } catch (const std::out_of_range&) {
-            throw ParseException("Integer literal out of range: " + current_token_.value, current_token_.line, current_token_.column);
+            throw ParseException(sqlstate::kNumericValueOutOfRange, "Integer literal out of range: " + current_token_.value, current_token_.line, current_token_.column);
         }
 
         Advance();
@@ -435,7 +432,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         try {
             node->value = Value(std::stod(current_token_.value));
         } catch (const std::out_of_range&) {
-            throw ParseException("Float literal out of range: " + current_token_.value, current_token_.line, current_token_.column);
+            throw ParseException(sqlstate::kNumericValueOutOfRange, "Float literal out of range: " + current_token_.value, current_token_.line, current_token_.column);
         }
         node->text = current_token_.value;
         
@@ -462,7 +459,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         Advance();
 
         if (current_token_.type != TokenType::STRING_LITERAL) {
-            throw ParseException("Expected date string after DATE keyword", current_token_.line, current_token_.column);
+            throw ParseException(sqlstate::kSyntaxError, "Expected date string after DATE keyword", current_token_.line, current_token_.column);
         }
 
         auto node = std::make_unique<Literal>();
@@ -495,7 +492,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         }
 
         if (case_expr->when_clauses.empty()) {
-            throw ParseException(
+            throw ParseException(sqlstate::kSyntaxError,
                 "CASE expression requires at least one WHEN clause",
                 current_token_.line, current_token_.column);
         }
@@ -536,6 +533,14 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         if (current_token_.type == TokenType::DOT) {
             Advance();
 
+            // t.* lists one FROM item's columns
+            if (current_token_.type == TokenType::STAR) {
+                Advance();
+                auto star = std::make_unique<StarExpr>();
+                star->table = name;
+                return star;
+            }
+
             auto node = std::make_unique<ColumnRef>();
             node->table_name = name;
             node->column_name = current_token_.value;
@@ -555,7 +560,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         return std::make_unique<StarExpr>();
     }
 
-    throw ParseException("Unexpected token '" + current_token_.value + "'", current_token_.line, current_token_.column);
+    throw ParseException(sqlstate::kSyntaxError, "Unexpected token '" + current_token_.value + "'", current_token_.line, current_token_.column);
 }
 
 //parse group by expressions
@@ -607,14 +612,14 @@ std::optional<int64_t> Parser::ParseLimit() {
     Expect(TokenType::LIMIT);
 
     if (current_token_.type != TokenType::INTEGER_LITERAL) {
-        throw ParseException("Expected integer after LIMIT", current_token_.line, current_token_.column);
+        throw ParseException(sqlstate::kSyntaxError, "Expected integer after LIMIT", current_token_.line, current_token_.column);
     }
 
     int64_t val;
     try {
         val = std::stoll(current_token_.value);
     } catch (const std::out_of_range&) {
-        throw ParseException("LIMIT value out of range: " + current_token_.value, current_token_.line, current_token_.column);
+        throw ParseException(sqlstate::kNumericValueOutOfRange, "LIMIT value out of range: " + current_token_.value, current_token_.line, current_token_.column);
     }
     Advance();
     return val;

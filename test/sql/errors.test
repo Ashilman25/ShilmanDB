@@ -1,0 +1,206 @@
+# Errors a query can reach, each with the SQLSTATE Postgres 17 gives it.
+# A differs line marks a case where ShilmanDB still answers or refuses differently:
+# the roadmap step that closes the gap, then what ShilmanDB does today, its SQLSTATE or answers.
+
+# 42601: syntax errors
+
+error 42601 nothing after WHERE
+SELECT id FROM t WHERE
+
+error 42601 ORDER without BY
+SELECT id FROM t ORDER id
+
+error 42601 unterminated string
+SELECT id FROM t WHERE name = 'apple
+
+error 42601 CASE with no WHEN
+SELECT CASE END FROM t
+
+error 42601 DATE before a number
+SELECT id FROM t WHERE d = DATE 5
+
+error 42601 nothing after LIMIT
+SELECT id FROM t LIMIT
+
+# 42P01, 42703, 42702: names
+
+error 42P01 unknown table
+SELECT id FROM nope
+
+error 42P01 unknown table in a join
+SELECT t.id FROM t JOIN nope ON t.id = nope.id
+
+error 42703 unknown column
+SELECT zz FROM t
+
+error 42703 unknown qualified column
+SELECT t.zz FROM t
+
+error 42703 unknown column in WHERE
+SELECT id FROM t WHERE zz > 1
+
+error 42703 unknown column in ORDER BY
+SELECT id FROM t ORDER BY zz
+
+error 42702 bare name in two tables
+SELECT id FROM t, u WHERE t.id = u.id
+
+query o LEFT JOIN over shared names
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.id = u.id ORDER BY t.id
+---- 2
+1|5
+2|3
+3|8
+4|1
+5|12
+6|0
+7|4
+8|9
+9|2
+10|6
+11|\N
+12|\N
+
+# 0A000: shapes Postgres answers that ShilmanDB doesn't run yet
+
+query o RIGHT JOIN
+differs 12d 0A000: RIGHT JOIN is refused with 0A000
+SELECT t.id, u.id FROM t RIGHT JOIN u ON t.k = u.id WHERE u.id < 4 ORDER BY u.id, t.id
+---- 2
+1|1
+2|1
+3|2
+4|2
+11|2
+5|3
+7|3
+
+query o FULL JOIN
+differs 12d 0A000: FULL JOIN is refused with 0A000
+SELECT v.k, w.s FROM v FULL JOIN w ON v.s = w.s ORDER BY v.k, w.s
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+3|\N
+4|\N
+\N|e
+\N|x
+\N|\N
+\N|\N
+\N|\N
+\N|\N
+\N|\N
+
+query o GROUP BY an expression
+differs 12c 0A000: grouping only by plain columns, refused with 0A000
+SELECT k + 1 FROM t GROUP BY k + 1 ORDER BY k + 1
+---- 1
+2
+3
+4
+5
+6
+\N
+
+query o HAVING over an aggregate
+differs 12c 0A000: HAVING with an aggregate is refused with 0A000
+SELECT k, COUNT(*) FROM t GROUP BY k HAVING COUNT(*) > 1 ORDER BY k
+---- 2
+1|2
+2|3
+3|2
+4|2
+\N|2
+
+# 22003, 22012: numbers
+
+query u integer literal past 32 bits
+differs 12a 22003: integer literals are 32-bit, so this is refused with 22003
+SELECT 3000000000 FROM u WHERE id = 1
+---- 1
+3000000000
+
+error 22003 LIMIT past 64 bits
+SELECT id FROM t LIMIT 99999999999999999999
+
+error 22003 double literal out of range
+differs 12a 42601: a number with an exponent doesn't lex, so this is a syntax error (42601)
+SELECT id FROM t WHERE f = 1e400
+
+error 22003 a 310-digit literal against a double column
+SELECT id FROM t WHERE f = 1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0
+
+error 22003 integer overflow
+differs 12a answers: INTEGER arithmetic wraps around instead of failing
+SELECT qty * 2147483647 FROM u
+
+error 22012 integer division by zero
+SELECT id / 0 FROM t
+
+error 22012 division by zero in a filter
+SELECT id FROM t WHERE k / 0 = 1
+
+error 22012 numeric division by zero
+differs 12a answers: NUMERIC division by zero gives infinity
+SELECT m / 0 FROM t
+
+error 22012 double division by zero
+differs 12a answers: DOUBLE division by zero gives infinity
+SELECT f / 0 FROM t
+
+# 22008, 22007, 22P02: text that isn't a value of its type
+
+error 22008 month 13
+SELECT id FROM t WHERE d = DATE '2024-13-01'
+
+error 22008 month 0 against a date column
+SELECT id FROM t WHERE d < '2024-00-10'
+
+error 22008 February 30
+differs 12a answers: a date's day isn't checked, so '2024-02-30' reads as March 1
+SELECT id FROM t WHERE d = DATE '2024-02-30'
+
+error 22007 a date that isn't one
+SELECT id FROM t WHERE d = DATE 'soon'
+
+error 22007 text against a date column
+SELECT id FROM t WHERE d > 'later'
+
+error 22P02 text against an integer column
+differs 12a 42883: a string against a number is a type mismatch (42883), not a cast that fails
+SELECT id FROM t WHERE k = 'abc'
+
+# 42804, 42883: types that don't mix
+
+error 42804 CASE of text and integer
+SELECT CASE WHEN id > 1 THEN name ELSE id END FROM t
+
+error 42883 LIKE on an integer
+SELECT id FROM t WHERE id LIKE 'a%'
+
+error 42883 integer plus text
+SELECT id + name FROM t
+
+error 42883 date plus date
+SELECT d + d FROM t
+
+error 42883 minus text
+SELECT -name FROM t
+
+error 42883 SUM of text
+SELECT SUM(name) FROM t
+
+error 42883 AVG of a date
+SELECT AVG(d) FROM t
+
+error 42883 date against a text column
+SELECT id FROM t WHERE d < name
+
+error 42883 text against an integer column
+SELECT id FROM t WHERE name = id
+
+error 42883 join keys of two types
+SELECT u.id FROM t JOIN u ON t.d = u.qty

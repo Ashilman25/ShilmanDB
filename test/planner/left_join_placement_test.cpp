@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace shilmandb {
@@ -382,45 +383,42 @@ TEST_F(LeftJoinPlacementTest, CaseInAnOnTermStaysInTheMatchUnlessItReadsOnlyTheR
     }
 }
 
-TEST_F(LeftJoinPlacementTest, SharedColumnNamesInALeftQueryAreRefused) {
+// Names resolve to their table, so a LEFT query over shared names answers as in Postgres.
+// Before, binding ignored qualifiers, so these were refused with 42702.
+TEST_F(LeftJoinPlacementTest, SharedColumnNamesInALeftQueryResolve) {
     LoadSharedId();
-    const std::string refused = "column 'id' is in more than one table; a query with LEFT JOIN needs unique column names";
-    for (const std::string sql : {// The anti-join: q.id would bind to p's id.
-                                  "SELECT p.id FROM p LEFT JOIN q ON p.id = q.q_p WHERE q.id IS NULL",
-                                  // Unqualified.
-                                  "SELECT p_v FROM p LEFT JOIN q ON p_v = q_p WHERE id > 1",
-                                  // A star reads every column of both tables.
-                                  "SELECT * FROM p LEFT JOIN q ON p.p_v = q.q_p",
-                                  // Only in ORDER BY, GROUP BY or an aggregate.
-                                  "SELECT p.p_v FROM p LEFT JOIN q ON p.p_v = q.q_p ORDER BY q.id",
-                                  "SELECT COUNT(*) FROM p LEFT JOIN q ON p.p_v = q.q_p GROUP BY q.id",
-                                  "SELECT COUNT(q.id) FROM p LEFT JOIN q ON p.p_v = q.q_p"}) {
-        EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL(sql); }), refused) << sql;
-        EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(sql); }), refused) << sql;
-    }
-
-    // A self-join shares every name; the select list comes first, so p_v is named.
-    const std::string self = "SELECT t2.p_v FROM p LEFT JOIN p AS t2 ON p.id = t2.id";
-    const std::string refused_p_v = "column 'p_v' is in more than one table; a query with LEFT JOIN needs unique column names";
-    EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL(self); }), refused_p_v);
-    EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(self); }), refused_p_v);
-
-    // A shared name the query never reads is fine.
+    // The anti-join: q.id reads q's id, so every p row is kept.
+    EXPECT_EQ(RowsAt("SELECT p.id FROM p LEFT JOIN q ON p.id = q.q_p WHERE q.id IS NULL"), (std::vector<std::string>{"1", "2", "3"}));
+    // A star lists both tables' columns, p's first.
+    EXPECT_EQ(RowsAt("SELECT * FROM p LEFT JOIN q ON p.p_v = q.q_p"),
+              (std::vector<std::string>{"1|10|1|10|100", "1|10|2|10|200", "2|20|NULL|NULL|NULL", "3|30|3|30|300"}));
+    // In GROUP BY or an aggregate.
+    EXPECT_EQ(RowsAt("SELECT COUNT(*) FROM p LEFT JOIN q ON p.p_v = q.q_p GROUP BY q.id"), (std::vector<std::string>{"1", "1", "1", "1"}));
+    EXPECT_EQ(RowsAt("SELECT COUNT(q.id) FROM p LEFT JOIN q ON p.p_v = q.q_p"), (std::vector<std::string>{"3"}));
+    // A self-join shares every name; each alias reads its own. Each p row meets the
+    // next one, so the two p_v columns differ, and the last row finds none.
+    EXPECT_EQ(RowsAt("SELECT p.p_v, t2.p_v FROM p LEFT JOIN p AS t2 ON p.id = t2.id - 1"),
+              (std::vector<std::string>{"10|20", "20|30", "30|NULL"}));
+    // A shared name the query never reads changes nothing.
     EXPECT_EQ(RowsAt("SELECT p.p_v, q.q_w FROM p LEFT JOIN q ON p.p_v = q.q_p"),
               (std::vector<std::string>{"10|100", "10|200", "20|NULL", "30|300"}));
 
-    // A bare ORDER BY name matching an output alias sorts that column, so it's fine.
+    // A bare shared name is ambiguous, as in Postgres.
+    const std::string bare = "SELECT p_v FROM p LEFT JOIN q ON p_v = q_p WHERE id > 1";
+    EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL(bare); }), "column reference \"id\" is ambiguous");
+    EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(bare); }), "column reference \"id\" is ambiguous");
+
+    // A bare ORDER BY name matching an output alias sorts that column.
     const std::string alias = "SELECT p.p_v AS id, q.q_w FROM p LEFT JOIN q ON p.p_v = q.q_p ORDER BY id";
     EXPECT_EQ(RowsAt(alias), (std::vector<std::string>{"10|100", "10|200", "20|NULL", "30|300"}));
     EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(alias); }), "no error");
-    // Qualified, it would bind to the alias by its bare name; an aggregate reads q.
-    for (const std::string sql : {"SELECT p.p_v AS id FROM p LEFT JOIN q ON p.p_v = q.q_p ORDER BY q.id",
-                                  "SELECT p.p_v, COUNT(*) FROM p LEFT JOIN q ON p.p_v = q.q_p GROUP BY p.p_v ORDER BY COUNT(q.id)"}) {
-        EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL(sql); }), refused) << sql;
-        EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(sql); }), refused) << sql;
-    }
+    // Sorting by a column or an aggregate that isn't selected is refused, for now.
+    EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL("SELECT p.p_v AS id FROM p LEFT JOIN q ON p.p_v = q.q_p ORDER BY q.id"); }),
+              "column 'id' is not bound");
+    EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL("SELECT p.p_v, COUNT(*) FROM p LEFT JOIN q ON p.p_v = q.q_p GROUP BY p.p_v ORDER BY COUNT(q.id)"); }),
+              "column 'count_id' is not bound");
 
-    // Inner joins are never refused for it.
+    // Inner joins read the same way.
     EXPECT_TRUE(RowsAt("SELECT p.id FROM p JOIN q ON p.id = q.q_p WHERE q.id IS NULL").empty());
     EXPECT_EQ(RowsAt("SELECT * FROM p JOIN q ON p.p_v = q.q_p").size(), 3u);
     EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder("SELECT * FROM p JOIN q ON p.id = q.id"); }), "no error");
@@ -499,13 +497,28 @@ TEST_F(LeftJoinPlacementTest, CommaTablesBeforeALeftJoin) {
     EXPECT_EQ(PredicateOf(*cross_abc), "(b.b_k@2 = c.c_k@5)");
 }
 
+// Name resolution refuses these now, with Postgres's texts; the planner's own
+// "column 'c_x' is not bound" stays behind it as a backstop no SQL reaches.
 TEST_F(LeftJoinPlacementTest, OnNamingALaterTableIsRefused) {
-    for (const std::string sql : {"SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k AND b.b_x = c.c_x LEFT JOIN c ON a.a_k = c.c_k",
-                                  "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k AND b.b_x = c.c_x JOIN c ON a.a_k = c.c_k",
-                                  "SELECT * FROM a LEFT JOIN b ON a_k = b_k AND c_x = 6 JOIN c ON a_k = c_k"}) {
-        EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(sql); }), "column 'c_x' is not bound") << sql;
-        EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL(sql); }), "column 'c_x' is not bound") << sql;
+    const std::string missing = "missing FROM-clause entry for table \"c\"";
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k AND b.b_x = c.c_x LEFT JOIN c ON a.a_k = c.c_k", missing},
+        {"SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k AND b.b_x = c.c_x JOIN c ON a.a_k = c.c_k", missing},
+        {"SELECT * FROM a LEFT JOIN b ON a_k = b_k AND c_x = 6 JOIN c ON a_k = c_k", "column \"c_x\" does not exist"}};
+    for (const auto& c : cases) {
+        EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(c.first); }), c.second) << c.first;
+        EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL(c.first); }), c.second) << c.first;
     }
+}
+
+// An ON sees only its own join, so a comma item before the JOINs is out of reach,
+// as in Postgres. Before, this ran as (a x b) LEFT JOIN c.
+TEST_F(LeftJoinPlacementTest, OnNamingACommaItemIsRefused) {
+    const std::string sql = "SELECT * FROM a, b LEFT JOIN c ON a.a_k = c.c_k";
+    const std::string refused = "invalid reference to FROM-clause entry for table \"a\"";
+    EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(sql); }), refused);
+    EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL(sql); }), refused);
+    EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL("SELECT * FROM a, b LEFT JOIN c ON a_k = c_k"); }), "column \"a_k\" does not exist");
 }
 
 #ifdef SHILMANDB_HAS_LIBTORCH

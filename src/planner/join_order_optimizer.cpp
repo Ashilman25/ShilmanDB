@@ -16,10 +16,15 @@ struct JoinEdge {
 };
 
 
+// The slot a qualifier names: the one with that range name (alias, else table name),
+// else the first whose alias or table name it is.
 auto ResolveTableIndex(const std::optional<std::string>& col_table_name, const std::vector<TableRef>& tables) -> int {
     if (!col_table_name.has_value()) return -1;
     const auto& name = col_table_name.value();
 
+    for (int i = 0; i < static_cast<int>(tables.size()); ++i) {
+        if (tables[i].alias.value_or(tables[i].table_name) == name) return i;
+    }
     for (int i = 0; i < static_cast<int>(tables.size()); ++i) {
         if (tables[i].alias.has_value() && tables[i].alias.value() == name) return i;
         if (tables[i].table_name == name) return i;

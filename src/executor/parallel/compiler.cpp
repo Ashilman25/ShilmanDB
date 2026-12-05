@@ -43,8 +43,8 @@ void CheckTables(const PlanNode& node, Catalog& catalog) {
     if (node.type == PlanNodeType::INDEX_SCAN) name = &static_cast<const IndexScanPlanNode&>(node).table_name;
     if (name != nullptr) {
         const TableInfo* info = catalog.GetTable(*name);
-        if (info == nullptr) throw DatabaseException("Table not found: " + *name);
-        if (info->columnar == nullptr) throw DatabaseException(NeverLoadedError(*name));
+        if (info == nullptr) throw DatabaseException(sqlstate::kUndefinedTable, "Table not found: " + *name);
+        if (info->columnar == nullptr) throw DatabaseException(sqlstate::kObjectNotInPrerequisiteState, NeverLoadedError(*name));
     }
     for (const auto& child : node.children) CheckTables(*child, catalog);
 }
@@ -53,7 +53,7 @@ void CheckTables(const PlanNode& node, Catalog& catalog) {
 uint32_t SlotOf(const InputLayout& layout, uint32_t c) {
     const int slot = c < layout.slot_of_column.size() ? layout.slot_of_column[c] : -1;
     if (slot < 0 || static_cast<size_t>(slot) >= layout.slot_types.size()) {
-        throw DatabaseException("the parallel executor lost column " + std::to_string(c) + " of a child");
+        throw DatabaseException(sqlstate::kInternalError, "the parallel executor lost column " + std::to_string(c) + " of a child");
     }
     return static_cast<uint32_t>(slot);
 }
@@ -127,9 +127,20 @@ std::optional<uint32_t> FirstNamed(const Schema& schema, const std::string& name
     return std::nullopt;
 }
 
-// A column found on one side only decides its side; else a qualified
+// With an id on either, both go by their binding: one each side, never by name.
+// Otherwise a column found on one side only decides its side; else a qualified
 // column, a before b, is taken as the left one; else a left, b right.
 std::optional<std::pair<uint32_t, uint32_t>> ResolveKeyColumns(const ColumnRef& a, const ColumnRef& b, const Schema& left, const Schema& right) {
+    if (a.column_id != 0 || b.column_id != 0) {
+        if (!a.bound_index || !b.bound_index) return std::nullopt;
+        const uint32_t split = left.GetColumnCount();
+        const uint32_t ai = *a.bound_index;
+        const uint32_t bi = *b.bound_index;
+        if (ai < split && bi >= split) return std::make_pair(ai, bi - split);
+        if (bi < split && ai >= split) return std::make_pair(bi, ai - split);
+        return std::nullopt;
+    }
+    
     const std::optional<uint32_t> a_left = FirstNamed(left, a.column_name);
     const std::optional<uint32_t> a_right = FirstNamed(right, a.column_name);
     const std::optional<uint32_t> b_left = FirstNamed(left, b.column_name);
@@ -144,7 +155,7 @@ std::optional<std::pair<uint32_t, uint32_t>> ResolveKeyColumns(const ColumnRef& 
 }
 
 // The first EQ of two columns that resolves to one column per child, searching
-// ANDs left first. Columns resolve by name in each child's schema, not by binding.
+// ANDs left first. Unresolved columns go by name in each child's schema.
 std::optional<JoinKey> FindJoinKey(const Expression& e, const Schema& left, const Schema& right) {
     if (e.type != ExprType::BINARY_OP) return std::nullopt;
     const auto& b = static_cast<const BinaryOp&>(e);
@@ -268,7 +279,7 @@ private:
         const auto position = [&](const Operator* op) { return std::find(ops.begin(), ops.end(), op) - ops.begin(); };
         for (const LimitOperator* limit : current_.limits) {
             for (const Operator* op : current_.expanding) {
-                if (position(limit) <= position(op)) throw DatabaseException("the parallel executor can't run a LIMIT below a join");
+                if (position(limit) <= position(op)) throw DatabaseException(sqlstate::kFeatureNotSupported, "the parallel executor can't run a LIMIT below a join");
             }
         }
     }
@@ -312,7 +323,7 @@ private:
             default:
                 break;
         }
-        throw DatabaseException(std::string("the parallel executor can't run ") + PlanNodeTypeName(node.type) + " yet");
+        throw DatabaseException(sqlstate::kFeatureNotSupported, std::string("the parallel executor can't run ") + PlanNodeTypeName(node.type) + " yet");
     }
 
     // Slot k holds needed[k]; NUMERIC slots carry their precision so sums can stay narrow.
@@ -321,7 +332,7 @@ private:
         const TableInfo& info = *ctx_.catalog->GetTable(table_name);
         const ColumnarTable* table = info.columnar.get();
         if (schema.GetColumnCount() != table->Meta().columns.size()) {
-            throw DatabaseException("the parallel executor: the plan's columns don't match table " + table_name);
+            throw DatabaseException(sqlstate::kInternalError, "the parallel executor: the plan's columns don't match table " + table_name);
         }
 
         ScanSpec spec;
@@ -358,7 +369,7 @@ private:
     // The same scan over the index's matches, [low, high] inclusive.
     // Rows come in row-position order; a filter right above still runs inside.
     InputLayout IndexScan(const IndexScanPlanNode& scan, const FilterPlanNode* filter, const std::vector<uint32_t>& needed) {
-        if (ctx_.catalog->GetIndex(scan.index_name) == nullptr) throw DatabaseException("IndexScanExecutor: index not found: " + scan.index_name);
+        if (ctx_.catalog->GetIndex(scan.index_name) == nullptr) throw DatabaseException(sqlstate::kInternalError, "IndexScanExecutor: index not found: " + scan.index_name);
         ScanSpec spec = SpecFor(scan.table_name, scan.output_schema, scan.read_columns, PredicateOf(filter), needed);
         SetSource(MakeIndexScanSource(std::move(spec), scan.index_name, scan.low_key, scan.high_key), &scan, filter);
         InputLayout layout = ScanLayout(*ctx_.catalog->GetTable(scan.table_name)->columnar, needed);
@@ -448,7 +459,7 @@ private:
         const size_t key_count = agg.group_by_exprs.size();
         const size_t agg_count = agg.aggregate_funcs.size();
         if (agg.aggregate_exprs.size() != agg_count || agg.output_schema.GetColumnCount() != key_count + agg_count) {
-            throw DatabaseException("the parallel executor groups only by plain columns");
+            throw DatabaseException(sqlstate::kFeatureNotSupported, "the parallel executor groups only by plain columns");
         }
 
         const auto reads_arg = [&](size_t i) {
@@ -562,7 +573,7 @@ private:
         assert(join_count == left_count + right.output_schema.GetColumnCount());
 
         const std::optional<JoinKey> key = join.join_predicate ? FindJoinKey(*join.join_predicate, left.output_schema, right.output_schema) : std::nullopt;
-        if (!key) throw DatabaseException("HashJoinExecutor: no equi-join predicate found");
+        if (!key) throw DatabaseException(sqlstate::kInternalError, "HashJoinExecutor: no equi-join predicate found");
         const ColumnRef left_key = BoundColumn(left.output_schema.GetColumn(key->left).name, key->left);
         const ColumnRef right_key = BoundColumn(right.output_schema.GetColumn(key->right).name, left_count + key->right);
         std::vector<const Expression*> rest;

@@ -43,7 +43,7 @@ void SpillFile::ReadBlockAt(uint64_t at, std::vector<ColumnBuffer>& out, StringA
     uint64_t offset = at;
     if (!file.ReadBlock(&offset, out, arrays, arena)) {
         assert(false && "a recorded block offset is past the file's end");
-        throw DatabaseException("damaged temp file: a spilled block past the file's end");
+        throw DatabaseException(sqlstate::kDataCorrupted, "damaged temp file: a spilled block past the file's end");
     }
 }
 
@@ -69,8 +69,8 @@ PartitionedWriter::~PartitionedWriter() {
 // Columns without NULL flags, into a buffer whose NULL streams hold no room,
 // take the plain loops: no row of the call can touch a NULL stream.
 void PartitionedWriter::Add(size_t partition, const std::vector<const ColumnBuffer*>& columns, const uint32_t* rows, size_t n) {
-    if (partition >= kSpillPartitions) throw DatabaseException("spill partition " + std::to_string(partition) + " is out of range");
-    if (columns.size() != arrays_.size()) throw DatabaseException("a spilled row needs one column per array kind");
+    if (partition >= kSpillPartitions) throw DatabaseException(sqlstate::kInternalError, "spill partition " + std::to_string(partition) + " is out of range");
+    if (columns.size() != arrays_.size()) throw DatabaseException(sqlstate::kInternalError, "a spilled row needs one column per array kind");
     if (AnyNullFlags(columns) || buffers_[partition].null_room) {
         AddRows<true>(partition, columns, rows, n);
         return;

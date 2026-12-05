@@ -72,7 +72,7 @@ void RaiseTo(std::atomic<size_t>& peak, size_t value) {
 MemoryBudget::MemoryBudget(size_t limit_bytes, unsigned workers) : limit_(limit_bytes), workers_(workers), floors_(std::make_unique<WorkerFloor[]>(workers)) {
     const size_t floors = size_t{workers} * kWorkerMinimumBytes;
     if (limit_bytes < floors) {
-        throw DatabaseException("memory limit " + std::to_string(limit_bytes) + " is too small for " + std::to_string(workers) + " threads (needs at least " + std::to_string(floors) + ")");
+        throw DatabaseException(sqlstate::kOutOfMemory, "memory limit " + std::to_string(limit_bytes) + " is too small for " + std::to_string(workers) + " threads (needs at least " + std::to_string(floors) + ")");
     }
     shared_capacity_ = limit_bytes - floors;
 }
@@ -174,7 +174,7 @@ size_t MemoryBudget::MoveToShared(unsigned worker, size_t bytes, size_t& granted
 MemoryReservation::MemoryReservation(MemoryBudget* budget, unsigned worker) : budget_(budget), worker_(worker) {
     if (budget_ == nullptr) return;
     if (worker >= budget_->workers_) {
-        throw DatabaseException("worker " + std::to_string(worker) + " is past the budget's " + std::to_string(budget_->workers_) + " workers");
+        throw DatabaseException(sqlstate::kInternalError, "worker " + std::to_string(worker) + " is past the budget's " + std::to_string(budget_->workers_) + " workers");
     }
     budget_->floors_[worker].reservations.fetch_add(1, kRelaxed);
 }

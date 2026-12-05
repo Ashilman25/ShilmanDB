@@ -6,6 +6,7 @@
 #include "planner/column_usage.hpp"
 #include "planner/or_factoring.hpp"
 #include "planner/nullability.hpp"
+#include "planner/name_resolver.hpp"
 #include "common/exception.hpp"
 #include "types/value.hpp"
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifdef SHILMANDB_HAS_LIBTORCH
@@ -45,103 +47,61 @@ auto SplitConjuncts(std::unique_ptr<Expression> expr) -> std::vector<std::unique
 }
 
 
-auto ResolveUnqualifiedColumn(const std::string& col_name, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) -> int {
-    int found = -1;
-    for (size_t i = 0; i < tables.size(); ++i) {
-        const auto& schema = table_infos[i]->schema;
-        for (uint32_t c = 0; c < schema.GetColumnCount(); ++c) {
-            if (schema.GetColumn(c).name == col_name) {
-                if (found >= 0) return -1;  // ambiguous
-                found = static_cast<int>(i);
-                break;
-            }
-        }
+// Where each FROM item's column ids point: their slot and their column in its table.
+struct ScanColumns {
+    std::vector<int> slot{-1};       // by id; -1 for id 0 and for columns the planner made
+    std::vector<uint32_t> column{0};  // by id: the column's index in its table
+
+    // The slot a resolved column reads from, or -1.
+    [[nodiscard]] int SlotOf(const ColumnRef& col) const {
+        return col.column_id < slot.size() ? slot[col.column_id] : -1;
     }
-    return found;
-}
+};
 
-// The first slot whose alias or table name is `name`, or -1.
-// The join cost formula reads qualifiers the same way.
-auto SlotNamed(const std::string& name, const std::vector<TableRef>& tables) -> int {
-    for (size_t i = 0; i < tables.size(); ++i) {
-        if ((tables[i].alias.has_value() && tables[i].alias.value() == name) || tables[i].table_name == name) {
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
-}
-
-// The slot a column reads from, or -1 when unknown or ambiguous.
-auto SlotOf(const ColumnRef& col, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) -> int {
-    if (col.table_name.has_value()) return SlotNamed(col.table_name.value(), tables);
-    return ResolveUnqualifiedColumn(col.column_name, tables, table_infos);
-}
-
-void CollectTableIndices(const Expression* expr, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos, std::unordered_set<int>& indices) {
+// Adds the slot of every column in expr, CASE branches included.
+void CollectTableIndices(const Expression* expr, const ScanColumns& ids, std::unordered_set<int>& indices) {
     if (!expr) return;
-
-    if (const auto* col = dynamic_cast<const ColumnRef*>(expr)) {
-        const int idx = SlotOf(*col, tables, table_infos);
-        if (idx >= 0) indices.insert(idx);
-    } else if (const auto* bin = dynamic_cast<const BinaryOp*>(expr)) {
-        CollectTableIndices(bin->left.get(), tables, table_infos, indices);
-        CollectTableIndices(bin->right.get(), tables, table_infos, indices);
-
-    } else if (const auto* un = dynamic_cast<const UnaryOp*>(expr)) {
-        CollectTableIndices(un->operand.get(), tables, table_infos, indices);
-
-    } else if (const auto* test = dynamic_cast<const NullTest*>(expr)) {
-        CollectTableIndices(test->operand.get(), tables, table_infos, indices);
-
-    } else if (const auto* agg = dynamic_cast<const Aggregate*>(expr)) {
-        CollectTableIndices(agg->arg.get(), tables, table_infos, indices);
-    }
-}
-
-// True when col may not read its slot's table: it has no slot, or it's
-// qualified and its name isn't in that table alone (binding ignores qualifiers).
-bool IsUnplacedColumn(const ColumnRef& col, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) {
-    const int slot = SlotOf(col, tables, table_infos);
-    if (slot < 0) return true;
-    return col.table_name.has_value() && ResolveUnqualifiedColumn(col.column_name, tables, table_infos) != slot;
-}
-
-// True when some column in expr is unplaced (IsUnplacedColumn).
-bool HasUnplacedColumn(const Expression* expr, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) {
-    if (!expr) return false;
     switch (expr->type) {
-        case ExprType::COLUMN_REF:
-            return IsUnplacedColumn(*static_cast<const ColumnRef*>(expr), tables, table_infos);
+        case ExprType::COLUMN_REF: {
+            const int idx = ids.SlotOf(*static_cast<const ColumnRef*>(expr));
+            if (idx >= 0) indices.insert(idx);
+            return;
+        }
         case ExprType::BINARY_OP: {
             const auto* bin = static_cast<const BinaryOp*>(expr);
-            return HasUnplacedColumn(bin->left.get(), tables, table_infos) || HasUnplacedColumn(bin->right.get(), tables, table_infos);
+            CollectTableIndices(bin->left.get(), ids, indices);
+            CollectTableIndices(bin->right.get(), ids, indices);
+            return;
         }
         case ExprType::UNARY_OP:
-            return HasUnplacedColumn(static_cast<const UnaryOp*>(expr)->operand.get(), tables, table_infos);
+            CollectTableIndices(static_cast<const UnaryOp*>(expr)->operand.get(), ids, indices);
+            return;
         case ExprType::IS_NULL:
-            return HasUnplacedColumn(static_cast<const NullTest*>(expr)->operand.get(), tables, table_infos);
+            CollectTableIndices(static_cast<const NullTest*>(expr)->operand.get(), ids, indices);
+            return;
         case ExprType::AGGREGATE:
-            return HasUnplacedColumn(static_cast<const Aggregate*>(expr)->arg.get(), tables, table_infos);
+            CollectTableIndices(static_cast<const Aggregate*>(expr)->arg.get(), ids, indices);
+            return;
         case ExprType::CASE: {
             const auto* ce = static_cast<const CaseExpression*>(expr);
             for (const auto& [cond, result] : ce->when_clauses) {
-                if (HasUnplacedColumn(cond.get(), tables, table_infos) || HasUnplacedColumn(result.get(), tables, table_infos)) return true;
+                CollectTableIndices(cond.get(), ids, indices);
+                CollectTableIndices(result.get(), ids, indices);
             }
-            return HasUnplacedColumn(ce->else_clause.get(), tables, table_infos);
+            CollectTableIndices(ce->else_clause.get(), ids, indices);
+            return;
         }
         case ExprType::LITERAL:
         case ExprType::STAR:
-            return false;
+            return;
     }
-    return false;
 }
 
-// Per table slot, the columns the statement reads. A name that's unknown or ambiguous
-// counts every column of each slot that has it; a star counts every column.
+// Per table slot, the columns the statement reads, by id; a star reads every column.
 class StatementReads {
 public:
-    StatementReads(const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) : tables_(tables), infos_(table_infos), read_(tables.size()) {
-        for (size_t i = 0; i < tables.size(); ++i) read_[i].assign(table_infos[i]->schema.GetColumnCount(), false);
+    StatementReads(const ScanColumns& ids, const std::vector<TableInfo*>& table_infos) : ids_(ids), read_(table_infos.size()) {
+        for (size_t i = 0; i < table_infos.size(); ++i) read_[i].assign(table_infos[i]->schema.GetColumnCount(), false);
     }
 
     void Add(const Expression* expr) {
@@ -196,60 +156,36 @@ public:
 
 private:
     void AddColumn(const ColumnRef& col) {
-        const int slot = SlotOf(col, tables_, infos_);
-        if (slot >= 0) {
-            const auto& schema = infos_[static_cast<size_t>(slot)]->schema;
-            for (uint32_t c = 0; c < schema.GetColumnCount(); ++c) {
-                if (schema.GetColumn(c).name == col.column_name) {
-                    read_[static_cast<size_t>(slot)][c] = true;
-                    return;
-                }
-            }
-        }
-        for (size_t i = 0; i < infos_.size(); ++i) {
-            const auto& schema = infos_[i]->schema;
-            for (uint32_t c = 0; c < schema.GetColumnCount(); ++c) {
-                if (schema.GetColumn(c).name == col.column_name) {
-                    read_[i].assign(read_[i].size(), true);
-                    break;
-                }
-            }
-        }
+        const int slot = ids_.SlotOf(col);
+        if (slot >= 0) read_[static_cast<size_t>(slot)][ids_.column[col.column_id]] = true;
     }
 
-    const std::vector<TableRef>& tables_;
-    const std::vector<TableInfo*>& infos_;
+    const ScanColumns& ids_;
     std::vector<std::vector<bool>> read_;
 };
 
-// A name the cost formula maps back to this slot: alias first, then table name.
-auto QualifierFor(int slot, const std::vector<TableRef>& tables) -> std::optional<std::string> {
+// The name the cost formula maps back to this slot: its range name.
+auto QualifierFor(int slot, const std::vector<TableRef>& tables) -> std::string {
     const auto& table = tables[static_cast<size_t>(slot)];
-    if (table.alias.has_value() && SlotNamed(table.alias.value(), tables) == slot) return table.alias;
-    if (SlotNamed(table.table_name, tables) == slot) return table.table_name;
-    return std::nullopt;
+    return table.alias.value_or(table.table_name);
 }
 
 // A copy of `column = column` across two tables with both sides qualified, else nullptr.
-auto QualifiedJoinEquality(const Expression* expr, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) -> std::unique_ptr<Expression> {
+auto QualifiedJoinEquality(const Expression* expr, const std::vector<TableRef>& tables, const ScanColumns& ids) -> std::unique_ptr<Expression> {
     const auto* bin = dynamic_cast<const BinaryOp*>(expr);
     if (!bin || bin->op != BinaryOp::Op::EQ) return nullptr;
     const auto* left = dynamic_cast<const ColumnRef*>(bin->left.get());
     const auto* right = dynamic_cast<const ColumnRef*>(bin->right.get());
     if (!left || !right) return nullptr;
 
-    const int left_slot = SlotOf(*left, tables, table_infos);
-    const int right_slot = SlotOf(*right, tables, table_infos);
+    const int left_slot = ids.SlotOf(*left);
+    const int right_slot = ids.SlotOf(*right);
     if (left_slot < 0 || right_slot < 0 || left_slot == right_slot) return nullptr;
-
-    auto left_name = QualifierFor(left_slot, tables);
-    auto right_name = QualifierFor(right_slot, tables);
-    if (!left_name || !right_name) return nullptr;
 
     auto copy = bin->Clone();
     auto* eq = static_cast<BinaryOp*>(copy.get());
-    static_cast<ColumnRef*>(eq->left.get())->table_name = std::move(left_name);
-    static_cast<ColumnRef*>(eq->right.get())->table_name = std::move(right_name);
+    static_cast<ColumnRef*>(eq->left.get())->table_name = QualifierFor(left_slot, tables);
+    static_cast<ColumnRef*>(eq->right.get())->table_name = QualifierFor(right_slot, tables);
     return copy;
 }
 
@@ -326,14 +262,21 @@ auto FirstColumn(const Expression* expr, const std::function<bool(const ColumnRe
 }
 
 // The first column in expr naming a slot after `last`, CASE branches included; else nullptr.
-auto ColumnAfter(const Expression* expr, int last, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) -> const ColumnRef* {
-    return FirstColumn(expr, [&](const ColumnRef& col) { return SlotOf(col, tables, table_infos) > last; });
+auto ColumnAfter(const Expression* expr, int last, const ScanColumns& ids) -> const ColumnRef* {
+    return FirstColumn(expr, [&](const ColumnRef& col) { return ids.SlotOf(col) > last; });
 }
 
 // True when expr reads columns and every one, CASE branches included, reads `slot`.
-bool ReadsOnlySlot(const Expression* expr, int slot, const std::vector<TableRef>& tables, const std::vector<TableInfo*>& table_infos) {
+bool ReadsOnlySlot(const Expression* expr, int slot, const ScanColumns& ids) {
     const bool reads_any = FirstColumn(expr, [](const ColumnRef&) { return true; }) != nullptr;
-    return reads_any && FirstColumn(expr, [&](const ColumnRef& col) { return SlotOf(col, tables, table_infos) != slot; }) == nullptr;
+    return reads_any && FirstColumn(expr, [&](const ColumnRef& col) { return ids.SlotOf(col) != slot; }) == nullptr;
+}
+
+// True when some term of expr's AND chain passes `pick`.
+bool AnyConjunct(const Expression* expr, const std::function<bool(const Expression*)>& pick) {
+    const auto* bin = dynamic_cast<const BinaryOp*>(expr);
+    if (bin != nullptr && bin->op == BinaryOp::Op::AND) return AnyConjunct(bin->left.get(), pick) || AnyConjunct(bin->right.get(), pick);
+    return expr != nullptr && pick(expr);
 }
 
 // Adds an edge for every pair of tables in `refs`, each as (low, high).
@@ -354,19 +297,19 @@ void AddTableEdges(const std::unordered_set<int>& refs, std::vector<TableEdge>& 
 void ValidateForcedOrder(const std::vector<int>& order, size_t num_tables, const std::vector<TableEdge>& edges) {
     const auto n = std::to_string(num_tables);
     if (order.size() != num_tables) {
-        throw DatabaseException("forced join order has " + std::to_string(order.size()) + " tables but the query has " + n);
+        throw DatabaseException(sqlstate::kInvalidParameterValue, "forced join order has " + std::to_string(order.size()) + " tables but the query has " + n);
     }
 
     std::vector<int> sorted = order;
     std::sort(sorted.begin(), sorted.end());
     for (size_t i = 0; i < sorted.size(); ++i) {
         if (sorted[i] != static_cast<int>(i)) {
-            throw DatabaseException("forced join order must list each of the " + n + " tables exactly once");
+            throw DatabaseException(sqlstate::kInvalidParameterValue, "forced join order must list each of the " + n + " tables exactly once");
         }
     }
 
     if (!IsConnectedOrder(order, edges)) {
-        throw DatabaseException("forced join order has a cross-product step");
+        throw DatabaseException(sqlstate::kInvalidParameterValue, "forced join order has a cross-product step");
     }
 }
 
@@ -385,148 +328,6 @@ auto IsEquiJoin(const Expression* expr) -> bool {
     return false;
 }
 
-
-auto DeriveColumnName(const Expression* expr) -> std::string {
-    if (const auto* col = dynamic_cast<const ColumnRef*>(expr)) {
-        return col->column_name;
-    }
-    if (const auto* agg = dynamic_cast<const Aggregate*>(expr)) {
-        std::string prefix;
-        switch (agg->func) {
-            case Aggregate::Func::COUNT: 
-                prefix = "count"; 
-                break;
-            case Aggregate::Func::SUM:   
-                prefix = "sum"; 
-                break;
-            case Aggregate::Func::AVG:   
-                prefix = "avg"; 
-                break;
-            case Aggregate::Func::MIN:   
-                prefix = "min"; 
-                break;
-            case Aggregate::Func::MAX:   
-                prefix = "max"; 
-                break;
-        }
-
-        if (!agg->arg) return prefix + "_star";
-        if (const auto* arg_col = dynamic_cast<const ColumnRef*>(agg->arg.get())) {
-            return prefix + "_" + arg_col->column_name;
-        }
-        return prefix + "_expr";
-    }
-    return "expr";
-}
-
-// The first column name the query reads that more than one of its tables has.
-// A table listed twice counts twice; qualifiers are dropped, as binding drops them.
-auto FirstSharedName(const SelectStatement& stmt, const std::vector<TableInfo*>& table_infos) -> std::optional<std::string> {
-    const auto shared = [&](const std::string& name) {
-        const auto has = [&](const TableInfo* info) {
-            const auto& columns = info->schema.GetColumns();
-            return std::any_of(columns.begin(), columns.end(), [&](const Column& column) { return column.name == name; });
-        };
-        return std::count_if(table_infos.begin(), table_infos.end(), has) > 1;
-    };
-
-    const auto first_in = [&](const Expression* expr) -> std::optional<std::string> {
-        if (const ColumnRef* col = FirstColumn(expr, [&](const ColumnRef& c) { return shared(c.column_name); })) return col->column_name;
-        return std::nullopt;
-    };
-
-    // Fixed order: select list, each ON, WHERE, GROUP BY, HAVING, ORDER BY; left to right.
-    // A star reads every column of every table, table by table.
-    // A bare ORDER BY name matching an output column reads that, not a table.
-    for (const auto& item : stmt.select_list) {
-        if (item.expr && item.expr->type == ExprType::STAR) {
-            for (const TableInfo* info : table_infos) {
-                for (const Column& column : info->schema.GetColumns()) {
-                    if (shared(column.name)) return column.name;
-                }
-            }
-        } else if (auto name = first_in(item.expr.get())) {
-            return name;
-        }
-    }
-
-    for (const auto& join : stmt.joins) {
-        if (auto name = first_in(join.on_condition.get())) return name;
-    }
-
-    if (auto name = first_in(stmt.where_clause.get())) return name;
-    for (const auto& expr : stmt.group_by) {
-        if (auto name = first_in(expr.get())) return name;
-    }
-    if (auto name = first_in(stmt.having.get())) return name;
-    std::unordered_set<std::string> outputs;
-    for (const auto& item : stmt.select_list) {
-        if (!item.expr || item.expr->type == ExprType::STAR) continue;
-        outputs.insert(item.alias.has_value() ? *item.alias : DeriveColumnName(item.expr.get()));
-    }
-    
-    for (const auto& item : stmt.order_by) {
-        const auto* col = dynamic_cast<const ColumnRef*>(item.expr.get());
-        if (col != nullptr && !col->table_name.has_value() && outputs.find(col->column_name) != outputs.end()) continue;
-        if (auto name = first_in(item.expr.get())) return name;
-    }
-    return std::nullopt;
-}
-
-
-bool ExpressionEquals(const Expression* a, const Expression* b) {
-    if (a == b) return true;
-    if (!a || !b) return false;
-    if (a->type != b->type) return false;
-
-    switch (a->type) {
-        case ExprType::COLUMN_REF: {
-            const auto* ac = static_cast<const ColumnRef*>(a);
-            const auto* bc = static_cast<const ColumnRef*>(b);
-            return ac->table_name == bc->table_name && ac->column_name == bc->column_name;
-        }
-        case ExprType::LITERAL: {
-            const auto* al = static_cast<const Literal*>(a);
-            const auto* bl = static_cast<const Literal*>(b);
-            // NULL equals only NULL here; Value's == throws on a NULL beside a typed value.
-            if (al->value.IsNull() || bl->value.IsNull()) return al->value.IsNull() && bl->value.IsNull();
-            return al->value == bl->value;
-        }
-        case ExprType::BINARY_OP: {
-            const auto* ab = static_cast<const BinaryOp*>(a);
-            const auto* bb = static_cast<const BinaryOp*>(b);
-            return ab->op == bb->op && ExpressionEquals(ab->left.get(), bb->left.get()) && ExpressionEquals(ab->right.get(), bb->right.get());
-        }
-        case ExprType::UNARY_OP: {
-            const auto* au = static_cast<const UnaryOp*>(a);
-            const auto* bu = static_cast<const UnaryOp*>(b);
-            return au->op == bu->op && ExpressionEquals(au->operand.get(), bu->operand.get()); 
-        }
-        case ExprType::IS_NULL: {
-            const auto* an = static_cast<const NullTest*>(a);
-            const auto* bn = static_cast<const NullTest*>(b);
-            return an->negated == bn->negated && ExpressionEquals(an->operand.get(), bn->operand.get());
-        }
-        case ExprType::AGGREGATE: {
-            const auto* aa = static_cast<const Aggregate*>(a);
-            const auto* ba = static_cast<const Aggregate*>(b);
-            return aa->func == ba->func && ExpressionEquals(aa->arg.get(), ba->arg.get());
-        }
-        case ExprType::STAR:
-            return true;
-        case ExprType::CASE: {
-            const auto* ac = static_cast<const CaseExpression*>(a);
-            const auto* bc = static_cast<const CaseExpression*>(b);
-            if (ac->when_clauses.size() != bc->when_clauses.size()) return false;
-            for (size_t i = 0; i < ac->when_clauses.size(); ++i) {
-                if (!ExpressionEquals(ac->when_clauses[i].first.get(), bc->when_clauses[i].first.get())) return false;
-                if (!ExpressionEquals(ac->when_clauses[i].second.get(), bc->when_clauses[i].second.get())) return false;
-            }
-            return ExpressionEquals(ac->else_clause.get(), bc->else_clause.get());
-        }
-    }
-    return false;
-}
 
 // Tree-walking aggregate detector. Returns true if `expr` contains an
 // Aggregate node anywhere in its tree.
@@ -552,79 +353,107 @@ bool HasAggregate(const Expression* expr) {
     return false;
 }
 
-// In-place tree rewrite. For every Aggregate node reachable from `expr`
-// so like select sum, count, etc
-void ExtractAggregates(std::unique_ptr<Expression>& expr, std::vector<std::unique_ptr<Expression>>& agg_exprs, std::vector<Aggregate::Func>& agg_funcs, std::vector<std::string>& agg_out_names) {
+// The aggregates a query computes, each with its output column's name and id.
+struct AggregateOutputs {
+    std::vector<std::unique_ptr<Expression>> exprs;
+    std::vector<Aggregate::Func> funcs;
+    std::vector<std::string> names;
+    std::vector<uint32_t> ids;
+};
+
+// A reference to a column the planner made, by its name and id.
+auto ReferTo(const std::string& name, uint32_t id) -> std::unique_ptr<Expression> {
+    auto ref = std::make_unique<ColumnRef>();
+    ref->column_name = name;
+    ref->column_id = id;
+    return ref;
+}
+
+// Replaces every aggregate in expr with a reference to its output column, so
+// select sum, count, etc. read the aggregate node. New outputs take ids from next_id.
+void ExtractAggregates(std::unique_ptr<Expression>& expr, AggregateOutputs& aggs, uint32_t& next_id) {
     if (!expr) return;
 
     if (auto* agg = dynamic_cast<Aggregate*>(expr.get())) {
-        for (size_t i = 0; i < agg_funcs.size(); ++i) {
-            if (agg_funcs[i] == agg->func && ExpressionEquals(agg_exprs[i].get(), agg->arg.get())) {
-                auto cr = std::make_unique<ColumnRef>();
-                cr->column_name = agg_out_names[i];
-                expr = std::move(cr);
+        for (size_t i = 0; i < aggs.funcs.size(); ++i) {
+            if (aggs.funcs[i] == agg->func && ExpressionEquals(aggs.exprs[i].get(), agg->arg.get())) {
+                expr = ReferTo(aggs.names[i], aggs.ids[i]);
                 return;
             }
         }
 
-        std::string prefix;
-        switch (agg->func) {
-            case Aggregate::Func::COUNT: 
-                prefix = "count"; 
-                break;
-            case Aggregate::Func::SUM:   
-                prefix = "sum";   
-                break;
-            case Aggregate::Func::AVG:   
-                prefix = "avg";   
-                break;
-            case Aggregate::Func::MIN:   
-                prefix = "min";   
-                break;
-            case Aggregate::Func::MAX:   
-                prefix = "max";   
-                break;
-        }
+        // A plain argument names the output; any other gets its position.
+        std::string out_name = DeriveColumnName(agg);
+        if (agg->arg && agg->arg->type != ExprType::COLUMN_REF) out_name += "_" + std::to_string(aggs.exprs.size());
 
-        std::string out_name;
-        if (!agg->arg) {
-            out_name = prefix + "_star";
-        } else if (const auto* col = dynamic_cast<const ColumnRef*>(agg->arg.get())) {
-            out_name = prefix + "_" + col->column_name;
-        } else {
-            out_name = prefix + "_expr_" + std::to_string(agg_exprs.size());
-        }
+        aggs.funcs.push_back(agg->func);
+        aggs.exprs.push_back(agg->arg ? agg->arg->Clone() : nullptr);
+        aggs.names.push_back(out_name);
+        aggs.ids.push_back(next_id++);
 
-        agg_funcs.push_back(agg->func);
-        agg_exprs.push_back(agg->arg ? agg->arg->Clone() : nullptr);
-        agg_out_names.push_back(out_name);
-
-        auto cr = std::make_unique<ColumnRef>();
-        cr->column_name = out_name;
-        expr = std::move(cr);
+        expr = ReferTo(out_name, aggs.ids.back());
         return;
     }
 
     if (auto* bin = dynamic_cast<BinaryOp*>(expr.get())) {
-        ExtractAggregates(bin->left, agg_exprs, agg_funcs, agg_out_names);
-        ExtractAggregates(bin->right, agg_exprs, agg_funcs, agg_out_names);
+        ExtractAggregates(bin->left, aggs, next_id);
+        ExtractAggregates(bin->right, aggs, next_id);
         return;
     }
     if (auto* un = dynamic_cast<UnaryOp*>(expr.get())) {
-        ExtractAggregates(un->operand, agg_exprs, agg_funcs, agg_out_names);
+        ExtractAggregates(un->operand, aggs, next_id);
         return;
     }
     if (auto* test = dynamic_cast<NullTest*>(expr.get())) {
-        ExtractAggregates(test->operand, agg_exprs, agg_funcs, agg_out_names);
+        ExtractAggregates(test->operand, aggs, next_id);
         return;
     }
     if (auto* ce = dynamic_cast<CaseExpression*>(expr.get())) {
         for (auto& [cond, result] : ce->when_clauses) {
-            ExtractAggregates(cond, agg_exprs, agg_funcs, agg_out_names);
-            ExtractAggregates(result, agg_exprs, agg_funcs, agg_out_names);
+            ExtractAggregates(cond, aggs, next_id);
+            ExtractAggregates(result, aggs, next_id);
         }
-        ExtractAggregates(ce->else_clause, agg_exprs, agg_funcs, agg_out_names);
+        ExtractAggregates(ce->else_clause, aggs, next_id);
         return;
+    }
+}
+
+// Points each reference whose id is a key of `to` at the mapped id.
+// Names stay as written. Aggregates are skipped: they read the node below.
+void RemapColumns(Expression* expr, const std::unordered_map<uint32_t, uint32_t>& to) {
+    if (!expr) return;
+    switch (expr->type) {
+        case ExprType::COLUMN_REF: {
+            auto* col = static_cast<ColumnRef*>(expr);
+            const auto it = to.find(col->column_id);
+            if (it != to.end()) col->column_id = it->second;
+            return;
+        }
+        case ExprType::BINARY_OP: {
+            auto* bin = static_cast<BinaryOp*>(expr);
+            RemapColumns(bin->left.get(), to);
+            RemapColumns(bin->right.get(), to);
+            return;
+        }
+        case ExprType::UNARY_OP:
+            RemapColumns(static_cast<UnaryOp*>(expr)->operand.get(), to);
+            return;
+        case ExprType::IS_NULL:
+            RemapColumns(static_cast<NullTest*>(expr)->operand.get(), to);
+            return;
+        case ExprType::CASE: {
+            auto* ce = static_cast<CaseExpression*>(expr);
+            for (auto& [cond, result] : ce->when_clauses) {
+                RemapColumns(cond.get(), to);
+                RemapColumns(result.get(), to);
+            }
+            RemapColumns(ce->else_clause.get(), to);
+            return;
+        }
+        case ExprType::AGGREGATE:
+        case ExprType::LITERAL:
+        case ExprType::STAR:
+            return;
     }
 }
 
@@ -633,9 +462,8 @@ void ExtractAggregates(std::unique_ptr<Expression>& expr, std::vector<std::uniqu
 auto ResolveTypeOrUnknown(const Expression* expr, const Schema& schema, TypeId count_type) -> TypeId {
     if (const auto* col = dynamic_cast<const ColumnRef*>(expr)) {
         for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) {
-            if (schema.GetColumn(i).name == col->column_name) {
-                return schema.GetColumn(i).type;
-            }
+            const Column& column = schema.GetColumn(i);
+            if (col->column_id != 0 ? column.id == col->column_id : column.name == col->column_name) return column.type;
         }
         return TypeId::INTEGER;
     }
@@ -719,84 +547,97 @@ auto ResolveExprType(const Expression* expr, const Schema& schema, TypeId count_
     return type == TypeId::INVALID ? TypeId::VARCHAR : type;
 }
 
-// Adds every column name the expression reads; an unknown kind reads every column.
-void CollectReadNames(const Expression* expr, std::unordered_set<std::string>& names, bool& reads_all) {
+// What a plan's expressions read: resolved column ids, names of unresolved columns, or everything.
+struct ReadSet {
+    std::unordered_set<uint32_t> ids;
+    std::unordered_set<std::string> names;
+    bool all{false};
+};
+
+// Adds every column the expression reads; an unknown kind reads every column.
+void CollectReads(const Expression* expr, ReadSet& reads) {
     if (expr == nullptr) return;
     switch (expr->type) {
-        case ExprType::COLUMN_REF:
-            names.insert(static_cast<const ColumnRef*>(expr)->column_name);
+        case ExprType::COLUMN_REF: {
+            const auto* col = static_cast<const ColumnRef*>(expr);
+            if (col->column_id != 0) {
+                reads.ids.insert(col->column_id);
+            } else {
+                reads.names.insert(col->column_name);
+            }
             return;
+        }
         case ExprType::LITERAL:
             return;
         case ExprType::BINARY_OP: {
             const auto* bin = static_cast<const BinaryOp*>(expr);
-            CollectReadNames(bin->left.get(), names, reads_all);
-            CollectReadNames(bin->right.get(), names, reads_all);
+            CollectReads(bin->left.get(), reads);
+            CollectReads(bin->right.get(), reads);
             return;
         }
         case ExprType::UNARY_OP:
-            CollectReadNames(static_cast<const UnaryOp*>(expr)->operand.get(), names, reads_all);
+            CollectReads(static_cast<const UnaryOp*>(expr)->operand.get(), reads);
             return;
         case ExprType::IS_NULL:
-            CollectReadNames(static_cast<const NullTest*>(expr)->operand.get(), names, reads_all);
+            CollectReads(static_cast<const NullTest*>(expr)->operand.get(), reads);
             return;
         case ExprType::AGGREGATE: {
             // COUNT(*) reads no column.
             const auto* arg = static_cast<const Aggregate*>(expr)->arg.get();
-            if (arg != nullptr && arg->type != ExprType::STAR) CollectReadNames(arg, names, reads_all);
+            if (arg != nullptr && arg->type != ExprType::STAR) CollectReads(arg, reads);
             return;
         }
         case ExprType::STAR:
-            reads_all = true;
+            reads.all = true;
             return;
         case ExprType::CASE: {
             const auto* ce = static_cast<const CaseExpression*>(expr);
             for (const auto& [cond, result] : ce->when_clauses) {
-                CollectReadNames(cond.get(), names, reads_all);
-                CollectReadNames(result.get(), names, reads_all);
+                CollectReads(cond.get(), reads);
+                CollectReads(result.get(), reads);
             }
-            CollectReadNames(ce->else_clause.get(), names, reads_all);
+            CollectReads(ce->else_clause.get(), reads);
             return;
         }
     }
-    reads_all = true;
+    reads.all = true;
 }
 
-// Walks the plan: every name its expressions read, and every scan node.
-void CollectPlanReads(PlanNode* node, std::unordered_set<std::string>& names, bool& reads_all, std::vector<PlanNode*>& scans) {
+// Walks the plan: every column its expressions read, and every scan node.
+void CollectPlanReads(PlanNode* node, ReadSet& reads, std::vector<PlanNode*>& scans) {
     switch (node->type) {
         case PlanNodeType::SEQ_SCAN:
         case PlanNodeType::INDEX_SCAN:
             scans.push_back(node);
             break;
         case PlanNodeType::FILTER:
-            CollectReadNames(static_cast<const FilterPlanNode*>(node)->predicate.get(), names, reads_all);
+            CollectReads(static_cast<const FilterPlanNode*>(node)->predicate.get(), reads);
             break;
         case PlanNodeType::HASH_JOIN:
-            CollectReadNames(static_cast<const HashJoinPlanNode*>(node)->join_predicate.get(), names, reads_all);
+            CollectReads(static_cast<const HashJoinPlanNode*>(node)->join_predicate.get(), reads);
             break;
         case PlanNodeType::NESTED_LOOP_JOIN:
-            CollectReadNames(static_cast<const NestedLoopJoinPlanNode*>(node)->predicate.get(), names, reads_all);
+            CollectReads(static_cast<const NestedLoopJoinPlanNode*>(node)->predicate.get(), reads);
             break;
         case PlanNodeType::SORT:
-            for (const auto& item : static_cast<const SortPlanNode*>(node)->order_by) CollectReadNames(item.expr.get(), names, reads_all);
+            for (const auto& item : static_cast<const SortPlanNode*>(node)->order_by) CollectReads(item.expr.get(), reads);
             break;
         case PlanNodeType::AGGREGATE: {
             const auto* agg = static_cast<const AggregatePlanNode*>(node);
-            for (const auto& e : agg->group_by_exprs) CollectReadNames(e.get(), names, reads_all);
-            for (const auto& e : agg->aggregate_exprs) CollectReadNames(e.get(), names, reads_all);
+            for (const auto& e : agg->group_by_exprs) CollectReads(e.get(), reads);
+            for (const auto& e : agg->aggregate_exprs) CollectReads(e.get(), reads);
             break;
         }
         case PlanNodeType::PROJECTION:
-            for (const auto& e : static_cast<const ProjectionPlanNode*>(node)->expressions) CollectReadNames(e.get(), names, reads_all);
+            for (const auto& e : static_cast<const ProjectionPlanNode*>(node)->expressions) CollectReads(e.get(), reads);
             break;
         case PlanNodeType::LIMIT:
             break;
         default:
-            reads_all = true;
+            reads.all = true;
             break;
     }
-    for (auto& child : node->children) CollectPlanReads(child.get(), names, reads_all, scans);
+    for (auto& child : node->children) CollectPlanReads(child.get(), reads, scans);
 }
 
 }  // anonymous namespace
@@ -814,7 +655,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
 
     // Only parallel planning places outer joins; without it I refuse them before any planning.
     const bool has_left_join = std::any_of(stmt.joins.begin(), stmt.joins.end(), [](const JoinClause& join) { return join.join_type == JoinType::LEFT; });
-    if (has_left_join && !parallel_planning_) throw DatabaseException("LEFT JOIN isn't supported yet");
+    if (has_left_join && !parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, "LEFT JOIN isn't supported yet");
 
     std::vector<TableRef> tables;
     std::vector<TableInfo*> table_infos;
@@ -829,25 +670,45 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     for (const auto& tref : tables) {
         auto* info = catalog_->GetTable(tref.table_name);
         if (!info) {
-            throw DatabaseException("Table not found: " + tref.table_name);
+            throw DatabaseException(sqlstate::kUndefinedTable, "Table not found: " + tref.table_name);
         }
         table_infos.push_back(info);
     }
 
     if (tables.empty()) {
-        throw DatabaseException("No tables in FROM clause");
+        throw DatabaseException(sqlstate::kFeatureNotSupported, "No tables in FROM clause");
     }
 
     if (stmt.select_list.empty()) {
-        throw DatabaseException("Empty select list");
+        throw DatabaseException(sqlstate::kFeatureNotSupported, "Empty select list");
     }
 
-    // Binding drops qualifiers, so a name in two tables may read the wrong one.
-    if (has_left_join) {
-        if (auto name = FirstSharedName(stmt, table_infos)) {
-            throw DatabaseException("column '" + *name + "' is in more than one table; a query with LEFT JOIN needs unique column names");
+    // Every FROM item's columns get ids, and every name resolves to one of them.
+    // The ids stay on the scans' schemas, so binding finds the right table's column.
+    uint32_t next_id = 1;
+    ScanColumns ids;
+    std::vector<ScopeItem> scope;
+    scope.reserve(tables.size());
+    for (size_t i = 0; i < tables.size(); ++i) {
+        std::vector<Column> columns = table_infos[i]->schema.GetColumns();
+        for (uint32_t c = 0; c < columns.size(); ++c) {
+            columns[c].id = next_id++;
+            ids.slot.push_back(static_cast<int>(i));
+            ids.column.push_back(c);
+        }
+        scope.push_back(ScopeItem{tables[i].alias.value_or(tables[i].table_name), tables[i].table_name, Schema(std::move(columns))});
+    }
+    ResolveNames(stmt, scope);
+    for (const auto& item : stmt.order_by) {
+        const auto* lit = dynamic_cast<const Literal*>(item.expr.get());
+        if (lit != nullptr && (lit->value.type_ == TypeId::INTEGER || lit->value.type_ == TypeId::BIGINT)) {
+            throw DatabaseException(sqlstate::kFeatureNotSupported, "ORDER BY position isn't supported yet");
         }
     }
+#ifndef NDEBUG
+    // ORDER BY matched these names; the projection below must give exactly them.
+    const std::vector<std::string> visible_names = OutputNames(stmt.select_list);
+#endif
 
     auto& info = join_info_;
     for (const auto& tref : tables) {
@@ -867,13 +728,31 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         return std::any_of(refs.begin(), refs.end(), [&](int r) { return nullable_slot[static_cast<size_t>(r)]; });
     };
 
+    // An inner join's ON terms reading fewer than two tables filter as WHERE terms do.
+    // An ON with no such term stays exactly as written.
+    const auto under_two_tables = [&](const Expression* term) {
+        std::unordered_set<int> refs;
+        CollectTableIndices(term, ids, refs);
+        return refs.size() < 2;
+    };
+
+    std::vector<std::unique_ptr<Expression>> on_filters;
+    for (auto& join : stmt.joins) {
+        if (join.join_type == JoinType::LEFT || !AnyConjunct(join.on_condition.get(), under_two_tables)) continue;
+        std::vector<std::unique_ptr<Expression>> kept;
+        for (auto& term : SplitConjuncts(std::move(join.on_condition))) {
+            (under_two_tables(term.get()) ? on_filters : kept).push_back(std::move(term));
+        }
+        join.on_condition = CombinePredicates(kept);
+    }
+
     // Explicit edges come from JOIN ... ON only. The full edges in info.edges also count
     // WHERE predicates on exactly two tables. One on three or more tables only gets
     // placed once all of them are joined, so it can't tie a new table in.
     std::vector<TableEdge> explicit_edges;
     for (const auto& join : stmt.joins) {
         std::unordered_set<int> refs;
-        CollectTableIndices(join.on_condition.get(), tables, table_infos, refs);
+        CollectTableIndices(join.on_condition.get(), ids, refs);
         AddTableEdges(refs, explicit_edges);
     }
     info.edges = explicit_edges;
@@ -895,13 +774,17 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     const ColumnarScanCosts* columnar_costs = columnar_scan_costs_ ? &*columnar_scan_costs_ : nullptr;
     std::vector<std::vector<uint32_t>> read_columns;
     if (columnar_costs != nullptr) {
-        StatementReads reads(tables, table_infos);
+        StatementReads reads(ids, table_infos);
         for (const auto& item : stmt.select_list) reads.Add(item.expr.get());
         reads.Add(stmt.where_clause.get());
         for (const auto& join : stmt.joins) reads.Add(join.on_condition.get());
+        for (const auto& term : on_filters) reads.Add(term.get());
         for (const auto& expr : stmt.group_by) reads.Add(expr.get());
         reads.Add(stmt.having.get());
-        for (const auto& item : stmt.order_by) reads.Add(item.expr.get());
+        // An ORDER BY item naming an output reads what that select item reads.
+        for (const auto& item : stmt.order_by) {
+            if (!item.output) reads.Add(item.expr.get());
+        }
         for (size_t i = 0; i < tables.size(); ++i) read_columns.push_back(reads.For(i));
     }
 
@@ -915,32 +798,33 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         if (stmt.joins[j].join_type != JoinType::LEFT) continue;
         const int right = static_cast<int>(stmt.from_clause.size() + j);
         for (auto& term : SplitConjuncts(std::move(stmt.joins[j].on_condition))) {
-            // A table joined later isn't there yet.
-            if (const ColumnRef* later = ColumnAfter(term.get(), right, tables, table_infos)) {
-                throw DatabaseException("column '" + later->column_name + "' is not bound");
+            // A table joined later isn't there yet; name resolution refuses that first.
+            if (const ColumnRef* later = ColumnAfter(term.get(), right, ids)) {
+                throw DatabaseException(sqlstate::kUndefinedColumn, "column '" + later->column_name + "' is not bound");
             }
             // Only a term reading the right table alone, CASE branches included, filters its scan.
-            auto& home = ReadsOnlySlot(term.get(), right, tables, table_infos) ? table_predicates[right] : left_join_terms[right];
+            auto& home = ReadsOnlySlot(term.get(), right, ids) ? table_predicates[right] : left_join_terms[right];
             home.push_back(std::move(term));
         }
     }
 
-    if (stmt.where_clause) {
+    if (stmt.where_clause || !on_filters.empty()) {
         auto conjuncts = SplitConjuncts(std::move(stmt.where_clause));
         // Parallel planning also pushes filters implied by an OR below the joins.
         if (parallel_planning_) {
             const auto tables_of = [&](const Expression& expr) {
                 std::unordered_set<int> refs;
-                CollectTableIndices(&expr, tables, table_infos, refs);
-                if (HasUnplacedColumn(&expr, tables, table_infos)) refs.insert(-1);  // never factored
+                CollectTableIndices(&expr, ids, refs);
                 return refs;
             };
             conjuncts = FactorOrConjuncts(std::move(conjuncts), tables_of, nullable_tables);
         }
+        // The inner ONs' terms on fewer than two tables go where these would.
+        for (auto& term : on_filters) conjuncts.push_back(std::move(term));
 
         for (auto& conj : conjuncts) {
             std::unordered_set<int> refs;
-            CollectTableIndices(conj.get(), tables, table_infos, refs);
+            CollectTableIndices(conj.get(), ids, refs);
 
             // A term reading a nullable table waits above its LEFT join, with the multi-table ones.
             if (refs.size() == 1 && !reads_nullable(refs)) {
@@ -949,7 +833,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
                 if (refs.size() == 2) {
                     AddTableEdges(refs, info.edges);
                     if (parallel_planning_) {
-                        if (auto equality = QualifiedJoinEquality(conj.get(), tables, table_infos)) {
+                        if (auto equality = QualifiedJoinEquality(conj.get(), tables, ids)) {
                             JoinClause clause;
                             clause.on_condition = std::move(equality);
                             cost_joins.push_back(std::move(clause));
@@ -971,7 +855,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
 
     if (forced_order_) {
         if (has_left_join) {
-            if (*forced_order_ != written) throw DatabaseException("a query with LEFT JOIN keeps its written join order");
+            if (*forced_order_ != written) throw DatabaseException(sqlstate::kInvalidParameterValue, "a query with LEFT JOIN keeps its written join order");
         } else {
             ValidateForcedOrder(*forced_order_, tables.size(), info.edges);
         }
@@ -996,8 +880,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         for (const auto& pred : table_predicates[i]) skip_hints.push_back(pred->Clone());
 
         std::vector<std::unique_ptr<Expression>> residual;
-        auto scan = IndexSelector::SelectScanStrategy(tables[i].table_name, table_infos[i]->schema, table_predicates[i], residual, catalog_, scan_costs_,
-                                                      columnar_costs, columnar_costs != nullptr ? &read_columns[i] : nullptr);
+        auto scan = IndexSelector::SelectScanStrategy(tables[i].table_name, scope[i].columns, table_predicates[i], residual, catalog_, scan_costs_, columnar_costs, columnar_costs != nullptr ? &read_columns[i] : nullptr);
         // Only a table scan skips row groups; the filter built below still checks every row.
         if (scan->type == PlanNodeType::SEQ_SCAN) static_cast<SeqScanPlanNode*>(scan.get())->skip_conjuncts = std::move(skip_hints);
 
@@ -1096,7 +979,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         // least one placed table, and no table that isn't placed yet.
         const auto belongs_to_step = [&](const Expression* pred, int new_idx) {
             std::unordered_set<int> refs;
-            CollectTableIndices(pred, tables, table_infos, refs);
+            CollectTableIndices(pred, ids, refs);
 
             const bool refs_new = refs.find(new_idx) != refs.end();
             const bool refs_joined = std::any_of(refs.begin(), refs.end(), [&](int r) {
@@ -1115,8 +998,8 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
             const auto* left = dynamic_cast<const ColumnRef*>(bin->left.get());
             const auto* right = dynamic_cast<const ColumnRef*>(bin->right.get());
             if (!left || !right) return false;
-            const int left_slot = SlotOf(*left, tables, table_infos);
-            const int right_slot = SlotOf(*right, tables, table_infos);
+            const int left_slot = ids.SlotOf(*left);
+            const int right_slot = ids.SlotOf(*right);
             const auto joined = [&](int slot) { return joined_set.find(slot) != joined_set.end(); };
             return (right_slot == new_idx && joined(left_slot)) || (left_slot == new_idx && joined(right_slot));
         };
@@ -1124,7 +1007,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         // True when pred reads a nullable table and every table it reads is joined.
         const auto ready_above = [&](const Expression* pred) {
             std::unordered_set<int> refs;
-            CollectTableIndices(pred, tables, table_infos, refs);
+            CollectTableIndices(pred, ids, refs);
             return reads_nullable(refs) && std::all_of(refs.begin(), refs.end(), [&](int r) { return joined_set.find(r) != joined_set.end(); });
         };
 
@@ -1249,10 +1132,8 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         }
     }
 
-    // The terms no scan or join step took filter the whole result here.
-    // On one table those are terms I can't place: no column, CASE-only columns,
-    // a name no table has (binding then fails it), or a qualifier naming no table
-    // (WHERE t2.a = 5 over FROM t), which binds by its bare name.
+    // The terms no scan or join step took filter the whole result here:
+    // terms that read no column, such as WHERE 1 = 0.
     if (!residual_predicates.empty()) {
         auto residual = CombinePredicates(residual_predicates);
         auto filter = std::make_unique<FilterPlanNode>(current->output_schema, std::move(residual));
@@ -1279,37 +1160,39 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     if (!stmt.group_by.empty() || has_aggregate_in_select() || has_aggregate_in_order_by()) {
         // With no GROUP BY, empty input gives one row of NULL SUM, AVG, MIN, MAX.
         const bool global = stmt.group_by.empty();
-        std::vector<std::unique_ptr<Expression>> agg_exprs;
-        std::vector<Aggregate::Func> agg_funcs;
-        std::vector<std::string> agg_out_names;
+        AggregateOutputs aggs;
 
         // In-place rewrite: aggregates inside SELECT/ORDER BY expressions are
         // replaced with ColumnRefs pointing at the AggregatePlanNode's output
         // columns. ORDER BY is walked here (not after projection) so the Sort
-        // node above it can resolve the column names against the agg schema.
+        // node above it can resolve the columns against the agg schema.
         for (auto& item : stmt.select_list) {
-            ExtractAggregates(item.expr, agg_exprs, agg_funcs, agg_out_names);
+            ExtractAggregates(item.expr, aggs, next_id);
         }
         for (auto& ob_item : stmt.order_by) {
-            ExtractAggregates(ob_item.expr, agg_exprs, agg_funcs, agg_out_names);
+            ExtractAggregates(ob_item.expr, aggs, next_id);
         }
 
+        // Each plain key is a new column; what reads the key above reads that column.
         std::vector<Column> agg_columns;
-
+        std::unordered_map<uint32_t, uint32_t> key_of;
         for (const auto& gb_expr : stmt.group_by) {
             if (const auto* col = dynamic_cast<const ColumnRef*>(gb_expr.get())) {
                 for (uint32_t c = 0; c < current->output_schema.GetColumnCount(); ++c) {
-                    if (current->output_schema.GetColumn(c).name == col->column_name) {
-                        agg_columns.push_back(current->output_schema.GetColumn(c));
+                    const Column& input = current->output_schema.GetColumn(c);
+                    if (col->column_id != 0 ? input.id == col->column_id : input.name == col->column_name) {
+                        agg_columns.push_back(input);
+                        agg_columns.back().id = next_id++;
+                        if (col->column_id != 0) key_of.emplace(col->column_id, agg_columns.back().id);
                         break;
                     }
                 }
             }
         }
 
-        for (size_t i = 0; i < agg_funcs.size(); ++i) {
+        for (size_t i = 0; i < aggs.funcs.size(); ++i) {
             TypeId col_type = TypeId::INTEGER;
-            switch (agg_funcs[i]) {
+            switch (aggs.funcs[i]) {
                 case Aggregate::Func::COUNT:
                     col_type = count_type;
                     break;
@@ -1319,21 +1202,24 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
                     break;
                 case Aggregate::Func::MIN:
                 case Aggregate::Func::MAX:
-                    col_type = agg_exprs[i]
-                        ? ResolveExprType(agg_exprs[i].get(), current->output_schema, count_type)
-                        : TypeId::INTEGER;
+                    col_type = aggs.exprs[i] ? ResolveExprType(aggs.exprs[i].get(), current->output_schema, count_type) : TypeId::INTEGER;
                     break;
             }
-            const bool nullable = AggregateMayBeNull(agg_funcs[i], agg_exprs[i].get(), current->output_schema, global);
-            agg_columns.emplace_back(agg_out_names[i], col_type, nullable);
+            const bool nullable = AggregateMayBeNull(aggs.funcs[i], aggs.exprs[i].get(), current->output_schema, global);
+            agg_columns.emplace_back(aggs.names[i], col_type, nullable);
+            agg_columns.back().id = aggs.ids[i];
         }
+
+        for (auto& item : stmt.select_list) RemapColumns(item.expr.get(), key_of);
+        for (auto& item : stmt.order_by) RemapColumns(item.expr.get(), key_of);
+        RemapColumns(stmt.having.get(), key_of);
 
         Schema agg_schema(std::move(agg_columns));
         auto agg_node = std::make_unique<AggregatePlanNode>(std::move(agg_schema));
 
         agg_node->group_by_exprs = std::move(stmt.group_by);
-        agg_node->aggregate_exprs = std::move(agg_exprs);
-        agg_node->aggregate_funcs = std::move(agg_funcs);
+        agg_node->aggregate_exprs = std::move(aggs.exprs);
+        agg_node->aggregate_funcs = std::move(aggs.funcs);
         agg_node->children.push_back(std::move(current));
 
         current = std::move(agg_node);
@@ -1345,30 +1231,26 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         current = std::move(having_filter);
     }
 
+    // Each output is a new column. A plain column selected is what an ORDER BY
+    // reading that column sorts by (output_of: the column's id to its output's id).
+    std::unordered_map<uint32_t, uint32_t> output_of;
+    std::vector<uint32_t> output_ids;
     {
         std::vector<Column> proj_columns;
         std::vector<std::unique_ptr<Expression>> proj_exprs;
 
         for (auto& item : stmt.select_list) {
-            if (dynamic_cast<StarExpr*>(item.expr.get())) {
-                for (uint32_t c = 0; c < current->output_schema.GetColumnCount(); ++c) {
-                    const auto& col = current->output_schema.GetColumn(c);
-                    proj_columns.push_back(col);
+            std::string col_name = item.alias.has_value() ? item.alias.value() : DeriveColumnName(item.expr.get());
+            auto col_type = ResolveExprType(item.expr.get(), current->output_schema, count_type);
 
-                    auto cr = std::make_unique<ColumnRef>();
-                    cr->column_name = col.name;
-                    proj_exprs.push_back(std::move(cr));
-                }
-
-            } else {
-                std::string col_name = item.alias.has_value()
-                    ? item.alias.value()
-                    : DeriveColumnName(item.expr.get());
-                auto col_type = ResolveExprType(item.expr.get(), current->output_schema, count_type);
-
-                proj_columns.emplace_back(col_name, col_type, MayBeNull(*item.expr, current->output_schema));
-                proj_exprs.push_back(std::move(item.expr));
+            proj_columns.emplace_back(col_name, col_type, MayBeNull(*item.expr, current->output_schema));
+            proj_columns.back().id = next_id++;
+            output_ids.push_back(proj_columns.back().id);
+            assert(col_name == visible_names[output_ids.size() - 1] && "an output's name differs from the one ORDER BY matched");
+            if (const auto* col = dynamic_cast<const ColumnRef*>(item.expr.get()); col != nullptr && col->column_id != 0) {
+                output_of.emplace(col->column_id, proj_columns.back().id);
             }
+            proj_exprs.push_back(std::move(item.expr));
         }
 
         Schema proj_schema(std::move(proj_columns));
@@ -1379,11 +1261,15 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     }
 
     if (!stmt.order_by.empty()) {
-        // ORDER BY aggregates were already extracted into ColumnRefs during
-        // the aggregate-extraction pass above. Those ColumnRefs must resolve
-        // to columns present in the projection output — when an ORDER BY
-        // aggregate matches one in SELECT, the shared name ensures both
-        // resolve to the same column.
+        // An item naming an output sorts by it; any other reads the outputs whose
+        // plain columns it names. An unselected column stays unbound and is refused.
+        for (auto& item : stmt.order_by) {
+            if (item.output) {
+                static_cast<ColumnRef*>(item.expr.get())->column_id = output_ids[*item.output];
+            } else {
+                RemapColumns(item.expr.get(), output_of);
+            }
+        }
         auto sort = std::make_unique<SortPlanNode>(current->output_schema, std::move(stmt.order_by));
         sort->children.push_back(std::move(current));
         current = std::move(sort);
@@ -1405,19 +1291,20 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     return current;
 }
 
-// A name read anywhere counts for every table that has it, as binding ignores qualifiers.
+// A scan lists each column the plan reads, by id; a reference with no id
+// counts for every table with that name.
 void Planner::AssignReadColumns(PlanNode* root) const {
-    std::unordered_set<std::string> names;
-    bool reads_all = false;
+    ReadSet reads;
     std::vector<PlanNode*> scans;
-    CollectPlanReads(root, names, reads_all, scans);
+    CollectPlanReads(root, reads, scans);
 
     for (auto* scan : scans) {
         // The scan's schema is its table's schema, so these are table column indexes.
         const auto& columns = scan->output_schema.GetColumns();
         std::vector<uint32_t> read;
         for (uint32_t c = 0; c < columns.size(); ++c) {
-            if (reads_all || names.find(columns[c].name) != names.end()) read.push_back(c);
+            const bool by_id = columns[c].id != 0 && reads.ids.find(columns[c].id) != reads.ids.end();
+            if (reads.all || by_id || reads.names.find(columns[c].name) != reads.names.end()) read.push_back(c);
         }
         if (scan->type == PlanNodeType::SEQ_SCAN) {
             static_cast<SeqScanPlanNode*>(scan)->read_columns = std::move(read);

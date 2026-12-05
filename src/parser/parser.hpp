@@ -16,6 +16,8 @@ public:
 private:
     Lexer lexer_;
     Token current_token_;
+    // The operand just parsed ends in a NOT, which took the rest of its comparison
+    bool ends_in_not_{false};
 
     void Advance();
     void Expect(TokenType type);
@@ -33,6 +35,7 @@ private:
     [[nodiscard]] std::unique_ptr<Expression> ParseIsNull();
     [[nodiscard]] std::unique_ptr<Expression> ParseComparison();
     [[nodiscard]] std::unique_ptr<Expression> ParseComparisonTail(std::unique_ptr<Expression> left);
+    [[nodiscard]] std::unique_ptr<Expression> ParseBetweenInLikeTail(std::unique_ptr<Expression> lhs);
     [[nodiscard]] std::unique_ptr<Expression> ParseBetweenTail(std::unique_ptr<Expression> lhs, bool negated);
     [[nodiscard]] std::unique_ptr<Expression> ParseInTail(std::unique_ptr<Expression> lhs, bool negated);
     [[nodiscard]] std::unique_ptr<Expression> ParseLikeTail(std::unique_ptr<Expression> lhs, bool negated);

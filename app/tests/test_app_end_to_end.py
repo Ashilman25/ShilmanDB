@@ -26,6 +26,7 @@ WAIT_S = 30.0
 NATIONS_SQL = ("SELECT r_name, COUNT(*) AS nations FROM nation JOIN region ON n_regionkey = r_regionkey "
                "GROUP BY r_name ORDER BY r_name")
 BAD_SQL = "SELECT nope FROM nation"
+RUN_FAILS_SQL = "SELECT n_nationkey / 0 FROM nation"
 
 
 # The bridge processes this test process started that are still running, one "pid command" line each.
@@ -126,6 +127,12 @@ def test_real_engine_error(start):
     client, _ = start(EngineOptions("none"))
     failed = run_sql(client, BAD_SQL)
 
+    # Names resolve while the query is planned, so an unknown column is a plan error.
+    assert failed["stage"] == "error" and failed["verdict"] is None
+    assert failed["error"]["message"] == 'Plan error: column "nope" does not exist'
+
+    # A failure while the query runs is a run error.
+    failed = run_sql(client, RUN_FAILS_SQL)
     assert failed["stage"] == "error" and failed["verdict"] is None
     assert failed["error"]["message"].startswith("Run error:")
 

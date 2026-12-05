@@ -1,0 +1,572 @@
+# Names: each column reference resolves to one FROM item, as Postgres resolves it.
+# t and u share id, k and name; v and w share k and s.
+
+# Bare names in two tables
+
+error 42702 a bare name in two tables
+SELECT id FROM t, u
+
+error 42702 a bare name in two tables, in WHERE
+SELECT t.name FROM t, u WHERE id = 1
+
+error 42702 a bare name in two tables, in GROUP BY
+SELECT COUNT(*) FROM t, u GROUP BY k
+
+error 42702 a bare ORDER BY name that isn't an output, in two tables
+SELECT t.id FROM t, u WHERE t.id = u.id ORDER BY k
+
+error 42702 a bare name in two tables, in an ON
+SELECT 1 FROM t JOIN u ON id = 1
+
+query o qualified names the two tables share
+SELECT t.id, u.id FROM t, u WHERE t.id = u.id ORDER BY t.id
+---- 2
+1|1
+2|2
+3|3
+4|4
+5|5
+6|6
+7|7
+8|8
+9|9
+10|10
+
+query u the same column name from each side of a join
+SELECT t.name, u.name FROM t JOIN u ON t.id = u.id
+---- 2
+\N|lime
+\N|olive
+apple|apple
+banana|kiwi
+cherry|cherry
+date|mango
+elder|nut
+fig|banana
+grape|fig
+|grape
+
+query o a LEFT anti-join over a shared name
+SELECT t.id FROM t LEFT JOIN u ON t.id = u.id WHERE u.id IS NULL ORDER BY t.id
+---- 1
+11
+12
+
+query u LEFT JOIN with shared names read on both sides
+SELECT t.k, u.k, t.name, u.name FROM t LEFT JOIN u ON t.k = u.id AND u.qty > 3
+---- 4
+1|1|apple|apple
+1|1|banana|apple
+2|\N|\N|\N
+2|\N|apple|\N
+2|\N|cherry|\N
+3|2|date|cherry
+3|2|fig|cherry
+4|\N|Apple|\N
+4|\N|grape|\N
+5|5||mango
+\N|\N|\N|\N
+\N|\N|elder|\N
+
+# Names that don't exist
+
+error 42703 an unknown column
+SELECT zz FROM t
+
+error 42703 an unknown qualified column
+SELECT t.zz FROM t
+
+error 42703 a column of another table, qualified
+SELECT t.qty FROM t, u
+
+error 42703 an unknown column in an ON
+SELECT 1 FROM t JOIN u ON t.zz = u.id
+
+error 42P01 a qualifier naming no table
+SELECT t2.id FROM t
+
+error 42P01 a qualifier naming no table, in WHERE
+SELECT id FROM t WHERE t2.id = 5
+
+error 42P01 a qualifier naming a table not in FROM
+SELECT u.id FROM t
+
+error 42P01 an unknown table
+SELECT id FROM nope
+
+error 42P01 a table's name under its alias
+SELECT t.id FROM t x
+
+error 42P01 a table's star under its alias
+SELECT t.* FROM t x
+
+error 42P01 a star naming no table
+SELECT zz.* FROM t
+
+# Range names
+
+error 42712 one table twice
+SELECT 1 FROM t, t
+
+error 42712 one alias twice
+SELECT 1 FROM t x, u x
+
+error 42712 an alias equal to another table's name
+SELECT 1 FROM t, u t
+
+error 42712 one table twice in a JOIN chain
+SELECT 1 FROM t JOIN u ON t.id = u.id JOIN t ON t.id = u.id
+
+query u an alias reads its table
+SELECT x.id, x.name FROM t x WHERE x.k = 2
+---- 2
+11|apple
+3|cherry
+4|\N
+
+query u a table named the same as another table's alias
+SELECT u.id, t.qty FROM t u, u t WHERE u.id = t.id AND t.qty > 5
+---- 2
+10|6
+3|8
+5|12
+8|9
+
+# Self-joins
+
+query u a self-join, each alias filtered on its own
+SELECT x.id, y.name FROM t x, t y WHERE x.k = y.k AND x.id = 1 AND y.id = 2
+---- 2
+1|banana
+
+query u a self-join through JOIN, keyed on two different columns
+SELECT x.id, y.id FROM t x JOIN t y ON x.k = y.id
+---- 2
+10|5
+11|2
+12|4
+1|1
+2|1
+3|2
+4|2
+5|3
+7|3
+8|4
+
+query u self-join aggregates named alike
+SELECT COUNT(x.k), COUNT(y.k) FROM t x JOIN t y ON x.id = y.id + 5
+---- 2
+5|6
+
+query u two SUMs of a shared column name over a join
+SELECT SUM(t.k), SUM(u.k) FROM t JOIN u ON t.id = u.id
+---- 2
+21|34
+
+query u a group key read through one alias of a self-join
+SELECT x.k, COUNT(*) FROM t x JOIN t y ON x.id = y.k GROUP BY x.k
+---- 2
+1|5
+2|4
+3|1
+
+query u a qualified group key read bare above the grouping
+SELECT k, COUNT(*) FROM t GROUP BY t.k
+---- 2
+1|2
+2|3
+3|2
+4|2
+5|1
+\N|2
+
+# Stars
+
+query o star over a join lists columns in FROM order
+SELECT * FROM u JOIN t ON u.id = t.id WHERE t.k = 2 ORDER BY t.id
+---- 13
+3|2|cherry|8|7.25|2024-03-05|3|2|cherry|\N|3.00|2.2500000000000000|2024-03-01
+4|3|lime|1|0.99|2024-03-05|4|2|\N|42|\N|0.0000000000000000|2024-03-01
+
+query u star over a comma join lists columns in FROM order
+SELECT * FROM w, v WHERE v.k = w.k
+---- 4
+1|a|1|a
+1|a|1|a
+2|b|2|b
+2|b|2|b
+2|b|2|b
+2|x|2|b
+2|x|2|b
+2|x|2|b
+4|\N|4|\N
+
+query o one table's star beside another table's column
+SELECT u.*, t.b FROM u JOIN t ON u.id = t.id ORDER BY u.id, t.b
+---- 7
+1|1|apple|5|10.00|2024-01-20|3000000000
+2|2|kiwi|3|4.50|2024-02-10|-7
+3|2|cherry|8|7.25|2024-03-05|\N
+4|3|lime|1|0.99|2024-03-05|42
+5|5|mango|12|15.00|2024-05-01|5000000000
+6|6|nut|0|2.00|2024-06-15|0
+7|1|banana|4|3.75|2024-07-04|12
+8|3|fig|9|1.10|2024-08-08|-2500000000
+9|7|olive|2|6.60|2024-09-09|\N
+10|4|grape|6|5.55|2024-10-10|100
+
+query u an alias's star
+SELECT x.* FROM t x WHERE x.id = 2
+---- 7
+2|1|banana|-7|2.25|-0.50000000000000000|2024-02-29
+
+query u stars in written order, not FROM order
+SELECT w.*, v.* FROM v, w WHERE v.k = w.k
+---- 4
+1|a|1|a
+1|a|1|a
+2|b|2|b
+2|b|2|b
+2|b|2|b
+2|x|2|b
+2|x|2|b
+2|x|2|b
+4|\N|4|\N
+
+query o a table's star inside COUNT, over a LEFT join's padded rows
+differs 12a 0A000: a whole-row value is a composite type; a qualified star inside an expression is refused (0A000)
+SELECT t.id, COUNT(u.*) FROM t LEFT JOIN u ON t.id = u.id GROUP BY t.id ORDER BY t.id
+---- 2
+1|1
+2|1
+3|1
+4|1
+5|1
+6|1
+7|1
+8|1
+9|1
+10|1
+11|0
+12|0
+
+error 42P01 a star inside COUNT naming no table
+SELECT COUNT(zz.*) FROM t
+
+query u a whole select item's star in parentheses still lists the columns
+SELECT (w.*) FROM w
+---- 2
+1|a
+2|b
+2|x
+4|\N
+5|e
+\N|\N
+
+# Clauses
+
+query u a CASE term over two tables
+SELECT t.id, u.id FROM t, u WHERE CASE WHEN t.k > u.k THEN 1 ELSE 0 END = 1
+---- 2
+10|1
+10|10
+10|2
+10|3
+10|4
+10|7
+10|8
+11|1
+11|7
+12|1
+12|2
+12|3
+12|4
+12|7
+12|8
+3|1
+3|7
+4|1
+4|7
+5|1
+5|2
+5|3
+5|7
+7|1
+7|2
+7|3
+7|7
+8|1
+8|2
+8|3
+8|4
+8|7
+8|8
+
+query u a term reading no column, over two tables
+SELECT t.id FROM t, u WHERE 1 = 0
+---- 1
+
+query u WHERE false
+differs 12c 42703: TRUE and FALSE aren't keywords yet, so false is an unknown column (42703)
+SELECT id FROM t WHERE false
+---- 1
+
+query u WHERE NULL
+SELECT id FROM t WHERE NULL
+---- 1
+
+query u output names of expressions and aggregates
+SELECT k + 1, COUNT(*), SUM(b), k FROM t GROUP BY k
+---- 4
+2|2|2999999993|1
+3|3|49|2
+4|2|5000000012|3
+5|2|-2500000000|4
+6|1|100|5
+\N|2|0|\N
+
+error 42803 an ungrouped column
+differs 12c 42703: an ungrouped column is refused as unbound (42703)
+SELECT id, k FROM t GROUP BY id
+
+# ORDER BY names
+
+query o ORDER BY output names swapped against the inputs
+SELECT k AS id, id AS k FROM t ORDER BY id, k
+---- 2
+1|1
+1|2
+2|3
+2|4
+2|11
+3|5
+3|7
+4|8
+4|12
+5|10
+\N|6
+\N|9
+
+error 42702 an ORDER BY alias two outputs share
+SELECT id AS x, k AS x FROM t ORDER BY x
+
+query o an ORDER BY name two outputs share that are one column
+SELECT id, id FROM t ORDER BY id
+---- 2
+1|1
+2|2
+3|3
+4|4
+5|5
+6|6
+7|7
+8|8
+9|9
+10|10
+11|11
+12|12
+
+query o ORDER BY a qualified column that's selected
+SELECT t.id FROM t ORDER BY t.id
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o ORDER BY an input column that's selected under an alias
+SELECT u.id AS n, u.qty FROM u ORDER BY u.id
+---- 2
+1|5
+2|3
+3|8
+4|1
+5|12
+6|0
+7|4
+8|9
+9|2
+10|6
+
+query o ORDER BY a column that isn't selected
+differs 12c 42703: an ORDER BY column that isn't selected is refused (42703)
+SELECT id FROM t ORDER BY k, id
+---- 1
+1
+2
+3
+4
+11
+5
+7
+8
+12
+10
+6
+9
+
+# What an ON sees: its own join so far
+
+query o an ON reads a name an earlier table and a later one share
+SELECT t.id FROM t JOIN v ON s IS NOT NULL AND v.k = t.k JOIN w ON w.s = v.s ORDER BY t.id
+---- 1
+1
+1
+2
+2
+3
+3
+3
+4
+4
+4
+11
+11
+11
+
+error 42P01 an inner ON names a later table
+SELECT 1 FROM t JOIN u ON t.id = w.k JOIN w ON w.s = t.name
+
+error 42703 an inner ON names a later table's column, bare
+SELECT 1 FROM t JOIN u ON t.id = s JOIN w ON w.s = t.name
+
+error 42P01 a LEFT ON names a later table
+SELECT 1 FROM t LEFT JOIN u ON t.id = w.k JOIN w ON w.k = u.k
+
+error 42P01 an ON names a comma item before the JOIN
+SELECT 1 FROM t, u LEFT JOIN w ON t.k = w.k
+
+error 42P01 an inner ON names a comma item before the JOIN
+SELECT v.k FROM v, t JOIN u ON v.k = u.k
+
+error 42703 an ON names a comma item's column, bare
+SELECT 1 FROM t, u JOIN p ON p.id = u.id AND b > 0
+
+query o an ON names only the join it belongs to
+SELECT t.id, w.s FROM t, u LEFT JOIN w ON u.k = w.k WHERE t.id < 3 ORDER BY t.id, w.s
+---- 2
+1|a
+1|a
+1|b
+1|b
+1|e
+1|x
+1|x
+1|\N
+1|\N
+1|\N
+1|\N
+1|\N
+2|a
+2|a
+2|b
+2|b
+2|e
+2|x
+2|x
+2|\N
+2|\N
+2|\N
+2|\N
+2|\N
+
+query u an ON's bare name counts only the tables it sees: k is t's and u's, but t is out of reach
+SELECT t.id, p.id FROM t, u JOIN p ON p.grp = k WHERE t.id = 1 AND u.id = 2
+---- 2
+1|1
+1|13
+1|19
+1|25
+1|31
+1|37
+1|7
+
+query o WHERE sees every table
+SELECT t.id FROM t, u JOIN w ON u.k = w.k WHERE t.k = w.k AND t.id < 4 ORDER BY t.id
+---- 1
+1
+1
+2
+2
+3
+3
+3
+3
+
+# Expressions that differ only in a literal's type are different expressions
+
+query u two sums that differ only in a literal's type
+SELECT SUM(id / 2), SUM(id / 2.0) FROM t
+---- 2
+36|39.00000000000000000000
+
+query u two counts whose CASE results differ in type
+SELECT COUNT(CASE WHEN k = 1 THEN 1 END), COUNT(CASE WHEN k = 1 THEN 'x' END) FROM t
+---- 2
+2|2
+
+error 42702 an ORDER BY name two outputs of different types share
+SELECT 1 AS a, 'x' AS a FROM t ORDER BY a
+
+error 42702 an ORDER BY name two outputs share that differ only in a literal's type
+SELECT id / 2 AS a, id / 2.0 AS a FROM t ORDER BY a
+
+# ORDER BY a position
+
+query o ORDER BY positions
+differs 12c 0A000: ORDER BY a position is refused until it's supported
+SELECT id, k FROM t ORDER BY 2 DESC, 1
+---- 2
+6|\N
+9|\N
+10|5
+8|4
+12|4
+5|3
+7|3
+3|2
+4|2
+11|2
+1|1
+2|1
+
+# An inner join's ON term reading fewer than two tables filters as it would in WHERE
+
+query u an ON term on the new table alone
+SELECT COUNT(*) FROM t JOIN u ON u.k = 1
+---- 1
+24
+
+query o an ON term on the earlier table
+SELECT t.id, u.name FROM t JOIN u ON t.id = u.id AND t.k = 1 ORDER BY t.id
+---- 2
+1|apple
+2|kiwi
+
+query u an ON term reading no column
+SELECT COUNT(*) FROM t JOIN u ON 1 = 0
+---- 1
+0
+
+query o an ON term on the nullable table of an earlier LEFT join
+SELECT t.id, u.qty, w.s FROM t LEFT JOIN u ON t.k = u.id JOIN w ON w.k = t.id AND u.qty > 4 ORDER BY t.id, w.s
+---- 3
+1|5|a
+2|5|b
+2|5|x
+5|8|e
+
+query o a self-join's qualified ON term on one alias
+SELECT x.id, y.id FROM t x JOIN t y ON x.k = y.k AND y.id = 3 ORDER BY x.id
+---- 2
+3|3
+4|3
+11|3

@@ -277,7 +277,7 @@ void SortRows(std::vector<uint32_t>& order, const std::optional<size_t>& limit, 
 // Row numbers in output order, cut at the limit. NULL flags are read
 // only when some column keeps them, decided once per call.
 std::vector<uint32_t> SortedOrder(const SortLayout& layout, const SortColumns& cols, size_t rows) {
-    if (rows > std::numeric_limits<uint32_t>::max()) throw DatabaseException("the parallel executor can't sort more than 4294967295 rows");
+    if (rows > std::numeric_limits<uint32_t>::max()) throw DatabaseException(sqlstate::kProgramLimitExceeded, "the parallel executor can't sort more than 4294967295 rows");
     std::vector<uint32_t> order(rows);
     std::iota(order.begin(), order.end(), 0u);
     if (layout.NullColumns(cols) > 0) {
@@ -431,7 +431,7 @@ private:
 
         if (!c.run->file->ReadBlock(&offset, c.block, layout_.arrays, c.arena)) {
             assert(false && "a run block offset past the file's end");
-            throw DatabaseException("damaged temp file: a run block past the file's end");
+            throw DatabaseException(sqlstate::kDataCorrupted, "damaged temp file: a run block past the file's end");
         }
         c.row = 0;
         c.rows = block.rows;

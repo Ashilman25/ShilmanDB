@@ -144,6 +144,8 @@ bool SameExpression(const Expression& a, const Expression& b) {
         case ExprType::COLUMN_REF: {
             const auto& ac = static_cast<const ColumnRef&>(a);
             const auto& bc = static_cast<const ColumnRef&>(b);
+            // Resolved columns are the same when they read the same column, however written.
+            if (ac.column_id != 0 && bc.column_id != 0) return ac.column_id == bc.column_id;
             return ac.table_name == bc.table_name && ac.column_name == bc.column_name;
         }
         case ExprType::LITERAL: {
@@ -173,7 +175,7 @@ bool SameExpression(const Expression& a, const Expression& b) {
             return aa.func == ba.func && SameChild(aa.arg.get(), ba.arg.get());
         }
         case ExprType::STAR:
-            return true;
+            return static_cast<const StarExpr&>(a).table == static_cast<const StarExpr&>(b).table;
         case ExprType::CASE: {
             const auto& ac = static_cast<const CaseExpression&>(a);
             const auto& bc = static_cast<const CaseExpression&>(b);

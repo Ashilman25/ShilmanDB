@@ -4,6 +4,7 @@
 #include <sstream>
 #include <iomanip>
 #include <limits>
+#include <stdexcept>
 
 namespace {
 
@@ -118,7 +119,7 @@ bool Value::operator==(const Value& other) const {
     if (type_ != other.type_) {
         auto ct = CommonType(type_, other.type_);
         if (ct == TypeId::INVALID) {
-            throw DatabaseException("Type mismatch in comparison");
+            throw DatabaseException(sqlstate::kUndefinedFunction, "Type mismatch in comparison");
         }
         return CastTo(ct) == other.CastTo(ct);
     }
@@ -149,7 +150,7 @@ bool Value::operator<(const Value& other) const {
     if (type_ != other.type_) {
         auto ct = CommonType(type_, other.type_);
         if (ct == TypeId::INVALID) {
-            throw DatabaseException("Type mismatch in comparison");
+            throw DatabaseException(sqlstate::kUndefinedFunction, "Type mismatch in comparison");
         }
         return CastTo(ct) < other.CastTo(ct);
     }
@@ -181,7 +182,7 @@ bool Value::operator>=(const Value& other) const { return !(*this < other); }
 Value Value::Add(const Value& other) const {
     if (type_ != other.type_) {
         auto ct = CommonType(type_, other.type_);
-        if (ct == TypeId::INVALID) throw DatabaseException("Type mismatch in arithmetic");
+        if (ct == TypeId::INVALID) throw DatabaseException(sqlstate::kUndefinedFunction, "Type mismatch in arithmetic");
         return CastTo(ct).Add(other.CastTo(ct));
     }
     switch (type_) {
@@ -192,14 +193,14 @@ Value Value::Add(const Value& other) const {
         case TypeId::DECIMAL:
             return Value(decimal_ + other.decimal_);
         default:
-            throw DatabaseException("Arithmetic not supported for this type");
+            throw DatabaseException(sqlstate::kUndefinedFunction, "Arithmetic not supported for this type");
     }
 }
 
 Value Value::Subtract(const Value& other) const {
     if (type_ != other.type_) {
         auto ct = CommonType(type_, other.type_);
-        if (ct == TypeId::INVALID) throw DatabaseException("Type mismatch in arithmetic");
+        if (ct == TypeId::INVALID) throw DatabaseException(sqlstate::kUndefinedFunction, "Type mismatch in arithmetic");
         return CastTo(ct).Subtract(other.CastTo(ct));
     }
     switch (type_) {
@@ -210,14 +211,14 @@ Value Value::Subtract(const Value& other) const {
         case TypeId::DECIMAL:
             return Value(decimal_ - other.decimal_);
         default:
-            throw DatabaseException("Arithmetic not supported for this type");
+            throw DatabaseException(sqlstate::kUndefinedFunction, "Arithmetic not supported for this type");
     }
 }
 
 Value Value::Multiply(const Value& other) const {
     if (type_ != other.type_) {
         auto ct = CommonType(type_, other.type_);
-        if (ct == TypeId::INVALID) throw DatabaseException("Type mismatch in arithmetic");
+        if (ct == TypeId::INVALID) throw DatabaseException(sqlstate::kUndefinedFunction, "Type mismatch in arithmetic");
         return CastTo(ct).Multiply(other.CastTo(ct));
     }
     switch (type_) {
@@ -228,29 +229,29 @@ Value Value::Multiply(const Value& other) const {
         case TypeId::DECIMAL:
             return Value(decimal_ * other.decimal_);
         default:
-            throw DatabaseException("Arithmetic not supported for this type");
+            throw DatabaseException(sqlstate::kUndefinedFunction, "Arithmetic not supported for this type");
     }
 }
 
 Value Value::Divide(const Value& other) const {
     if (type_ != other.type_) {
         auto ct = CommonType(type_, other.type_);
-        if (ct == TypeId::INVALID) throw DatabaseException("Type mismatch in arithmetic");
+        if (ct == TypeId::INVALID) throw DatabaseException(sqlstate::kUndefinedFunction, "Type mismatch in arithmetic");
         return CastTo(ct).Divide(other.CastTo(ct));
     }
     
     switch (type_) {
         case TypeId::INTEGER:
-            if (other.integer_ == 0) throw DatabaseException("Division by zero");
+            if (other.integer_ == 0) throw DatabaseException(sqlstate::kDivisionByZero, "Division by zero");
             return Value(integer_ / other.integer_);
         case TypeId::BIGINT:
-            if (other.bigint_ == 0) throw DatabaseException("Division by zero");
+            if (other.bigint_ == 0) throw DatabaseException(sqlstate::kDivisionByZero, "Division by zero");
             return Value(bigint_ / other.bigint_);
         case TypeId::DECIMAL:
             if (other.decimal_ == 0.0) return Value(std::numeric_limits<double>::infinity());
             return Value(decimal_ / other.decimal_);
         default:
-            throw DatabaseException("Arithmetic not supported for this type");
+            throw DatabaseException(sqlstate::kUndefinedFunction, "Arithmetic not supported for this type");
     }
 }
 
@@ -313,18 +314,26 @@ Value Value::FromString(TypeId type, const std::string& str) {
         case TypeId::VARCHAR:
             return Value(str);
         case TypeId::DATE: { //parse YYYY-MM-DD format
-            int year = std::stoi(str.substr(0, 4));
-            int month = std::stoi(str.substr(5, 2));
-            int day = std::stoi(str.substr(8, 2));
+            int year = 0;
+            int month = 0;
+            int day = 0;
+            try {
+                year = std::stoi(str.substr(0, 4));
+                month = std::stoi(str.substr(5, 2));
+                day = std::stoi(str.substr(8, 2));
+            } catch (const std::logic_error&) {
+                // stoi's invalid_argument or out_of_range, or substr past a short text
+                throw DatabaseException(sqlstate::kInvalidDatetimeFormat, "invalid date: '" + str + "'");
+            }
             if (month < 1 || month > 12) {
-                throw DatabaseException("invalid date: '" + str + "'");
+                throw DatabaseException(sqlstate::kDatetimeFieldOverflow, "invalid date: '" + str + "'");
             }
             return MakeDate(DateToDays(year, month, day));
         }
         case TypeId::INVALID:
-            throw DatabaseException("Cannot parse INVALID type from string");
+            throw DatabaseException(sqlstate::kInternalError, "Cannot parse INVALID type from string");
     }
-    throw DatabaseException("Unknown TypeId in FromString");
+    throw DatabaseException(sqlstate::kInternalError, "Unknown TypeId in FromString");
 }
 
 
@@ -369,7 +378,7 @@ Value Value::CastTo(TypeId target) const {
         default:
             break;
     }
-    throw DatabaseException("Cannot cast " + ToString() + " to target type");
+    throw DatabaseException(sqlstate::kInternalError, "Cannot cast " + ToString() + " to target type");
 }
 
 Value Value::WidenTo(TypeId target) const {

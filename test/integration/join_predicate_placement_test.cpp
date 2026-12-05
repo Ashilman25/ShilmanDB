@@ -4,7 +4,10 @@
 
 #include "engine/database.hpp"
 #include "integration/columnar_rows.hpp"
+#include "parser/parser.hpp"
 #include "planner/join_graph.hpp"
+#include "planner/plan_dump.hpp"
+#include "planner/planner.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -140,6 +143,70 @@ TEST_F(JoinPredicatePlacementTest, ThreeTableOnAllOrdersSameRows) {
         "SELECT x.x_id, y.y_id, z.z_id FROM x JOIN y ON y.y_x = x.x_id "
         "JOIN z ON z.z_x = x.x_id AND z.z_y = y.y_id",
         {"1|1|7|", "1|2|9|", "2|3|8|"}, 6);
+}
+
+// An inner ON term reading one table, or none, applies as it would in WHERE:
+// it filters its table's scan, or the whole result.
+// An ON of joining terms stays as written.
+TEST_F(JoinPredicatePlacementTest, OneTableOnTermsFilterLikeWhereTerms) {
+    LoadSimpleTable("a", Schema({Column("a_id", TypeId::INTEGER), Column("a_k", TypeId::INTEGER)}), {{1, 1}, {2, 1}, {3, 2}});
+    LoadSimpleTable("b", Schema({Column("b_id", TypeId::INTEGER), Column("b_a", TypeId::INTEGER), Column("b_k", TypeId::INTEGER)}),
+                    {{10, 1, 1}, {11, 2, 2}, {12, 3, 1}, {13, 1, 2}});
+
+    // The plan, in written order when the tables are joined, and its per-slot scans.
+    struct Planned {
+        std::unique_ptr<PlanNode> plan;
+        std::vector<const PlanNode*> scans;
+    };
+    const auto plan_for = [&](const std::string& sql, bool written = true) {
+        QueryOptions options;
+        if (written) options.forced_join_order = std::vector<int>{0, 1};
+        Planner planner = db_->MakePlanner(options);
+        Planned out;
+        out.plan = planner.Plan(std::move(*Parser(sql).Parse()));
+        out.scans = planner.GetScanNodes();
+        return out;
+    };
+    const auto filter_of = [](const PlanNode* node) {
+        return node->type == PlanNodeType::FILTER ? test::ExprText(static_cast<const FilterPlanNode*>(node)->predicate.get()) : "none";
+    };
+    const auto rows_of = [&](const std::string& sql) { return SortedRows(db_->ExecuteSQL(sql)); };
+
+    // A term on the new table alone: b's scan keeps two rows, each joining every a.
+    const std::string on_new = "SELECT COUNT(*) FROM a JOIN b ON b.b_k = 1";
+    EXPECT_EQ(rows_of(on_new), (std::vector<std::string>{"6|"}));
+    EXPECT_EQ(filter_of(plan_for(on_new, false).scans[1]), "(b.b_k@2 = INTEGER:1)");
+
+    // A term on the earlier table filters a's scan; the key alone joins.
+    const std::string on_earlier = "SELECT a.a_id, b.b_id FROM a JOIN b ON a.a_id = b.b_a AND a.a_k = 1";
+    EXPECT_EQ(rows_of(on_earlier), (std::vector<std::string>{"1|10|", "1|13|", "2|11|"}));
+    const Planned earlier = plan_for(on_earlier);
+    EXPECT_EQ(filter_of(earlier.scans[0]), "(a.a_k@1 = INTEGER:1)");
+    ASSERT_EQ(earlier.plan->children[0]->type, PlanNodeType::HASH_JOIN);
+    EXPECT_EQ(test::ExprText(static_cast<const HashJoinPlanNode&>(*earlier.plan->children[0]).join_predicate.get()), "(a.a_id@0 = b.b_a@3)");
+
+    // A self-join's qualified term filters its own alias.
+    const std::string self = "SELECT x.a_id, y.a_id FROM a x JOIN a y ON x.a_k = y.a_k AND y.a_id = 3";
+    EXPECT_EQ(rows_of(self), (std::vector<std::string>{"3|3|"}));
+    EXPECT_EQ(filter_of(plan_for(self).scans[0]), "none");
+    EXPECT_EQ(filter_of(plan_for(self).scans[1]), "(y.a_id@0 = INTEGER:3)");
+
+    // A term reading no column filters the whole result.
+    const std::string none = "SELECT a.a_id, b.b_id FROM a JOIN b ON 1 = 0";
+    EXPECT_TRUE(rows_of(none).empty());
+    const Planned no_column = plan_for(none, false);
+    ASSERT_EQ(no_column.plan->children[0]->type, PlanNodeType::FILTER);
+    EXPECT_EQ(filter_of(no_column.plan->children[0].get()), "(INTEGER:1 = INTEGER:0)");
+
+    // Joining terms only: the ON reaches the join exactly as written.
+    const std::string joining = "SELECT a.a_id, b.b_id FROM a JOIN b ON a.a_id = b.b_a AND a.a_k = b.b_k";
+    EXPECT_EQ(rows_of(joining), (std::vector<std::string>{"1|10|"}));
+    const Planned kept = plan_for(joining);
+    EXPECT_EQ(filter_of(kept.scans[0]), "none");
+    EXPECT_EQ(filter_of(kept.scans[1]), "none");
+    ASSERT_EQ(kept.plan->children[0]->type, PlanNodeType::HASH_JOIN);
+    EXPECT_EQ(test::ExprText(static_cast<const HashJoinPlanNode&>(*kept.plan->children[0]).join_predicate.get()),
+              "((a.a_id@0 = b.b_a@3) AND (a.a_k@1 = b.b_k@4))");
 }
 
 }  // namespace shilmandb

@@ -35,7 +35,8 @@ void BindExpression(Expression* expr, const Schema& schema) {
             col->bound_index.reset();  // don't keep a position from an earlier bind
 
             for (uint32_t i = 0; i < columns.size(); ++i) {
-                if (columns[i].name == col->column_name) {
+                const bool match = col->column_id != 0 ? columns[i].id == col->column_id : columns[i].name == col->column_name;
+                if (match) {
                     col->bound_index = i;
                     break;
                 }

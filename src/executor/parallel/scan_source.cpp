@@ -118,7 +118,7 @@ struct ScanSource::Local : LocalState {
 
 // Every column when nothing is listed; a listed column must exist.
 std::vector<uint32_t> ColumnarReadColumns(const TableInfo& table, const std::optional<std::vector<uint32_t>>& listed) {
-    if (table.columnar == nullptr) throw DatabaseException(NeverLoadedError(table.name));
+    if (table.columnar == nullptr) throw DatabaseException(sqlstate::kObjectNotInPrerequisiteState, NeverLoadedError(table.name));
     const auto n_cols = static_cast<uint32_t>(table.columnar->Meta().columns.size());
     if (!listed) {
         std::vector<uint32_t> all(n_cols);
@@ -128,7 +128,7 @@ std::vector<uint32_t> ColumnarReadColumns(const TableInfo& table, const std::opt
 
     for (uint32_t c : *listed) {
         if (c >= n_cols || c >= table.schema.GetColumnCount()) {
-            throw DatabaseException(table.name + ": no column " + std::to_string(c) + " to read");
+            throw DatabaseException(sqlstate::kInternalError, table.name + ": no column " + std::to_string(c) + " to read");
         }
     }
     return *listed;
@@ -182,8 +182,8 @@ ScanSource::ScanSource(ScanSpec spec, IndexBounds bounds) : ScanSource(std::move
 // Runs on the calling thread: per-column facts, zone maps, and fresh counts.
 void ScanSource::Prepare(QueryContext& ctx) {
     const TableInfo* info = ctx.catalog->GetTable(spec_.table);
-    if (info == nullptr) throw DatabaseException("Table not found: " + spec_.table);
-    if (info->columnar == nullptr) throw DatabaseException(NeverLoadedError(spec_.table));
+    if (info == nullptr) throw DatabaseException(sqlstate::kUndefinedTable, "Table not found: " + spec_.table);
+    if (info->columnar == nullptr) throw DatabaseException(sqlstate::kObjectNotInPrerequisiteState, NeverLoadedError(spec_.table));
     table_ = info->columnar.get();
 
     const auto& meta = table_->Meta().columns;
@@ -245,15 +245,15 @@ void ScanSource::Prepare(QueryContext& ctx) {
 // Positions sort as (group, offset), so each group's pages are read in file order.
 void ScanSource::FindMatches(QueryContext& ctx) {
     const IndexInfo* index = ctx.catalog->GetIndex(bounds_->index);
-    if (index == nullptr) throw DatabaseException("IndexScanExecutor: index not found: " + bounds_->index);
-    if (index->table_name != spec_.table) throw DatabaseException("index " + bounds_->index + " is not on table " + spec_.table);
+    if (index == nullptr) throw DatabaseException(sqlstate::kInternalError, "IndexScanExecutor: index not found: " + bounds_->index);
+    if (index->table_name != spec_.table) throw DatabaseException(sqlstate::kInternalError, "index " + bounds_->index + " is not on table " + spec_.table);
     BTreeIndex& tree = *index->index;
 
     // Keeps an entry's position, group in the high bits and offset in the low 32.
     const auto keep = [&](const RID& rid, std::vector<uint64_t>& out) {
         const RowPosition pos = FromRid(rid);
         if (pos.row_group >= table_->RowGroupCount() || pos.offset >= table_->RowGroupRows(pos.row_group)) {
-            throw DatabaseException("damaged index: " + bounds_->index + " points past table " + spec_.table);
+            throw DatabaseException(sqlstate::kDataCorrupted, "damaged index: " + bounds_->index + " points past table " + spec_.table);
         }
         out.push_back((static_cast<uint64_t>(pos.row_group) << 32) | pos.offset);
     };
