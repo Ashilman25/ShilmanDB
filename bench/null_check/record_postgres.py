@@ -49,7 +49,11 @@ KNOWN_OIDS = (BOOL_OID,) + FLOAT_OIDS + PLAIN_OIDS
 
 
 class Refused(Exception):
-    """Postgres refused a query."""
+    """Postgres refused a query; sqlstate is its error code when known."""
+
+    def __init__(self, message: str, sqlstate: Optional[str] = None):
+        super().__init__(message)
+        self.sqlstate = sqlstate
 
 
 @dataclass(frozen=True)
@@ -208,8 +212,8 @@ def _connect(dbname: str, port: int):
 
 # A scratch database with byte-order text, dropped on the way out.
 @contextmanager
-def scratch_database(port: int) -> Iterator[str]:
-    name = f"null_oracle_{os.getpid()}"
+def scratch_database(port: int, name: Optional[str] = None) -> Iterator[str]:
+    name = name or f"null_oracle_{os.getpid()}"
     admin = _connect("postgres", port)
     try:
         admin.execute(f"DROP DATABASE IF EXISTS {name}")
@@ -222,8 +226,9 @@ def scratch_database(port: int) -> Iterator[str]:
         admin.close()
 
 
-def _load_tables(conn) -> None:
-    for table in cases.TABLES:
+# Creates and fills each table (the oracle's own unless tables are given).
+def _load_tables(conn, tables: Optional[Sequence] = None) -> None:
+    for table in cases.TABLES if tables is None else tables:
         cols = ", ".join(f"{c.name} {pg_type(c.type)}{'' if c.nullable else ' NOT NULL'}" for c in table.columns)
         conn.execute(f"CREATE TABLE {table.name} ({cols})")
         with conn.cursor() as cur, cur.copy(f"COPY {table.name} FROM STDIN (DELIMITER '|', NULL '\\N')") as copy:
@@ -258,24 +263,51 @@ def _runner(conn) -> Callable[[str], Tuple[List[int], List[List[Optional[str]]]]
         except (psycopg.OperationalError, psycopg.errors.QueryCanceled):
             raise  # a lost connection or a timeout isn't a refusal
         except psycopg.Error as e:
-            raise Refused(str(e).strip().splitlines()[0]) from e
+            raise Refused(str(e).strip().splitlines()[0], getattr(e, "sqlstate", None)) from e
         return [d.type_code for d in cur.description], [list(r) for r in raw]
 
     return run
 
 
-# Loads the tables into a scratch database and collects every answer.
-def record(port: int, dropped: List[str]) -> List[Answer]:
-    with scratch_database(port) as name:
-        conn = _connect(name, port)
+# The session's settings, then the tables (the oracle's own unless given) and text loaders.
+def _prepare(conn, tables: Optional[Sequence] = None) -> None:
+    for setting in ("SET extra_float_digits = 3", "SET DateStyle = 'ISO, MDY'", "SET statement_timeout = '20s'", "SET client_encoding = 'UTF8'"):
+        conn.execute(setting)
+    _load_tables(conn, tables)
+    _text_loaders(conn)
+
+
+# A run(sql) on a fresh scratch database holding the tables; closed and dropped after.
+@contextmanager
+def scratch_runner(port: int, name: Optional[str] = None,
+                   tables: Optional[Sequence] = None) -> Iterator[Callable[[str], Tuple[List[int], List[List[Optional[str]]]]]]:
+    with scratch_database(port, name) as database:
+        conn = _connect(database, port)
         try:
-            for setting in ("SET extra_float_digits = 3", "SET DateStyle = 'ISO, MDY'", "SET statement_timeout = '20s'", "SET client_encoding = 'UTF8'"):
-                conn.execute(setting)
-            _load_tables(conn)
-            _text_loaders(conn)
-            return collect(_runner(conn), dropped=dropped)
+            _prepare(conn, tables)
+            yield _runner(conn)
         finally:
             conn.close()
+
+
+# Loads the tables into a scratch database and collects every answer.
+def record(port: int, dropped: List[str]) -> List[Answer]:
+    with scratch_runner(port) as run:
+        return collect(run, dropped=dropped)
+
+
+# Why the server can't be used, as lines to print; [] when it answers.
+def server_problems(port: int) -> List[str]:
+    try:
+        import psycopg
+    except ImportError as e:
+        return [f"No Postgres on port {port}. Start it with: {START_COMMAND}",
+                f"  (psycopg won't import, so run this from .venv: {e})"]
+    try:
+        _connect("postgres", port).close()
+    except psycopg.OperationalError as e:
+        return [f"No Postgres on port {port}. Start it with: {START_COMMAND}", f"  ({str(e).strip().splitlines()[0]})"]
+    return []
 
 
 def _summary(answers: Sequence[Answer], dropped: Sequence[str]) -> str:
@@ -300,18 +332,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"Error: port {VECTOR_CHECK_PORT} is the vector-search server; the oracle records on {PG_PORT}.")
         return 1
     
-    try:
-        import psycopg
-    except ImportError as e:
-        print(f"No Postgres on port {args.port}. Start it with: {START_COMMAND}")
-        print(f"  (psycopg won't import, so run this from .venv: {e})")
-        return 1
-
-    try:
-        _connect("postgres", args.port).close()
-    except psycopg.OperationalError as e:
-        print(f"No Postgres on port {args.port}. Start it with: {START_COMMAND}")
-        print(f"  ({str(e).strip().splitlines()[0]})")
+    problems = server_problems(args.port)
+    for line in problems:
+        print(line)
+    if problems:
         return 1
 
     dropped: List[str] = []

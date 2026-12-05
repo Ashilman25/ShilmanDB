@@ -12,6 +12,9 @@ set(TPCH_SQLITE_ANSWERS_DIR "${CMAKE_SOURCE_DIR}/test/integration/data/tpch_sqli
 # The NULL oracle: small tables, queries and Postgres's committed answers
 set(NULL_ORACLE_DIR "${CMAKE_SOURCE_DIR}/test/integration/data/null_oracle")
 
+# The SQL harness's .test files and fixture tables
+set(SQL_TEST_DIR "${CMAKE_SOURCE_DIR}/test/sql")
+
 # The parallel executor's reference in tests: a frozen copy of the old tuple executor.
 # Its objects go into each test that links it.
 add_library(shilmandb_reference OBJECT
@@ -190,6 +193,15 @@ shilmandb_add_test(null_oracle_reader_test integration/null_oracle_reader_test.c
 target_compile_definitions(null_oracle_reader_test PRIVATE NULL_ORACLE_DIR="${NULL_ORACLE_DIR}")
 shilmandb_add_test(parallel_null_oracle_test integration/parallel_null_oracle_test.cpp)
 target_compile_definitions(parallel_null_oracle_test PRIVATE NULL_ORACLE_DIR="${NULL_ORACLE_DIR}")
+# The SQL harness: .test files with Postgres's recorded answers, one test per file and setting.
+# CONFIGURE_DEPENDS: the next build notices an added or removed .test file and re-configures.
+file(GLOB_RECURSE SQL_TEST_PATHS CONFIGURE_DEPENDS RELATIVE "${SQL_TEST_DIR}" "${SQL_TEST_DIR}/*.test")
+list(SORT SQL_TEST_PATHS)
+string(JOIN "," SQL_TEST_FILES ${SQL_TEST_PATHS})
+shilmandb_add_test(sql_test_file_reader_test sql/sql_test_file_reader_test.cpp)
+target_compile_definitions(sql_test_file_reader_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}")
+shilmandb_add_test(parallel_sql_file_test sql/parallel_sql_file_test.cpp)
+target_compile_definitions(parallel_sql_file_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}" SQL_TEST_FILES="${SQL_TEST_FILES}")
 shilmandb_add_test(parallel_left_join_tpch_test integration/parallel_left_join_tpch_test.cpp)
 target_include_directories(parallel_left_join_tpch_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 target_compile_definitions(parallel_left_join_tpch_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")

@@ -1,0 +1,88 @@
+# The SQL harness
+
+Queries with Postgres 17's answers, recorded from a real server and committed. `ParallelSqlFileTest` runs every `.test` file here against ShilmanDB and checks it gives the same rows, or fails with the same SQLSTATE.
+
+## Files
+
+- `<topic>.test`: hand-written cases, one topic a file (`errors.test`: errors a query can reach).
+- `generated/<topic>.test`: seeded cases from `bench/sql_check/generate.py`, recorded like any file.
+- `fixtures/`: the tables every case runs over, in the NULL oracle's formats. `schemas.txt` has one line per column (`<table>|<column>|<TYPE>|<nullable 0/1>`); `<table>.tbl` has one line per row, `|` after every field, `\N` for NULL.
+
+## The fixtures
+
+Six tables, at most 40 rows each, so each is one row group.
+
+| Table | Rows | Columns | What it's for |
+|---|---:|---|---|
+| `t` | 12 | `id` INTEGER NOT NULL, `k` INTEGER, `name` VARCHAR(12), `b` BIGINT, `m` NUMERIC(10,2), `f` DOUBLE, `d` DATE | every type, with a NULL in every nullable column, an empty string, `apple` twice and `Apple` |
+| `u` | 10 | `id`, `k` INTEGER, `name` VARCHAR(12), `qty` INTEGER, `price` NUMERIC(8,2), `ship` DATE, all NOT NULL | shares `id`, `k` and `name` with `t` |
+| `v` | 10 | `k` INTEGER, `s` VARCHAR(4) | duplicate rows, two all-NULL rows among them |
+| `w` | 6 | `k` INTEGER, `s` VARCHAR(4) | overlaps `v`, for set operations |
+| `e` | 0 | `k` INTEGER, `s` VARCHAR(4), `id` INTEGER NOT NULL, `b` BIGINT, `m` NUMERIC(10,2), `f` DOUBLE, `d` DATE | empty |
+| `p` | 40 | `id` INTEGER NOT NULL, `grp` INTEGER NOT NULL, `amt` NUMERIC(8,2), `tag` VARCHAR(6), `dt` DATE | the biggest: groups, ties in `amt`, a few NULLs |
+
+## The format
+
+```
+# A comment line. Comments and blank lines go between blocks.
+
+query o optional label
+SELECT id, name FROM t WHERE id < 4 ORDER BY id
+---- 2
+1|apple
+2|banana
+3|cherry
+
+query u
+SELECT name FROM t WHERE id IN (9, 10)
+---- 1
+\E
+\N
+
+error 42702 a bare name in two tables
+SELECT id FROM t, u
+
+error 22012 numeric division by zero
+differs 12a: NUMERIC division by zero gives infinity
+SELECT m / 0 FROM t
+```
+
+- **`query o`** compares rows in order (the SQL needs an `ORDER BY`); **`query u`** compares them as a multiset.
+- **`error <SQLSTATE>`** means Postgres refuses the query with that code, so ShilmanDB must fail with it too. The message isn't compared.
+- **A label** after the flags names the case in messages.
+- **A block ends** at a blank line or the end of the file. Its SQL can take several lines.
+- **`---- <n>`** gives the answer's column count (the recorder writes it on every `query` block), then the **rows** follow, one a line, cells split by `|`, each row exactly `<n>` cells. `\N` is NULL. A row that is one empty string is `\E`, since a blank line would end the block; an empty cell in a wider row is just empty.
+- **Cells** are written as 8b's NULL oracle writes them (`format_cell`): booleans as 1 / 0, doubles with 17 significant digits, `NUMERIC` and dates as Postgres prints them.
+- **What's compared:** the column count, on every case (even one with no rows), then the rows under the NULL oracle's rule: NULL equals only NULL; text, dates and integers below 2^53 exactly; other numbers within half a unit of the answer's last decimal place or 1e-12 relative, the larger.
+
+### `differs`
+
+A `differs <step>: <reason>` line right after the first line marks a case where ShilmanDB still answers or fails differently, on purpose, until the roadmap step named closes the gap (`docs/ToDo/00-roadmap.md`). The test then checks the case **still differs**: once the engine matches Postgres, the test fails until the mark is removed, so a mark can't outlive its cause. The recorded part (rows or code) is always Postgres's.
+
+## Adding cases
+
+1. Write the block's first line and its SQL. For a query, leave out the `---- <n>` line and the rows.
+2. Record it, with the baseline Postgres server on port 5434 (start it only for this):
+   ```bash
+   bash bench/tpch/pg_baseline_server.sh start
+   .venv/bin/python bench/sql_check/record_postgres.py test/sql/<topic>.test
+   .venv/bin/python bench/sql_check/record_postgres.py --check
+   bash bench/tpch/pg_baseline_server.sh stop
+   ```
+   The recorder loads `fixtures/` into a scratch database (`sql_check_<pid>`, C collation), fills every query block's column count and rows and checks every error block's code. If Postgres refuses a block marked `query`, answers a block marked `error`, or refuses with another code, it stops and names the block; it never changes a block's kind. With no files it records every `test/sql/**/*.test`. `--check` records into temporary copies and must print `0 differences`.
+3. Run the test (below). Where ShilmanDB differs on purpose, add a `differs` line with the step that closes it. **Never edit a recorded answer to match ShilmanDB.**
+
+Seeded files: `.venv/bin/python bench/sql_check/generate.py --topic <name> --seed <n> --count <n>` writes `generated/<name>.test` (`--out` writes elsewhere); then record it as above. Don't edit a generated file by hand.
+
+## Running
+
+```bash
+cmake --build build-debug --target parallel_sql_file_test
+cd build-debug && ctest --output-on-failure -R ParallelSqlFileTest
+```
+
+There is one test per file and setting: `OneThread`, `EighteenThreads`, and `Spilled` (18 threads with every breaker spilling everything), named like `Files/ParallelSqlFileTest.MatchesPostgres/errors_Spilled`. The fixtures are one row group each, so a scan runs on one worker at any thread count; spilling reaches the merges.
+
+**A new or removed `.test` file** is picked up by the next `cmake --build`: `test/CMakeLists.txt` lists the files with `file(GLOB_RECURSE ... CONFIGURE_DEPENDS)`, so the build re-runs CMake on its own and rebuilds the test. **Editing a file** needs no build at all, since the test reads it when it runs.
+
+The reader and the comparisons are in `sql_test_file.hpp`; `SqlTestFileReaderTest` tests them.

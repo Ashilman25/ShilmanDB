@@ -125,6 +125,8 @@ inline void LoadOracleTables(Database& db, const std::string& dir) {
 
 [[nodiscard]] inline std::string CompareOracleRows(const OracleCase& c, const std::vector<std::vector<Value>>& got,
                                                    const std::string& dir);
+[[nodiscard]] inline std::string CompareOracleFields(const std::string& id, bool ordered, const std::vector<std::vector<Value>>& got,
+                                                     const std::vector<std::vector<std::string>>& want);
 
 // How a result differs from the case's answer, or "" when they agree.
 // Cells come from GetValue.
@@ -246,11 +248,8 @@ struct Cell {
 }  // namespace oracle_detail
 
 // How rows differ from the case's answer, or "" when they agree; Value() is NULL.
-// A column's kind comes from its first non-NULL value; an all-NULL column is text.
 [[nodiscard]] inline std::string CompareOracleRows(const OracleCase& c, const std::vector<std::vector<Value>>& got,
                                                    const std::string& dir) {
-    using oracle_detail::Cell;
-    using oracle_detail::Kind;
     if (c.error) return c.id + ": Postgres refused this case, so it must fail, not answer";
     std::vector<std::string> lines;
     try {
@@ -258,8 +257,20 @@ struct Cell {
     } catch (const std::exception& e) {
         return c.id + ": " + e.what();
     }
-    if (got.size() != lines.size()) {
-        return c.id + ": " + std::to_string(got.size()) + " rows, the answer has " + std::to_string(lines.size());
+    std::vector<std::vector<std::string>> want;
+    want.reserve(lines.size());
+    for (const std::string& line : lines) want.push_back(SplitOracleFields(line));
+    return CompareOracleFields(c.id, c.ordered, got, want);
+}
+
+// How rows differ from answer rows of fields (\N for NULL), or "" when they agree.
+// A column's kind comes from its first non-NULL value; an all-NULL column is text.
+[[nodiscard]] inline std::string CompareOracleFields(const std::string& id, bool ordered, const std::vector<std::vector<Value>>& got,
+                                                     const std::vector<std::vector<std::string>>& want) {
+    using oracle_detail::Cell;
+    using oracle_detail::Kind;
+    if (got.size() != want.size()) {
+        return id + ": " + std::to_string(got.size()) + " rows, the answer has " + std::to_string(want.size());
     }
     if (got.empty()) return "";
 
@@ -276,25 +287,25 @@ struct Cell {
 
     using Row = std::vector<Cell>;
     std::vector<Row> x(got.size());
-    std::vector<Row> y(lines.size());
+    std::vector<Row> y(want.size());
     for (size_t r = 0; r < got.size(); ++r) {
-        if (got[r].size() != cols) return c.id + ": result row " + std::to_string(r) + " has another column count";
-        const std::vector<std::string> fields = SplitOracleFields(lines[r]);
+        if (got[r].size() != cols) return id + ": result row " + std::to_string(r) + " has another column count";
+        const std::vector<std::string>& fields = want[r];
         if (fields.size() != cols) {
-            return c.id + ": answer row " + std::to_string(r) + " has " + std::to_string(fields.size()) + " cells, the result " +
+            return id + ": answer row " + std::to_string(r) + " has " + std::to_string(fields.size()) + " cells, the result " +
                    std::to_string(cols);
         }
         for (size_t col = 0; col < cols; ++col) {
             x[r].push_back(oracle_detail::GotCell(got[r][col]));
-            Cell want;
-            const std::string bad = oracle_detail::WantCell(kinds[col], fields[col], &want);
-            if (!bad.empty()) return c.id + ": answer row " + std::to_string(r) + " column " + std::to_string(col) + ": " + bad;
-            y[r].push_back(std::move(want));
+            Cell cell;
+            const std::string bad = oracle_detail::WantCell(kinds[col], fields[col], &cell);
+            if (!bad.empty()) return id + ": answer row " + std::to_string(r) + " column " + std::to_string(col) + ": " + bad;
+            y[r].push_back(std::move(cell));
         }
     }
 
     // Unordered rows sort by exact cells first, so numbers only break ties; NULL sorts last.
-    if (!c.ordered) {
+    if (!ordered) {
         const auto before = [&](const Row& a, const Row& b) {
             for (size_t col = 0; col < cols; ++col) {
                 if (kinds[col] == Kind::kNumber) continue;
@@ -317,7 +328,7 @@ struct Cell {
             if (oracle_detail::Agree(kinds[col], x[r][col], y[r][col])) continue;
             const std::string& got_text = x[r][col].null ? kOracleNull : x[r][col].text;
             const std::string& want_text = y[r][col].null ? kOracleNull : y[r][col].text;
-            return c.id + ": " + (c.ordered ? "row " : "sorted row ") + std::to_string(r) + " column " + std::to_string(col) +
+            return id + ": " + (ordered ? "row " : "sorted row ") + std::to_string(r) + " column " + std::to_string(col) +
                    ": got " + got_text + ", expected " + want_text + " (got " + oracle_detail::Show(x[r]) + "; expected " +
                    oracle_detail::Show(y[r]) + ")";
         }

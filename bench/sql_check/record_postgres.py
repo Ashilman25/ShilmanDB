@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Records the SQL harness's .test files from Postgres 17, or checks them.
+
+Loads test/sql/fixtures/ into a scratch database (C collation), runs every block, and
+rewrites each query block's column count and rows in place. An error block's code is
+checked, never written. When Postgres answers a block marked error, refuses a block
+marked query, or refuses with another code, the recorder stops and names the block; it
+never flips one. --check records into temporary copies and lists every block that
+would change.
+
+The session, the loaders, the cell format and the runner are bench/null_check/record_postgres.py's.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+import re
+import sys
+import tempfile
+from dataclasses import replace
+from pathlib import Path
+from typing import Callable, List, Optional, Sequence, Tuple
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+SQL_DIR = REPO / "test" / "sql"
+FIXTURES = SQL_DIR / "fixtures"
+ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
+
+Run = Callable[[str], Tuple[List[int], List[List[Optional[str]]]]]
+
+
+# Loads a module by path under a fixed name; scripts and tests share it.
+def _load(key: str, path: Path):
+    if key in sys.modules:
+        return sys.modules[key]
+    spec = importlib.util.spec_from_file_location(key, path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+sql_file = _load("sc_sql_file", HERE / "sql_file.py")
+nc = _load("nc_record_postgres", REPO / "bench" / "null_check" / "record_postgres.py")
+
+
+class Stop(Exception):
+    """Postgres disagrees with what a block says it is."""
+
+
+# A path as messages show it: from the repo root when it's inside.
+def shown(path: Path) -> str:
+    try:
+        return str(Path(path).resolve().relative_to(REPO))
+    except ValueError:
+        return str(path)
+
+
+def _where(name: str, case) -> str:
+    return f"{name}:{case.line}" + (f" ({case.label})" if case.label else "")
+
+
+# The fixture tables as null_check tables: schemas.txt's columns, .tbl rows of text.
+def read_fixtures(directory: Path = FIXTURES) -> List:
+    tables = []
+    for line in (Path(directory) / "schemas.txt").read_text(encoding="utf-8").splitlines():
+        table, column, type_name, nullable = line.split("|")
+        if not tables or tables[-1][0] != table:
+            tables.append((table, []))
+        tables[-1][1].append(nc.cases.Column(column, type_name, nullable == "1"))
+
+    out = []
+    for name, columns in tables:
+        rows = []
+        for row in (Path(directory) / f"{name}.tbl").read_text(encoding="utf-8").splitlines():
+            fields = row.split("|")
+            if fields[-1] != "":
+                raise ValueError(f"{name}.tbl: a row doesn't end with '|': {row!r}")
+            rows.append(tuple(None if f == nc.NULL_TEXT else f for f in fields[:-1]))
+        out.append(nc.cases.Table(name, "fixture", columns, rows))
+    return out
+
+
+# The items with each query block's rows from Postgres; error blocks are checked only.
+def record_items(run: Run, items: Sequence, name: str) -> List:
+    out = []
+    for item in items:
+        if isinstance(item, str):
+            out.append(item)
+            continue
+        where = _where(name, item)
+        if item.kind == "query" and item.ordered and not ORDER_BY.search(item.sql):
+            raise Stop(f"{where}: a 'query o' block needs an ORDER BY, or Postgres's row order is arbitrary")
+        try:
+            oids, raw = run(item.sql)
+        except nc.Refused as e:
+            if item.kind == "query":
+                raise Stop(f"{where}: Postgres refused it with {e.sqlstate} ({e}); mark it 'error {e.sqlstate}' if that's meant") from e
+            if e.sqlstate != item.state:
+                raise Stop(f"{where}: Postgres refused it with {e.sqlstate} ({e}), the block says {item.state}") from e
+            out.append(item)
+            continue
+        if item.kind == "error":
+            raise Stop(f"{where}: Postgres answered it ({len(raw)} rows), but the block says error {item.state}")
+        if not oids and raw:
+            raise Stop(f"{where}: Postgres answered {len(raw)} rows of no columns, which a .test file can't hold")
+        try:
+            rows = nc.answer_rows(raw, oids, item.ordered)
+        except ValueError as e:
+            raise Stop(f"{where}: {e}") from e
+        out.append(replace(item, rows=rows, columns=len(oids)))
+    return out
+
+
+# Each file with its recorded items, in the order given.
+def record_files(run: Run, files: Sequence[Path]) -> List[Tuple[Path, List]]:
+    return [(Path(f), record_items(run, sql_file.read(f), shown(f))) for f in files]
+
+
+# Writes every file, rendering them all first, so a refusal writes nothing.
+def write_files(recorded: Sequence[Tuple[Path, List]]) -> None:
+    texts = [(path, sql_file.render(items)) for path, items in recorded]
+    for path, text in texts:
+        path.write_text(text, encoding="utf-8")
+
+
+# One line per block whose rows or column count would change, via temp copies.
+def differences(recorded: Sequence[Tuple[Path, List]]) -> List[str]:
+    out: List[str] = []
+    with tempfile.TemporaryDirectory(prefix=f"sql_check_{os.getpid()}_") as tmp:
+        for i, (path, items) in enumerate(recorded):
+            copy = Path(tmp) / f"{i}.test"
+            sql_file.write(copy, items)
+            if copy.read_bytes() == path.read_bytes():
+                continue
+            old = sql_file.cases_of(sql_file.read(path))
+            new = sql_file.cases_of(items)
+            changed = [f"differs: {_where(shown(path), b)}" for a, b in zip(old, new) if (a.rows, a.columns) != (b.rows, b.columns)]
+            out += changed or [f"differs: {shown(path)}"]
+    return out
+
+
+# Every .test file under test/sql, in path order.
+def default_files() -> List[Path]:
+    return sorted(SQL_DIR.rglob("*.test"))
+
+
+# Loads the fixtures into a scratch database and records every file.
+def record(port: int, files: Sequence[Path]) -> List[Tuple[Path, List]]:
+    with nc.scratch_runner(port, f"sql_check_{os.getpid()}", read_fixtures()) as run:
+        return record_files(run, files)
+
+
+def _summary(recorded: Sequence[Tuple[Path, List]]) -> str:
+    cases = [c for _, items in recorded for c in sql_file.cases_of(items)]
+    queries = sum(c.kind == "query" for c in cases)
+    return f"{len(recorded)} files: {queries} query blocks recorded, {len(cases) - queries} error blocks checked"
+
+
+def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Record the SQL harness's .test files from Postgres 17, or check them.",
+                                     epilog=f"Needs the baseline server running: {nc.START_COMMAND}")
+    parser.add_argument("files", nargs="*", type=Path, help="the .test files (default: every test/sql/**/*.test)")
+    parser.add_argument("--check", action="store_true", help="record into temp copies and list the blocks that would change")
+    parser.add_argument("--port", type=int, default=nc.PG_PORT, help=f"the server's port (default: {nc.PG_PORT})")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.port == nc.VECTOR_CHECK_PORT:
+        print(f"Error: port {nc.VECTOR_CHECK_PORT} is the vector-search server; the harness records on {nc.PG_PORT}.")
+        return 1
+    files = args.files or default_files()
+    if not files:
+        print(f"No .test files under {shown(SQL_DIR)}.")
+        return 1
+
+    problems = nc.server_problems(args.port)
+    for line in problems:
+        print(line)
+    if problems:
+        return 1
+
+    try:
+        recorded = record(args.port, files)
+        if not args.check:
+            write_files(recorded)
+        found = differences(recorded) if args.check else []
+    except (Stop, sql_file.FormatError) as e:
+        print(f"Stopped: {e}")
+        return 1
+    print(_summary(recorded))
+    if not args.check:
+        for path, _ in recorded:
+            print(f"wrote {shown(path)}")
+        return 0
+
+    for line in found:
+        print(line)
+    print(f"{len(found)} differences")
+    return 0 if not found else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
