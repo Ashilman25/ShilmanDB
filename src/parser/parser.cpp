@@ -14,7 +14,7 @@ void Parser::Advance() {
 
 void Parser::Expect(TokenType type) {
     if (current_token_.type != type) {
-        throw ParseException(
+        throw ParseException(sqlstate::kSyntaxError,
             "Expected token type " + std::to_string(static_cast<int>(type)) +
             " but got " + std::to_string(static_cast<int>(current_token_.type)) +
             " ('" + current_token_.value + "')",
@@ -148,7 +148,7 @@ std::vector<JoinClause> Parser::ParseJoins() {
             Advance();
             (void)Match(TokenType::OUTER);
             Expect(TokenType::JOIN);
-            throw ParseException(kind + " JOIN isn't supported yet", word.line, word.column);
+            throw ParseException(sqlstate::kFeatureNotSupported, kind + " JOIN isn't supported yet", word.line, word.column);
         }
 
         Expect(TokenType::JOIN);
@@ -408,7 +408,7 @@ static Aggregate::Func ToAggregateFunc(TokenType type) {
         case TokenType::MAX:   
             return Aggregate::Func::MAX;
         default: 
-            throw std::logic_error("Not an aggregate function");
+            throw DatabaseException(sqlstate::kInternalError, "Not an aggregate function");
     }
 }
 
@@ -421,7 +421,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         try {
             node->value = Value(static_cast<int32_t>(std::stoi(current_token_.value)));
         } catch (const std::out_of_range&) {
-            throw ParseException("Integer literal out of range: " + current_token_.value, current_token_.line, current_token_.column);
+            throw ParseException(sqlstate::kNumericValueOutOfRange, "Integer literal out of range: " + current_token_.value, current_token_.line, current_token_.column);
         }
 
         Advance();
@@ -435,7 +435,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         try {
             node->value = Value(std::stod(current_token_.value));
         } catch (const std::out_of_range&) {
-            throw ParseException("Float literal out of range: " + current_token_.value, current_token_.line, current_token_.column);
+            throw ParseException(sqlstate::kNumericValueOutOfRange, "Float literal out of range: " + current_token_.value, current_token_.line, current_token_.column);
         }
         node->text = current_token_.value;
         
@@ -462,7 +462,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         Advance();
 
         if (current_token_.type != TokenType::STRING_LITERAL) {
-            throw ParseException("Expected date string after DATE keyword", current_token_.line, current_token_.column);
+            throw ParseException(sqlstate::kSyntaxError, "Expected date string after DATE keyword", current_token_.line, current_token_.column);
         }
 
         auto node = std::make_unique<Literal>();
@@ -495,7 +495,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         }
 
         if (case_expr->when_clauses.empty()) {
-            throw ParseException(
+            throw ParseException(sqlstate::kSyntaxError,
                 "CASE expression requires at least one WHEN clause",
                 current_token_.line, current_token_.column);
         }
@@ -555,7 +555,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         return std::make_unique<StarExpr>();
     }
 
-    throw ParseException("Unexpected token '" + current_token_.value + "'", current_token_.line, current_token_.column);
+    throw ParseException(sqlstate::kSyntaxError, "Unexpected token '" + current_token_.value + "'", current_token_.line, current_token_.column);
 }
 
 //parse group by expressions
@@ -607,14 +607,14 @@ std::optional<int64_t> Parser::ParseLimit() {
     Expect(TokenType::LIMIT);
 
     if (current_token_.type != TokenType::INTEGER_LITERAL) {
-        throw ParseException("Expected integer after LIMIT", current_token_.line, current_token_.column);
+        throw ParseException(sqlstate::kSyntaxError, "Expected integer after LIMIT", current_token_.line, current_token_.column);
     }
 
     int64_t val;
     try {
         val = std::stoll(current_token_.value);
     } catch (const std::out_of_range&) {
-        throw ParseException("LIMIT value out of range: " + current_token_.value, current_token_.line, current_token_.column);
+        throw ParseException(sqlstate::kNumericValueOutOfRange, "LIMIT value out of range: " + current_token_.value, current_token_.line, current_token_.column);
     }
     Advance();
     return val;

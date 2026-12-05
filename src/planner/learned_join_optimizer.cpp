@@ -11,7 +11,7 @@ LearnedJoinOptimizer::LearnedJoinOptimizer(const std::string& model_path) {
         model_ = torch::jit::load(model_path);
         model_.eval();
     } catch (const std::exception& e) {
-        throw DatabaseException(
+        throw DatabaseException(sqlstate::kIoError,
             "Failed to load join optimizer model from '" + model_path + "': " + e.what());
     }
 }

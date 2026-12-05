@@ -53,7 +53,7 @@ std::vector<Tuple> RunPhysicalPlan(PhysicalPlan& plan, QueryContext& ctx) {
     for (size_t i = 0; i < plan.pipelines.size(); ++i) {
         for (size_t d : plan.pipelines[i].depends_on) {
             if (d >= i) {
-                throw DatabaseException("the parallel executor's pipeline " + std::to_string(i) + " depends on pipeline " + std::to_string(d) + ", which doesn't run before it");
+                throw DatabaseException(sqlstate::kInternalError, "the parallel executor's pipeline " + std::to_string(i) + " depends on pipeline " + std::to_string(d) + ", which doesn't run before it");
             }
         }
     }

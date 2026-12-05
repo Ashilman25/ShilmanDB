@@ -43,12 +43,12 @@ constexpr size_t kGatherChunk = 512;
 
 // The error for any failure to make, open or write a temp file.
 [[noreturn]] void ThrowNoSpace(const std::string& dir, int error_number) {
-    throw DatabaseException("out of temp space in " + dir + " while spilling: " + std::strerror(error_number));
+    throw DatabaseException(sqlstate::kDiskFull, "out of temp space in " + dir + " while spilling: " + std::strerror(error_number));
 }
 
 // The error for a block that fails its checks.
 [[noreturn]] void ThrowDamaged(const std::string& what) {
-    throw DatabaseException("damaged temp file: " + what);
+    throw DatabaseException(sqlstate::kDataCorrupted, "damaged temp file: " + what);
 }
 
 // Makes one directory; fine if it's already one, even one another worker just made.
@@ -274,7 +274,7 @@ TempFile::TempFile(const std::string& dir, SpillCounters* counters) : dir_(dir),
 
 // Sizes the payload first, since the header carries it, then streams each column.
 uint64_t TempFile::WriteBlock(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, size_t first, size_t n) {
-    if (columns.size() != arrays.size()) throw DatabaseException("a temp block needs one array kind per column");
+    if (columns.size() != arrays.size()) throw DatabaseException(sqlstate::kInternalError, "a temp block needs one array kind per column");
     uint64_t payload = 0;
     for (size_t c = 0; c < columns.size(); ++c) {
         if (arrays[c] != ValueArray::STR) {
@@ -383,7 +383,7 @@ uint64_t TempFile::WriteRows(const std::vector<const ColumnBuffer*>& columns, co
 // Sizes each row once, checking it's in its columns, since the header carries the payload.
 // Left-out rows are dropped from the list the columns are gathered by.
 TempFile::RowsBlock TempFile::WriteRowsUpTo(const std::vector<const ColumnBuffer*>& columns, const std::vector<ValueArray>& arrays, const uint32_t* rows, size_t n, uint64_t max_row_bytes) {
-    if (columns.size() != arrays.size()) throw DatabaseException("a temp block needs one array kind per column");
+    if (columns.size() != arrays.size()) throw DatabaseException(sqlstate::kInternalError, "a temp block needs one array kind per column");
     // Columns without NULL flags are sized by the plain loop.
     const bool nulls = AnyNullFlags(columns);
     std::vector<uint32_t> kept_rows;  // filled only once a row is left out
@@ -541,7 +541,7 @@ void TempFile::ReadAt(void* data, size_t n, uint64_t offset) const {
 
 // Checks the header against the file before allocating, then the CRC, then the layout.
 bool TempFile::ReadBlock(uint64_t* offset, std::vector<ColumnBuffer>& out, const std::vector<ValueArray>& arrays, StringArena& arena) const {
-    if (in_block_ || !buffer_.empty()) throw DatabaseException("temp file read before its writes were finished");
+    if (in_block_ || !buffer_.empty()) throw DatabaseException(sqlstate::kInternalError, "temp file read before its writes were finished");
     const uint64_t size = flushed_;
     if (*offset == size) return false;
     if (*offset > size || size - *offset < sizeof(TempBlockHeader)) ThrowDamaged("block header past the end");
@@ -662,7 +662,7 @@ void TempFile::SetOpenHookForTest(std::function<void(const std::string& path)> h
 // Breakers call this before opening their first spill file.
 const std::string& SpillDirectory(const std::string* dir) {
     assert(dir != nullptr && "spilling needs a temp directory");
-    if (dir == nullptr) throw DatabaseException("spilling needs a temp directory");
+    if (dir == nullptr) throw DatabaseException(sqlstate::kInternalError, "spilling needs a temp directory");
     return *dir;
 }
 

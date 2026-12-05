@@ -104,7 +104,7 @@ void WorkerPool::StopAll() {
 // Background workers start under the lock, so they see everything set before Run.
 void WorkerPool::Run(unsigned workers, const std::function<void(unsigned)>& fn) {
     if (workers > Size()) {
-        throw DatabaseException("a run of " + std::to_string(workers) + " workers on a pool of " + std::to_string(Size()));
+        throw DatabaseException(sqlstate::kInternalError, "a run of " + std::to_string(workers) + " workers on a pool of " + std::to_string(Size()));
     }
     if (workers == 0) return;
     {

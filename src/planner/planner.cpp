@@ -354,19 +354,19 @@ void AddTableEdges(const std::unordered_set<int>& refs, std::vector<TableEdge>& 
 void ValidateForcedOrder(const std::vector<int>& order, size_t num_tables, const std::vector<TableEdge>& edges) {
     const auto n = std::to_string(num_tables);
     if (order.size() != num_tables) {
-        throw DatabaseException("forced join order has " + std::to_string(order.size()) + " tables but the query has " + n);
+        throw DatabaseException(sqlstate::kInvalidParameterValue, "forced join order has " + std::to_string(order.size()) + " tables but the query has " + n);
     }
 
     std::vector<int> sorted = order;
     std::sort(sorted.begin(), sorted.end());
     for (size_t i = 0; i < sorted.size(); ++i) {
         if (sorted[i] != static_cast<int>(i)) {
-            throw DatabaseException("forced join order must list each of the " + n + " tables exactly once");
+            throw DatabaseException(sqlstate::kInvalidParameterValue, "forced join order must list each of the " + n + " tables exactly once");
         }
     }
 
     if (!IsConnectedOrder(order, edges)) {
-        throw DatabaseException("forced join order has a cross-product step");
+        throw DatabaseException(sqlstate::kInvalidParameterValue, "forced join order has a cross-product step");
     }
 }
 
@@ -814,7 +814,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
 
     // Only parallel planning places outer joins; without it I refuse them before any planning.
     const bool has_left_join = std::any_of(stmt.joins.begin(), stmt.joins.end(), [](const JoinClause& join) { return join.join_type == JoinType::LEFT; });
-    if (has_left_join && !parallel_planning_) throw DatabaseException("LEFT JOIN isn't supported yet");
+    if (has_left_join && !parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, "LEFT JOIN isn't supported yet");
 
     std::vector<TableRef> tables;
     std::vector<TableInfo*> table_infos;
@@ -829,23 +829,23 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     for (const auto& tref : tables) {
         auto* info = catalog_->GetTable(tref.table_name);
         if (!info) {
-            throw DatabaseException("Table not found: " + tref.table_name);
+            throw DatabaseException(sqlstate::kUndefinedTable, "Table not found: " + tref.table_name);
         }
         table_infos.push_back(info);
     }
 
     if (tables.empty()) {
-        throw DatabaseException("No tables in FROM clause");
+        throw DatabaseException(sqlstate::kFeatureNotSupported, "No tables in FROM clause");
     }
 
     if (stmt.select_list.empty()) {
-        throw DatabaseException("Empty select list");
+        throw DatabaseException(sqlstate::kFeatureNotSupported, "Empty select list");
     }
 
     // Binding drops qualifiers, so a name in two tables may read the wrong one.
     if (has_left_join) {
         if (auto name = FirstSharedName(stmt, table_infos)) {
-            throw DatabaseException("column '" + *name + "' is in more than one table; a query with LEFT JOIN needs unique column names");
+            throw DatabaseException(sqlstate::kAmbiguousColumn, "column '" + *name + "' is in more than one table; a query with LEFT JOIN needs unique column names");
         }
     }
 
@@ -917,7 +917,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         for (auto& term : SplitConjuncts(std::move(stmt.joins[j].on_condition))) {
             // A table joined later isn't there yet.
             if (const ColumnRef* later = ColumnAfter(term.get(), right, tables, table_infos)) {
-                throw DatabaseException("column '" + later->column_name + "' is not bound");
+                throw DatabaseException(sqlstate::kUndefinedColumn, "column '" + later->column_name + "' is not bound");
             }
             // Only a term reading the right table alone, CASE branches included, filters its scan.
             auto& home = ReadsOnlySlot(term.get(), right, tables, table_infos) ? table_predicates[right] : left_join_terms[right];
@@ -971,7 +971,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
 
     if (forced_order_) {
         if (has_left_join) {
-            if (*forced_order_ != written) throw DatabaseException("a query with LEFT JOIN keeps its written join order");
+            if (*forced_order_ != written) throw DatabaseException(sqlstate::kInvalidParameterValue, "a query with LEFT JOIN keeps its written join order");
         } else {
             ValidateForcedOrder(*forced_order_, tables.size(), info.edges);
         }

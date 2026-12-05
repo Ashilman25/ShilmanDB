@@ -43,6 +43,9 @@ target_compile_options(shilmandb_reference PRIVATE -Wno-switch)
 
 # Uncomment each line as you create the corresponding test file:
 
+# Error codes
+shilmandb_add_test(sql_state_test common/sql_state_test.cpp)
+
 # Types tests
 shilmandb_add_test(value_test types/value_test.cpp)
 shilmandb_add_test(tuple_test types/tuple_test.cpp)

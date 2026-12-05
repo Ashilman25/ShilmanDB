@@ -143,7 +143,7 @@ Token Lexer::ReadString() {
         }
     }
 
-    throw ParseException("Unterminated string literal", start_line, start_col);
+    throw ParseException(sqlstate::kSyntaxError, "Unterminated string literal", start_line, start_col);
 }
 
 

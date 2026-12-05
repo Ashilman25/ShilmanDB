@@ -44,11 +44,11 @@ ResultSink::ResultSink(Schema schema, const InputLayout& layout) : schema_(std::
         const Column& column = schema_.GetColumn(c);
         const int slot = c < layout.slot_of_column.size() ? layout.slot_of_column[c] : -1;
         if (slot < 0 || static_cast<size_t>(slot) >= layout.slot_types.size()) {
-            throw DatabaseException("the parallel executor lost result column '" + column.name + "'");
+            throw DatabaseException(sqlstate::kInternalError, "the parallel executor lost result column '" + column.name + "'");
         }
         const VType& t = layout.slot_types[static_cast<size_t>(slot)];
         if (t.result != column.type) {
-            throw DatabaseException("the parallel executor types result column '" + column.name + "' differently from the plan");
+            throw DatabaseException(sqlstate::kInternalError, "the parallel executor types result column '" + column.name + "' differently from the plan");
         }
         slots_.push_back(static_cast<uint32_t>(slot));
         types_.push_back(t);

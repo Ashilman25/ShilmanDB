@@ -1108,7 +1108,7 @@ private:
                 break;
             default:
                 ForRows(rows, [&](uint32_t i) {
-                    if (b[i] == 0) throw DatabaseException("Division by zero");
+                    if (b[i] == 0) throw DatabaseException(sqlstate::kDivisionByZero, "Division by zero");
                 });
                 Map2(rows, a, b, o, [](int64_t x, int64_t y) { return y == -1 ? WrapNeg(x) : x / y; });
                 break;
@@ -1782,9 +1782,9 @@ NodePtr MakeArithmetic(BinaryOp::Op op, NodePtr l, NodePtr r) {
     const VType lt = l->Type();
     const VType rt = r->Type();
     const TypeId common = CommonType(lt.result, rt.result);
-    if (common == TypeId::INVALID) throw DatabaseException("Type mismatch in arithmetic");
+    if (common == TypeId::INVALID) throw DatabaseException(sqlstate::kUndefinedFunction, "Type mismatch in arithmetic");
     if (common == TypeId::VARCHAR || common == TypeId::DATE) {
-        throw DatabaseException("Arithmetic not supported for this type");
+        throw DatabaseException(sqlstate::kUndefinedFunction, "Arithmetic not supported for this type");
     }
     const bool both_int = lt.kind == Kind::INTEGER && rt.kind == Kind::INTEGER;
     const VType int_type = MakeType(Kind::INTEGER, common);
@@ -1836,7 +1836,7 @@ NodePtr ParseDate(const Node& n) {
 // A NULL one becomes a NULL DATE.
 NodePtr DateFromString(NodePtr n, const VType& other) {
     if (n->Type().kind != Kind::STRING || other.kind != Kind::DATE) return n;
-    if (!n->IsConstant()) throw DatabaseException("a DATE can only be compared with a constant string");
+    if (!n->IsConstant()) throw DatabaseException(sqlstate::kUndefinedFunction, "a DATE can only be compared with a constant string");
     if (IsNullConstant(*n)) return MakeNull(other, 0);
     return ParseDate(*n);
 }
@@ -1859,7 +1859,7 @@ Prepared PrepareCompare(NodePtr l, NodePtr r) {
     r = DateFromString(std::move(r), l->Type());
     const VType lt = l->Type();
     const VType rt = r->Type();
-    if (CommonType(lt.result, rt.result) == TypeId::INVALID) throw DatabaseException("Type mismatch in comparison");
+    if (CommonType(lt.result, rt.result) == TypeId::INVALID) throw DatabaseException(sqlstate::kUndefinedFunction, "Type mismatch in comparison");
 
     Prepared p;
     if (lt.kind == Kind::STRING) {
@@ -1946,18 +1946,18 @@ public:
             case ExprType::STAR:
                 break;
         }
-        throw DatabaseException("Cannot evaluate AGGREGATE or STAR expression in this context");
+        throw DatabaseException(sqlstate::kFeatureNotSupported, "Cannot evaluate AGGREGATE or STAR expression in this context");
     }
 
 private:
     // A bound column found in the layout; throws when it isn't there.
     // It may be NULL when the layout marks its slot nullable.
     NodePtr Column(const ColumnRef& c) {
-        if (!c.bound_index) throw DatabaseException("column '" + c.column_name + "' is not bound");
+        if (!c.bound_index) throw DatabaseException(sqlstate::kUndefinedColumn, "column '" + c.column_name + "' is not bound");
         const uint32_t index = *c.bound_index;
         const int slot = index < in_.slot_of_column.size() ? in_.slot_of_column[index] : -1;
         if (slot < 0 || static_cast<size_t>(slot) >= in_.slot_types.size()) {
-            throw DatabaseException("column '" + c.column_name + "' is not in the batch");
+            throw DatabaseException(sqlstate::kInternalError, "column '" + c.column_name + "' is not in the batch");
         }
 
         const VType t = in_.slot_types[static_cast<size_t>(slot)];
@@ -2091,7 +2091,7 @@ private:
     // A NULL side makes it NULL.
     static NodePtr Like(NodePtr str, NodePtr pattern) {
         if (str->Type().kind != Kind::STRING || pattern->Type().kind != Kind::STRING) {
-            throw DatabaseException("LIKE needs text on both sides");
+            throw DatabaseException(sqlstate::kUndefinedFunction, "LIKE needs text on both sides");
         }
         if (IsNullConstant(*str) || IsNullConstant(*pattern)) return MakeNull(kBoolType, 1);
         if (pattern->IsConstant()) {
@@ -2107,7 +2107,7 @@ private:
         if (u.op == UnaryOp::Op::NOT) return Fold(std::make_unique<NotNode>(std::move(child)));
         if (IsUntypedNull(*child)) return child;
         const Kind k = child->Type().kind;
-        if (k == Kind::DATE || k == Kind::STRING) throw DatabaseException("NEGATE not supported for this type");
+        if (k == Kind::DATE || k == Kind::STRING) throw DatabaseException(sqlstate::kUndefinedFunction, "NEGATE not supported for this type");
         return Fold(std::make_unique<NegateNode>(std::move(child)));
     }
 
@@ -2119,7 +2119,7 @@ private:
         NodePtr otherwise = c.else_clause ? Build(*c.else_clause) : nullptr;
         if (whens.empty()) {
             if (otherwise) return otherwise;
-            throw DatabaseException("CASE needs a WHEN");
+            throw DatabaseException(sqlstate::kInternalError, "CASE needs a WHEN");
         }
 
         std::vector<NodePtr*> results;
@@ -2136,7 +2136,7 @@ private:
         const bool any_date = std::any_of(results.begin(), results.end(), [](NodePtr* r) { return (*r)->Type().kind == Kind::DATE; });
         for (NodePtr* r : results) {
             if (!any_date || (*r)->Type().kind != Kind::STRING) continue;
-            if (!(*r)->IsConstant()) throw DatabaseException("CASE results have types that don't mix");
+            if (!(*r)->IsConstant()) throw DatabaseException(sqlstate::kDatatypeMismatch, "CASE results have types that don't mix");
             *r = IsNullConstant(**r) ? MakeNull(date, 0) : ParseDate(**r);
         }
 
@@ -2164,7 +2164,7 @@ private:
         if (strings || dates) {
             type = (*results.front())->Type();
         } else if (!numbers) {
-            throw DatabaseException("CASE results have types that don't mix");
+            throw DatabaseException(sqlstate::kDatatypeMismatch, "CASE results have types that don't mix");
         } else if (doubles) {
             type = kDoubleType;
             for (NodePtr* r : results) *r = ToDouble(std::move(*r));
