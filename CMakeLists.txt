@@ -18,6 +18,64 @@ if(SHILMANDB_ENABLE_ML)
     add_compile_definitions(SHILMANDB_HAS_LIBTORCH)
 endif()
 
+# Sanitizers: thread = TSan, address = ASan + UBSan. Empty builds as usual.
+set(SHILMANDB_SANITIZER "" CACHE STRING "Sanitizer build: thread or address (empty = none)")
+set_property(CACHE SHILMANDB_SANITIZER PROPERTY STRINGS "" thread address)
+
+if(NOT SHILMANDB_SANITIZER STREQUAL "")
+    if(SHILMANDB_SANITIZER STREQUAL "thread")
+        set(SANITIZER_FLAGS -fsanitize=thread)
+    elseif(SHILMANDB_SANITIZER STREQUAL "address")
+        set(SANITIZER_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=undefined)
+    else()
+        message(FATAL_ERROR "SHILMANDB_SANITIZER must be thread or address")
+    endif()
+    list(APPEND SANITIZER_FLAGS -fno-omit-frame-pointer)
+    add_compile_options(${SANITIZER_FLAGS})
+    add_link_options(${SANITIZER_FLAGS})
+
+    # Clang may leave a 128-bit overflow multiply to compiler-rt's builtins,
+    # which the default runtime library doesn't have. Link them only when needed.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        include(CheckCXXSourceCompiles)
+        set(MUL128_PROBE "
+            int main(int argc, char**) {
+                __int128 a = argc, out;
+                return __builtin_mul_overflow(a, a << 70, &out) ? 1 : 0;
+            }")
+        set(CMAKE_REQUIRED_FLAGS "${SANITIZER_FLAGS}")
+        list(JOIN CMAKE_REQUIRED_FLAGS " " CMAKE_REQUIRED_FLAGS)
+        set(CMAKE_REQUIRED_LINK_OPTIONS ${SANITIZER_FLAGS})
+        set(CMAKE_REQUIRED_QUIET ON)
+        check_cxx_source_compiles("${MUL128_PROBE}" SHILMANDB_MUL128_LINKS_${SHILMANDB_SANITIZER})
+
+        if(NOT SHILMANDB_MUL128_LINKS_${SHILMANDB_SANITIZER})
+            execute_process(
+                COMMAND ${CMAKE_CXX_COMPILER} --rtlib=compiler-rt -print-libgcc-file-name
+                OUTPUT_VARIABLE BUILTINS_ARCHIVE
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+            if(NOT EXISTS "${BUILTINS_ARCHIVE}")
+                message(FATAL_ERROR "SHILMANDB_SANITIZER=${SHILMANDB_SANITIZER}: a 128-bit overflow "
+                    "multiply doesn't link, and compiler-rt's builtins archive wasn't found "
+                    "(the compiler said '${BUILTINS_ARCHIVE}')")
+            endif()
+            set(CMAKE_REQUIRED_LIBRARIES "${BUILTINS_ARCHIVE}")
+            check_cxx_source_compiles("${MUL128_PROBE}" SHILMANDB_MUL128_LINKS_WITH_BUILTINS_${SHILMANDB_SANITIZER})
+            if(NOT SHILMANDB_MUL128_LINKS_WITH_BUILTINS_${SHILMANDB_SANITIZER})
+                message(FATAL_ERROR "SHILMANDB_SANITIZER=${SHILMANDB_SANITIZER}: a 128-bit overflow "
+                    "multiply doesn't link, even with ${BUILTINS_ARCHIVE}")
+            endif()
+            message(STATUS "Sanitizer build links compiler-rt's builtins: ${BUILTINS_ARCHIVE}")
+            string(STRIP "${CMAKE_CXX_STANDARD_LIBRARIES} ${BUILTINS_ARCHIVE}" CMAKE_CXX_STANDARD_LIBRARIES)
+        endif()
+        unset(CMAKE_REQUIRED_FLAGS)
+        unset(CMAKE_REQUIRED_LINK_OPTIONS)
+        unset(CMAKE_REQUIRED_LIBRARIES)
+        unset(CMAKE_REQUIRED_QUIET)
+    endif()
+endif()
+
 # Core library 
 file(GLOB_RECURSE CORE_SOURCES
     src/common/*.cpp
