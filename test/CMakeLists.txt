@@ -128,6 +128,7 @@ shilmandb_add_test(columnar_scan_cost_test planner/columnar_scan_cost_test.cpp)
 shilmandb_add_test(nullability_test planner/nullability_test.cpp)
 shilmandb_add_test(left_join_placement_test planner/left_join_placement_test.cpp)
 target_compile_definitions(left_join_placement_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt")
+shilmandb_add_test(name_resolver_test planner/name_resolver_test.cpp)
 
 # Parallel executor tests
 shilmandb_add_test(parallel_vector_test executor/parallel/vector_test.cpp)

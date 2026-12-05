@@ -6,6 +6,7 @@
 namespace shilmandb {
 
 // Stores each column reference's position in `schema`, so rows are not searched by name.
+// A resolved reference binds to the column with its id, others by first name.
 // A literal compared to a column is also converted to the column's type once.
 void BindExpression(Expression* expr, const Schema& schema);
 

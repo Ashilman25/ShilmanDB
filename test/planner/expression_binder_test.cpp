@@ -118,20 +118,51 @@ TEST_F(ExpressionBinderTest, NestedLoopJoinPredicateBinds) {
     EXPECT_EQ(AsRef(lt->right.get())->bound_index, 2u);
 }
 
-TEST_F(ExpressionBinderTest, DuplicateNamesBindToFirstMatch) {
+// Names resolve to their table now, so a self-join's two sides bind to their own columns
+// (before, both bound to the first column with the name).
+TEST_F(ExpressionBinderTest, SelfJoinSidesBindToTheirOwnColumns) {
     MakeTable("nation", Schema({Column("n_nationkey", TypeId::INTEGER),
                                 Column("n_name", TypeId::VARCHAR)}), {});
     auto plan = PlanSql("SELECT n1.n_name FROM nation n1, nation n2 "
-                        "WHERE n1.n_nationkey = n2.n_nationkey");
+                        "WHERE n1.n_nationkey = n2.n_nationkey", std::vector<int>{0, 1});
     const PlanNode* join = FindNode(plan.get(), PlanNodeType::HASH_JOIN);
     ASSERT_NE(join, nullptr);
     const auto* eq = AsBin(static_cast<const HashJoinPlanNode*>(join)->join_predicate.get());
-    for (const Expression* side : {eq->left.get(), eq->right.get()}) {
-        const auto* ref = AsRef(side);
-        ASSERT_TRUE(ref->bound_index.has_value());
-        EXPECT_EQ(*ref->bound_index, join->output_schema.GetColumnIndex(ref->column_name));
-        EXPECT_EQ(*ref->bound_index, 0u);
+    const auto* left = AsRef(eq->left.get());
+    const auto* right = AsRef(eq->right.get());
+    ASSERT_TRUE(left->bound_index.has_value());
+    ASSERT_TRUE(right->bound_index.has_value());
+    EXPECT_EQ(*left->bound_index, 0u);
+    EXPECT_EQ(*right->bound_index, 2u);
+    for (const ColumnRef* ref : {left, right}) {
+        EXPECT_NE(ref->column_id, 0u);
+        EXPECT_EQ(join->output_schema.GetColumn(*ref->bound_index).id, ref->column_id);
     }
+}
+
+TEST_F(ExpressionBinderTest, ReferencesWithAnIdBindByIdOthersByFirstName) {
+    std::vector<Column> columns = {Column("a", TypeId::INTEGER), Column("a", TypeId::INTEGER), Column("b", TypeId::INTEGER)};
+    columns[0].id = 4;
+    columns[1].id = 9;
+    const Schema schema(columns);
+
+    ColumnRef by_id;
+    by_id.column_name = "a";
+    by_id.column_id = 9;
+    BindExpression(&by_id, schema);
+    EXPECT_EQ(by_id.bound_index, 1u);
+
+    ColumnRef by_name;
+    by_name.column_name = "a";
+    BindExpression(&by_name, schema);
+    EXPECT_EQ(by_name.bound_index, 0u);
+
+    // An id the schema doesn't have stays unbound, even when the name is there.
+    ColumnRef missing;
+    missing.column_name = "b";
+    missing.column_id = 12;
+    BindExpression(&missing, schema);
+    EXPECT_FALSE(missing.bound_index.has_value());
 }
 
 TEST_F(ExpressionBinderTest, AggregateProjectionSortBind) {

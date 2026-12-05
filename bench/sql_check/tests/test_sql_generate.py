@@ -5,6 +5,7 @@ import importlib.util
 import random
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -29,7 +30,7 @@ sf = _load("sc_sql_file", "sql_file.py")
 gen = _load("sc_generate", "generate.py")
 
 # Shapes no generator may write yet: each arrives with the work that builds it.
-NOT_YET = re.compile(r"\b(DISTINCT|OFFSET|UNION|INTERSECT|EXCEPT|WITH|VALUES|HAVING|FETCH|RIGHT|FULL|LEFT)\b|\(\s*SELECT\b|\w\.\*",
+NOT_YET = re.compile(r"\b(DISTINCT|OFFSET|UNION|INTERSECT|EXCEPT|WITH|VALUES|HAVING|FETCH|RIGHT|FULL|LEFT)\b|\(\s*SELECT\b",
                      re.IGNORECASE)
 
 
@@ -62,6 +63,12 @@ def test_every_kind_appears():
     assert any("SELECT *" in c.sql for c in cases)
     # Self-joins: one table under two aliases.
     assert any(re.search(r"FROM (\w+) (?:AS )?\w+(?:,| (?:INNER )?JOIN) \1 ", c.sql) for c in cases)
+    # One item's star, answered and refused.
+    stars = [c for c in cases if re.search(r"\w\.\*", c.sql)]
+    assert any(c.kind == "query" for c in stars) and len(stars) >= 10
+    # Comma items before a JOIN, whose ON sees only its own join.
+    mixed = [c for c in cases if re.search(r" FROM \w+(?: (?:AS )?\w+)?, \w+(?: (?:AS )?\w+)? (?:INNER )?JOIN ", c.sql)]
+    assert {c.kind for c in mixed} == {"query", "error"}
 
 
 SCHEMAS = gen.read_schemas(gen.FIXTURES)
@@ -104,6 +111,30 @@ def test_predicted_kinds_follow_the_schemas():
     assert predict(first_on) == "42702"
     # FROM comes first: a duplicate range name wins over a bad column.
     assert predict(_q([("t",), ("t",)], [_sel("zz")])) == "42712"
+    # A later JOIN's table, qualified or by a name only it has.
+    later = _q([("t",), ("u",), ("w",)], [_sel("qty")], joined=True,
+               ons=((eq(gen.Ref("id", "t"), gen.Ref("k", "w")),), (eq(gen.Ref("s", "w"), gen.Ref("name", "t")),)))
+    assert predict(later) == "42P01"
+    assert predict(replace(later, ons=((eq(gen.Ref("id", "t"), gen.Ref("s")),), later.ons[1]))) == "42703"
+    # Comma items before the JOINs: the ON sees the last one and the joined tables only.
+    mixed = _q([("t",), ("u",), ("w",)], [_sel("qty")], joined=True, commas=2,
+               ons=((eq(gen.Ref("k", "u"), gen.Ref("k", "w")),),), where=(eq(gen.Ref("id", "t"), gen.Ref("id", "u")),))
+    assert predict(mixed) is None
+    assert predict(replace(mixed, ons=((eq(gen.Ref("k", "t"), gen.Ref("k", "w")),),))) == "42P01"
+    assert predict(replace(mixed, ons=((eq(gen.Ref("b"), gen.Ref("k", "w")),),))) == "42703"
+    # k is t's, u's and w's, but t is out of reach: in the ON it's u's and w's, ambiguous.
+    assert predict(replace(mixed, ons=((eq(gen.Ref("k"), gen.Ref("k", "w")),),))) == "42702"
+    # qty is u's alone in reach, though t can't see it either: it resolves.
+    assert predict(replace(mixed, ons=((gen.Pred(gen.Ref("qty"), ">", "1"),),))) is None
+    # The ON's error comes before the chain's clash with an earlier comma item.
+    clash = _q([("t",), ("u",), ("w", "t")], [_sel("qty")], joined=True, commas=2,
+               ons=((eq(gen.Ref("zz", "u"), gen.Ref("k", "t")),),))
+    assert predict(clash) == "42703"
+    assert predict(replace(clash, ons=((eq(gen.Ref("k", "u"), gen.Ref("k", "t")),),))) == "42712"
+    # t.* needs t in FROM.
+    assert predict(_q([("t", "x")], [gen.SelectItem(None, star_of="x")])) is None
+    assert predict(_q([("t", "x")], [gen.SelectItem(None, star_of="t")])) == "42P01"
+    assert gen.render(_q([("t", "x")], [gen.SelectItem(None, star_of="x"), _sel("k", "x")])) == "SELECT x.*, x.k FROM t x"
 
 
 def test_cli_writes_the_topic_file(tmp_path, capsys):

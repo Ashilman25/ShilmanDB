@@ -723,10 +723,9 @@ TEST_F(ParallelHashJoinTest, SameSideEqualityIsSkippedAnIntendedDifference) {
     EXPECT_TRUE(RunPlan(*Plan(sql)).top.has_residual);
 }
 
-TEST_F(ParallelHashJoinTest, SharedColumnNameKeysResolveByName) {
-    // Both tables have a column k. Binding ignores qualifiers,
-    // so ka.k and kb.k both bind to the left child's k;
-    // the key is found by name in each child.
+TEST_F(ParallelHashJoinTest, SharedColumnNameKeysReadTheirOwnTable) {
+    // Both tables have a column k. Names resolve to their table,
+    // so ka.k and kb.k each read their own k, in either join order.
     Load("ka", Schema({Column("k", ColumnType::Integer()), Column("x", ColumnType::Integer())}), "1|5|\n2|5|\n3|6|\n");
     Load("kb", Schema({Column("k", ColumnType::Integer()), Column("y", ColumnType::Integer())}), "1|5|\n3|6|\n4|5|\n");
     struct Case {
@@ -737,9 +736,9 @@ TEST_F(ParallelHashJoinTest, SharedColumnNameKeysResolveByName) {
         {"SELECT x, y FROM ka JOIN kb ON ka.k = kb.k AND ka.x = kb.y", 2},
         {"SELECT x, y FROM ka JOIN kb ON ka.k = kb.k", 2},
         {"SELECT x, y FROM ka, kb WHERE ka.k = kb.k AND x = y", 2},
-        // All modes give 5, the same wrong answer: x = y is the key, and the
-        // residual's ka.k = kb.k reads one column twice (binding ignores qualifiers).
-        {"SELECT x, y FROM ka JOIN kb ON ka.x = kb.y AND ka.k = kb.k", 5},
+        // x = y is the key and ka.k = kb.k the residual, reading each table's k.
+        // Before names resolved, the residual read one column twice and gave 5 rows.
+        {"SELECT x, y FROM ka JOIN kb ON ka.x = kb.y AND ka.k = kb.k", 2},
     };
     for (const Case& c : cases) {
         SCOPED_TRACE(c.sql);

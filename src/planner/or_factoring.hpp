@@ -9,7 +9,8 @@
 
 namespace shilmandb {
 
-// True when two trees match in shape, names, operators, literal types, values and text.
+// True when two trees match in shape, columns, operators, literal types, values and text.
+// Resolved columns match by id, others by qualifier and name.
 [[nodiscard]] bool SameExpression(const Expression& a, const Expression& b);
 
 // Before each OR of ANDs, adds clones of what every branch shares, and per table

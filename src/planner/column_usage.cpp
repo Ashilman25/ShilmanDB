@@ -21,7 +21,8 @@ void Walk(const Expression* expr, const Schema& schema, std::vector<uint32_t>& o
 
             const auto& columns = schema.GetColumns();
             for (uint32_t i = 0; i < columns.size(); ++i) {
-                if (columns[i].name == col.column_name) {
+                const bool match = col.column_id != 0 ? columns[i].id == col.column_id : columns[i].name == col.column_name;
+                if (match) {
                     out.push_back(i);
                     break;
                 }

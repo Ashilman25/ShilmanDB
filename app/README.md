@@ -203,4 +203,4 @@ Where things are:
 - **Stop on a running query takes effect when it returns.** The engine can't cancel, so the query finishes and its result is dropped ("Stopped. The query finished, but the result was dropped.").
 - **The model must load and answer on one thread** (MLX's generation stream is per thread). The model worker does both, so don't call the model from anywhere else.
 - **The token cookie is named for the port,** so two launches on two ports don't clash.
-- **The engine reports an unknown column as a run error, not a plan error** (`Run error: Column not found: nope`), since the planner leaves names it can't bind for the executor.
+- **The engine reports a name it can't resolve as a plan error** (`Plan error: column "nope" does not exist`, Postgres's wording), since names resolve while the query is planned; a failure while it runs, such as a division by zero, is a run error.

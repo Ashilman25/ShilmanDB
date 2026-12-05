@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include "common/exception.hpp"
 #include "engine/database.hpp"
 #include "integration/tpch_sqlite_answers.hpp"
 #include "parser/parser.hpp"
@@ -109,6 +110,16 @@ std::unordered_set<int> TablesOf(const Expression& expr) {
     std::unordered_set<int> out;
     CollectTables(&expr, out);
     return out;
+}
+
+// The SQLSTATE fn throws, or "none".
+std::string StateOf(const std::function<void()>& fn) {
+    try {
+        fn();
+    } catch (const DatabaseException& e) {
+        return std::string(e.State().Code());
+    }
+    return "none";
 }
 
 // An expression's text without bound indexes, so parsed and planned trees compare.
@@ -440,66 +451,36 @@ TEST_F(OrFactoringTest, NeverAddsADuplicate) {
                      "b_y = 3 OR b_y = 4", second});
 }
 
-// x is in both tables, so b_y = x stays above the join.
-TEST_F(OrFactoringTest, AmbiguousColumnsAreNeverFactored) {
-    auto db = std::make_unique<Database>(TempPath("ambiguous.db"), 64);
-    LoadOptions columnar;
-    columnar.storage = StorageKind::COLUMNAR;
-    const auto load = [&](const std::string& name, const Schema& schema, const std::string& text) {
-        const std::string path = TempPath(name + ".tbl");
-        std::ofstream(path, std::ios::binary) << text;
-        db->LoadTable(name, schema, path, columnar);
-    };
-    load("t1", Schema({Column("a_k", ColumnType::Integer()), Column("x", ColumnType::Integer()), Column("a_y", ColumnType::Integer())}),
-         "1|10|1\n2|30|2\n");
-    load("t2", Schema({Column("b_k", ColumnType::Integer()), Column("x", ColumnType::Integer()), Column("b_y", ColumnType::Integer())}),
-         "1|20|10\n2|40|30\n");
-
+// x is in both tables, so a bare x is ambiguous: both planners refuse it with 42702,
+// as Postgres does. Before names resolved, it read t1's x above the join, never factored.
+TEST_F(OrFactoringTest, AmbiguousColumnsAreRefused) {
+    auto db = LoadSharedX("ambiguous", "1|10|1\n2|30|2\n", "1|20|10\n2|40|30\n");
     const std::string sql = "SELECT a_y, b_y FROM t1, t2 WHERE a_k = b_k AND ((b_y = x AND a_y = 1) OR (b_y = x AND a_y = 2))";
-    reference::Options in_order;
-    in_order.forced_join_order = std::vector<int>{0, 1};
-    QueryOptions parallel{ExecutionMode::PARALLEL};
-    parallel.forced_join_order = in_order.forced_join_order;
-    parallel.threads = 1;
-
-    // Above the join x reads t1's column, so both rows match.
-    const QueryResult want = reference::RunQuery(*db, sql, in_order);
-    ASSERT_EQ(want.tuples.size(), 2u);
-    const QueryResult got = db->ExecuteSQL(sql, parallel);
-    EXPECT_TRUE(tpch::SameResult(got, want)) << got.tuples.size() << " rows";
-
-    // t2's scan gets no filter; t1 still gets its implied OR.
-    Parser parser(sql);
-    auto stmt = parser.Parse();
-    Planner planner = db->MakePlanner(parallel);
-    const auto plan = planner.Plan(std::move(*stmt));
-    const PlanNode* t2 = ParentOfScan(*plan, "t2");
-    ASSERT_NE(t2, nullptr);
-    EXPECT_NE(t2->type, PlanNodeType::FILTER);
-    const PlanNode* t1 = ParentOfScan(*plan, "t1");
-    ASSERT_NE(t1, nullptr);
-    ASSERT_EQ(t1->type, PlanNodeType::FILTER);
-    EXPECT_EQ(Text(*static_cast<const FilterPlanNode*>(t1)->predicate), Text(*ParseWhere("a_y = 1 OR a_y = 2")));
+    EXPECT_EQ(StateOf([&] { (void)reference::RunQuery(*db, sql, reference::Options{}); }), "42702");
+    EXPECT_EQ(StateOf([&] { (void)db->ExecuteSQL(sql); }), "42702");
 }
 
-// Binding ignores qualifiers, so above the join t2.x reads t1's x:
-// a filter on t2's own x would drop the row the OR keeps.
-TEST_F(OrFactoringTest, QualifiedSharedColumnsAreNeverFactored) {
+// t2.x reads t2's own x, so each table gets its implied OR. Before names resolved,
+// binding ignored the qualifier and read t1's x above the join, and t2 got none.
+TEST_F(OrFactoringTest, QualifiedSharedColumnsAreFactoredOnTheirTable) {
     auto db = LoadSharedX("qualified", "1|20|1\n2|30|2\n", "1|99|10\n2|40|30\n");
     const std::string sql = "SELECT a_k, b_k FROM t1, t2 WHERE a_k = b_k AND ((t2.x = 20 AND a_y = 1) OR (t2.x = 40 AND a_y = 2))";
     ExpectSameAsReference(*db, sql, 1);
-    EXPECT_EQ(ScanFilter(*db, sql, "t2"), "");
+    const QueryResult result = db->ExecuteSQL(sql);
+    ASSERT_EQ(result.tuples.size(), 1u);
+    EXPECT_EQ(result.tuples[0].GetValue(result.schema, 0).integer_, 2);  // t2's x is 40 on key 2
+    EXPECT_EQ(ScanFilter(*db, sql, "t2"), Text(*ParseWhere("t2.x = 20 OR t2.x = 40")));
     EXPECT_EQ(ScanFilter(*db, sql, "t1"), Text(*ParseWhere("a_y = 1 OR a_y = 2")));
 }
 
-// t1.b_y names a table without b_y; the OR above the join reads t2's.
-TEST_F(OrFactoringTest, QualifierNamingAnotherTableIsNeverFactored) {
+// t1.b_y names a column t1 doesn't have: both planners refuse it with 42703, as Postgres
+// does. Before names resolved, the OR above the join read t2's b_y.
+TEST_F(OrFactoringTest, QualifierNamingAnotherTableIsRefused) {
     auto db = LoadSharedX("other_table", "1|20|1\n2|30|2\n", "1|99|10\n2|40|30\n");
     const std::string sql =
         "SELECT a_k, b_k FROM t1, t2 WHERE a_k = b_k AND ((t1.b_y = 10 AND a_y = 1 AND b_k = 1) OR (t1.b_y = 30 AND a_y = 2 AND b_k = 2))";
-    ExpectSameAsReference(*db, sql, 2);
-    EXPECT_EQ(ScanFilter(*db, sql, "t1"), Text(*ParseWhere("a_y = 1 OR a_y = 2")));
-    EXPECT_EQ(ScanFilter(*db, sql, "t2"), Text(*ParseWhere("b_k = 1 OR b_k = 2")));
+    EXPECT_EQ(StateOf([&] { (void)reference::RunQuery(*db, sql, reference::Options{}); }), "42703");
+    EXPECT_EQ(StateOf([&] { (void)db->ExecuteSQL(sql); }), "42703");
 }
 
 // Planned for the parallel executor, Q19 filters part and lineitem below the join.

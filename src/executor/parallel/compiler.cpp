@@ -127,9 +127,18 @@ std::optional<uint32_t> FirstNamed(const Schema& schema, const std::string& name
     return std::nullopt;
 }
 
-// A column found on one side only decides its side; else a qualified
+// Resolved columns go by their binding to the join's row: one each side, else none.
+// Otherwise a column found on one side only decides its side; else a qualified
 // column, a before b, is taken as the left one; else a left, b right.
 std::optional<std::pair<uint32_t, uint32_t>> ResolveKeyColumns(const ColumnRef& a, const ColumnRef& b, const Schema& left, const Schema& right) {
+    if (a.column_id != 0 && b.column_id != 0 && a.bound_index && b.bound_index) {
+        const uint32_t split = left.GetColumnCount();
+        const uint32_t ai = *a.bound_index;
+        const uint32_t bi = *b.bound_index;
+        if (ai < split && bi >= split) return std::make_pair(ai, bi - split);
+        if (bi < split && ai >= split) return std::make_pair(bi, ai - split);
+        return std::nullopt;
+    }
     const std::optional<uint32_t> a_left = FirstNamed(left, a.column_name);
     const std::optional<uint32_t> a_right = FirstNamed(right, a.column_name);
     const std::optional<uint32_t> b_left = FirstNamed(left, b.column_name);
@@ -144,7 +153,7 @@ std::optional<std::pair<uint32_t, uint32_t>> ResolveKeyColumns(const ColumnRef& 
 }
 
 // The first EQ of two columns that resolves to one column per child, searching
-// ANDs left first. Columns resolve by name in each child's schema, not by binding.
+// ANDs left first. Unresolved columns go by name in each child's schema.
 std::optional<JoinKey> FindJoinKey(const Expression& e, const Schema& left, const Schema& right) {
     if (e.type != ExprType::BINARY_OP) return std::nullopt;
     const auto& b = static_cast<const BinaryOp&>(e);

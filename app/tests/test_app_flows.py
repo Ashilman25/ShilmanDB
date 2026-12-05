@@ -266,14 +266,14 @@ def test_sql_runner_runs_left_join(wide_ds):
     assert check(list(sql_events(outer, wide_ds, bridge))[0].checks, "engine_traps").level == "note"
 
     # Another trap beside the LEFT JOIN still refuses, and the reason names only that trap.
-    repeated = "SELECT n_name FROM nation LEFT JOIN nation ON n_nationkey = n_regionkey"
-    events = list(sql_events(repeated, wide_ds, bridge))
+    texty = "SELECT c_name FROM customer LEFT JOIN orders ON c_custkey = o_custkey WHERE c_name + 1 > 0"
+    events = list(sql_events(texty, wide_ds, bridge))
     assert [e.stage for e in events] == ["not_run"]
     traps = check(events[0].checks, "engine_traps")
-    assert traps.level == "refuse" and traps.evidence["left_join"] is True and traps.evidence["repeated_tables"] == ["nation"]
+    assert traps.level == "refuse" and traps.evidence["left_join"] is True and traps.evidence["text_arithmetic"] is True
     reason = check_views.trap_reason(traps)
-    assert "joins nation twice" in reason and "LEFT JOIN" not in reason and "outer join" not in reason
-    assert "LEFT JOIN" not in traps.message
+    assert "text or a date" in reason and "LEFT JOIN" not in reason and "outer join" not in reason
+    assert traps.message == "the engine runs this wrong: arithmetic on text or a date"
     assert bridge.sent == [left, outer, left, outer]
 
     # RIGHT and FULL joins, read or not, are never sent: the engine refuses them too.
@@ -285,6 +285,39 @@ def test_sql_runner_runs_left_join(wide_ds):
         ("engine_traps", "refuse", {"guard": True, "readable": False, "not_left": True})]
     assert check_views.trap_reason(events[0].checks[0]) == check_views.NOT_LEFT_REASON
     assert bridge.sent == [left, outer, left, outer]
+
+
+# Names resolve to their table, so typed SQL joining a table to itself runs; the analyst
+# check's refusal of it alone becomes a pass, and beside another trap only that one counts.
+def test_sql_runner_runs_self_joins(wide_ds):
+    bridge = FakeBridge({}, default=BY_REGION)
+    selfjoin = "SELECT a.n_name, b.n_name FROM nation a JOIN nation b ON a.n_regionkey = b.n_regionkey"
+    events = list(sql_events(selfjoin, wide_ds, bridge))
+    assert [e.stage for e in events] == ["ran"]
+    traps = check(events[0].checks, "engine_traps")
+    assert traps.level == "pass" and traps.evidence["repeated_tables"] == ["nation"] and traps.evidence["self_joins_run"] is True
+    assert "left_join_runs" not in traps.evidence
+    assert bridge.sent == [selfjoin]
+
+    # With LEFT JOIN too: both traps are fixed, so it runs.
+    both = "SELECT a.n_name FROM nation a LEFT JOIN nation b ON a.n_regionkey = b.n_nationkey"
+    traps = check(list(sql_events(both, wide_ds, bridge))[0].checks, "engine_traps")
+    assert traps.level == "pass" and traps.evidence["left_join_runs"] is True and traps.evidence["self_joins_run"] is True
+
+    texty = selfjoin + " WHERE a.n_name + 1 > 0"
+    events = list(sql_events(texty, wide_ds, bridge))
+    assert [e.stage for e in events] == ["not_run"]
+    traps = check(events[0].checks, "engine_traps")
+    assert traps.level == "refuse" and traps.message == "the engine runs this wrong: arithmetic on text or a date"
+    reason = check_views.trap_reason(traps)
+    assert "text or a date" in reason and "twice" not in reason
+    assert bridge.sent == [selfjoin, both]
+
+    # The analyst keeps the analyst check's refusal, now saying it's untested.
+    record = {"primary": {"final": "shown", "sql": selfjoin, "result": {}, "claims": {}}, "rephrase": {}}
+    own = check(ck.run_checks(record, {"question": ""}, wide_ds.spec, wide_ds.manifest), "engine_traps")
+    assert own.level == "refuse" and "self_joins_run" not in own.evidence
+    assert check_views.trap_reason(own) == "The SQL joins nation twice, and the analyst isn't tested on a table joined to itself yet."
 
 
 # The analyst refuses every outer join as untested, never saying the engine can't run it.

@@ -110,33 +110,48 @@ class Pred:
 
 @dataclass(frozen=True)
 class SelectItem:
-    ref: Optional[Ref]  # None is *
+    ref: Optional[Ref]  # None is *, or t.* with star_of
     alias: Optional[str] = None
+    star_of: Optional[str] = None  # the range name a t.* lists
+
+    def sql(self) -> str:
+        if self.ref is None:
+            return f"{self.star_of}.*" if self.star_of else "*"
+        return self.ref.sql() + (f" AS {self.alias}" if self.alias else "")
 
 
 @dataclass(frozen=True)
 class Query:
     items: Tuple[FromItem, ...]
     select: Tuple[SelectItem, ...]
-    joined: bool = False  # a JOIN ... ON chain; else a comma list
-    ons: Tuple[Tuple[Pred, ...], ...] = ()  # one per JOIN, for items[1:]
+    joined: bool = False  # JOIN ... ON chains onto the last comma item; else a comma list
+    ons: Tuple[Tuple[Pred, ...], ...] = ()  # one per JOIN, for items[commas:]
     where: Tuple[Pred, ...] = ()
     order: Tuple[Ref, ...] = ()
     inner: bool = False  # writes INNER JOIN
     as_alias: bool = False  # writes FROM t AS x
+    commas: int = 1  # with joined: the comma items before the JOINs
+
+    # The comma items: all of them in a comma list, else those before the JOINs.
+    @property
+    def comma_count(self) -> int:
+        return self.commas if self.joined else len(self.items)
+
+    # What join j's ON sees: the last comma item and the tables joined so far.
+    def on_scope(self, j: int) -> List[int]:
+        return list(range(self.comma_count - 1, self.comma_count + j + 1))
 
 
 def render(q: Query) -> str:
     def item(it: FromItem) -> str:
         return it.table + (f" {'AS ' if q.as_alias else ''}{it.alias}" if it.alias else "")
 
-    select = ", ".join("*" if s.ref is None else s.ref.sql() + (f" AS {s.alias}" if s.alias else "") for s in q.select)
+    select = ", ".join(s.sql() for s in q.select)
+    source = ", ".join(item(it) for it in q.items[:q.comma_count])
     if q.joined:
-        source = item(q.items[0]) + "".join(
+        source += "".join(
             f" {'INNER ' if q.inner else ''}JOIN {item(it)} ON " + " AND ".join(p.sql() for p in on)
-            for it, on in zip(q.items[1:], q.ons))
-    else:
-        source = ", ".join(item(it) for it in q.items)
+            for it, on in zip(q.items[q.comma_count:], q.ons))
     sql = f"SELECT {select} FROM {source}"
     if q.where:
         sql += " WHERE " + " AND ".join(p.sql() for p in q.where)
@@ -158,26 +173,46 @@ def _ref_fault(ref: Ref, scope: Sequence[FromItem], schemas: Dict[str, Table]) -
     return "42702" if len(owners) > 1 else None
 
 
-# The first error Postgres raises for q, or None when it answers. Its order:
-# FROM items, each JOIN's ON after its item, then SELECT, WHERE, ORDER BY.
+# Postgres's first error for q, or None. Order: comma items, the JOIN chain (each table,
+# then its ON over the chain so far), the chain against earlier items, SELECT, WHERE, ORDER BY.
 def predict(q: Query, schemas: Dict[str, Table]) -> Optional[str]:
-    seen: List[FromItem] = []
-    for i, it in enumerate(q.items):
+    def clashes(it: FromItem, among: Sequence[FromItem]) -> bool:
+        return any(s.range_name == it.range_name for s in among)
+
+    commas = q.comma_count
+    before: List[FromItem] = []
+    for it in q.items[:commas - 1]:
         if it.table not in schemas:
             return "42P01"
-        if any(s.range_name == it.range_name for s in seen):
+        if clashes(it, before):
             return "42712"
-        seen.append(it)
-        if q.joined and i > 0:
-            for pred in q.ons[i - 1]:
-                for ref in pred.refs():
-                    fault = _ref_fault(ref, seen, schemas)
-                    if fault:
-                        return fault
-    refs = [s.ref for s in q.select if s.ref is not None]
-    refs += [r for p in q.where for r in p.refs()]
-    refs += list(q.order)
-    for ref in refs:
+        before.append(it)
+    chain = [q.items[commas - 1]]
+    if chain[0].table not in schemas:
+        return "42P01"
+    for it, on in zip(q.items[commas:], q.ons):
+        if it.table not in schemas:
+            return "42P01"
+        if clashes(it, chain):
+            return "42712"
+        chain.append(it)
+        for pred in on:
+            for ref in pred.refs():
+                fault = _ref_fault(ref, chain, schemas)
+                if fault:
+                    return fault
+    if any(clashes(it, before) for it in chain):
+        return "42712"
+
+    for s in q.select:
+        if s.ref is None:
+            if s.star_of is not None and all(it.range_name != s.star_of for it in q.items):
+                return "42P01"
+            continue
+        fault = _ref_fault(s.ref, q.items, schemas)
+        if fault:
+            return fault
+    for ref in [r for p in q.where for r in p.refs()] + list(q.order):
         fault = _ref_fault(ref, q.items, schemas)
         if fault:
             return fault
@@ -221,14 +256,15 @@ def _ref(rng: random.Random, schemas: Dict[str, Table], it: FromItem, column: st
     return Ref(column) if unique and rng.random() < 0.4 else Ref(column, it.range_name)
 
 
-# An equality joining item new to an earlier one, on columns of one type;
-# a filter on the new item when no columns share a type.
-def _link(rng: random.Random, schemas: Dict[str, Table], items: Sequence[FromItem], new: int, scope: Sequence[FromItem]) -> Pred:
+# An equality joining item new to an earlier one, from item first on, on columns
+# of one type; a filter on the new item when no columns share a type.
+def _link(rng: random.Random, schemas: Dict[str, Table], items: Sequence[FromItem], new: int, scope: Sequence[FromItem],
+          first: int = 0) -> Pred:
     def joinable(it: FromItem) -> Tuple[Column, ...]:
         table = schemas[it.table]
         return table.columns[:1] if table.row_count > BIG_TABLE_ROWS else table.columns
 
-    pairs = [(j, a, b) for j in range(new) for a in joinable(items[j]) for b in joinable(items[new]) if a.base == b.base]
+    pairs = [(j, a, b) for j in range(first, new) for a in joinable(items[j]) for b in joinable(items[new]) if a.base == b.base]
     if not pairs:
         return _filter(rng, schemas, items[new], scope)
     preferred = [p for p in pairs if p[1].name == p[2].name]
@@ -270,16 +306,20 @@ def _items(rng: random.Random, schemas: Dict[str, Table]) -> List[FromItem]:
     return [FromItem(t, next(aliases) if a else None) for t, a in zip(tables, aliased)]
 
 
-# A query with no faults: joins linked, a few filters, columns or *, maybe ordered.
+# A clean query: joins linked, a few filters, columns, * or t.*, maybe sorted.
+# Three tables joined may start as two comma items, the JOIN chaining onto the second.
 def _clean_query(rng: random.Random, schemas: Dict[str, Table]) -> Query:
     items = _items(rng, schemas)
     joined = len(items) > 1 and rng.random() < 0.5
+    commas = 2 if joined and len(items) == 3 and rng.random() < 0.4 else 1
+    if not joined:
+        commas = len(items)
     ons: List[Tuple[Pred, ...]] = []
     where: List[Pred] = []
     for i in range(1, len(items)):
-        if joined:
-            scope = items[:i + 1]
-            on = [_link(rng, schemas, items, i, scope)]
+        if i >= commas:
+            scope = items[commas - 1:i + 1]
+            on = [_link(rng, schemas, items, i, scope, first=commas - 1)]
             if rng.random() < 0.2:
                 on.append(_filter(rng, schemas, items[i], scope))
             ons.append(tuple(on))
@@ -288,15 +328,25 @@ def _clean_query(rng: random.Random, schemas: Dict[str, Table]) -> Query:
     for _ in range(rng.choice((0, 0, 1, 1, 2))):
         where.append(_filter(rng, schemas, rng.choice(items), items))
 
+    def query(select: Tuple[SelectItem, ...], order: Tuple[Ref, ...]) -> Query:
+        return Query(tuple(items), select, joined, tuple(ons), tuple(where), order, rng.random() < 0.3, rng.random() < 0.3,
+                     commas if joined else 1)
+
     if rng.random() < 0.12:
-        return Query(tuple(items), (SelectItem(None),), joined, tuple(ons), tuple(where), (), rng.random() < 0.3, rng.random() < 0.3)
-    picks = [(it, rng.choice(schemas[it.table].columns).name) for it in (rng.choice(items) for _ in range(rng.randint(1, 4)))]
-    select = tuple(SelectItem(_ref(rng, schemas, it, col, items), f"c{n}" if rng.random() < 0.25 else None)
-                   for n, (it, col) in enumerate(picks, start=1))
+        return query((SelectItem(None),), ())
+    starred: List[FromItem] = []
+    if rng.random() < 0.12:
+        starred = [rng.choice(items)]
+    picks = [(it, rng.choice(schemas[it.table].columns).name) for it in (rng.choice(items) for _ in range(rng.randint(0 if starred else 1, 3)))]
+    select = tuple(SelectItem(None, star_of=it.range_name) for it in starred)
+    select += tuple(SelectItem(_ref(rng, schemas, it, col, items), f"c{n}" if rng.random() < 0.25 else None)
+                    for n, (it, col) in enumerate(picks, start=1))
     order: Tuple[Ref, ...] = ()
     if rng.random() < 0.4:
-        order = tuple(dict.fromkeys(Ref(col, it.range_name) for it, col in picks))
-    return Query(tuple(items), select, joined, tuple(ons), tuple(where), order, rng.random() < 0.3, rng.random() < 0.3)
+        # Every selected column, so ties are equal rows.
+        listed = [(it, c.name) for it in starred for c in schemas[it.table].columns] + picks
+        order = tuple(dict.fromkeys(Ref(col, it.range_name) for it, col in listed))
+    return query(select, order)
 
 
 # The places a reference can go wrong: (where, scope), where says which reference.
@@ -304,7 +354,7 @@ def _spots(q: Query) -> List[Tuple[Tuple, Sequence[FromItem]]]:
     spots = [(("select", i), q.items) for i, s in enumerate(q.select) if s.ref is not None]
     spots += [(("where", i), q.items) for i in range(len(q.where))]
     if q.joined:
-        spots += [(("on", j, k), q.items[:j + 2]) for j, on in enumerate(q.ons) for k in range(len(on))]
+        spots += [(("on", j, k), [q.items[i] for i in q.on_scope(j)]) for j, on in enumerate(q.ons) for k in range(len(on))]
     return spots
 
 
@@ -323,8 +373,50 @@ def _put(q: Query, spot: Tuple, ref: Ref) -> Query:
     return replace(q, ons=tuple(tuple(on) for on in ons))
 
 
+# q with one ON term replaced by pred.
+def _put_on(q: Query, j: int, k: int, pred: Pred) -> Query:
+    ons = [list(on) for on in q.ons]
+    ons[j][k] = pred
+    return replace(q, ons=tuple(tuple(on) for on in ons))
+
+
+# q with an ON term naming a later JOIN's table or an earlier comma item, which it can't
+# see; or a bare name one seen item shares with an unseen one, which reads the seen one.
+def _out_of_reach(rng: random.Random, schemas: Dict[str, Table], q: Query) -> Optional[Query]:
+    if not q.joined:
+        return None
+    spots = []
+    for j, on in enumerate(q.ons):
+        seen = q.on_scope(j)
+        hidden = [i for i in range(len(q.items)) if i not in seen]
+        spots += [(j, k, seen, hidden) for k in range(len(on)) if hidden]
+    if not spots:
+        return None
+    j, k, seen, hidden = rng.choice(spots)
+    visible = [q.items[i] for i in seen]
+    away = q.items[rng.choice(hidden)]
+
+    def owners(name: str, among: Sequence[FromItem]) -> int:
+        return sum(schemas[it.table].has(name) for it in among)
+
+    names = sorted({c.name for c in schemas[away.table].columns})
+    only_away = [n for n in names if owners(n, visible) == 0]
+    shared_once = [n for n in names if owners(n, visible) == 1]
+    roll = rng.random()
+    if roll < 0.4 or (not only_away and not shared_once):
+        return _put(q, ("on", j, k), Ref(rng.choice(names), away.range_name))
+    if roll < 0.7 and only_away or not shared_once:
+        return _put(q, ("on", j, k), Ref(rng.choice(only_away)))
+    name = rng.choice(shared_once)
+    owner = next(it for it in visible if schemas[it.table].has(name))
+    column = next(c for c in schemas[owner.table].columns if c.name == name)
+    return _put_on(q, j, k, Pred(Ref(name), rng.choice(OPS), _literal(rng, schemas[owner.table], column)))
+
+
 # q with one fault of this kind, or None when its shape can't take it.
 def _fault(rng: random.Random, schemas: Dict[str, Table], q: Query, kind: str) -> Optional[Query]:
+    if kind == "reach":
+        return _out_of_reach(rng, schemas, q)
     if kind == "42712":
         if len(q.items) < 2:
             return None
@@ -366,7 +458,7 @@ def _fault(rng: random.Random, schemas: Dict[str, Table], q: Query, kind: str) -
 # One names block: a clean query, maybe given one fault, with its predicted kind.
 def names_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[Query, "sql_file.Case"]:
     q = _clean_query(rng, schemas)
-    kind = rng.choices(["", "42702", "42703", "42P01", "42712"], weights=[50, 13, 13, 14, 10])[0]
+    kind = rng.choices(["", "42702", "42703", "42P01", "42712", "reach"], weights=[50, 13, 13, 14, 10, 12])[0]
     if kind:
         q = _fault(rng, schemas, q, kind) or q
     state = predict(q, schemas)

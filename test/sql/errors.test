@@ -43,11 +43,9 @@ error 42703 unknown column in ORDER BY
 SELECT id FROM t ORDER BY zz
 
 error 42702 bare name in two tables
-differs 12c: names bind by bare name, so this answers
 SELECT id FROM t, u WHERE t.id = u.id
 
 query o LEFT JOIN over shared names
-differs 12c: the LEFT JOIN guard refuses shared column names with 42702
 SELECT t.id, u.qty FROM t LEFT JOIN u ON t.id = u.id ORDER BY t.id
 ---- 2
 1|5

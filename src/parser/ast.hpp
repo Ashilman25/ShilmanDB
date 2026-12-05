@@ -26,12 +26,14 @@ struct ColumnRef : Expression {
     std::optional<std::string> table_name;
     std::string column_name;
     std::optional<uint32_t> bound_index;  // position in the schema this ref is read from; empty if unbound
+    uint32_t column_id{0};                // the plan column it reads (Column::id); 0 when not resolved
     ColumnRef() : Expression(ExprType::COLUMN_REF) {}
 
     [[nodiscard]] std::unique_ptr<Expression> Clone() const override {
         auto c = std::make_unique<ColumnRef>();
         c->table_name = table_name;
         c->column_name = column_name;
+        c->column_id = column_id;
         return c;
     }
 };
@@ -112,10 +114,13 @@ struct Aggregate : Expression {
 
 
 struct StarExpr : Expression {
+    std::optional<std::string> table;  // t.* names one FROM item; empty for *
     StarExpr() : Expression(ExprType::STAR) {}
 
     [[nodiscard]] std::unique_ptr<Expression> Clone() const override {
-        return std::make_unique<StarExpr>();
+        auto c = std::make_unique<StarExpr>();
+        c->table = table;
+        return c;
     }
 };
 
@@ -160,6 +165,7 @@ struct JoinClause {
 struct OrderByItem {
     std::unique_ptr<Expression> expr;
     bool ascending{true}; //true = asc, false = desc
+    std::optional<size_t> output;  // set by name resolution when the item names a select output
 };
 
 

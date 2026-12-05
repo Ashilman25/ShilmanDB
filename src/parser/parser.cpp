@@ -536,6 +536,14 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         if (current_token_.type == TokenType::DOT) {
             Advance();
 
+            // t.* lists one FROM item's columns
+            if (current_token_.type == TokenType::STAR) {
+                Advance();
+                auto star = std::make_unique<StarExpr>();
+                star->table = name;
+                return star;
+            }
+
             auto node = std::make_unique<ColumnRef>();
             node->table_name = name;
             node->column_name = current_token_.value;
