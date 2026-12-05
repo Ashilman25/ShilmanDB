@@ -1,15 +1,6 @@
 #!/usr/bin/env python3
-"""Records the SQL harness's .test files from Postgres 17, or checks them.
+#Records the SQL harness's .test files from Postgres 17, or checks them
 
-Loads test/sql/fixtures/ into a scratch database (C collation), runs every block, and
-rewrites each query block's column count and rows in place. An error block's code is
-checked, never written. When Postgres answers a block marked error, refuses a block
-marked query, or refuses with another code, the recorder stops and names the block; it
-never flips one. --check records into temporary copies and lists every block that
-would change.
-
-The session, the loaders, the cell format and the runner are bench/null_check/record_postgres.py's.
-"""
 from __future__ import annotations
 
 import argparse
@@ -35,6 +26,7 @@ Run = Callable[[str], Tuple[List[int], List[List[Optional[str]]]]]
 def _load(key: str, path: Path):
     if key in sys.modules:
         return sys.modules[key]
+    
     spec = importlib.util.spec_from_file_location(key, path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -91,6 +83,7 @@ def record_items(run: Run, items: Sequence, name: str) -> List:
         if isinstance(item, str):
             out.append(item)
             continue
+        
         where = _where(name, item)
         if item.kind == "query" and item.ordered and not ORDER_BY.search(item.sql):
             raise Stop(f"{where}: a 'query o' block needs an ORDER BY, or Postgres's row order is arbitrary")
@@ -103,10 +96,12 @@ def record_items(run: Run, items: Sequence, name: str) -> List:
                 raise Stop(f"{where}: Postgres refused it with {e.sqlstate} ({e}), the block says {item.state}") from e
             out.append(item)
             continue
+        
         if item.kind == "error":
             raise Stop(f"{where}: Postgres answered it ({len(raw)} rows), but the block says error {item.state}")
         if not oids and raw:
             raise Stop(f"{where}: Postgres answered {len(raw)} rows of no columns, which a .test file can't hold")
+        
         try:
             rows = nc.answer_rows(raw, oids, item.ordered)
         except ValueError as e:
@@ -136,6 +131,7 @@ def differences(recorded: Sequence[Tuple[Path, List]]) -> List[str]:
             sql_file.write(copy, items)
             if copy.read_bytes() == path.read_bytes():
                 continue
+            
             old = sql_file.cases_of(sql_file.read(path))
             new = sql_file.cases_of(items)
             changed = [f"differs: {_where(shown(path), b)}" for a, b in zip(old, new) if (a.rows, a.columns) != (b.rows, b.columns)]
@@ -161,8 +157,7 @@ def _summary(recorded: Sequence[Tuple[Path, List]]) -> str:
 
 
 def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Record the SQL harness's .test files from Postgres 17, or check them.",
-                                     epilog=f"Needs the baseline server running: {nc.START_COMMAND}")
+    parser = argparse.ArgumentParser(description="Record the SQL harness's .test files from Postgres 17, or check them.", epilog=f"Needs the baseline server running: {nc.START_COMMAND}")
     parser.add_argument("files", nargs="*", type=Path, help="the .test files (default: every test/sql/**/*.test)")
     parser.add_argument("--check", action="store_true", help="record into temp copies and list the blocks that would change")
     parser.add_argument("--port", type=int, default=nc.PG_PORT, help=f"the server's port (default: {nc.PG_PORT})")
@@ -193,6 +188,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except (Stop, sql_file.FormatError) as e:
         print(f"Stopped: {e}")
         return 1
+    
     print(_summary(recorded))
     if not args.check:
         for path, _ in recorded:

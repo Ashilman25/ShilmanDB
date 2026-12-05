@@ -1,13 +1,6 @@
 #!/usr/bin/env python3
-"""Writes a seeded .test file for the SQL harness, one topic at a time.
+#Writes a seeded .test file for the SQL harness, one topic at a time.
 
-    generate.py --topic names --seed 1 --count 200 [--out PATH]
-
-The default output is test/sql/generated/<topic>.test. Each block's kind (query, or
-error with its SQLSTATE) is predicted from the fixtures' schemas; the recorder proves
-the prediction, since it stops on any block Postgres disagrees with. Topics write only
-shapes the engine parses today, so a topic grows with the engine.
-"""
 from __future__ import annotations
 
 import argparse
@@ -29,6 +22,7 @@ def _load_sibling(name: str):
     key = f"sc_{name}"
     if key in sys.modules:
         return sys.modules[key]
+    
     spec = importlib.util.spec_from_file_location(key, HERE / f"{name}.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -151,7 +145,9 @@ def render(q: Query) -> str:
     if q.joined:
         source += "".join(
             f" {'INNER ' if q.inner else ''}JOIN {item(it)} ON " + " AND ".join(p.sql() for p in on)
-            for it, on in zip(q.items[q.comma_count:], q.ons))
+            for it, on in zip(q.items[q.comma_count:], q.ons)
+        )
+        
     sql = f"SELECT {select} FROM {source}"
     if q.where:
         sql += " WHERE " + " AND ".join(p.sql() for p in q.where)
@@ -167,6 +163,7 @@ def _ref_fault(ref: Ref, scope: Sequence[FromItem], schemas: Dict[str, Table]) -
         if not found:
             return "42P01"  # missing FROM-clause entry, or a table hidden by its alias
         return None if schemas[found[0].table].has(ref.column) else "42703"
+    
     owners = [it for it in scope if schemas[it.table].has(ref.column)]
     if not owners:
         return "42703"
@@ -187,20 +184,24 @@ def predict(q: Query, schemas: Dict[str, Table]) -> Optional[str]:
         if clashes(it, before):
             return "42712"
         before.append(it)
+        
     chain = [q.items[commas - 1]]
     if chain[0].table not in schemas:
         return "42P01"
+    
     for it, on in zip(q.items[commas:], q.ons):
         if it.table not in schemas:
             return "42P01"
         if clashes(it, chain):
             return "42712"
+        
         chain.append(it)
         for pred in on:
             for ref in pred.refs():
                 fault = _ref_fault(ref, chain, schemas)
                 if fault:
                     return fault
+                
     if any(clashes(it, before) for it in chain):
         return "42712"
 
@@ -209,9 +210,11 @@ def predict(q: Query, schemas: Dict[str, Table]) -> Optional[str]:
             if s.star_of is not None and all(it.range_name != s.star_of for it in q.items):
                 return "42P01"
             continue
+        
         fault = _ref_fault(s.ref, q.items, schemas)
         if fault:
             return fault
+        
     for ref in [r for p in q.where for r in p.refs()] + list(q.order):
         fault = _ref_fault(ref, q.items, schemas)
         if fault:
@@ -244,6 +247,7 @@ def _literal(rng: random.Random, table: Table, column: Column) -> str:
     own = [v for v in table.values.get(column.name, ()) if usable(v)]
     if not own or rng.random() < 0.3:
         return rng.choice(LITERALS[column.base])
+    
     value = rng.choice(own)
     if column.base == "VARCHAR":
         return "'" + value.replace("'", "''") + "'"
@@ -258,8 +262,7 @@ def _ref(rng: random.Random, schemas: Dict[str, Table], it: FromItem, column: st
 
 # An equality joining item new to an earlier one, from item first on, on columns
 # of one type; a filter on the new item when no columns share a type.
-def _link(rng: random.Random, schemas: Dict[str, Table], items: Sequence[FromItem], new: int, scope: Sequence[FromItem],
-          first: int = 0) -> Pred:
+def _link(rng: random.Random, schemas: Dict[str, Table], items: Sequence[FromItem], new: int, scope: Sequence[FromItem], first: int = 0) -> Pred:
     def joinable(it: FromItem) -> Tuple[Column, ...]:
         table = schemas[it.table]
         return table.columns[:1] if table.row_count > BIG_TABLE_ROWS else table.columns
@@ -301,6 +304,7 @@ def _items(rng: random.Random, schemas: Dict[str, Table]) -> List[FromItem]:
         tables = distinct(pool, 2)
     else:
         tables = distinct(small, 3)
+        
     aliased = [len(set(tables)) < len(tables) or rng.random() < 0.5 for _ in tables]
     aliases = iter(ALIASES)
     return [FromItem(t, next(aliases) if a else None) for t, a in zip(tables, aliased)]
@@ -314,6 +318,7 @@ def _clean_query(rng: random.Random, schemas: Dict[str, Table]) -> Query:
     commas = 2 if joined and len(items) == 3 and rng.random() < 0.4 else 1
     if not joined:
         commas = len(items)
+        
     ons: List[Tuple[Pred, ...]] = []
     where: List[Pred] = []
     for i in range(1, len(items)):
@@ -325,25 +330,25 @@ def _clean_query(rng: random.Random, schemas: Dict[str, Table]) -> Query:
             ons.append(tuple(on))
         else:
             where.append(_link(rng, schemas, items, i, items))
+            
     for _ in range(rng.choice((0, 0, 1, 1, 2))):
         where.append(_filter(rng, schemas, rng.choice(items), items))
 
     def query(select: Tuple[SelectItem, ...], order: Tuple[Ref, ...]) -> Query:
-        return Query(tuple(items), select, joined, tuple(ons), tuple(where), order, rng.random() < 0.3, rng.random() < 0.3,
-                     commas if joined else 1)
+        return Query(tuple(items), select, joined, tuple(ons), tuple(where), order, rng.random() < 0.3, rng.random() < 0.3, commas if joined else 1)
 
     if rng.random() < 0.12:
         return query((SelectItem(None),), ())
     starred: List[FromItem] = []
     if rng.random() < 0.12:
         starred = [rng.choice(items)]
+        
     picks = [(it, rng.choice(schemas[it.table].columns).name) for it in (rng.choice(items) for _ in range(rng.randint(0 if starred else 1, 3)))]
     select = tuple(SelectItem(None, star_of=it.range_name) for it in starred)
-    select += tuple(SelectItem(_ref(rng, schemas, it, col, items), f"c{n}" if rng.random() < 0.25 else None)
-                    for n, (it, col) in enumerate(picks, start=1))
+    select += tuple(SelectItem(_ref(rng, schemas, it, col, items), f"c{n}" if rng.random() < 0.25 else None) for n, (it, col) in enumerate(picks, start=1))
     order: Tuple[Ref, ...] = ()
+    
     if rng.random() < 0.4:
-        # Every selected column, so ties are equal rows.
         listed = [(it, c.name) for it in starred for c in schemas[it.table].columns] + picks
         order = tuple(dict.fromkeys(Ref(col, it.range_name) for it, col in listed))
     return query(select, order)
@@ -364,10 +369,12 @@ def _put(q: Query, spot: Tuple, ref: Ref) -> Query:
         select = list(q.select)
         select[spot[1]] = replace(select[spot[1]], ref=ref)
         return replace(q, select=tuple(select))
+    
     if spot[0] == "where":
         where = list(q.where)
         where[spot[1]] = replace(where[spot[1]], left=ref)
         return replace(q, where=tuple(where))
+    
     ons = [list(on) for on in q.ons]
     ons[spot[1]][spot[2]] = replace(ons[spot[1]][spot[2]], left=ref)
     return replace(q, ons=tuple(tuple(on) for on in ons))
@@ -390,6 +397,7 @@ def _out_of_reach(rng: random.Random, schemas: Dict[str, Table], q: Query) -> Op
         seen = q.on_scope(j)
         hidden = [i for i in range(len(q.items)) if i not in seen]
         spots += [(j, k, seen, hidden) for k in range(len(on)) if hidden]
+        
     if not spots:
         return None
     j, k, seen, hidden = rng.choice(spots)
@@ -403,10 +411,12 @@ def _out_of_reach(rng: random.Random, schemas: Dict[str, Table], q: Query) -> Op
     only_away = [n for n in names if owners(n, visible) == 0]
     shared_once = [n for n in names if owners(n, visible) == 1]
     roll = rng.random()
+    
     if roll < 0.4 or (not only_away and not shared_once):
         return _put(q, ("on", j, k), Ref(rng.choice(names), away.range_name))
     if roll < 0.7 and only_away or not shared_once:
         return _put(q, ("on", j, k), Ref(rng.choice(only_away)))
+    
     name = rng.choice(shared_once)
     owner = next(it for it in visible if schemas[it.table].has(name))
     column = next(c for c in schemas[owner.table].columns if c.name == name)
@@ -420,10 +430,10 @@ def _fault(rng: random.Random, schemas: Dict[str, Table], q: Query, kind: str) -
     if kind == "42712":
         if len(q.items) < 2:
             return None
+        
         k = rng.randrange(1, len(q.items))
         earlier = q.items[rng.randrange(k)]
         later = q.items[k]
-        # The later item takes the earlier one's range name; table names drop their alias.
         alias = None if later.table == earlier.range_name else earlier.range_name
         items = list(q.items)
         items[k] = FromItem(later.table, alias)
@@ -434,9 +444,9 @@ def _fault(rng: random.Random, schemas: Dict[str, Table], q: Query, kind: str) -
         return None
     spot, scope = rng.choice(spots)
     if kind == "42702":
-        shared = sorted({c.name for it in scope for c in schemas[it.table].columns
-                         if sum(schemas[s.table].has(c.name) for s in scope) > 1})
+        shared = sorted({c.name for it in scope for c in schemas[it.table].columns if sum(schemas[s.table].has(c.name) for s in scope) > 1})
         return _put(q, spot, Ref(rng.choice(shared))) if shared else None
+    
     if kind == "42703":
         it = rng.choice(list(scope))
         missing = sorted({c.name for t in schemas.values() for c in t.columns} - {c.name for c in schemas[it.table].columns})
@@ -446,6 +456,7 @@ def _fault(rng: random.Random, schemas: Dict[str, Table], q: Query, kind: str) -
         if choice < 0.6 or not missing:
             return _put(q, spot, Ref(rng.choice(UNKNOWN), it.range_name))
         return _put(q, spot, Ref(rng.choice(missing), it.range_name))
+    
     # 42P01: a qualifier naming nothing in FROM, or a table hidden behind its alias.
     hidden = [it for it in scope if it.alias and all(s.range_name != it.table for s in q.items)]
     column = rng.choice(schemas[scope[0].table].columns).name
@@ -478,11 +489,14 @@ def generate(topic: str, seed: int, count: int, schemas: Optional[Dict[str, Tabl
     make = TOPICS[topic]
     schemas = schemas or read_schemas()
     rng = random.Random(seed)
-    items: List = [f"# Generated by bench/sql_check/generate.py --topic {topic} --seed {seed} --count {count}.",
-                   "# Don't edit it by hand: change the generator, write the file again, then record it.",
-                   ""]
+    items: List = [
+        f"# Generated by bench/sql_check/generate.py --topic {topic} --seed {seed} --count {count}.",
+        "# Don't edit it by hand: change the generator, write the file again, then record it.",
+        ""
+    ]
     seen = set()
     draws = 0
+    
     while len(seen) < count:
         draws += 1
         if draws > 100 * count + 100:
@@ -496,8 +510,7 @@ def generate(topic: str, seed: int, count: int, schemas: Optional[Dict[str, Tabl
 
 
 def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Write a seeded .test file for the SQL harness.",
-                                     epilog="Then record it: .venv/bin/python bench/sql_check/record_postgres.py <file>")
+    parser = argparse.ArgumentParser(description="Write a seeded .test file for the SQL harness.", epilog="Then record it: .venv/bin/python bench/sql_check/record_postgres.py <file>")
     parser.add_argument("--topic", required=True, choices=sorted(TOPICS), help="what the queries exercise")
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--count", type=int, required=True, help="how many blocks")
@@ -512,6 +525,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     items = generate(args.topic, args.seed, args.count)
     sql_file.write(out, items)
     kinds: Dict[str, int] = {}
+    
     for case in sql_file.cases_of(items):
         key = case.state if case.kind == "error" else "query"
         kinds[key] = kinds.get(key, 0) + 1

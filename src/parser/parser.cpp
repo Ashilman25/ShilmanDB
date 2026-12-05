@@ -294,7 +294,6 @@ std::unique_ptr<Expression> Parser::ParseComparisonTail(std::unique_ptr<Expressi
 // The [NOT] BETWEEN, IN or LIKE that may follow an operand.
 // One never follows another without parentheses (Postgres takes one after an IN list)
 std::unique_ptr<Expression> Parser::ParseBetweenInLikeTail(std::unique_ptr<Expression> lhs) {
-    // In a = NOT b LIKE 'x' the NOT took the LIKE, so another can't follow
     if (ends_in_not_) return lhs;
 
     bool negated = false;

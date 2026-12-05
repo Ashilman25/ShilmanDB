@@ -139,6 +139,7 @@ std::optional<std::pair<uint32_t, uint32_t>> ResolveKeyColumns(const ColumnRef& 
         if (bi < split && ai >= split) return std::make_pair(bi, ai - split);
         return std::nullopt;
     }
+    
     const std::optional<uint32_t> a_left = FirstNamed(left, a.column_name);
     const std::optional<uint32_t> a_right = FirstNamed(right, a.column_name);
     const std::optional<uint32_t> b_left = FirstNamed(left, b.column_name);

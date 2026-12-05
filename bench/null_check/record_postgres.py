@@ -279,8 +279,7 @@ def _prepare(conn, tables: Optional[Sequence] = None) -> None:
 
 # A run(sql) on a fresh scratch database holding the tables; closed and dropped after.
 @contextmanager
-def scratch_runner(port: int, name: Optional[str] = None,
-                   tables: Optional[Sequence] = None) -> Iterator[Callable[[str], Tuple[List[int], List[List[Optional[str]]]]]]:
+def scratch_runner(port: int, name: Optional[str] = None, tables: Optional[Sequence] = None) -> Iterator[Callable[[str], Tuple[List[int], List[List[Optional[str]]]]]]:
     with scratch_database(port, name) as database:
         conn = _connect(database, port)
         try:
@@ -301,8 +300,7 @@ def server_problems(port: int) -> List[str]:
     try:
         import psycopg
     except ImportError as e:
-        return [f"No Postgres on port {port}. Start it with: {START_COMMAND}",
-                f"  (psycopg won't import, so run this from .venv: {e})"]
+        return [f"No Postgres on port {port}. Start it with: {START_COMMAND}", f"  (psycopg won't import, so run this from .venv: {e})"]
     try:
         _connect("postgres", port).close()
     except psycopg.OperationalError as e:

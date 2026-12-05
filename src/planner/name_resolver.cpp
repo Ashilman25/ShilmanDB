@@ -10,7 +10,6 @@ namespace shilmandb {
 
 namespace {
 
-// What one clause sees: the visible items, and how far the FROM list has reached.
 struct Reach {
     std::vector<size_t> visible;  // scope indexes, in scope order
     size_t known{0};              // items before this one are in the FROM list so far
@@ -20,7 +19,6 @@ class Resolver {
 public:
     explicit Resolver(const std::vector<ScopeItem>& scope) : scope_(scope) {}
 
-    // Resolves every column in expr. A bare star inside it is left for the planner.
     void Expr(Expression* expr, const Reach& reach) const {
         if (expr == nullptr) return;
         switch (expr->type) {
@@ -280,6 +278,7 @@ std::vector<std::string> OutputNames(const std::vector<SelectItem>& select_list)
     std::vector<std::string> aggregate_names;
     std::vector<std::string> out;
     out.reserve(select_list.size());
+    
     for (const SelectItem& item : select_list) {
         const std::string own = NameAggregates(item.expr.get(), seen, aggregate_names);
         if (item.alias) {

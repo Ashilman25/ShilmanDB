@@ -1,24 +1,3 @@
-"""Reads and writes the SQL harness's .test files, byte for byte.
-
-A file is blocks with comment and blank lines between them:
-
-    # a comment
-    query o optional label
-    differs <step>: why ShilmanDB's answer differs, on purpose
-    SELECT ...
-    ---- 2
-    1|\\N
-
-    error 42702 optional label
-    SELECT ...
-
-`query o` compares rows in order, `query u` as a multiset. "---- <n>" gives the answer's
-column count, then its rows follow. A block ends at a blank line or the end of the file.
-Cells are "|"-separated, \\N is NULL, and a row that is one empty string is written \\E,
-since a blank line would end the block. A query block with no "----" line isn't
-recorded yet. The reader refuses anything the writer wouldn't write, and the writer
-anything the reader couldn't read back, so files round-trip byte for byte.
-"""
 from __future__ import annotations
 
 import re
@@ -70,6 +49,7 @@ def read_row(line: str, where: str) -> Row:
     if line == EMPTY_ROW:
         return [""]
     row: Row = []
+    
     for cell in line.split("|"):
         if cell == NULL_TEXT:
             row.append(None)
@@ -86,16 +66,19 @@ def block_lines(case: Case) -> List[str]:
         lines = ["query " + ("o" if case.ordered else "u") + (f" {case.label}" if case.label else "")]
     else:
         lines = [f"error {case.state}" + (f" {case.label}" if case.label else "")]
+        
     if not (QUERY_HEADER if case.kind == "query" else ERROR_HEADER).fullmatch(lines[0]):
         raise FormatError(f"can't write a block that starts {lines[0]!r}")
     if case.differs is not None:
         lines.append(f"differs {case.differs}")
         if not DIFFERS_LINE.fullmatch(lines[-1]):
             raise FormatError(f"can't write the differs line {lines[-1]!r}")
+        
     for line in case.sql.split("\n"):
         if line == "" or line.startswith(("#", "differs", SEPARATOR)):
             raise FormatError(f"can't write the SQL line {line!r}: it would end or change the block")
         lines.append(line)
+        
     if case.rows is not None:
         if case.kind != "query" or case.columns is None:
             raise FormatError("only a query block with a column count has rows")
@@ -126,6 +109,7 @@ def render(items: Sequence[Item]) -> str:
         out += [line + "\n" for line in block_lines(item)]
         if i + 1 < len(items):
             out.append("\n")  # the blank line that ends the block
+            
     text = "".join(out)
     back = parse(text, "<written>")
     if len(back) != len(items) or not all(_same(a, b) for a, b in zip(items, back)):
@@ -138,6 +122,7 @@ def _header(line: str, number: int) -> Optional[Case]:
     m = QUERY_HEADER.fullmatch(line)
     if m:
         return Case("query", "", ordered=m.group(1) == "o", label=m.group(2), line=number)
+    
     m = ERROR_HEADER.fullmatch(line)
     if m:
         return Case("error", "", state=m.group(1), label=m.group(2), line=number)
@@ -150,6 +135,7 @@ def _block(lines: List[str], first: int, name: str) -> Case:
     case = _header(lines[0], first)
     if case is None:
         raise FormatError(f"{where}: a block starts with 'query o|u [label]' or 'error <SQLSTATE> [label]', not {lines[0]!r}")
+    
     body = lines[1:]
     if body and body[0].startswith("differs"):
         m = DIFFERS_LINE.fullmatch(body[0])
@@ -162,6 +148,7 @@ def _block(lines: List[str], first: int, name: str) -> Case:
     sql = body[:cut]
     if not sql:
         raise FormatError(f"{where}: the block has no SQL")
+    
     for line in sql:
         if line.startswith("#"):
             raise FormatError(f"{where}: a comment inside a block; comments go between blocks")
@@ -175,6 +162,7 @@ def _block(lines: List[str], first: int, name: str) -> Case:
         m = SEPARATOR_LINE.fullmatch(body[cut])
         if not m:
             raise FormatError(f"{where}: the rows start with '---- <column count>', not {body[cut]!r}")
+        
         case.columns = int(m.group(1))
         start = first + 1 + (case.differs is not None) + cut + 1  # the first row's line
         case.rows = [read_row(line, f"{name}:{start + i}") for i, line in enumerate(body[cut + 1:])]
@@ -189,6 +177,7 @@ def parse(text: str, name: str = "<text>") -> List[Item]:
         raise FormatError(f"{name}: a carriage return; lines end with a plain newline")
     if text and not text.endswith("\n"):
         raise FormatError(f"{name}: the last line has no newline")
+    
     lines = text.split("\n")[:-1]
     if lines and lines[-1] == "":
         raise FormatError(f"{name}:{len(lines)}: the file ends with a blank line")
@@ -202,6 +191,7 @@ def parse(text: str, name: str = "<text>") -> List[Item]:
             i += 1
             continue
         end = i
+        
         while end < len(lines) and lines[end] != "":
             end += 1
         items.append(_block(lines[i:end], i + 1, name))

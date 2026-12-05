@@ -846,8 +846,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         for (const auto& pred : table_predicates[i]) skip_hints.push_back(pred->Clone());
 
         std::vector<std::unique_ptr<Expression>> residual;
-        auto scan = IndexSelector::SelectScanStrategy(tables[i].table_name, scope[i].columns, table_predicates[i], residual, catalog_, scan_costs_,
-                                                      columnar_costs, columnar_costs != nullptr ? &read_columns[i] : nullptr);
+        auto scan = IndexSelector::SelectScanStrategy(tables[i].table_name, scope[i].columns, table_predicates[i], residual, catalog_, scan_costs_, columnar_costs, columnar_costs != nullptr ? &read_columns[i] : nullptr);
         // Only a table scan skips row groups; the filter built below still checks every row.
         if (scan->type == PlanNodeType::SEQ_SCAN) static_cast<SeqScanPlanNode*>(scan.get())->skip_conjuncts = std::move(skip_hints);
 
@@ -1169,9 +1168,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
                     break;
                 case Aggregate::Func::MIN:
                 case Aggregate::Func::MAX:
-                    col_type = aggs.exprs[i]
-                        ? ResolveExprType(aggs.exprs[i].get(), current->output_schema, count_type)
-                        : TypeId::INTEGER;
+                    col_type = aggs.exprs[i] ? ResolveExprType(aggs.exprs[i].get(), current->output_schema, count_type) : TypeId::INTEGER;
                     break;
             }
             const bool nullable = AggregateMayBeNull(aggs.funcs[i], aggs.exprs[i].get(), current->output_schema, global);
@@ -1209,9 +1206,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         std::vector<std::unique_ptr<Expression>> proj_exprs;
 
         for (auto& item : stmt.select_list) {
-            std::string col_name = item.alias.has_value()
-                ? item.alias.value()
-                : DeriveColumnName(item.expr.get());
+            std::string col_name = item.alias.has_value() ? item.alias.value() : DeriveColumnName(item.expr.get());
             auto col_type = ResolveExprType(item.expr.get(), current->output_schema, count_type);
 
             proj_columns.emplace_back(col_name, col_type, MayBeNull(*item.expr, current->output_schema));

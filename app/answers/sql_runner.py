@@ -45,9 +45,11 @@ def _without_fixed_traps(result):
     if evidence.get("left_join"):
         evidence["left_join_runs"] = True
         fixed.append(LEFT_TRAP)
+        
     if evidence.get("repeated_tables"):
         evidence["self_joins_run"] = True
         fixed += [REPEATED_TRAP.format(t) for t in evidence["repeated_tables"]]
+        
     if not any(evidence.get(k) for k in OTHER_TRAPS):
         return ck.CheckResult(result.name, "pass", "no engine traps", evidence)
 
