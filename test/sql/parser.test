@@ -1,0 +1,171 @@
+# Precedence: BETWEEN, IN and LIKE bind tighter than comparisons, as in Postgres.
+# Arithmetic binds tighter still; IS, NOT, AND and OR bind looser.
+# There is no TRUE literal yet, so a comparison such as (k = 1) stands in for a boolean.
+
+# BETWEEN, IN and LIKE on the left of a comparison
+
+query o BETWEEN then equals
+SELECT id FROM t WHERE id BETWEEN 1 AND 3 = (k = 1) ORDER BY 1
+---- 1
+1
+2
+4
+5
+7
+8
+10
+11
+12
+
+query o IN then equals
+SELECT id FROM t WHERE k IN (1, 2) = (b > 0) ORDER BY 1
+---- 1
+1
+4
+8
+11
+
+query o LIKE then equals
+SELECT id FROM t WHERE name LIKE 'a%' = (k = 1) ORDER BY 1
+---- 1
+1
+3
+5
+7
+8
+10
+12
+
+# On the right of a comparison
+
+query o equals then BETWEEN
+SELECT id FROM t WHERE (k = 1) = id BETWEEN 1 AND 3 ORDER BY 1
+---- 1
+1
+2
+4
+5
+7
+8
+10
+11
+12
+
+query o not equals then IN
+SELECT id FROM t WHERE (b > 0) <> k IN (1, 2) ORDER BY 1
+---- 1
+2
+5
+7
+10
+
+query o equals then LIKE
+SELECT id FROM t WHERE (k = 1) = name LIKE 'a%' ORDER BY 1
+---- 1
+1
+3
+5
+7
+8
+10
+12
+
+query o BETWEEN on both sides of a comparison
+SELECT id FROM t WHERE id BETWEEN 1 AND 3 = k BETWEEN 1 AND 1 ORDER BY 1
+---- 1
+1
+2
+4
+5
+7
+8
+10
+11
+12
+
+# The NOT forms
+
+query o NOT BETWEEN then equals
+SELECT id FROM t WHERE id NOT BETWEEN 1 AND 3 = (k = 1) ORDER BY 1
+---- 1
+3
+
+query o NOT IN then equals
+SELECT id FROM t WHERE k NOT IN (1, 2) = (b > 0) ORDER BY 1
+---- 1
+2
+5
+7
+10
+
+query o NOT LIKE then equals
+SELECT id FROM t WHERE name NOT LIKE 'a%' = (k = 1) ORDER BY 1
+---- 1
+2
+11
+
+query o equals then NOT LIKE
+SELECT id FROM t WHERE (k = 1) = name NOT LIKE 'a%' ORDER BY 1
+---- 1
+2
+11
+
+# Arithmetic binds tighter than BETWEEN and IN
+
+query o a sum as the upper bound of BETWEEN
+SELECT id FROM t WHERE id BETWEEN 1 AND 1 + 2 = (k = 1) ORDER BY 1
+---- 1
+1
+2
+4
+5
+7
+8
+10
+11
+12
+
+query o a sum on the left of IN
+SELECT id FROM t WHERE k + 1 IN (2, 3) = (b > 0) ORDER BY 1
+---- 1
+1
+4
+8
+11
+
+# IS and NOT bind looser than the comparison
+
+query o IS NULL over the comparison
+SELECT id FROM t WHERE id BETWEEN 1 AND 3 = (k = 1) IS NULL ORDER BY 1
+---- 1
+6
+9
+
+query o NOT over the comparison
+SELECT id FROM t WHERE NOT id BETWEEN 1 AND 3 = (k = 1) ORDER BY 1
+---- 1
+3
+
+query o the comparison inside an AND
+SELECT id FROM t WHERE k IN (1, 2) = (b > 0) AND id > 1 ORDER BY 1
+---- 1
+4
+8
+11
+
+# Nothing at this level follows a BETWEEN or LIKE without parentheses
+
+error 42601 LIKE after LIKE
+SELECT id FROM t WHERE name LIKE 'a%' LIKE 'b%'
+
+error 42601 IN after BETWEEN
+SELECT id FROM t WHERE id BETWEEN 1 AND 3 IN (1)
+
+error 42601 BETWEEN after LIKE
+SELECT id FROM t WHERE name LIKE 'a%' BETWEEN 'a' AND 'b'
+
+error 42601 NOT LIKE after BETWEEN
+SELECT id FROM t WHERE name BETWEEN 'a' AND 'c' NOT LIKE 'a%'
+
+error 42601 NOT IN after LIKE
+SELECT id FROM t WHERE name LIKE 'a%' NOT IN ('apple')

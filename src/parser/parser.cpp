@@ -238,56 +238,22 @@ std::unique_ptr<Expression> Parser::ParseIsNull() {
         node->negated = Match(TokenType::NOT);
         Expect(TokenType::NULL_LITERAL);
         node->operand = std::move(expr);
+        ends_in_not_ = false;  // IS NULL closes its operand
         expr = ParseComparisonTail(std::move(node));
     }
 
     return expr;
 }
 
-//comparisons like <, >, =, <=, >=, !=
+// Comparisons like <, >, =, <=, >=, <>
 std::unique_ptr<Expression> Parser::ParseComparison() {
     return ParseComparisonTail(ParseAddSub());
 }
 
-// The comparison, BETWEEN, IN or LIKE that may follow a left operand
+// Comparisons after a left operand. BETWEEN, IN and LIKE bind tighter, as in Postgres:
+// a LIKE 'x' = b reads as (a LIKE 'x') = b
 std::unique_ptr<Expression> Parser::ParseComparisonTail(std::unique_ptr<Expression> left) {
-    if (current_token_.type == TokenType::NOT) {
-        Token peek = lexer_.PeekToken();
-        if (peek.type == TokenType::BETWEEN) {
-            Advance();  // consume NOT (returns cached BETWEEN)
-            Advance();  // consume BETWEEN (reads next token from input)
-            return ParseBetweenTail(std::move(left), /*negated=*/true);
-        }
-        if (peek.type == TokenType::IN) {
-            Advance();  // consume NOT (returns cached IN)
-            Advance();  // consume IN (reads next token from input)
-            return ParseInTail(std::move(left), /*negated=*/true);
-        }
-        if (peek.type == TokenType::LIKE) {
-            Advance();  // consume NOT (returns cached LIKE)
-            Advance();  // consume LIKE (reads next token from input)
-            return ParseLikeTail(std::move(left), /*negated=*/true);
-        }
-
-    }
-
-    // BETWEEN —
-    if (current_token_.type == TokenType::BETWEEN) {
-        Advance();
-        return ParseBetweenTail(std::move(left), /*negated=*/false);
-    }
-
-    // IN
-    if (current_token_.type == TokenType::IN) {
-        Advance();
-        return ParseInTail(std::move(left), /*negated=*/false);
-    }
-
-    // LIKE
-    if (current_token_.type == TokenType::LIKE) {
-        Advance();
-        return ParseLikeTail(std::move(left), /*negated=*/false);
-    }
+    left = ParseBetweenInLikeTail(std::move(left));
 
     while (true) {
         BinaryOp::Op op;
@@ -315,13 +281,42 @@ std::unique_ptr<Expression> Parser::ParseComparisonTail(std::unique_ptr<Expressi
         }
         Advance();
 
-        auto right = ParseAddSub();
+        auto right = ParseBetweenInLikeTail(ParseAddSub());
         auto node = std::make_unique<BinaryOp>();
 
         node->op = op;
         node->left = std::move(left);
         node->right = std::move(right);
         left = std::move(node);
+    }
+}
+
+// The [NOT] BETWEEN, IN or LIKE that may follow an operand.
+// One never follows another without parentheses (Postgres takes one after an IN list)
+std::unique_ptr<Expression> Parser::ParseBetweenInLikeTail(std::unique_ptr<Expression> lhs) {
+    // In a = NOT b LIKE 'x' the NOT took the LIKE, so another can't follow
+    if (ends_in_not_) return lhs;
+
+    bool negated = false;
+    if (current_token_.type == TokenType::NOT) {
+        const TokenType next = lexer_.PeekToken().type;
+        if (next != TokenType::BETWEEN && next != TokenType::IN && next != TokenType::LIKE) return lhs;
+        Advance();  // consume NOT; the peeked keyword becomes current
+        negated = true;
+    }
+
+    switch (current_token_.type) {
+        case TokenType::BETWEEN:
+            Advance();
+            return ParseBetweenTail(std::move(lhs), negated);
+        case TokenType::IN:
+            Advance();
+            return ParseInTail(std::move(lhs), negated);
+        case TokenType::LIKE:
+            Advance();
+            return ParseLikeTail(std::move(lhs), negated);
+        default:
+            return lhs;
     }
 }
 
@@ -373,6 +368,7 @@ std::unique_ptr<Expression> Parser::ParseUnary() {
         auto node = std::make_unique<UnaryOp>();
         node->op = UnaryOp::Op::NOT;
         node->operand = ParseNot();
+        ends_in_not_ = true;
         return node;
     }
 
@@ -387,7 +383,9 @@ std::unique_ptr<Expression> Parser::ParseUnary() {
         return node;
     }
 
-    return ParsePrimary();
+    auto primary = ParsePrimary();
+    ends_in_not_ = false;
+    return primary;
 }
 
 
