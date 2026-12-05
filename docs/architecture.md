@@ -211,9 +211,9 @@ A miss served from the OS file cache costs about 0.56 µs (*measured*), so on ca
 
 ## Parser (`src/parser/`)
 
-A hand-written lexer and a recursive descent parser turn a `SELECT` into a `SelectStatement`: the select list (expressions, aliases, `*`), `FROM` tables, `JOIN ... ON` clauses (`INNER` or `LEFT`), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`.
+A hand-written lexer and a recursive descent parser turn a `SELECT` into a `SelectStatement`: the select list (expressions, aliases, `*` and `t.*`), `FROM` tables, `JOIN ... ON` clauses (`INNER` or `LEFT`), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`.
 
-Expressions are `ColumnRef`, `Literal`, `BinaryOp` (comparisons, `AND`/`OR`, arithmetic, `LIKE`), `UnaryOp` (`NOT`, negation), `NullTest` (`IS [NOT] NULL`), `Aggregate` (COUNT, SUM, AVG, MIN, MAX), `StarExpr` and `CaseExpression`; the `NULL` literal is a `Literal` holding a NULL value. `NOT` binds below comparisons and `IS NULL`, as in Postgres, so `NOT a = 1` means `NOT (a = 1)`. `BETWEEN` is rewritten to `>= AND <=` and `IN (...)` to a chain of `=` joined by `OR`. The negated forms work too: `NOT BETWEEN` and `NOT LIKE` wrap the same expression in `NOT`, and `NOT IN (...)` becomes a chain of `<>` joined by `AND`. `DATE 'YYYY-MM-DD'` becomes a date literal. Every node has `Clone()`.
+Expressions are `ColumnRef`, `Literal`, `BinaryOp` (comparisons, `AND`/`OR`, arithmetic, `LIKE`), `UnaryOp` (`NOT`, negation), `NullTest` (`IS [NOT] NULL`), `Aggregate` (COUNT, SUM, AVG, MIN, MAX), `StarExpr` and `CaseExpression`; the `NULL` literal is a `Literal` holding a NULL value. `NOT` binds below comparisons and `IS NULL`, as in Postgres, so `NOT a = 1` means `NOT (a = 1)`. `BETWEEN`, `IN` and `LIKE` bind tighter than comparisons, also as in Postgres, so `x BETWEEN 1 AND 2 = y` means `(x BETWEEN 1 AND 2) = y`. `BETWEEN` is rewritten to `>= AND <=` and `IN (...)` to a chain of `=` joined by `OR`. The negated forms work too: `NOT BETWEEN` and `NOT LIKE` wrap the same expression in `NOT`, and `NOT IN (...)` becomes a chain of `<>` joined by `AND`. `DATE 'YYYY-MM-DD'` becomes a date literal. Every node has `Clone()`. A syntax error is a `ParseException`, which names the line and column and carries SQLSTATE 42601 (see Engine, below).
 
 SQL is read-only: tables come in through `Database::LoadTable`, not `CREATE` or `INSERT`.
 
@@ -230,9 +230,18 @@ scan (SeqScan or IndexScan) per table
 
 Every planner the database makes (`Database::MakePlanner`) plans with **parallel planning** on and the columnar scan prices below. The planner still has its older path (parallel planning off, the old scan prices), used only by the test reference.
 
+### Name resolution
+
+Before any planning decision, `ResolveNames` (`name_resolver.{hpp,cpp}`) works out which table every column name belongs to, the way Postgres does. The scope is the `FROM` items in order, each with a range name (its alias, else its table name) and its columns.
+
+- `t.c` reads item `t`, and a bare `c` must be in exactly one item in reach. Errors use Postgres's codes and texts: 42702 `column reference "c" is ambiguous`, 42703 `column "c" does not exist`, 42P01 `missing FROM-clause entry for table "t"`, 42712 `table name "t" specified more than once`.
+- A join's `ON` sees only its own join so far: the last comma-separated table before the joins and the tables joined up to it. An `ON` that names a later table, or an earlier comma table, by its qualifier is refused with 42P01, as in Postgres; a bare name out of reach is 42703.
+- `SELECT *` and `t.*` expand into columns in `FROM` order.
+- Every column gets an id (`Column::id`, unique within a plan), and every reference records the id it reads (`ColumnRef::column_id`), the planner's own references included. So `SELECT count(x.a), count(y.a) FROM t x, t y` keeps two different columns even though both are named alike. Binding (below) goes by that id.
+
 ### Splitting the WHERE clause
 
-The `WHERE` clause is split at its top-level `AND`s. A condition on one table goes down to that table's scan. A condition on two or more tables waits for the join that brings in its last table. For an `OR` of `AND`s, the planner also adds what every branch shares and, for each table, the `OR` of each branch's own conditions on it, below the joins (`FactorOrConjuncts`); the original condition stays where it was. A condition that reads a `LEFT` join's right table is the exception: it waits in a `Filter` right above that join, and never becomes a scan filter, a zone-map skip, an index bound or an implied `OR` filter, since filtering that table early would drop rows the join should pad.
+The `WHERE` clause is split at its top-level `AND`s. A condition on one table goes down to that table's scan. A condition on two or more tables waits for the join that brings in its last table. An inner join's `ON` condition that reads fewer than two tables is placed the same way, as if it were written in `WHERE`. For an `OR` of `AND`s, the planner also adds what every branch shares and, for each table, the `OR` of each branch's own conditions on it, below the joins (`FactorOrConjuncts`); the original condition stays where it was. A condition that reads a `LEFT` join's right table is the exception: it waits in a `Filter` right above that join, and never becomes a scan filter, a zone-map skip, an index bound or an implied `OR` filter, since filtering that table early would drop rows the join should pad.
 
 ### Filtered row counts
 
@@ -264,7 +273,7 @@ At each join, every pending condition that uses the new table, at least one tabl
 
 Keep this split. Putting a non-equality condition inside the hash join condition once made TPC-H Q19 drastically slower. Each join node also records both inputs' row estimates; the hash join builds its table from the smaller one.
 
-A `LEFT` join is built from its own `ON` only, split at its `AND`s. A condition on its right table alone filters that table's scan; every other condition decides a match inside the join node (`join_type` `LEFT`): a column equality between the two sides is the hash key and the rest is checked per pair, or with no equality the join is a nested loop. None of them goes into a `Filter` above the join, which would drop the padded rows. Because table qualifiers are ignored when binding (below), a query with a `LEFT` join refuses a column name that two of its tables share. The test reference's planner refuses `LEFT JOIN`.
+A `LEFT` join is built from its own `ON` only, split at its `AND`s. A condition on its right table alone filters that table's scan; every other condition decides a match inside the join node (`join_type` `LEFT`): a column equality between the two sides is the hash key and the rest is checked per pair, or with no equality the join is a nested loop. None of them goes into a `Filter` above the join, which would drop the padded rows. The test reference's planner refuses `LEFT JOIN`.
 
 ### Scan choice and scan costs
 
@@ -293,7 +302,7 @@ The model is simple on purpose: one price for hits and misses, and positions ass
 `BindPlan` runs after every planning decision. It walks the plan and stores each column reference's position (`bound_index`), so the executor reads a column by index, never by name.
 
 - Filter, Aggregate, Projection and Sort bind against their child's output schema. HashJoin and NestedLoopJoin bind against their own (combined) output schema.
-- A name binds to the **first** column with that name; the table qualifier is ignored. An unknown name stays unbound, and the executor refuses it (`column '<name>' is not bound`).
+- A reference binds to the column whose id it recorded during name resolution, so two columns with the same name in different tables never mix. Only a reference with no id (a plan built by hand in a test) falls back to the first column with that name. An unknown name never gets this far: name resolution refuses it, and the executor's `column '<name>' is not bound` stays as a backstop.
 - A literal compared to a bound column (`=`, `<>`, `<`, `>`, `<=`, `>=`) is converted once to the column's type when that is a widening (or a date string to a DATE). A conversion that fails leaves the literal alone, so a bad date still fails at run time.
 - A `Clone()` of an expression is unbound.
 
@@ -368,6 +377,8 @@ With `QueryOptions::analyze`, each plan node's rows and time are recorded. A nod
 - `LoadTable(name, schema, file, delimiter)` or `LoadTable(name, schema, file, LoadOptions)`: bulk-loads a delimited file as a columnar table and commits it to the file. Loading the same name again with the same columns replaces the table atomically.
 - `SetDefaultMemoryLimit(bytes)` and `SetTempDirectory(dir)`.
 
+**Errors.** Every query error is a `DatabaseException` carrying a Postgres SQLSTATE, the five-character code tools read instead of the message (`State()`; the codes are in `src/common/sql_state.hpp`): 42601 a syntax error, 42703 an unknown column, 42P01 an unknown table, 22012 a division by zero, 0A000 SQL that isn't supported yet, XX000 an internal check. A code raised on a worker thread reaches the caller unchanged. Newer messages, such as name resolution's, use Postgres's wording; older ones keep their text. Storage and catalog errors keep a default code for now (XX000, or 58030 for I/O).
+
 `QueryOptions` holds the mode (`ExecutionMode::PARALLEL`, its only value), a forced join order, `analyze`, `use_learned_join` (true by default; false plans with the classical optimizer even when a model is loaded), `threads`, `memory_limit` and `spill_everything` (for tests). `LoadOptions` holds the storage (`StorageKind::COLUMNAR`, its only value), the delimiter, the loader's threads and an optional text that means NULL.
 
 ## Learned Components
@@ -407,10 +418,9 @@ Each falls back to a simple choice if inference fails. On the row store V2 spent
 
 The main gaps today (all from the code):
 
-- **Only `LEFT` outer joins.** `LEFT [OUTER] JOIN` works with either build side, spilled or not, but a query with one runs its joins in written order (a query mixing inner and `LEFT` joins can get a slower plan) and refuses a column name two of its tables share. `RIGHT` and `FULL JOIN` are parse errors. NULLs themselves follow the SQL standard: queries read them, three-valued logic, aggregates that skip them (NULL over no rows, `COUNT` 0), one NULL group, NULLs last when sorting ascending, and indexes over the non-NULL keys.
+- **Only `LEFT` outer joins.** `LEFT [OUTER] JOIN` works with either build side, spilled or not, but a query with one runs its joins in written order (a query mixing inner and `LEFT` joins can get a slower plan). `RIGHT` and `FULL JOIN` are parse errors. NULLs themselves follow the SQL standard: queries read them, three-valued logic, aggregates that skip them (NULL over no rows, `COUNT` 0), one NULL group, NULLs last when sorting ascending, and indexes over the non-NULL keys.
 - **No NULL statistics.** `IS NULL` and `IS NOT NULL` are priced at flat rates, zone maps don't skip on them, and `IS NULL` scans the table.
-- **No functions** (`extract`, `substring`, casts), no `DISTINCT`, subqueries, `WITH`, set operations or window functions. A few shapes the parser accepts are refused when the plan is compiled, such as `GROUP BY` on an expression and `HAVING` with an aggregate.
-- **Table qualifiers are ignored when binding**, so two joined tables with the same column name read the wrong column (a query with a `LEFT` join refuses such a name instead). TPC-H's prefixed names (`l_`, `o_`, ...) avoid it.
+- **No functions** (`extract`, `substring`, casts), no `DISTINCT`, subqueries, `WITH`, set operations or window functions. A few shapes the parser accepts are refused with SQLSTATE 0A000, such as `GROUP BY` on an expression, `HAVING` with an aggregate and `ORDER BY` a column position.
 - **Joins written in `WHERE`** are priced as joins, but the learned path's check counts only `ON` links, so such a query always gets the classical order.
 - **Read-only SQL.** No `CREATE`, `INSERT`, `UPDATE` or `DELETE`; tables are bulk-loaded.
 - **One query at a time,** and the buffer pool's single latch limits scaling past about 6-8 threads.
