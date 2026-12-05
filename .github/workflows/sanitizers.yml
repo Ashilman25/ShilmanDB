@@ -16,7 +16,7 @@ concurrency:
 
 env:
   FULL_RUN: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'sanitizers-full') }}
-  SUBSET_TESTS: '(^|/)(Parallel[A-Za-z]*Test|BufferPoolConcurrentTest)\.'
+  SUBSET_TESTS: '(^|/)(Parallel[A-Za-z]*Test|BufferPoolConcurrentTest|BulkLoaderTest)\.'
   CC: clang-18
   CXX: clang++-18
   TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
