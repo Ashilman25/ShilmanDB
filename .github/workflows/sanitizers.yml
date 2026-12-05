@@ -1,0 +1,113 @@
+name: Sanitizers
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: '0 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.ref) }}${{ github.event.action == 'labeled' && github.event.label.name != 'sanitizers-full' && format('-label-{0}', github.event.label.name) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FULL_RUN: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'sanitizers-full') }}
+  SUBSET_TESTS: '(^|/)(Parallel[A-Za-z]*Test|BufferPoolConcurrentTest)\.'
+  CC: clang-18
+  CXX: clang++-18
+  TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+  ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+  UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
+jobs:
+  # ThreadSanitizer, Debug
+  tsan:
+    if: github.event.action != 'labeled' || github.event.label.name == 'sanitizers-full'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'sanitizers-full')) && 150 || 45 }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Ninja and clang 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang-18 libclang-rt-18-dev
+
+      # TSan's runtime can't map its memory with the kernel's default address randomization
+      - name: Lower address randomization
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Cache googletest and dbgen
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/_deps
+            /tmp/tpch-dbgen
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakeLists.txt', 'bench/tpch/generate_tpch_data.sh') }}
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSHILMANDB_BUILD_BENCH=OFF -DSHILMANDB_SANITIZER=thread
+
+      # Test discovery runs each new binary with a 5 s limit; a slower second pass gets past a timeout there
+      - name: Build
+        run: cmake --build build || cmake --build build -j 2
+
+      - name: Generate TPC-H SF=0.01 data
+        run: bash bench/tpch/generate_tpch_data.sh 0.01
+
+      - name: Run C++ tests
+        working-directory: build
+        run: |
+          set -o pipefail
+          if [ "$FULL_RUN" = "true" ]; then pattern=(); else pattern=(-R "$SUBSET_TESTS"); fi
+          ctest -j 4 --no-tests=error --output-on-failure "${pattern[@]}" | tee ctest.log
+
+      - name: Check no test skipped except the known ones
+        run: bash scripts/ci_check_skips.sh build/ctest.log
+
+  # AddressSanitizer and UndefinedBehaviorSanitizer together, Debug
+  asan-ubsan:
+    if: github.event.action != 'labeled' || github.event.label.name == 'sanitizers-full'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'sanitizers-full')) && 150 || 45 }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Ninja and clang 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang-18 libclang-rt-18-dev
+
+      - name: Lower address randomization
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Cache googletest and dbgen
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/_deps
+            /tmp/tpch-dbgen
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakeLists.txt', 'bench/tpch/generate_tpch_data.sh') }}
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSHILMANDB_BUILD_BENCH=OFF -DSHILMANDB_SANITIZER=address
+
+      - name: Build
+        run: cmake --build build || cmake --build build -j 2
+
+      - name: Generate TPC-H SF=0.01 data
+        run: bash bench/tpch/generate_tpch_data.sh 0.01
+
+      - name: Run C++ tests
+        working-directory: build
+        run: |
+          set -o pipefail
+          if [ "$FULL_RUN" = "true" ]; then pattern=(); else pattern=(-R "$SUBSET_TESTS"); fi
+          ctest -j 4 --no-tests=error --output-on-failure "${pattern[@]}" | tee ctest.log
+
+      - name: Check no test skipped except the known ones
+        run: bash scripts/ci_check_skips.sh build/ctest.log
