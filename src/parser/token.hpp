@@ -29,14 +29,34 @@ enum class TokenType {
     END_OF_INPUT, INVALID,
 
     // Later keywords, kept last so parse errors keep their token numbers
-    NULL_LITERAL, IS, OUTER, RIGHT, FULL
+    NULL_LITERAL, IS, OUTER, RIGHT, FULL,
+    DISTINCT, OFFSET, FETCH, FIRST, NEXT, ROW, ROWS, ONLY, ALL, TIES, NULLS, LAST,
+    TRUE_LITERAL, FALSE_LITERAL
 };
+
+// Keywords that still work as names: columns, tables and aliases
+constexpr bool IsNonReservedKeyword(TokenType type) {
+    switch (type) {
+        case TokenType::FIRST:
+        case TokenType::LAST:
+        case TokenType::NEXT:
+        case TokenType::ROW:
+        case TokenType::ROWS:
+        case TokenType::ONLY:
+        case TokenType::TIES:
+        case TokenType::NULLS:
+            return true;
+        default:
+            return false;
+    }
+}
 
 struct Token {
     TokenType type;
     std::string value;
     size_t line;
     size_t column;
+    std::string word{};  // an identifier or keyword as written, so a keyword can be a name
 };
 
 

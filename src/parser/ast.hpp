@@ -40,8 +40,16 @@ struct ColumnRef : Expression {
 
 struct Literal : Expression {
     Value value;
-    std::optional<std::string> text;  // a decimal literal as written; only the parallel executor reads it
+    std::optional<std::string> text;  // as written, for a decimal or for TRUE / FALSE
     Literal() : Expression(ExprType::LITERAL) {}
+
+    // An INTEGER or BIGINT literal written as a number, not TRUE or FALSE
+    [[nodiscard]] bool IsWrittenInteger() const {
+        return !text && (value.type_ == TypeId::INTEGER || value.type_ == TypeId::BIGINT);
+    }
+
+    // TRUE or FALSE, held as INTEGER 1 or 0
+    [[nodiscard]] bool IsTrueOrFalse() const { return text == "true" || text == "false"; }
 
     [[nodiscard]] std::unique_ptr<Expression> Clone() const override {
         auto c = std::make_unique<Literal>();
@@ -102,12 +110,14 @@ struct Aggregate : Expression {
     Func func;
 
     std::unique_ptr<Expression> arg; //nullptr for COUNT(*)
+    bool distinct{false};            // agg(DISTINCT x): over the distinct values only
     Aggregate() : Expression(ExprType::AGGREGATE) {}
 
     [[nodiscard]] std::unique_ptr<Expression> Clone() const override {
         auto c = std::make_unique<Aggregate>();
         c->func = func;
         c->arg = arg ? arg->Clone() : nullptr;
+        c->distinct = distinct;
         return c;
     }
 };
@@ -165,19 +175,24 @@ struct JoinClause {
 struct OrderByItem {
     std::unique_ptr<Expression> expr;
     bool ascending{true}; //true = asc, false = desc
+    std::optional<bool> nulls_first;  // NULLS FIRST / LAST as written; empty takes the default
     std::optional<size_t> output;  // set by name resolution when the item names a select output
 };
 
 
 struct SelectStatement {
+    bool distinct{false};  // SELECT DISTINCT; DISTINCT ON fills distinct_on instead
+    std::vector<std::unique_ptr<Expression>> distinct_on;
     std::vector<SelectItem> select_list;
-    std::vector<TableRef> from_clause;
+    std::vector<TableRef> from_clause;  // empty for a SELECT with no FROM
     std::vector<JoinClause> joins;
     std::unique_ptr<Expression> where_clause;
     std::vector<std::unique_ptr<Expression>> group_by;
     std::unique_ptr<Expression> having;
     std::vector<OrderByItem> order_by;
-    std::optional<int64_t> limit;
+    std::unique_ptr<Expression> limit;   // null for none; LIMIT ALL is a NULL literal
+    bool fetch{false};                   // the limit was written FETCH FIRST n ROWS ONLY
+    std::unique_ptr<Expression> offset;  // null for none
 };
 
 

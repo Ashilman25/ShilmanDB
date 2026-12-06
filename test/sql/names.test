@@ -307,7 +307,6 @@ SELECT t.id FROM t, u WHERE 1 = 0
 ---- 1
 
 query u WHERE false
-differs 12c 42703: TRUE and FALSE aren't keywords yet, so false is an unknown column (42703)
 SELECT id FROM t WHERE false
 ---- 1
 

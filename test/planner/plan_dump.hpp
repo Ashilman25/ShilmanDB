@@ -102,7 +102,7 @@ inline std::string ExprText(const Expression* expr) {
         }
         case ExprType::AGGREGATE: {
             const auto* agg = static_cast<const Aggregate*>(expr);
-            return FuncText(agg->func) + "(" + (agg->arg ? ExprText(agg->arg.get()) : "*") + ")";
+            return FuncText(agg->func) + "(" + (agg->distinct ? "DISTINCT " : "") + (agg->arg ? ExprText(agg->arg.get()) : "*") + ")";
         }
         case ExprType::STAR:
             return "*";

@@ -1053,12 +1053,117 @@ TEST_F(PlannerTest, OrderByPositionIsRefused) {
         EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
     }
 
+    // TRUE and FALSE aren't positions: as in Postgres, a non-integer constant is refused.
+    for (const std::string sql : {"SELECT id FROM t ORDER BY true", "SELECT id, k FROM t ORDER BY k, false DESC", "SELECT id FROM t ORDER BY (TRUE)"}) {
+        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "42601 non-integer constant in ORDER BY") << sql;
+        EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), "42601 non-integer constant in ORDER BY") << sql;
+        Planner bare(db.GetCatalog());
+        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), "42601 non-integer constant in ORDER BY") << sql;
+    }
+    const QueryResult not_true = db.ExecuteSQL("SELECT id FROM t ORDER BY NOT true, id DESC");
+    ASSERT_EQ(not_true.tuples.size(), 3u);
+    EXPECT_EQ(not_true.tuples[0].GetValue(not_true.schema, 0).integer_, 3);
+
     // A bad name comes first, as in Postgres, and other constant keys still sort.
     EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL("SELECT zz FROM t ORDER BY 1"); }), "42703 column \"zz\" does not exist");
     const QueryResult constant = db.ExecuteSQL("SELECT id, k FROM t ORDER BY 1 + 0, k DESC");
     ASSERT_EQ(constant.tuples.size(), 3u);
     EXPECT_EQ(constant.tuples[0].GetValue(constant.schema, 0).integer_, 3);
     EXPECT_EQ(constant.tuples[2].GetValue(constant.schema, 0).integer_, 2);
+}
+
+// Shapes that parse but aren't built yet: both planners refuse each with 0A000.
+TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
+    Database db(test_file_);
+    test::LoadColumnarInts(db, "t", Schema({Column("id", TypeId::INTEGER), Column("k", TypeId::INTEGER)}), {{1, 20}, {2, 10}, {3, 30}});
+    const auto state_of = [](const std::function<void()>& fn) -> std::string {
+        try {
+            fn();
+        } catch (const DatabaseException& e) {
+            return std::string(e.State().Code()) + " " + e.what();
+        }
+        return "no error";
+    };
+
+    const std::string expression_limit = "0A000 a LIMIT other than a non-negative integer isn't supported yet";
+    const std::pair<std::string, std::string> cases[] = {
+        {"SELECT DISTINCT id FROM t", "0A000 DISTINCT isn't supported yet"},
+        {"SELECT DISTINCT * FROM t ORDER BY id", "0A000 DISTINCT isn't supported yet"},
+        {"SELECT DISTINCT ON (k) id, k FROM t ORDER BY k", "0A000 DISTINCT ON isn't supported yet"},
+        {"SELECT COUNT(DISTINCT k) FROM t", "0A000 DISTINCT inside an aggregate isn't supported yet"},
+        {"SELECT k, SUM(DISTINCT id) + 1 FROM t GROUP BY k", "0A000 DISTINCT inside an aggregate isn't supported yet"},
+        {"SELECT k FROM t GROUP BY k HAVING COUNT(DISTINCT id) > 1", "0A000 DISTINCT inside an aggregate isn't supported yet"},
+        {"SELECT k FROM t GROUP BY k ORDER BY MAX(DISTINCT id)", "0A000 DISTINCT inside an aggregate isn't supported yet"},
+        {"SELECT id FROM t ORDER BY id NULLS FIRST", "0A000 NULLS FIRST isn't supported yet"},
+        {"SELECT id, k FROM t ORDER BY k, id DESC NULLS LAST", "0A000 NULLS LAST isn't supported yet"},
+        {"SELECT id FROM t ORDER BY id OFFSET 1", "0A000 OFFSET isn't supported yet"},
+        {"SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 0 ROWS", "0A000 OFFSET isn't supported yet"},
+        {"SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY", "0A000 FETCH isn't supported yet"},
+        {"SELECT id FROM t FETCH NEXT ROW ONLY", "0A000 FETCH isn't supported yet"},
+        {"SELECT id FROM t LIMIT ALL", "0A000 LIMIT ALL isn't supported yet"},
+        {"SELECT id FROM t LIMIT NULL", "0A000 LIMIT ALL isn't supported yet"},
+        {"SELECT id FROM t ORDER BY id LIMIT 1 + 1", expression_limit},
+        {"SELECT id FROM t LIMIT 1.5", expression_limit},
+        {"SELECT id FROM t LIMIT -1", expression_limit},
+        {"SELECT id FROM t LIMIT k", expression_limit},
+        {"SELECT id FROM t LIMIT true", expression_limit},
+        {"SELECT id FROM t ORDER BY id LIMIT FALSE", expression_limit},
+        {"SELECT id FROM t LIMIT (2)", "no error"},
+    };
+    for (const auto& c : cases) {
+        const std::string& sql = c.first;
+        const std::string& refused = c.second;
+        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), refused) << sql;
+        EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), refused) << sql;
+        Planner bare(db.GetCatalog());
+        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
+    }
+
+    // A bad name comes first wherever names resolve.
+    for (const std::string sql : {"SELECT DISTINCT zz FROM t", "SELECT COUNT(DISTINCT zz) FROM t", "SELECT id FROM t ORDER BY zz NULLS FIRST",
+                                  "SELECT zz FROM t OFFSET 1", "SELECT zz FROM t LIMIT ALL"}) {
+        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "42703 column \"zz\" does not exist") << sql;
+    }
+
+    // WITH TIES is a parse error, and a query with no FROM keeps its old refusal.
+    EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL("SELECT id FROM t ORDER BY id FETCH FIRST 1 ROWS WITH TIES"); }),
+              "0A000 Parse error at line 1, column 49: WITH TIES isn't supported yet");
+    for (const std::string sql : {"SELECT 1", "SELECT 1 + 2 AS x WHERE false", "SELECT COUNT(*)"}) {
+        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "0A000 No tables in FROM clause") << sql;
+        Planner bare(db.GetCatalog());
+        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), "0A000 No tables in FROM clause") << sql;
+    }
+
+    // What answers as before: LIMIT n, ALL, TRUE and FALSE.
+    const auto count_of = [&](const std::string& sql) { return db.ExecuteSQL(sql).tuples.size(); };
+    EXPECT_EQ(count_of("SELECT id FROM t ORDER BY id LIMIT 2"), 2u);
+    EXPECT_EQ(count_of("SELECT id FROM t LIMIT 0"), 0u);
+    EXPECT_EQ(count_of("SELECT id FROM t ORDER BY id LIMIT 3000000000"), 3u);
+    EXPECT_EQ(count_of("SELECT ALL id FROM t"), 3u);
+    EXPECT_EQ(count_of("SELECT id FROM t WHERE true"), 3u);
+    EXPECT_EQ(count_of("SELECT id FROM t WHERE false"), 0u);
+    EXPECT_EQ(count_of("SELECT id FROM t WHERE k > 15 AND TRUE"), 2u);
+
+    // TRUE and FALSE answer through the bare planner and the reference too.
+    for (const std::string sql : {"SELECT id FROM t WHERE true", "SELECT id FROM t WHERE false", "SELECT id FROM t WHERE k > 15 AND TRUE"}) {
+        Planner bare_where(db.GetCatalog());
+        EXPECT_EQ(state_of([&] { (void)bare_where.Plan(std::move(*Parser(sql).Parse())); }), "no error") << sql;
+        EXPECT_EQ(reference::RunQuery(db, sql).tuples.size(), db.ExecuteSQL(sql).tuples.size()) << sql;
+    }
+    EXPECT_EQ(reference::RunQuery(db, "SELECT id FROM t WHERE true").tuples.size(), 3u);
+    EXPECT_EQ(reference::RunQuery(db, "SELECT id FROM t WHERE false").tuples.size(), 0u);
+
+    // Any word is a column after a dot, as in Postgres.
+    EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL("SELECT t.distinct FROM t"); }), "42703 column t.distinct does not exist");
+    const QueryResult counted = db.ExecuteSQL("SELECT COUNT(ALL k) FROM t");
+    ASSERT_EQ(counted.tuples.size(), 1u);
+    EXPECT_EQ(counted.tuples[0].GetValue(counted.schema, 0).bigint_, 3);
+
+    // The bare planner keeps LIMIT n too.
+    Planner bare(db.GetCatalog());
+    const auto plan = bare.Plan(std::move(*Parser("SELECT id FROM t LIMIT 3000000000").Parse()));
+    ASSERT_EQ(plan->type, PlanNodeType::LIMIT);
+    EXPECT_EQ(static_cast<const LimitPlanNode&>(*plan).limit, 3000000000);
 }
 
 // With a LEFT join anywhere the joins run as written: no search, no model.

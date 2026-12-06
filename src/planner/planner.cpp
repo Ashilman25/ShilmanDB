@@ -330,27 +330,63 @@ auto IsEquiJoin(const Expression* expr) -> bool {
 
 
 // Tree-walking aggregate detector. Returns true if `expr` contains an
-// Aggregate node anywhere in its tree.
-bool HasAggregate(const Expression* expr) {
+// Aggregate node anywhere in its tree (only agg(DISTINCT x) when distinct_only).
+bool HasAggregate(const Expression* expr, bool distinct_only = false) {
     if (!expr) return false;
-    if (dynamic_cast<const Aggregate*>(expr)) return true;
+    if (const auto* agg = dynamic_cast<const Aggregate*>(expr)) return !distinct_only || agg->distinct;
 
     if (const auto* bin = dynamic_cast<const BinaryOp*>(expr)) {
-        return HasAggregate(bin->left.get()) || HasAggregate(bin->right.get());
+        return HasAggregate(bin->left.get(), distinct_only) || HasAggregate(bin->right.get(), distinct_only);
     }
     if (const auto* un = dynamic_cast<const UnaryOp*>(expr)) {
-        return HasAggregate(un->operand.get());
+        return HasAggregate(un->operand.get(), distinct_only);
     }
     if (const auto* test = dynamic_cast<const NullTest*>(expr)) {
-        return HasAggregate(test->operand.get());
+        return HasAggregate(test->operand.get(), distinct_only);
     }
     if (const auto* ce = dynamic_cast<const CaseExpression*>(expr)) {
         for (const auto& [cond, result] : ce->when_clauses) {
-            if (HasAggregate(cond.get()) || HasAggregate(result.get())) return true;
+            if (HasAggregate(cond.get(), distinct_only) || HasAggregate(result.get(), distinct_only)) return true;
         }
-        return HasAggregate(ce->else_clause.get());
+        return HasAggregate(ce->else_clause.get(), distinct_only);
     }
     return false;
+}
+
+// The row count of LIMIT n, a non-negative integer written as a number;
+// empty for any other LIMIT.
+std::optional<int64_t> LimitCount(const Expression* limit) {
+    const auto* lit = dynamic_cast<const Literal*>(limit);
+    if (lit == nullptr || !lit->IsWrittenInteger()) return std::nullopt;
+    const int64_t count = lit->value.type_ == TypeId::INTEGER ? lit->value.integer_ : lit->value.bigint_;
+    return count >= 0 ? std::optional<int64_t>(count) : std::nullopt;
+}
+
+// Refuses the query shapes that parse but neither planner builds yet.
+void RefuseShapesNotBuilt(const SelectStatement& stmt) {
+    const auto refuse = [](const std::string& shape) {
+        throw DatabaseException(sqlstate::kFeatureNotSupported, shape + " isn't supported yet");
+    };
+    if (stmt.distinct) refuse("DISTINCT");
+    if (!stmt.distinct_on.empty()) refuse("DISTINCT ON");
+
+    const auto distinct_in = [](const auto& items) {
+        return std::any_of(items.begin(), items.end(), [](const auto& item) { return HasAggregate(item.expr.get(), true); });
+    };
+    if (distinct_in(stmt.select_list) || distinct_in(stmt.order_by) || HasAggregate(stmt.having.get(), true)) {
+        refuse("DISTINCT inside an aggregate");
+    }
+
+    for (const auto& item : stmt.order_by) {
+        if (item.nulls_first) refuse(*item.nulls_first ? "NULLS FIRST" : "NULLS LAST");
+    }
+
+    if (stmt.fetch) refuse("FETCH");
+    if (stmt.limit && !LimitCount(stmt.limit.get())) {
+        const auto* lit = dynamic_cast<const Literal*>(stmt.limit.get());
+        refuse(lit != nullptr && lit->value.IsNull() ? "LIMIT ALL" : "a LIMIT other than a non-negative integer");
+    }
+    if (stmt.offset) refuse("OFFSET");
 }
 
 // The aggregates a query computes, each with its output column's name and id.
@@ -701,10 +737,12 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     ResolveNames(stmt, scope);
     for (const auto& item : stmt.order_by) {
         const auto* lit = dynamic_cast<const Literal*>(item.expr.get());
-        if (lit != nullptr && (lit->value.type_ == TypeId::INTEGER || lit->value.type_ == TypeId::BIGINT)) {
+        if (lit != nullptr && lit->IsWrittenInteger()) {
             throw DatabaseException(sqlstate::kFeatureNotSupported, "ORDER BY position isn't supported yet");
         }
+        if (lit != nullptr && lit->IsTrueOrFalse()) throw DatabaseException(sqlstate::kSyntaxError, "non-integer constant in ORDER BY");
     }
+    RefuseShapesNotBuilt(stmt);
 #ifndef NDEBUG
     // ORDER BY matched these names; the projection below must give exactly them.
     const std::vector<std::string> visible_names = OutputNames(stmt.select_list);
@@ -1276,8 +1314,10 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     }
 
 
-    if (stmt.limit.has_value()) {
-        auto limit_node = std::make_unique<LimitPlanNode>(current->output_schema, stmt.limit.value());
+    if (stmt.limit) {
+        const std::optional<int64_t> count = LimitCount(stmt.limit.get());
+        if (!count) throw DatabaseException(sqlstate::kInternalError, "the planner can't build a LIMIT other than a non-negative integer");
+        auto limit_node = std::make_unique<LimitPlanNode>(current->output_schema, *count);
         limit_node->children.push_back(std::move(current));
         current = std::move(limit_node);
     }

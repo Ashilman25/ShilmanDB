@@ -1,6 +1,10 @@
 #include "parser/parser.hpp"
 #include "parser/parse_exception.hpp"
 #include "types/value.hpp"
+#include <algorithm>
+#include <cctype>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace shilmandb {
@@ -31,6 +35,51 @@ bool Parser::Match(TokenType type) {
     return false;
 }
 
+// True when the current token can be a name: an identifier or a non-reserved keyword
+bool Parser::AtName() const {
+    return current_token_.type == TokenType::IDENTIFIER || IsNonReservedKeyword(current_token_.type);
+}
+
+// Takes a name as written, or fails as Expect(IDENTIFIER) does
+std::string Parser::ExpectName() {
+    if (!AtName()) Expect(TokenType::IDENTIFIER);
+    std::string name = current_token_.word;
+    Advance();
+    return name;
+}
+
+// Takes any word as written, keywords too, as a column after a qualifier's dot
+std::string Parser::ExpectLabel() {
+    if (current_token_.word.empty()) Expect(TokenType::IDENTIFIER);
+    std::string label = current_token_.word;
+    Advance();
+    return label;
+}
+
+// The token after AS: a name as written, or any other token's text
+std::string Parser::TakeAlias() {
+    std::string alias = AtName() ? current_token_.word : current_token_.value;
+    Advance();
+    return alias;
+}
+
+// A syntax error at the current token
+void Parser::FailAtCurrent() const {
+    throw ParseException(sqlstate::kSyntaxError, "Unexpected token '" + current_token_.value + "'", current_token_.line, current_token_.column);
+}
+
+// A number token, as a signed FETCH count needs
+static bool IsNumber(TokenType type) {
+    return type == TokenType::INTEGER_LITERAL || type == TokenType::FLOAT_LITERAL;
+}
+
+// A name token spelling this word in any case, for words that aren't keywords yet
+static bool IsWord(const Token& token, const std::string& upper) {
+    if (token.type != TokenType::IDENTIFIER || token.value.size() != upper.size()) return false;
+    const auto same = [](char u, char c) { return u == std::toupper(static_cast<unsigned char>(c)); };
+    return std::equal(upper.begin(), upper.end(), token.value.begin(), same);
+}
+
 
 std::unique_ptr<SelectStatement> Parser::Parse() {
     Advance();  
@@ -47,11 +96,26 @@ std::unique_ptr<SelectStatement> Parser::ParseSelect() {
     Expect(TokenType::SELECT);
 
     auto stmt = std::make_unique<SelectStatement>();
+    if (Match(TokenType::DISTINCT)) {
+        if (Match(TokenType::ON)) {
+            Expect(TokenType::LPAREN);
+            do {
+                stmt->distinct_on.push_back(ParseExpression());
+            } while (Match(TokenType::COMMA));
+            Expect(TokenType::RPAREN);
+        } else {
+            stmt->distinct = true;
+        }
+    } else {
+        (void)Match(TokenType::ALL);  // ALL is the default
+    }
     stmt->select_list = ParseSelectList();
 
-    Expect(TokenType::FROM);
-    stmt->from_clause = ParseFromClause();
-    stmt->joins = ParseJoins();
+    // FROM is optional, as in SELECT 1
+    if (Match(TokenType::FROM)) {
+        stmt->from_clause = ParseFromClause();
+        stmt->joins = ParseJoins();
+    }
 
     if (current_token_.type == TokenType::WHERE) {
         stmt->where_clause = ParseWhereClause();
@@ -65,9 +129,7 @@ std::unique_ptr<SelectStatement> Parser::ParseSelect() {
     if (current_token_.type == TokenType::ORDER) {
         stmt->order_by = ParseOrderBy();
     }
-    if (current_token_.type == TokenType::LIMIT) {
-        stmt->limit = ParseLimit();
-    }
+    ParsePaging(*stmt);
 
     return stmt;
 }
@@ -87,11 +149,9 @@ std::vector<SelectItem> Parser::ParseSelectList() {
         }
 
         if (Match(TokenType::AS)) {
-            item.alias = current_token_.value;
-            Advance();
-        } else if (current_token_.type == TokenType::IDENTIFIER) {
-            item.alias = current_token_.value;
-            Advance();
+            item.alias = TakeAlias();
+        } else if (AtName()) {
+            item.alias = ExpectName();
         }
 
         items.push_back(std::move(item));
@@ -106,15 +166,12 @@ std::vector<TableRef> Parser::ParseFromClause() {
 
     do {
         TableRef ref;
-        ref.table_name = current_token_.value;
-        Expect(TokenType::IDENTIFIER);
+        ref.table_name = ExpectName();
 
         if (Match(TokenType::AS)) {
-            ref.alias = current_token_.value;
-            Advance();
-        } else if (current_token_.type == TokenType::IDENTIFIER) {
-            ref.alias = current_token_.value;
-            Advance();
+            ref.alias = TakeAlias();
+        } else if (AtName()) {
+            ref.alias = ExpectName();
         }
 
         tables.push_back(std::move(ref));
@@ -155,15 +212,12 @@ std::vector<JoinClause> Parser::ParseJoins() {
 
         JoinClause join;
         join.join_type = join_type;
-        join.right_table.table_name = current_token_.value;
-        Expect(TokenType::IDENTIFIER);
+        join.right_table.table_name = ExpectName();
 
         if (Match(TokenType::AS)) {
-            join.right_table.alias = current_token_.value;
-            Advance();
-        } else if (current_token_.type == TokenType::IDENTIFIER) {
-            join.right_table.alias = current_token_.value;
-            Advance();
+            join.right_table.alias = TakeAlias();
+        } else if (AtName()) {
+            join.right_table.alias = ExpectName();
         }
 
         Expect(TokenType::ON);
@@ -181,8 +235,8 @@ std::unique_ptr<Expression> Parser::ParseWhereClause() {
 }
 
 
-std::unique_ptr<Expression> Parser::ParseExpression() {
-    auto left = ParseAndExpr();
+std::unique_ptr<Expression> Parser::ParseExpression(std::unique_ptr<Expression> first) {
+    auto left = ParseAndExpr(std::move(first));
 
     while (current_token_.type == TokenType::OR) {
         Advance();
@@ -199,8 +253,8 @@ std::unique_ptr<Expression> Parser::ParseExpression() {
     return left;
 }
 
-std::unique_ptr<Expression> Parser::ParseAndExpr() {
-    auto left = ParseNot();
+std::unique_ptr<Expression> Parser::ParseAndExpr(std::unique_ptr<Expression> first) {
+    auto left = ParseNot(std::move(first));
 
     while (current_token_.type == TokenType::AND) {
         Advance();
@@ -219,8 +273,8 @@ std::unique_ptr<Expression> Parser::ParseAndExpr() {
 
 // NOT binds looser than IS NULL and comparisons,
 // so NOT a = 1 is NOT (a = 1)
-std::unique_ptr<Expression> Parser::ParseNot() {
-    if (current_token_.type != TokenType::NOT) return ParseIsNull();
+std::unique_ptr<Expression> Parser::ParseNot(std::unique_ptr<Expression> first) {
+    if (first || current_token_.type != TokenType::NOT) return ParseIsNull(std::move(first));
     Advance();
 
     auto node = std::make_unique<UnaryOp>();
@@ -230,8 +284,8 @@ std::unique_ptr<Expression> Parser::ParseNot() {
 }
 
 // A comparison followed by IS [NOT] NULL tests, each of which may be compared again
-std::unique_ptr<Expression> Parser::ParseIsNull() {
-    auto expr = ParseComparison();
+std::unique_ptr<Expression> Parser::ParseIsNull(std::unique_ptr<Expression> first) {
+    auto expr = ParseComparison(std::move(first));
 
     while (Match(TokenType::IS)) {
         auto node = std::make_unique<NullTest>();
@@ -246,49 +300,46 @@ std::unique_ptr<Expression> Parser::ParseIsNull() {
 }
 
 // Comparisons like <, >, =, <=, >=, <>
-std::unique_ptr<Expression> Parser::ParseComparison() {
-    return ParseComparisonTail(ParseAddSub());
+std::unique_ptr<Expression> Parser::ParseComparison(std::unique_ptr<Expression> first) {
+    return ParseComparisonTail(ParseAddSub(std::move(first)));
 }
 
-// Comparisons after a left operand. BETWEEN, IN and LIKE bind tighter, as in Postgres:
-// a LIKE 'x' = b reads as (a LIKE 'x') = b
+// The comparison operator a token spells, if any
+static std::optional<BinaryOp::Op> ComparisonOp(TokenType type) {
+    switch (type) {
+        case TokenType::EQUALS:
+            return BinaryOp::Op::EQ;
+        case TokenType::NOT_EQUALS:
+            return BinaryOp::Op::NEQ;
+        case TokenType::LESS_THAN:
+            return BinaryOp::Op::LT;
+        case TokenType::GREATER_THAN:
+            return BinaryOp::Op::GT;
+        case TokenType::LESS_EQUAL:
+            return BinaryOp::Op::LTE;
+        case TokenType::GREATER_EQUAL:
+            return BinaryOp::Op::GTE;
+        default:
+            return std::nullopt;
+    }
+}
+
+// One comparison after an operand; BETWEEN, IN and LIKE bind tighter, as in Postgres.
+// a LIKE 'x' = b is (a LIKE 'x') = b; comparisons don't chain
 std::unique_ptr<Expression> Parser::ParseComparisonTail(std::unique_ptr<Expression> left) {
     left = ParseBetweenInLikeTail(std::move(left));
 
-    while (true) {
-        BinaryOp::Op op;
-        switch (current_token_.type) {
-            case TokenType::EQUALS:        
-                op = BinaryOp::Op::EQ;  
-                break;
-            case TokenType::NOT_EQUALS:    
-                op = BinaryOp::Op::NEQ; 
-                break;
-            case TokenType::LESS_THAN:     
-                op = BinaryOp::Op::LT;  
-                break;
-            case TokenType::GREATER_THAN:  
-                op = BinaryOp::Op::GT;  
-                break;
-            case TokenType::LESS_EQUAL:    
-                op = BinaryOp::Op::LTE; 
-                break;
-            case TokenType::GREATER_EQUAL: 
-                op = BinaryOp::Op::GTE; 
-                break;
-            default: 
-                return left;
-        }
-        Advance();
+    const auto op = ComparisonOp(current_token_.type);
+    if (!op) return left;
+    Advance();
 
-        auto right = ParseBetweenInLikeTail(ParseAddSub());
-        auto node = std::make_unique<BinaryOp>();
+    auto node = std::make_unique<BinaryOp>();
+    node->op = *op;
+    node->left = std::move(left);
+    node->right = ParseBetweenInLikeTail(ParseAddSub());
 
-        node->op = op;
-        node->left = std::move(left);
-        node->right = std::move(right);
-        left = std::move(node);
-    }
+    if (ComparisonOp(current_token_.type)) FailAtCurrent();
+    return node;
 }
 
 // The [NOT] BETWEEN, IN or LIKE that may follow an operand.
@@ -320,8 +371,8 @@ std::unique_ptr<Expression> Parser::ParseBetweenInLikeTail(std::unique_ptr<Expre
 }
 
 //parse +, -
-std::unique_ptr<Expression> Parser::ParseAddSub() {
-    auto left = ParseMulDiv();
+std::unique_ptr<Expression> Parser::ParseAddSub(std::unique_ptr<Expression> first) {
+    auto left = ParseMulDiv(std::move(first));
 
     while (current_token_.type == TokenType::PLUS || current_token_.type == TokenType::MINUS) {
         auto op = (current_token_.type == TokenType::PLUS) ? BinaryOp::Op::ADD : BinaryOp::Op::SUB;
@@ -340,8 +391,8 @@ std::unique_ptr<Expression> Parser::ParseAddSub() {
 }
 
 //parse *, /
-std::unique_ptr<Expression> Parser::ParseMulDiv() {
-    auto left = ParseUnary();
+std::unique_ptr<Expression> Parser::ParseMulDiv(std::unique_ptr<Expression> first) {
+    auto left = first ? std::move(first) : ParseUnary();
 
     while (current_token_.type == TokenType::STAR || current_token_.type == TokenType::SLASH) {
         auto op = (current_token_.type == TokenType::STAR) ? BinaryOp::Op::MUL : BinaryOp::Op::DIV;
@@ -446,6 +497,16 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         return std::make_unique<Literal>();
     }
 
+    // TRUE and FALSE: INTEGER 1 and 0, as predicates give them, marked by their text
+    if (current_token_.type == TokenType::TRUE_LITERAL || current_token_.type == TokenType::FALSE_LITERAL) {
+        const bool truth = current_token_.type == TokenType::TRUE_LITERAL;
+        auto node = std::make_unique<Literal>();
+        node->value = Value(static_cast<int32_t>(truth ? 1 : 0));
+        node->text = truth ? "true" : "false";
+        Advance();
+        return node;
+    }
+
     // String literal
     if (current_token_.type == TokenType::STRING_LITERAL) {
         auto node = std::make_unique<Literal>();
@@ -507,6 +568,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
 
     // agg funcs: COUNT, SUM, AVG, MIN, MAX
     if (IsAggregateFunc(current_token_.type)) {
+        const Token name = current_token_;
         auto func = ToAggregateFunc(current_token_.type);
         Advance();
         Expect(TokenType::LPAREN);
@@ -517,7 +579,14 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         if (func == Aggregate::Func::COUNT && current_token_.type == TokenType::STAR) {
             Advance();
             node->arg = nullptr;
+        } else if (current_token_.type == TokenType::STAR) {
+            // As in Postgres: SUM(*) asks for a SUM with no argument
+            std::string lower = name.value;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+            throw ParseException(sqlstate::kUndefinedFunction, "function " + lower + "() does not exist", name.line, name.column);
         } else {
+            node->distinct = Match(TokenType::DISTINCT);
+            if (!node->distinct) (void)Match(TokenType::ALL);  // agg(ALL x) is agg(x)
             node->arg = ParseExpression();
         }
 
@@ -526,9 +595,8 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
     }
 
     // col ref, identifier or table.column
-    if (current_token_.type == TokenType::IDENTIFIER) {
-        std::string name = current_token_.value;
-        Advance();
+    if (AtName()) {
+        std::string name = ExpectName();
 
         if (current_token_.type == TokenType::DOT) {
             Advance();
@@ -543,9 +611,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
 
             auto node = std::make_unique<ColumnRef>();
             node->table_name = name;
-            node->column_name = current_token_.value;
-
-            Expect(TokenType::IDENTIFIER);
+            node->column_name = ExpectLabel();
             return node;
         }
 
@@ -554,13 +620,8 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         return node;
     }
 
-    //star
-    if (current_token_.type == TokenType::STAR) {
-        Advance();
-        return std::make_unique<StarExpr>();
-    }
-
-    throw ParseException(sqlstate::kSyntaxError, "Unexpected token '" + current_token_.value + "'", current_token_.line, current_token_.column);
+    // A bare star stands only as a whole select item or in COUNT(*)
+    FailAtCurrent();
 }
 
 //parse group by expressions
@@ -601,28 +662,128 @@ std::vector<OrderByItem> Parser::ParseOrderBy() {
             Advance();
         }
 
+        if (Match(TokenType::NULLS)) {
+            if (Match(TokenType::FIRST)) {
+                item.nulls_first = true;
+            } else if (Match(TokenType::LAST)) {
+                item.nulls_first = false;
+            } else {
+                FailAtCurrent();
+            }
+        }
+
         items.push_back(std::move(item));
     } while (Match(TokenType::COMMA));
 
     return items;
 }
 
-//limit expr
-std::optional<int64_t> Parser::ParseLimit() {
-    Expect(TokenType::LIMIT);
-
-    if (current_token_.type != TokenType::INTEGER_LITERAL) {
-        throw ParseException(sqlstate::kSyntaxError, "Expected integer after LIMIT", current_token_.line, current_token_.column);
+// LIMIT, OFFSET and FETCH: at most one limit and one offset, in either order
+void Parser::ParsePaging(SelectStatement& stmt) {
+    while (true) {
+        switch (current_token_.type) {
+            case TokenType::LIMIT:
+            case TokenType::FETCH:
+                if (stmt.limit) FailAtCurrent();
+                stmt.fetch = current_token_.type == TokenType::FETCH;
+                stmt.limit = stmt.fetch ? ParseFetch() : ParseLimit();
+                break;
+            case TokenType::OFFSET:
+                if (stmt.offset) FailAtCurrent();
+                stmt.offset = ParseOffset();
+                break;
+            default:
+                return;
+        }
     }
+}
 
-    int64_t val;
+// LIMIT n or ALL, which is a NULL literal. A leading integer is read
+// as 64 bits, so LIMIT takes any count it took before
+std::unique_ptr<Expression> Parser::ParseLimit() {
+    Expect(TokenType::LIMIT);
+    if (Match(TokenType::ALL)) return std::make_unique<Literal>();
+    if (current_token_.type != TokenType::INTEGER_LITERAL) return ParseExpression();
+
+    int64_t count = 0;
     try {
-        val = std::stoll(current_token_.value);
+        count = std::stoll(current_token_.value);
     } catch (const std::out_of_range&) {
         throw ParseException(sqlstate::kNumericValueOutOfRange, "LIMIT value out of range: " + current_token_.value, current_token_.line, current_token_.column);
     }
     Advance();
-    return val;
+
+    auto literal = std::make_unique<Literal>();
+    literal->value = count <= std::numeric_limits<int32_t>::max() ? Value(static_cast<int32_t>(count)) : Value(count);
+    ends_in_not_ = false;
+    return ParseExpression(std::move(literal));
+}
+
+// OFFSET n [ROW | ROWS]. As in Postgres,
+// only a lone value comes before ROW or ROWS
+std::unique_ptr<Expression> Parser::ParseOffset() {
+    Expect(TokenType::OFFSET);
+    const bool lone_start = current_token_.type != TokenType::NOT &&
+                            (current_token_.type != TokenType::MINUS || IsNumber(lexer_.PeekToken().type));
+    if (!lone_start) return ParseExpression();
+
+    auto value = ParseFetchValue();
+    if (MatchRowOrRows()) return value;
+
+    value = ParseExpression(std::move(value));
+    if (current_token_.type == TokenType::ROW || current_token_.type == TokenType::ROWS) FailAtCurrent();
+    return value;
+}
+
+// FETCH {FIRST | NEXT} [n] {ROW | ROWS} ONLY,
+// with one row when n is left out
+std::unique_ptr<Expression> Parser::ParseFetch() {
+    Expect(TokenType::FETCH);
+    if (!Match(TokenType::FIRST) && !Match(TokenType::NEXT)) FailAtCurrent();
+
+    std::unique_ptr<Expression> count;
+    const TokenType next = lexer_.PeekToken().type;
+    const bool at_rows = current_token_.type == TokenType::ROW || current_token_.type == TokenType::ROWS;
+    if (at_rows && next != TokenType::ROW && next != TokenType::ROWS) {
+        auto one = std::make_unique<Literal>();
+        one->value = Value(int32_t{1});
+        count = std::move(one);
+    } else {
+        count = ParseFetchValue();
+    }
+    if (!MatchRowOrRows()) FailAtCurrent();
+
+    // WITH isn't a keyword yet, so it comes as a name
+    if (IsWord(current_token_, "WITH")) {
+        const Token with = current_token_;
+        Advance();
+        Expect(TokenType::TIES);
+        throw ParseException(sqlstate::kFeatureNotSupported, "WITH TIES isn't supported yet", with.line, with.column);
+    }
+    Expect(TokenType::ONLY);
+    return count;
+}
+
+// A FETCH count, or a value before ROW or ROWS:
+// a primary or a signed number
+std::unique_ptr<Expression> Parser::ParseFetchValue() {
+    std::unique_ptr<Expression> value;
+    if (Match(TokenType::MINUS)) {
+        if (!IsNumber(current_token_.type)) FailAtCurrent();
+        auto negate = std::make_unique<UnaryOp>();
+        negate->op = UnaryOp::Op::NEGATE;
+        negate->operand = ParsePrimary();
+        value = std::move(negate);
+    } else {
+        value = ParsePrimary();
+    }
+    ends_in_not_ = false;
+    return value;
+}
+
+// Takes ROW or ROWS, which mean the same
+bool Parser::MatchRowOrRows() {
+    return Match(TokenType::ROW) || Match(TokenType::ROWS);
 }
 
 // Desugar `lhs BETWEEN low AND high` into `(lhs >= low) AND (lhs <= high)`.

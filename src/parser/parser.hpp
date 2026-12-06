@@ -22,6 +22,11 @@ private:
     void Advance();
     void Expect(TokenType type);
     [[nodiscard]] bool Match(TokenType type);
+    [[nodiscard]] bool AtName() const;
+    [[nodiscard]] std::string ExpectName();
+    [[nodiscard]] std::string ExpectLabel();
+    [[nodiscard]] std::string TakeAlias();
+    [[noreturn]] void FailAtCurrent() const;
 
     [[nodiscard]] std::unique_ptr<SelectStatement> ParseSelect();
     [[nodiscard]] std::vector<SelectItem> ParseSelectList();
@@ -29,26 +34,32 @@ private:
     [[nodiscard]] std::vector<JoinClause> ParseJoins();
 
     [[nodiscard]] std::unique_ptr<Expression> ParseWhereClause();
-    [[nodiscard]] std::unique_ptr<Expression> ParseExpression();
-    [[nodiscard]] std::unique_ptr<Expression> ParseAndExpr();
-    [[nodiscard]] std::unique_ptr<Expression> ParseNot();
-    [[nodiscard]] std::unique_ptr<Expression> ParseIsNull();
-    [[nodiscard]] std::unique_ptr<Expression> ParseComparison();
+    // Each level below can resume from an operand already parsed, passed as first
+    [[nodiscard]] std::unique_ptr<Expression> ParseExpression(std::unique_ptr<Expression> first = nullptr);
+    [[nodiscard]] std::unique_ptr<Expression> ParseAndExpr(std::unique_ptr<Expression> first = nullptr);
+    [[nodiscard]] std::unique_ptr<Expression> ParseNot(std::unique_ptr<Expression> first = nullptr);
+    [[nodiscard]] std::unique_ptr<Expression> ParseIsNull(std::unique_ptr<Expression> first = nullptr);
+    [[nodiscard]] std::unique_ptr<Expression> ParseComparison(std::unique_ptr<Expression> first = nullptr);
     [[nodiscard]] std::unique_ptr<Expression> ParseComparisonTail(std::unique_ptr<Expression> left);
     [[nodiscard]] std::unique_ptr<Expression> ParseBetweenInLikeTail(std::unique_ptr<Expression> lhs);
     [[nodiscard]] std::unique_ptr<Expression> ParseBetweenTail(std::unique_ptr<Expression> lhs, bool negated);
     [[nodiscard]] std::unique_ptr<Expression> ParseInTail(std::unique_ptr<Expression> lhs, bool negated);
     [[nodiscard]] std::unique_ptr<Expression> ParseLikeTail(std::unique_ptr<Expression> lhs, bool negated);
 
-    [[nodiscard]] std::unique_ptr<Expression> ParseAddSub();
-    [[nodiscard]] std::unique_ptr<Expression> ParseMulDiv();
+    [[nodiscard]] std::unique_ptr<Expression> ParseAddSub(std::unique_ptr<Expression> first = nullptr);
+    [[nodiscard]] std::unique_ptr<Expression> ParseMulDiv(std::unique_ptr<Expression> first = nullptr);
     [[nodiscard]] std::unique_ptr<Expression> ParseUnary();
     [[nodiscard]] std::unique_ptr<Expression> ParsePrimary();
     
     [[nodiscard]] std::vector<std::unique_ptr<Expression>> ParseGroupBy();
     [[nodiscard]] std::unique_ptr<Expression> ParseHaving();
     [[nodiscard]] std::vector<OrderByItem> ParseOrderBy();
-    [[nodiscard]] std::optional<int64_t> ParseLimit();
+    void ParsePaging(SelectStatement& stmt);
+    [[nodiscard]] std::unique_ptr<Expression> ParseLimit();
+    [[nodiscard]] std::unique_ptr<Expression> ParseOffset();
+    [[nodiscard]] std::unique_ptr<Expression> ParseFetch();
+    [[nodiscard]] std::unique_ptr<Expression> ParseFetchValue();
+    [[nodiscard]] bool MatchRowOrRows();
 };
 
 }  // namespace shilmandb
