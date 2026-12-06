@@ -92,7 +92,7 @@ struct LimitPlanNode : PlanNode {
     LimitPlanNode(Schema schema, int64_t lim) : PlanNode(PlanNodeType::LIMIT, std::move(schema)), limit(lim) {}
 };
 
-// The first row of each run of equal keys; its child, a sort, makes the runs.
+// The first row of each run of equal keys; a child sort makes the runs.
 struct DistinctOnPlanNode : PlanNode {
     std::vector<std::unique_ptr<Expression>> on_exprs;  // the keys, over the sort's output; NULLs are equal
     DistinctOnPlanNode(Schema schema, std::vector<std::unique_ptr<Expression>> keys) : PlanNode(PlanNodeType::DISTINCT_ON, std::move(schema)), on_exprs(std::move(keys)) {}

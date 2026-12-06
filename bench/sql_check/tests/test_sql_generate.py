@@ -91,7 +91,63 @@ def test_every_shape_appears():
     # Every ordered block sorts by each of its outputs, by position or name, so its order is total.
     for case in cases:
         if case.kind == "query" and case.ordered:
-            assert " ORDER BY " in case.sql, case.sql
+            assert _ordered_outputs(case.sql) == set(range(1, len(_select_items(case.sql)) + 1)), case.sql
+
+
+def test_ordered_outputs_reads_positions_names_and_expressions():
+    assert _ordered_outputs("SELECT a, b FROM t ORDER BY a") == {1}
+    assert _ordered_outputs("SELECT -k AS c1, s, s AS c3 FROM v ORDER BY s DESC NULLS LAST, c1 LIMIT 2") == {1, 2}
+    assert _ordered_outputs("SELECT k / 2, t.s FROM e ORDER BY s, k / 2 ASC OFFSET 1") == {1, 2}
+    assert _ordered_outputs("SELECT DISTINCT ON (m, 2) m, k * 2, b FROM e ORDER BY m, 2, 3 FETCH NEXT 5 ROWS ONLY") == {1, 2, 3}
+    assert _ordered_outputs("SELECT 0.1 + 0.2, 'a, b' WHERE true ORDER BY 2, -b") == {2}
+
+
+# Splits a list at its top-level commas, outside parentheses and quotes.
+def _split_top(text: str) -> list:
+    parts, depth, quoted, start = [], 0, False, 0
+    for i, ch in enumerate(text):
+        if ch == "'":
+            quoted = not quoted
+        elif not quoted and ch in "()":
+            depth += 1 if ch == "(" else -1
+        elif not quoted and depth == 0 and ch == ",":
+            parts.append(text[start:i].strip())
+            start = i + 1
+    return parts + [text[start:].strip()]
+
+
+# A generated query's select items, after SELECT, DISTINCT and any DISTINCT ON list.
+def _select_items(sql: str) -> list:
+    body = re.sub(r"^SELECT (DISTINCT )?", "", sql)
+    if body.startswith("ON ("):
+        depth = 0
+        for i, ch in enumerate(body):
+            depth += {"(": 1, ")": -1}.get(ch, 0)
+            if depth == 0 and ch == ")":
+                body = body[i + 1:].lstrip()
+                break
+    return _split_top(re.split(r" (?:FROM|WHERE|GROUP BY|HAVING|ORDER BY) ", body, maxsplit=1)[0])
+
+
+# The output positions, from 1, a generated query's ORDER BY names: by position,
+# by output name (its alias, else its column), else by the same expression text.
+def _ordered_outputs(sql: str) -> set:
+    texts, names = [], []
+    for item in _select_items(sql):
+        text, _, alias = item.partition(" AS ")
+        texts.append(text)
+        names.append(alias or (text.split(".")[-1] if re.fullmatch(r"\w+(\.\w+)?", text) else None))
+    tail = re.split(r" (?:LIMIT|OFFSET|FETCH) ", sql.split(" ORDER BY ", 1)[1], maxsplit=1)[0]
+    named = set()
+    for key in _split_top(tail):
+        key = re.sub(r"( (ASC|DESC))?( NULLS (FIRST|LAST))?$", "", key)
+        if key.isdigit():
+            named.add(int(key))
+        elif key in names:
+            named |= {i + 1 for i, name in enumerate(names) if name == key}
+        else:
+            named |= {i + 1 for i, text in enumerate(texts) if text == key}
+    return named
 
 
 def test_shapes_refusals_are_predicted():

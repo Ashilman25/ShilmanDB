@@ -21,8 +21,8 @@
 #include "planner/plan_dump.hpp"
 #include "planner/planner.hpp"
 
-// SELECT DISTINCT and DISTINCT ON over a table of five row groups: the same rows
-// at one and 18 threads, spilled and squeezed to the floors.
+// SELECT DISTINCT and DISTINCT ON over tables of five row groups: the same rows
+// at one and 18 threads, spilled, and squeezed to the floors, where every query spills.
 namespace shilmandb {
 namespace {
 
@@ -62,6 +62,78 @@ void WriteRows(const std::string& path) {
         const Row row = RowAt(r);
         out << row.id << '|' << (row.k ? std::to_string(*row.k) : "\\N") << '|' << (row.s ? *row.s : "\\N") << '|' << row.m << "|\n";
     }
+}
+
+// One row of d: money keys in narrow and wide NUMERIC, and a DOUBLE key.
+struct NumberRow {
+    int id{0};
+    std::optional<int64_t> narrow;    // NUMERIC(15,2), in cents
+    std::optional<int64_t> wide;      // NUMERIC(24,2), in cents
+    std::optional<int64_t> quarters;  // the DOUBLE key, in quarters
+};
+
+// Row r of d: each key repeats 10 to 13 times, with its own NULLs.
+NumberRow NumberRowAt(size_t r) {
+    NumberRow row;
+    row.id = static_cast<int>(r);
+    if (r % 97 != 0) row.narrow = static_cast<int64_t>((r * 17) % 20000) - 7000;
+    if (r % 83 != 0) row.wide = static_cast<int64_t>((r * 19) % 25000) * 7 - 50000;
+    if (r % 79 != 0) row.quarters = static_cast<int64_t>((r * 23) % 22000) - 4000;
+    return row;
+}
+
+// Cents as a NUMERIC literal, such as -70.05.
+std::string CentsText(int64_t cents) {
+    const long long magnitude = cents < 0 ? -cents : cents;
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%s%lld.%02lld", cents < 0 ? "-" : "", magnitude / 100, magnitude % 100);
+    return buf;
+}
+
+// Row id's padding string in d, wide enough that squeezed sorts spill.
+std::string PadText(int id) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "row-%07d-padded-out-to-a-wider-string", id);
+    return buf;
+}
+
+// Writes every row of d as a .tbl line, \N for NULL.
+void WriteNumberRows(const std::string& path) {
+    std::ofstream out(path, std::ios::binary);
+    for (size_t r = 0; r < kRows; ++r) {
+        const NumberRow row = NumberRowAt(r);
+        out << row.id << '|' << (row.narrow ? CentsText(*row.narrow) : "\\N") << '|' << (row.wide ? CentsText(*row.wide) : "\\N") << '|'
+            << (row.quarters ? CentsText(*row.quarters * 25) : "\\N") << '|' << PadText(row.id) << "|\n";
+    }
+}
+
+// Each key's kept row as "key|id", in the query's order: keys descending or not,
+// NULL first or last, keeping the largest id or the smallest.
+template <typename Key, typename Text>
+std::vector<std::string> KeptPerKey(const std::vector<std::pair<std::optional<Key>, int>>& rows, bool descending, bool nulls_first, bool largest_id,
+                                    Text text) {
+    std::map<Key, int> best;
+    std::optional<int> null_best;
+    const auto better = [largest_id](int id, int kept) { return largest_id ? id > kept : id < kept; };
+    for (const auto& [key, id] : rows) {
+        if (!key) {
+            if (!null_best || better(id, *null_best)) null_best = id;
+            continue;
+        }
+        auto [it, added] = best.emplace(*key, id);
+        if (!added && better(id, it->second)) it->second = id;
+    }
+    std::vector<std::string> out;
+    for (const auto& [key, id] : best) out.push_back(text(key) + "|" + std::to_string(id));
+    if (descending) std::reverse(out.begin(), out.end());
+    if (null_best) out.insert(nulls_first ? out.begin() : out.end(), "NULL|" + std::to_string(*null_best));
+    return out;
+}
+
+// Appends each "key|id" row's padding string, as d_p.
+std::vector<std::string> WithPad(std::vector<std::string> rows) {
+    for (std::string& row : rows) row += "|" + PadText(std::stoi(row.substr(row.rfind('|') + 1)));
+    return rows;
 }
 
 // A cell as text, NULL as NULL.
@@ -147,6 +219,7 @@ protected:
     static std::unique_ptr<Database> db_;
     static std::string file_;
     static std::vector<Row> rows_;
+    static std::vector<NumberRow> numbers_;
 
     static void SetUpTestSuite() {
         file_ = (std::filesystem::temp_directory_path() / ("shilmandb_parallel_distinct_" + std::to_string(::getpid()) + ".db")).string();
@@ -164,6 +237,16 @@ protected:
                        path, options);
         std::filesystem::remove(path);
         for (size_t r = 0; r < kRows; ++r) rows_.push_back(RowAt(r));
+
+        const std::string number_path = file_ + "_d.tbl";
+        WriteNumberRows(number_path);
+        db_->LoadTable("d",
+                       Schema({Column("d_id", TypeId::INTEGER), Column("d_n", ColumnType::Numeric(15, 2), true),
+                               Column("d_w", ColumnType::Numeric(24, 2), true), Column("d_f", ColumnType::Double(), true),
+                               Column("d_p", ColumnType::Varchar(48))}),
+                       number_path, options);
+        std::filesystem::remove(number_path);
+        for (size_t r = 0; r < kRows; ++r) numbers_.push_back(NumberRowAt(r));
     }
 
     // Also runs when the setup threw part way, so db_ may be empty.
@@ -173,6 +256,7 @@ protected:
         std::filesystem::remove(file_);
         std::filesystem::remove_all(temp_dir);
         rows_.clear();
+        numbers_.clear();
     }
 
     // Runs sql every way and expects the same bytes each time; returns the one-thread result.
@@ -225,6 +309,7 @@ protected:
 std::unique_ptr<Database> ParallelDistinctTest::db_;
 std::string ParallelDistinctTest::file_;
 std::vector<Row> ParallelDistinctTest::rows_;
+std::vector<NumberRow> ParallelDistinctTest::numbers_;
 
 // DISTINCT groups by every output: GROUP BY's rows, NULLs as one value.
 TEST_F(ParallelDistinctTest, DistinctEqualsGroupBy) {
@@ -267,11 +352,11 @@ TEST_F(ParallelDistinctTest, DistinctWithDuplicateOutputNames) {
     EXPECT_TRUE(narrowed == want);
 
     // Two different columns under one alias stay two keys.
-    const QueryResult aliased = SameEverywhere("SELECT DISTINCT g_k AS x, g_m AS x FROM g", false, false);
-    const QueryResult grouped = db_->ExecuteSQL("SELECT g_k, g_m FROM g GROUP BY g_k, g_m");
+    const QueryResult aliased = SameEverywhere("SELECT DISTINCT g_k AS x, g_s AS x FROM g", false, true);
+    const QueryResult grouped = db_->ExecuteSQL("SELECT g_k, g_s FROM g GROUP BY g_k, g_s");
     EXPECT_TRUE(RowsOf(aliased, false) == RowsOf(grouped, false)) << "the aliased keys were merged";
-    std::set<std::pair<std::string, int64_t>> want_pairs;
-    for (const Row& row : rows_) want_pairs.emplace(Cell(row.k), row.m);
+    std::set<std::pair<std::string, std::string>> want_pairs;
+    for (const Row& row : rows_) want_pairs.emplace(Cell(row.k), Cell(row.s));
     EXPECT_EQ(aliased.tuples.size(), want_pairs.size());
 }
 
@@ -337,20 +422,22 @@ TEST_F(ParallelDistinctTest, DistinctOnKeepsFirstInOrder) {
 
 // A LIMIT above DISTINCT ON counts kept rows; it never becomes the sort's top n.
 TEST_F(ParallelDistinctTest, DistinctOnWithLimitIsNotATopN) {
+    // Each kept row also carries its string, so the squeezed sort spills.
     const std::vector<std::string> per_key = LastIdPerKey();
-    const std::vector<std::string> want(per_key.begin(), per_key.begin() + 7);
+    std::vector<std::string> want(per_key.begin(), per_key.begin() + 7);
+    for (std::string& row : want) row += "|" + Cell(RowAt(std::stoul(row.substr(row.find('|') + 1))).s);
 
-    const std::string sql = "SELECT DISTINCT ON (g_k) g_k, g_id FROM g ORDER BY g_k, g_id DESC LIMIT 7";
+    const std::string sql = "SELECT DISTINCT ON (g_k) g_k, g_id, g_s FROM g ORDER BY g_k, g_id DESC LIMIT 7";
     EXPECT_EQ(NodeLines(*PlanOf(sql)), (std::vector<std::string>{"Limit", "  DistinctOn", "    Sort", "      Projection", "        SeqScan g"}));
-    EXPECT_TRUE(TextRows(SameEverywhere(sql, true, false)) == want);
+    EXPECT_TRUE(TextRows(SameEverywhere(sql, true, true)) == want);
 
     // With a hidden key the LIMIT stays under the projection that drops it.
-    const std::string hidden = "SELECT DISTINCT ON (g_k) g_id FROM g ORDER BY g_k, g_id DESC LIMIT 7";
+    const std::string hidden = "SELECT DISTINCT ON (g_k) g_id, g_s FROM g ORDER BY g_k, g_id DESC LIMIT 7";
     EXPECT_EQ(NodeLines(*PlanOf(hidden)),
               (std::vector<std::string>{"Projection", "  Limit", "    DistinctOn", "      Sort", "        Projection", "          SeqScan g"}));
     std::vector<std::string> ids;
     for (const std::string& row : want) ids.push_back(row.substr(row.find('|') + 1));
-    EXPECT_TRUE(TextRows(SameEverywhere(hidden, true, false)) == ids);
+    EXPECT_TRUE(TextRows(SameEverywhere(hidden, true, true)) == ids);
 }
 
 // With no ORDER BY, DISTINCT ON sorts by its keys, then every output,
@@ -402,13 +489,53 @@ TEST_F(ParallelDistinctTest, DistinctOnPlanDump) {
     EXPECT_EQ(test::DumpPlan(*PlanOf("SELECT DISTINCT ON (g_k / 2) g_id FROM g ORDER BY g_k / 2, g_id DESC LIMIT 3")), want);
 }
 
+// A string key carried across about 130 sorted batches; NULL keys are one group, last.
+TEST_F(ParallelDistinctTest, DistinctOnStringKeyAcrossBatches) {
+    const QueryResult result = SameEverywhere("SELECT DISTINCT ON (g_s) g_s, g_id FROM g ORDER BY g_s, g_id DESC", true, true);
+    std::vector<std::pair<std::optional<std::string>, int>> keys;
+    for (const Row& row : rows_) keys.emplace_back(row.s, row.id);
+    const auto want = KeptPerKey(keys, false, false, true, [](const std::string& s) { return s; });
+    EXPECT_EQ(want.size(), kStrings + 1);
+    EXPECT_TRUE(TextRows(result) == want) << "DISTINCT ON a string key kept other rows";
+}
+
+// A NUMERIC(15,2) key, held in 64 bits, across batches; NULL keys first.
+TEST_F(ParallelDistinctTest, DistinctOnNarrowNumericKeyAcrossBatches) {
+    const QueryResult result = SameEverywhere("SELECT DISTINCT ON (d_n) d_n, d_id, d_p FROM d ORDER BY d_n NULLS FIRST, d_id DESC", true, true);
+    std::vector<std::pair<std::optional<int64_t>, int>> keys;
+    for (const NumberRow& row : numbers_) keys.emplace_back(row.narrow, row.id);
+    const auto want = WithPad(KeptPerKey(keys, false, true, true, [](int64_t cents) { return Value(static_cast<double>(cents) / 100.0).ToString(); }));
+    EXPECT_EQ(want.size(), 20001u);
+    EXPECT_TRUE(TextRows(result) == want) << "DISTINCT ON a narrow NUMERIC key kept other rows";
+}
+
+// A NUMERIC(24,2) key, held in 128 bits, descending, so NULL keys come first.
+TEST_F(ParallelDistinctTest, DistinctOnWideNumericKeyAcrossBatches) {
+    const QueryResult result = SameEverywhere("SELECT DISTINCT ON (d_w) d_w, d_id, d_p FROM d ORDER BY d_w DESC, d_id DESC", true, true);
+    std::vector<std::pair<std::optional<int64_t>, int>> keys;
+    for (const NumberRow& row : numbers_) keys.emplace_back(row.wide, row.id);
+    const auto want = WithPad(KeptPerKey(keys, true, true, true, [](int64_t cents) { return Value(static_cast<double>(cents) / 100.0).ToString(); }));
+    EXPECT_EQ(want.size(), 25001u);
+    EXPECT_TRUE(TextRows(result) == want) << "DISTINCT ON a wide NUMERIC key kept other rows";
+}
+
+// A DOUBLE key across batches, descending with NULL keys last, keeping the smallest id.
+TEST_F(ParallelDistinctTest, DistinctOnDoubleKeyAcrossBatches) {
+    const QueryResult result = SameEverywhere("SELECT DISTINCT ON (d_f) d_f, d_id, d_p FROM d ORDER BY d_f DESC NULLS LAST, d_id", true, true);
+    std::vector<std::pair<std::optional<int64_t>, int>> keys;
+    for (const NumberRow& row : numbers_) keys.emplace_back(row.quarters, row.id);
+    const auto want = WithPad(KeptPerKey(keys, true, false, false, [](int64_t quarters) { return Value(static_cast<double>(quarters) / 4.0).ToString(); }));
+    EXPECT_EQ(want.size(), 22001u);
+    EXPECT_TRUE(TextRows(result) == want) << "DISTINCT ON a DOUBLE key kept other rows";
+}
+
 // DISTINCT over a LEFT join across row groups: padded rows and real NULLs are one value.
 TEST_F(ParallelDistinctTest, DistinctOverLeftJoinPaddedRows) {
     // Every non-NULL g_k meets the row whose g_id it is; a NULL g_k pads b.
-    const std::string sql = "SELECT DISTINCT a.g_m, b.g_k / 1000 FROM g a LEFT JOIN g b ON b.g_id = a.g_k";
+    const std::string sql = "SELECT DISTINCT a.g_m, b.g_s FROM g a LEFT JOIN g b ON b.g_id = a.g_k";
     const std::vector<std::string> lines = NodeLines(*PlanOf(sql));
     EXPECT_TRUE(std::find_if(lines.begin(), lines.end(), [](const std::string& l) { return l.find("HashJoin LEFT") != std::string::npos; }) != lines.end());
-    const QueryResult result = SameEverywhere(sql, false, false);
+    const QueryResult result = SameEverywhere(sql, false, true);
 
     std::set<std::pair<int64_t, std::string>> want;
     size_t padded = 0;
@@ -419,9 +546,9 @@ TEST_F(ParallelDistinctTest, DistinctOverLeftJoinPaddedRows) {
             want.emplace(row.m, "NULL");
             continue;
         }
-        const std::optional<int> joined = RowAt(static_cast<size_t>(*row.k)).k;
+        const std::optional<std::string> joined = RowAt(static_cast<size_t>(*row.k)).s;
         if (!joined) ++real_nulls;
-        want.emplace(row.m, joined ? std::to_string(*joined / 1000) : "NULL");
+        want.emplace(row.m, Cell(joined));
     }
     ASSERT_GT(padded, 0u);
     ASSERT_GT(real_nulls, 0u);

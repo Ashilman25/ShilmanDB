@@ -396,6 +396,17 @@ def test_recorder_reruns_only_blocks_whose_rows_depend_on_storage_order():
     assert [rec.order_sensitive(c) for c in sf.cases_of(items)] == [False, False, True, True]
 
 
+def test_recorder_reruns_distinct_on_blocks_and_stops_when_they_keep_other_rows():
+    sql = "SELECT DISTINCT ON (k) k, id FROM t"
+    items = sf.parse(f"query u\n{sql}\n\nquery u\nSELECT DISTINCT k FROM t\n", "d.test")
+    assert [rec.order_sensitive(c) for c in sf.cases_of(items)] == [True, False]
+    run = _fake_run({sql: ([INT4, INT4], [["1", "1"]]), "SELECT DISTINCT k FROM t": ([INT4], [["1"]])})
+    with pytest.raises(rec.Stop, match=r"d\.test:1: the answer changes .* so its DISTINCT ON keeps rows the query doesn't fix"):
+        rec.record_items(run, items, "d.test", _fake_run({sql: ([INT4, INT4], [["1", "2"]])}))
+    # Lower case and a line break between the words count too.
+    assert rec.order_sensitive(sf.cases_of(sf.parse("query u\nselect distinct\non (k) k from t\n", "e.test"))[0])
+
+
 def test_recorder_stops_when_the_reversed_tables_refuse_a_block():
     sql = "SELECT id FROM t ORDER BY id"
     items = sf.parse(f"query o\n{sql}\n", "x.test")
@@ -407,12 +418,19 @@ def test_record_loads_a_second_database_in_reverse_row_order(monkeypatch, tmp_pa
     from contextlib import contextmanager
 
     loaded = {}
+    asked = {}
 
     @contextmanager
     def scratch(port, name, tables):
         loaded[name] = tables
+        asked[name] = []
         rows = {t.name: t.rows for t in tables}
-        yield lambda sql: ([INT4], [[str(len(rows["t"]))], [rows["t"][0][0]]])
+
+        def run(sql):
+            asked[name].append(sql)
+            return [INT4], [[str(len(rows["t"]))], [rows["t"][0][0]]]
+
+        yield run
 
     monkeypatch.setattr(rec.nc, "scratch_runner", scratch)
     path = tmp_path / "a.test"
@@ -423,3 +441,7 @@ def test_record_loads_a_second_database_in_reverse_row_order(monkeypatch, tmp_pa
     plain, flipped = sorted(loaded, key=len)
     assert flipped == plain + "_reversed"
     assert [t.rows for t in loaded[flipped]] == [list(reversed(t.rows)) for t in loaded[plain]]
+    # Hash aggregates go off only in the reversed database,
+    # so a tie behind GROUP BY can move.
+    assert asked[flipped][0] == "SELECT set_config('enable_hashagg', 'off', false)"
+    assert not any("enable_hashagg" in sql for sql in asked[plain])

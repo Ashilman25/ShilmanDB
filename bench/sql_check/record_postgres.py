@@ -19,6 +19,9 @@ SQL_DIR = REPO / "test" / "sql"
 FIXTURES = SQL_DIR / "fixtures"
 ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
 PAGING = re.compile(r"\b(LIMIT|OFFSET|FETCH)\b", re.IGNORECASE)
+DISTINCT_ON = re.compile(r"\bDISTINCT\s+ON\b", re.IGNORECASE)
+# Hash aggregates off in the reversed database, so a tie behind GROUP BY can move.
+NO_HASH_AGGREGATES = "SELECT set_config('enable_hashagg', 'off', false)"
 
 Run = Callable[[str], Tuple[List[int], List[List[Optional[str]]]]]
 
@@ -84,7 +87,7 @@ def reversed_fixtures(tables: Sequence) -> List:
 
 # True when a block's rows could depend on the order rows are stored in.
 def order_sensitive(case) -> bool:
-    return case.kind == "query" and (case.ordered or bool(PAGING.search(case.sql)))
+    return case.kind == "query" and (case.ordered or bool(PAGING.search(case.sql)) or bool(DISTINCT_ON.search(case.sql)))
 
 
 # Stops when the block answers differently over the reversed tables: its order isn't total.
@@ -96,7 +99,12 @@ def check_reversed(reversed_run: Run, item, oids: Sequence[int], rows, where: st
         raise Stop(f"{where}: over the tables in reverse row order Postgres gave no answer ({e})") from e
     
     if list(reversed_oids) != list(oids) or reversed_rows != rows:
-        why = "its ORDER BY isn't a total order" if item.ordered else "its LIMIT or OFFSET picks rows the query doesn't fix"
+        if item.ordered:
+            why = "its ORDER BY isn't a total order"
+        elif PAGING.search(item.sql):
+            why = "its LIMIT or OFFSET picks rows the query doesn't fix"
+        else:
+            why = "its DISTINCT ON keeps rows the query doesn't fix"
         raise Stop(f"{where}: the answer changes when the tables' rows come in reverse order, so {why}")
 
 
@@ -177,6 +185,7 @@ def record(port: int, files: Sequence[Path]) -> List[Tuple[Path, List]]:
     tables = read_fixtures()
     with nc.scratch_runner(port, f"sql_check_{os.getpid()}", tables) as run, \
             nc.scratch_runner(port, f"sql_check_{os.getpid()}_reversed", reversed_fixtures(tables)) as reversed_run:
+        reversed_run(NO_HASH_AGGREGATES)
         return record_files(run, files, reversed_run)
 
 

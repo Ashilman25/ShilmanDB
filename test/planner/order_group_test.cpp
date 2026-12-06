@@ -79,7 +79,7 @@ const PlanNode* Find(const PlanNode& root, PlanNodeType type) {
 
 // ORDER BY and GROUP BY by position, alias and expression, hidden sort keys,
 // NULLS FIRST / LAST and HAVING over aggregates, as the database's planner builds them.
-class OrderGroupPlanTest : public ::testing::Test {
+class ParallelOrderGroupPlanTest : public ::testing::Test {
 protected:
     std::string file_;
     std::unique_ptr<Database> db_;
@@ -123,7 +123,7 @@ protected:
 
 // A sort key that isn't selected is a hidden column: the LIMIT stays right above
 // the sort, so the compiler still folds it into a top n, and a projection drops it.
-TEST_F(OrderGroupPlanTest, HiddenKeyKeepsTopN) {
+TEST_F(ParallelOrderGroupPlanTest, HiddenKeyKeepsTopN) {
     const std::vector<PlanNodeType> top_n = {PlanNodeType::PROJECTION, PlanNodeType::LIMIT, PlanNodeType::SORT, PlanNodeType::PROJECTION,
                                              PlanNodeType::SEQ_SCAN};
     const auto plan = PlanOf("SELECT a FROM t ORDER BY b LIMIT 2");
@@ -158,7 +158,7 @@ TEST_F(OrderGroupPlanTest, HiddenKeyKeepsTopN) {
 }
 
 // GROUP BY reads a bare name as an input column first, ORDER BY as an output first.
-TEST_F(OrderGroupPlanTest, GroupByAliasReadsInputFirst) {
+TEST_F(ParallelOrderGroupPlanTest, GroupByAliasReadsInputFirst) {
     EXPECT_EQ(ErrorOf("SELECT b AS a FROM t GROUP BY a"),
               "42803 column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function");
     EXPECT_EQ(ErrorOf("SELECT s AS b, COUNT(*) FROM t GROUP BY b"),
@@ -180,7 +180,7 @@ TEST_F(OrderGroupPlanTest, GroupByAliasReadsInputFirst) {
 }
 
 // A select, HAVING or ORDER BY expression equal to a GROUP BY expression reads its column.
-TEST_F(OrderGroupPlanTest, SelectExpressionMatchingAKeyReadsTheKey) {
+TEST_F(ParallelOrderGroupPlanTest, SelectExpressionMatchingAKeyReadsTheKey) {
     const auto plan = PlanOf("SELECT b + 1, COUNT(*) FROM t GROUP BY b + 1");
     ASSERT_EQ(plan->type, PlanNodeType::PROJECTION);
     const auto& projection = static_cast<const ProjectionPlanNode&>(*plan);
@@ -213,7 +213,7 @@ TEST_F(OrderGroupPlanTest, SelectExpressionMatchingAKeyReadsTheKey) {
 
 // A bare ORDER BY name equal to one of the planner's own output names reads an
 // input column of that name; an alias or a plain column's name still wins.
-TEST_F(OrderGroupPlanTest, DerivedOutputNameYieldsToAnInputColumn) {
+TEST_F(ParallelOrderGroupPlanTest, DerivedOutputNameYieldsToAnInputColumn) {
     EXPECT_EQ(Rows("SELECT id + 0 FROM x ORDER BY expr"), (std::vector<std::string>{"2", "3", "1"}));
     EXPECT_EQ(Rows("SELECT id + 0 AS expr FROM x ORDER BY expr"), (std::vector<std::string>{"1", "2", "3"}));
     EXPECT_EQ(Rows("SELECT id + 0, expr FROM x ORDER BY expr DESC"), (std::vector<std::string>{"1|3", "3|2", "2|1"}));
@@ -225,7 +225,7 @@ TEST_F(OrderGroupPlanTest, DerivedOutputNameYieldsToAnInputColumn) {
 }
 
 // Integer constants are output positions; other constants are refused as Postgres refuses them.
-TEST_F(OrderGroupPlanTest, PositionsAndConstants) {
+TEST_F(ParallelOrderGroupPlanTest, PositionsAndConstants) {
     EXPECT_EQ(Rows("SELECT a, b FROM t ORDER BY 2 DESC, 1"), (std::vector<std::string>{"2|NULL", "4|30", "1|20", "3|10", "5|10"}));
     EXPECT_EQ(Rows("SELECT b, COUNT(*) FROM t GROUP BY 1 ORDER BY 2 DESC, 1"), (std::vector<std::string>{"10|2", "20|1", "30|1", "NULL|1"}));
     const auto plan = PlanOf("SELECT a, b FROM t ORDER BY 2");
@@ -260,7 +260,7 @@ TEST_F(OrderGroupPlanTest, PositionsAndConstants) {
 }
 
 // Aggregates where Postgres allows none, and columns outside every key and aggregate.
-TEST_F(OrderGroupPlanTest, AggregatesAndColumnsWhereNoneMayStand) {
+TEST_F(ParallelOrderGroupPlanTest, AggregatesAndColumnsWhereNoneMayStand) {
     EXPECT_EQ(ErrorOf("SELECT a FROM t WHERE COUNT(*) > 1"), "42803 aggregate functions are not allowed in WHERE");
     EXPECT_EQ(ErrorOf("SELECT b FROM t GROUP BY b + COUNT(*)"), "42803 aggregate functions are not allowed in GROUP BY");
     EXPECT_EQ(ErrorOf("SELECT t.a FROM t JOIN x ON COUNT(*) > 1"), "42803 aggregate functions are not allowed in JOIN conditions");
@@ -282,7 +282,7 @@ TEST_F(OrderGroupPlanTest, AggregatesAndColumnsWhereNoneMayStand) {
 }
 
 // HAVING's aggregates are computed by the aggregate, shared with the select list when equal.
-TEST_F(OrderGroupPlanTest, HavingOverAggregates) {
+TEST_F(ParallelOrderGroupPlanTest, HavingOverAggregates) {
     const std::string sql = "SELECT b, COUNT(*) FROM t GROUP BY b HAVING SUM(a) > 3 AND COUNT(*) >= 1 ORDER BY b";
     EXPECT_EQ(Rows(sql), (std::vector<std::string>{"10|2", "30|1"}));
     const auto plan = PlanOf(sql);
@@ -299,7 +299,7 @@ TEST_F(OrderGroupPlanTest, HavingOverAggregates) {
 }
 
 // NULLS FIRST and NULLS LAST reach the sort; without them NULL stays last ascending.
-TEST_F(OrderGroupPlanTest, NullsFirstAndLast) {
+TEST_F(ParallelOrderGroupPlanTest, NullsFirstAndLast) {
     EXPECT_EQ(Rows("SELECT b FROM t ORDER BY b NULLS FIRST"), (std::vector<std::string>{"NULL", "10", "10", "20", "30"}));
     EXPECT_EQ(Rows("SELECT b FROM t ORDER BY b DESC NULLS LAST"), (std::vector<std::string>{"30", "20", "10", "10", "NULL"}));
     EXPECT_EQ(Rows("SELECT b FROM t ORDER BY b"), (std::vector<std::string>{"10", "10", "20", "30", "NULL"}));
@@ -316,7 +316,7 @@ TEST_F(OrderGroupPlanTest, NullsFirstAndLast) {
 }
 
 // A bare planner plans only what the frozen reference runs: each new shape is refused.
-TEST_F(OrderGroupPlanTest, BarePlannerRefusesNewShapes) {
+TEST_F(ParallelOrderGroupPlanTest, BarePlannerRefusesNewShapes) {
     const std::pair<std::string, std::string> cases[] = {
         {"SELECT a FROM t ORDER BY 1", "0A000 ORDER BY position isn't supported yet"},
         {"SELECT a FROM t ORDER BY a NULLS FIRST", "0A000 NULLS FIRST isn't supported yet"},
@@ -340,7 +340,7 @@ TEST_F(OrderGroupPlanTest, BarePlannerRefusesNewShapes) {
 
 // Hidden keys, NULLS FIRST / LAST and expression keys over several row groups give the
 // same rows at one thread, at 18 and with every breaker spilling.
-class ParallelOrderGroupTest : public OrderGroupPlanTest {};
+class ParallelOrderGroupTest : public ParallelOrderGroupPlanTest {};
 
 TEST_F(ParallelOrderGroupTest, SameRowsAtAnyThreadCountAndSpilled) {
     constexpr int kRows = 3 * 65536 + 1000;

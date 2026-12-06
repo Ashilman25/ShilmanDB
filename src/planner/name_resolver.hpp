@@ -31,11 +31,12 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope);
 // SameExpression for pointers: both missing, or both there and the same.
 [[nodiscard]] bool ExpressionEquals(const Expression* a, const Expression* b);
 
-// True when a resolved sort key is one of stmt's DISTINCT ON keys: the same output,
-// or an equal expression when neither names one.
+// True when a resolved sort key is one of stmt's DISTINCT ON keys:
+// the same output, or an equal expression when neither names one.
 [[nodiscard]] bool IsDistinctOnKey(const SelectStatement& stmt, const Expression* expr, const std::optional<size_t>& output);
 
-// True when a resolved sort key is already one of stmt's ORDER BY items, by the same rule.
+// True when a resolved sort key is already one of stmt's ORDER BY items,
+// by the same rule.
 [[nodiscard]] bool InOrderBy(const SelectStatement& stmt, const Expression* expr, const std::optional<size_t>& output);
 
 }  // namespace shilmandb
