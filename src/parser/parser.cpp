@@ -3,6 +3,7 @@
 #include "types/value.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -698,25 +699,15 @@ void Parser::ParsePaging(SelectStatement& stmt) {
     }
 }
 
-// LIMIT n or ALL, which is a NULL literal. A leading integer is read
-// as 64 bits, so LIMIT takes any count it took before
+// LIMIT n or ALL, which is a NULL literal. A leading integer, signed or not,
+// is read as 64 bits, so LIMIT takes any count it took before
 std::unique_ptr<Expression> Parser::ParseLimit() {
     Expect(TokenType::LIMIT);
     if (Match(TokenType::ALL)) return std::make_unique<Literal>();
-    if (current_token_.type != TokenType::INTEGER_LITERAL) return ParseExpression();
-
-    int64_t count = 0;
-    try {
-        count = std::stoll(current_token_.value);
-    } catch (const std::out_of_range&) {
-        throw ParseException(sqlstate::kNumericValueOutOfRange, "LIMIT value out of range: " + current_token_.value, current_token_.line, current_token_.column);
-    }
-    Advance();
-
-    auto literal = std::make_unique<Literal>();
-    literal->value = count <= std::numeric_limits<int32_t>::max() ? Value(static_cast<int32_t>(count)) : Value(count);
-    ends_in_not_ = false;
-    return ParseExpression(std::move(literal));
+    const bool count_first = current_token_.type == TokenType::INTEGER_LITERAL ||
+                             (current_token_.type == TokenType::MINUS && lexer_.PeekToken().type == TokenType::INTEGER_LITERAL);
+    if (!count_first) return ParseExpression();
+    return ParseExpression(ParseFetchValue());
 }
 
 // OFFSET n [ROW | ROWS]. As in Postgres,
@@ -764,21 +755,38 @@ std::unique_ptr<Expression> Parser::ParseFetch() {
     return count;
 }
 
-// A FETCH count, or a value before ROW or ROWS:
-// a primary or a signed number
+// A FETCH count, or a value before ROW or ROWS: a primary or signed number.
+// Its integer is read as 64 bits, as a LIMIT's is
 std::unique_ptr<Expression> Parser::ParseFetchValue() {
+    const auto primary = [this] { return current_token_.type == TokenType::INTEGER_LITERAL ? ParseCountInteger() : ParsePrimary(); };
     std::unique_ptr<Expression> value;
     if (Match(TokenType::MINUS)) {
         if (!IsNumber(current_token_.type)) FailAtCurrent();
         auto negate = std::make_unique<UnaryOp>();
         negate->op = UnaryOp::Op::NEGATE;
-        negate->operand = ParsePrimary();
+        negate->operand = primary();
         value = std::move(negate);
     } else {
-        value = ParsePrimary();
+        value = primary();
     }
     ends_in_not_ = false;
     return value;
+}
+
+// An integer as a row count: INTEGER in 32 bits, else BIGINT. Past 64 bits
+// it's a decimal of its digits, which the planner refuses, as Postgres does
+std::unique_ptr<Expression> Parser::ParseCountInteger() {
+    auto literal = std::make_unique<Literal>();
+    const std::string& digits = current_token_.value;
+    try {
+        const int64_t count = std::stoll(digits);
+        literal->value = count <= std::numeric_limits<int32_t>::max() ? Value(static_cast<int32_t>(count)) : Value(count);
+    } catch (const std::out_of_range&) {
+        literal->value = Value(std::strtod(digits.c_str(), nullptr));
+        literal->text = digits;
+    }
+    Advance();
+    return literal;
 }
 
 // Takes ROW or ROWS, which mean the same

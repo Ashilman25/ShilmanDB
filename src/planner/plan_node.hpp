@@ -84,8 +84,11 @@ struct ProjectionPlanNode : PlanNode {
     ProjectionPlanNode(Schema schema, std::vector<std::unique_ptr<Expression>> exprs) : PlanNode(PlanNodeType::PROJECTION, std::move(schema)), expressions(std::move(exprs)) {}
 };
 
+// The rows after the first `offset`, at most `limit` of them; every one when no_limit.
 struct LimitPlanNode : PlanNode {
     int64_t limit;
+    int64_t offset{0};     // rows skipped before the first one kept
+    bool no_limit{false};  // LIMIT ALL with an OFFSET; limit is then the largest int64_t
     LimitPlanNode(Schema schema, int64_t lim) : PlanNode(PlanNodeType::LIMIT, std::move(schema)), limit(lim) {}
 };
 

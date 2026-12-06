@@ -276,7 +276,6 @@ SELECT id FROM t WHERE id < 4 ORDER BY NOT true, id
 3
 
 error 42804 LIMIT TRUE
-differs 12c 0A000: a LIMIT other than a non-negative integer is refused until paging is built
 SELECT id FROM t LIMIT true
 
 # An aggregate other than COUNT over a star

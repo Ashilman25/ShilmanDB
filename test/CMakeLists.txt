@@ -155,6 +155,7 @@ shilmandb_add_test(parallel_memory_budget_test executor/parallel/memory_budget_t
 shilmandb_add_test(parallel_temp_file_test executor/parallel/temp_file_test.cpp)
 shilmandb_add_test(parallel_spill_writer_test executor/parallel/spill_writer_test.cpp)
 shilmandb_add_test(parallel_distinct_test executor/parallel/parallel_distinct_test.cpp)
+shilmandb_add_test(parallel_paging_test executor/parallel/parallel_paging_test.cpp)
 
 # Integration tests
 shilmandb_add_test(end_to_end_test integration/end_to_end_test.cpp)

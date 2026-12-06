@@ -59,6 +59,7 @@ private:
     [[nodiscard]] std::unique_ptr<Expression> ParseOffset();
     [[nodiscard]] std::unique_ptr<Expression> ParseFetch();
     [[nodiscard]] std::unique_ptr<Expression> ParseFetchValue();
+    [[nodiscard]] std::unique_ptr<Expression> ParseCountInteger();
     [[nodiscard]] bool MatchRowOrRows();
 };
 

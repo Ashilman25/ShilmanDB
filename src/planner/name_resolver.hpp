@@ -16,6 +16,7 @@ struct ScopeItem {
 
 // Ties every column name in stmt to one scope item's column, as Postgres does.
 // ORDER BY, GROUP BY and DISTINCT ON positions and aliases name select outputs instead.
+// LIMIT and OFFSET must be able to be bigints and read no column.
 void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope);
 
 // An unaliased select item's output name: count_star, sum_<col>, a column's name, or expr.

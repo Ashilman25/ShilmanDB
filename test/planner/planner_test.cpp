@@ -10,13 +10,16 @@
 #include "common/exception.hpp"
 #include "engine/database.hpp"
 #include "integration/columnar_rows.hpp"
+#include "planner/plan_dump.hpp"
 #include "reference/reference.hpp"
 #include "tpch/tpch_workload.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1104,24 +1107,11 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
         return "no error";
     };
 
-    const std::string expression_limit = "0A000 a LIMIT other than a non-negative integer isn't supported yet";
     const std::pair<std::string, std::string> cases[] = {
         {"SELECT COUNT(DISTINCT k) FROM t", "0A000 DISTINCT inside an aggregate isn't supported yet"},
         {"SELECT k, SUM(DISTINCT id) + 1 FROM t GROUP BY k", "0A000 DISTINCT inside an aggregate isn't supported yet"},
         {"SELECT k FROM t GROUP BY k HAVING COUNT(DISTINCT id) > 1", "0A000 DISTINCT inside an aggregate isn't supported yet"},
         {"SELECT k FROM t GROUP BY k ORDER BY MAX(DISTINCT id)", "0A000 DISTINCT inside an aggregate isn't supported yet"},
-        {"SELECT id FROM t ORDER BY id OFFSET 1", "0A000 OFFSET isn't supported yet"},
-        {"SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 0 ROWS", "0A000 OFFSET isn't supported yet"},
-        {"SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY", "0A000 FETCH isn't supported yet"},
-        {"SELECT id FROM t FETCH NEXT ROW ONLY", "0A000 FETCH isn't supported yet"},
-        {"SELECT id FROM t LIMIT ALL", "0A000 LIMIT ALL isn't supported yet"},
-        {"SELECT id FROM t LIMIT NULL", "0A000 LIMIT ALL isn't supported yet"},
-        {"SELECT id FROM t ORDER BY id LIMIT 1 + 1", expression_limit},
-        {"SELECT id FROM t LIMIT 1.5", expression_limit},
-        {"SELECT id FROM t LIMIT -1", expression_limit},
-        {"SELECT id FROM t LIMIT k", expression_limit},
-        {"SELECT id FROM t LIMIT true", expression_limit},
-        {"SELECT id FROM t ORDER BY id LIMIT FALSE", expression_limit},
         {"SELECT id FROM t LIMIT (2)", "no error"},
     };
     for (const auto& c : cases) {
@@ -1131,6 +1121,36 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
         EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), refused) << sql;
         Planner bare(db.GetCatalog());
         EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
+    }
+
+    // Paging: the database's planner answers, a bare planner refuses anything but LIMIT n.
+    // A column or a boolean is refused as Postgres does, by both, while names resolve.
+    const std::string expression_limit = "0A000 a LIMIT other than a non-negative integer isn't supported yet";
+    const std::tuple<std::string, std::string, std::string> paging[] = {
+        {"SELECT id FROM t ORDER BY id OFFSET 1", "no error", "0A000 OFFSET isn't supported yet"},
+        {"SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 0 ROWS", "no error", "0A000 OFFSET isn't supported yet"},
+        {"SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY", "no error", "0A000 FETCH isn't supported yet"},
+        {"SELECT id FROM t FETCH NEXT ROW ONLY", "no error", "0A000 FETCH isn't supported yet"},
+        {"SELECT id FROM t LIMIT ALL", "no error", "0A000 LIMIT ALL isn't supported yet"},
+        {"SELECT id FROM t LIMIT NULL", "no error", "0A000 LIMIT ALL isn't supported yet"},
+        {"SELECT id FROM t ORDER BY id LIMIT 1 + 1", "no error", expression_limit},
+        {"SELECT id FROM t LIMIT 1.5", "no error", expression_limit},
+        {"SELECT id FROM t LIMIT 99999999999999999999", "22003 bigint out of range", expression_limit},
+        {"SELECT id FROM t LIMIT -1", "2201W LIMIT must not be negative", expression_limit},
+        {"SELECT id FROM t LIMIT k", "42P10 argument of LIMIT must not contain variables", "42P10 argument of LIMIT must not contain variables"},
+        {"SELECT id FROM t LIMIT true", "42804 argument of LIMIT must be type bigint, not type boolean",
+         "42804 argument of LIMIT must be type bigint, not type boolean"},
+        {"SELECT id FROM t ORDER BY id LIMIT FALSE", "42804 argument of LIMIT must be type bigint, not type boolean",
+         "42804 argument of LIMIT must be type bigint, not type boolean"},
+    };
+    for (const auto& c : paging) {
+        const std::string& sql = std::get<0>(c);
+        const std::string& database = std::get<1>(c);
+        const std::string& bare_planner = std::get<2>(c);
+        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), database) << sql;
+        EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), database) << sql;
+        Planner bare(db.GetCatalog());
+        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), bare_planner) << sql;
     }
 
     // DISTINCT, DISTINCT ON and NULLS FIRST / LAST: the database's planner builds them,
@@ -1174,7 +1194,8 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
         EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(c.first).Parse())); }), c.second) << c.first;
     }
 
-    // agg(DISTINCT x) in a DISTINCT ON key is refused too, never run as a plain aggregate.
+    // agg(DISTINCT x) in a DISTINCT ON key is refused too,
+    // never run as a plain aggregate.
     for (const std::string sql : {"SELECT DISTINCT ON (COUNT(DISTINCT id)) k FROM t GROUP BY k",
                                   "SELECT DISTINCT ON (k, SUM(DISTINCT id) + 1) k FROM t GROUP BY k ORDER BY k"}) {
         EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "0A000 DISTINCT inside an aggregate isn't supported yet") << sql;
@@ -1183,7 +1204,8 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
         EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), "0A000 DISTINCT ON isn't supported yet") << sql;
     }
 
-    // WITH TIES is a parse error, and a query with no FROM keeps its old refusal.
+    // WITH TIES is a parse error, and a query with no FROM
+    // keeps its old refusal.
     EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL("SELECT id FROM t ORDER BY id FETCH FIRST 1 ROWS WITH TIES"); }),
               "0A000 Parse error at line 1, column 49: WITH TIES isn't supported yet");
     for (const std::string sql : {"SELECT 1", "SELECT 1 + 2 AS x WHERE false", "SELECT COUNT(*)"}) {
@@ -1222,6 +1244,156 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
     const auto plan = bare.Plan(std::move(*Parser("SELECT id FROM t LIMIT 3000000000").Parse()));
     ASSERT_EQ(plan->type, PlanNodeType::LIMIT);
     EXPECT_EQ(static_cast<const LimitPlanNode&>(*plan).limit, 3000000000);
+}
+
+// LIMIT and OFFSET fold to constants on one Limit node, as Postgres folds them:
+// NULL and ALL are no limit, NULL no offset, decimals round half away from zero.
+TEST_F(PlannerTest, PagingFoldsIntoTheLimitNode) {
+    Database db(test_file_);
+    test::LoadColumnarInts(db, "t", Schema({Column("id", TypeId::INTEGER), Column("k", TypeId::INTEGER)}), {{1, 20}, {2, 10}, {3, 30}});
+    const auto plan_of = [&](const std::string& sql) {
+        Planner planner = db.MakePlanner(QueryOptions{});
+        return planner.Plan(std::move(*Parser(sql).Parse()));
+    };
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+
+    // (sql, limit, offset, no limit)
+    const std::tuple<std::string, int64_t, int64_t, bool> folded[] = {
+        {"SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1", 2, 1, false},
+        {"SELECT id FROM t ORDER BY id OFFSET 2", kMax, 2, true},
+        {"SELECT id FROM t ORDER BY id LIMIT ALL OFFSET 2", kMax, 2, true},
+        {"SELECT id FROM t ORDER BY id LIMIT NULL OFFSET 2 ROWS", kMax, 2, true},
+        {"SELECT id FROM t LIMIT 1.5", 2, 0, false},
+        {"SELECT id FROM t LIMIT 2.5 OFFSET 1.5", 3, 2, false},
+        {"SELECT id FROM t LIMIT 2.4999", 2, 0, false},
+        {"SELECT id FROM t LIMIT -0.4 OFFSET -0.4", 0, 0, false},
+        {"SELECT id FROM t LIMIT 7 / 2", 3, 0, false},
+        {"SELECT id FROM t LIMIT 7.0 / 2", 4, 0, false},
+        {"SELECT id FROM t LIMIT 10 / 4.0", 3, 0, false},
+        {"SELECT id FROM t LIMIT 5 / 2 * 1.0", 2, 0, false},
+        {"SELECT id FROM t LIMIT 1.5 * 1.5", 2, 0, false},
+        {"SELECT id FROM t LIMIT '3' OFFSET ' 4 '", 3, 4, false},
+        {"SELECT id FROM t LIMIT '3' + 1", 4, 0, false},
+        {"SELECT id FROM t LIMIT DATE '2024-03-01' - DATE '2024-02-28'", 2, 0, false},
+        {"SELECT id FROM t LIMIT 3 OFFSET NULL", 3, 0, false},
+        {"SELECT id FROM t LIMIT 3 OFFSET NULL + 1", 3, 0, false},
+        {"SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY", 2, 0, false},
+        {"SELECT id FROM t ORDER BY id OFFSET 1 ROW FETCH NEXT ROW ONLY", 1, 1, false},
+        {"SELECT id FROM t ORDER BY id FETCH FIRST (1 + 1) ROWS ONLY", 2, 0, false},
+        {"SELECT id FROM t OFFSET 3000000000", kMax, 3000000000, true},
+        {"SELECT id FROM t LIMIT 9223372036854775807 OFFSET 9223372036854775807", kMax, kMax, false},
+        {"SELECT id FROM t LIMIT 9223372036854775807.4", kMax, 0, false},
+        {"SELECT id FROM t LIMIT 0.0000000000000000000000000000000000000000001", 0, 0, false},
+        {"SELECT id FROM t LIMIT 2 + DATE '2024-01-03' - DATE '2024-01-01'", 4, 0, false},
+        {"SELECT id FROM t LIMIT DATE '2024-01-01' + '3' * 1 - DATE '2024-01-01'", 3, 0, false},
+        {"SELECT id FROM t LIMIT DATE '2024-01-01' + 1 * '3' - DATE '2024-01-01'", 3, 0, false},
+        {"SELECT id FROM t LIMIT DATE '2024-01-01' + '3' - DATE '2024-01-01'", 3, 0, false},  // Postgres: 42725, a known gap
+        {"SELECT id FROM t LIMIT -2147483648 + 2147483647 + 3", 2, 0, false},
+    };
+    for (const auto& [sql, limit, offset, no_limit] : folded) {
+        const auto plan = plan_of(sql);
+        ASSERT_EQ(plan->type, PlanNodeType::LIMIT) << sql;
+        const auto& node = static_cast<const LimitPlanNode&>(*plan);
+        EXPECT_EQ(node.limit, limit) << sql;
+        EXPECT_EQ(node.offset, offset) << sql;
+        EXPECT_EQ(node.no_limit, no_limit) << sql;
+    }
+
+    // Folding to no limit and no offset leaves no Limit node.
+    for (const std::string sql : {"SELECT id FROM t ORDER BY id LIMIT ALL", "SELECT id FROM t ORDER BY id LIMIT NULL", "SELECT id FROM t ORDER BY id OFFSET 0",
+                                  "SELECT id FROM t ORDER BY id OFFSET NULL", "SELECT id FROM t ORDER BY id LIMIT NULL OFFSET NULL",
+                                  "SELECT id FROM t ORDER BY id FETCH FIRST NULL ROWS ONLY", "SELECT id FROM t ORDER BY id LIMIT NULL + 1 OFFSET 0.4"}) {
+        EXPECT_EQ(plan_of(sql)->type, PlanNodeType::SORT) << sql;
+    }
+    EXPECT_EQ(plan_of("SELECT id FROM t LIMIT ALL")->type, PlanNodeType::PROJECTION);
+
+    // The dump shows an offset and no limit only when there are;
+    // LIMIT n reads as before.
+    EXPECT_NE(test::DumpPlan(*plan_of("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1")).find("| limit: 2\n| offset: 1\n  Sort\n"), std::string::npos);
+    EXPECT_NE(test::DumpPlan(*plan_of("SELECT id FROM t ORDER BY id OFFSET 2")).find("| limit: ALL\n| offset: 2\n  Sort\n"), std::string::npos);
+    const std::string plain = test::DumpPlan(*plan_of("SELECT id FROM t ORDER BY id LIMIT 2"));
+    EXPECT_NE(plain.find("| limit: 2\n  Sort\n"), std::string::npos) << plain;
+    EXPECT_EQ(plain.find("offset"), std::string::npos) << plain;
+
+    // A hidden sort key: the offset rides the LIMIT between the projections, above the sort.
+    const auto hidden = plan_of("SELECT id FROM t ORDER BY k LIMIT 1 OFFSET 1");
+    ASSERT_EQ(hidden->type, PlanNodeType::PROJECTION);
+    ASSERT_EQ(hidden->children[0]->type, PlanNodeType::LIMIT);
+    EXPECT_EQ(static_cast<const LimitPlanNode&>(*hidden->children[0]).offset, 1);
+    EXPECT_EQ(hidden->children[0]->children[0]->type, PlanNodeType::SORT);
+    const QueryResult page = db.ExecuteSQL("SELECT id FROM t ORDER BY k LIMIT 1 OFFSET 1");
+    ASSERT_EQ(page.tuples.size(), 1u);
+    EXPECT_EQ(page.tuples[0].GetValue(page.schema, 0).integer_, 1);
+}
+
+// LIMIT and OFFSET errors, with Postgres's codes and texts, in Postgres's order:
+// names and types while names resolve, OFFSET first; values once the plan is built.
+TEST_F(PlannerTest, PagingErrorsFollowPostgres) {
+    Database db(test_file_);
+    test::LoadColumnarInts(db, "t", Schema({Column("id", TypeId::INTEGER), Column("k", TypeId::INTEGER)}), {{1, 20}, {2, 10}, {3, 30}});
+    const auto state_of = [&](const std::string& sql) -> std::string {
+        try {
+            (void)db.ExecuteSQL(sql);
+        } catch (const DatabaseException& e) {
+            return std::string(e.State().Code()) + " " + e.what();
+        }
+        return "no error";
+    };
+
+    const std::pair<std::string, std::string> cases[] = {
+        {"SELECT id FROM t LIMIT -1", "2201W LIMIT must not be negative"},
+        {"SELECT id FROM t LIMIT -0.5", "2201W LIMIT must not be negative"},
+        {"SELECT id FROM t FETCH FIRST -1 ROWS ONLY", "2201W LIMIT must not be negative"},
+        {"SELECT id FROM t LIMIT -2147483648", "2201W LIMIT must not be negative"},
+        {"SELECT id FROM t OFFSET -1", "2201X OFFSET must not be negative"},
+        {"SELECT id FROM t LIMIT -1 OFFSET -1", "2201X OFFSET must not be negative"},
+        {"SELECT id FROM t LIMIT zz", "42703 column \"zz\" does not exist"},
+        {"SELECT id FROM t LIMIT k", "42P10 argument of LIMIT must not contain variables"},
+        {"SELECT id FROM t OFFSET k + 1", "42P10 argument of OFFSET must not contain variables"},
+        {"SELECT id FROM t FETCH FIRST k ROWS ONLY", "42P10 argument of LIMIT must not contain variables"},
+        {"SELECT id FROM t LIMIT CASE WHEN id = 1 THEN 2 ELSE 3 END", "42P10 argument of LIMIT must not contain variables"},
+        {"SELECT id FROM t LIMIT true", "42804 argument of LIMIT must be type bigint, not type boolean"},
+        {"SELECT id FROM t OFFSET 1 = 1", "42804 argument of OFFSET must be type bigint, not type boolean"},
+        {"SELECT id FROM t LIMIT k IS NULL", "42804 argument of LIMIT must be type bigint, not type boolean"},
+        {"SELECT id FROM t LIMIT DATE '2024-01-01'", "42804 argument of LIMIT must be type bigint, not type date"},
+        {"SELECT id FROM t LIMIT CASE WHEN true THEN NULL END", "42804 argument of LIMIT must be type bigint, not type text"},
+        {"SELECT id FROM t LIMIT COUNT(*)", "42803 aggregate functions are not allowed in LIMIT"},
+        {"SELECT id FROM t OFFSET MAX(k)", "42803 aggregate functions are not allowed in OFFSET"},
+        {"SELECT id FROM t LIMIT k OFFSET zz", "42703 column \"zz\" does not exist"},
+        {"SELECT id FROM t OFFSET k LIMIT zz", "42P10 argument of OFFSET must not contain variables"},
+        {"SELECT k FROM t GROUP BY id LIMIT k", "42P10 argument of LIMIT must not contain variables"},
+        {"SELECT k FROM t GROUP BY id LIMIT -1", "42803 column \"t.k\" must appear in the GROUP BY clause or be used in an aggregate function"},
+        {"SELECT id FROM t LIMIT 99999999999999999999", "22003 bigint out of range"},
+        {"SELECT id FROM t OFFSET 99999999999999999999", "22003 bigint out of range"},
+        {"SELECT id FROM t LIMIT 9223372036854775808", "22003 bigint out of range"},
+        {"SELECT id FROM t LIMIT 9223372036854775807.5", "22003 bigint out of range"},
+        {"SELECT id FROM t LIMIT 9223372036854775807 + 1", "22003 bigint out of range"},
+        {"SELECT id FROM t LIMIT 2147483647 * 2", "22003 integer out of range"},
+        {"SELECT id FROM t LIMIT '99999999999999999999'", "22003 value \"99999999999999999999\" is out of range for type bigint"},
+        {"SELECT id FROM t LIMIT 1 / 0", "22012 division by zero"},
+        {"SELECT id FROM t LIMIT 1.0 / 0", "22012 division by zero"},
+        {"SELECT id FROM t LIMIT 1 / 0 OFFSET -1", "22012 division by zero"},
+        {"SELECT id FROM t LIMIT 'x'", "22P02 invalid input syntax for type bigint: \"x\""},
+        {"SELECT id FROM t OFFSET '2.5'", "22P02 invalid input syntax for type bigint: \"2.5\""},
+        {"SELECT id FROM t LIMIT DATE '2024-01-01' * 2", "42883 operator does not exist: date * integer"},
+        {"SELECT id FROM t LIMIT 1 + TRUE", "42883 operator does not exist: integer + boolean"},
+        {"SELECT id FROM t LIMIT 3000000000 + TRUE", "42883 operator does not exist: bigint + boolean"},
+        {"SELECT id FROM t LIMIT -9223372036854775808 + TRUE", "42883 operator does not exist: bigint + boolean"},
+        {"SELECT id FROM t LIMIT -2147483648 + TRUE", "42883 operator does not exist: integer + boolean"},
+        {"SELECT id FROM t OFFSET -2147483648 * 2", "22003 integer out of range"},
+        {"SELECT id FROM t LIMIT k * 1.5 + DATE '2024-01-01'", "42883 operator does not exist: numeric + date"},
+        {"SELECT id FROM t LIMIT -TRUE", "42883 operator does not exist: - boolean"},
+        {"SELECT id FROM t LIMIT CASE WHEN true THEN '3' END + 1", "42883 operator does not exist: text + integer"},
+        {"SELECT id FROM t LIMIT DATE '2024-01-01' + k", "42804 argument of LIMIT must be type bigint, not type date"},
+        {"SELECT id FROM t LIMIT -2147483648 * 2", "22003 integer out of range"},
+        {"SELECT id FROM t LIMIT -9223372036854775807 - 2", "22003 bigint out of range"},
+        {"SELECT id FROM t LIMIT -9223372036854775808 * 1", "2201W LIMIT must not be negative"},
+        {"SELECT id FROM t LIMIT 1000000000000000000000000000000000000000", "22003 bigint out of range"},
+        {"SELECT id FROM t LIMIT 99999999999999999999 * 9999999999999999999.9", "22003 bigint out of range"},
+        {"SELECT id FROM t LIMIT CASE WHEN 1 = 1 THEN 2 ELSE 3 END", "0A000 CASE in LIMIT isn't supported yet"},
+        {"SELECT id FROM t OFFSET CASE WHEN 1 = 1 THEN 2 END", "0A000 CASE in OFFSET isn't supported yet"},
+    };
+    for (const auto& [sql, want] : cases) EXPECT_EQ(state_of(sql), want) << sql;
 }
 
 // With a LEFT join anywhere the joins run as written: no search, no model.

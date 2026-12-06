@@ -678,7 +678,24 @@ TEST(ShapeParserTest, LimitIsAnExpression) {
     EXPECT_FALSE(all->fetch);
     EXPECT_EQ(all->offset, nullptr);
 
-    EXPECT_EQ(ParseErrorState("SELECT a FROM t LIMIT 99999999999999999999"), "22003 LIMIT value out of range: 99999999999999999999");
+    // A count past 64 bits is a decimal of its digits;
+    // the planner finds it out of range.
+    for (const std::string sql : {"SELECT a FROM t LIMIT 99999999999999999999", "SELECT a FROM t OFFSET 99999999999999999999",
+                                  "SELECT a FROM t FETCH FIRST 99999999999999999999 ROWS ONLY"}) {
+        auto stmt = Parsed(sql);
+        const auto* wide = As<Literal>(stmt->offset ? stmt->offset.get() : stmt->limit.get());
+        ASSERT_NE(wide, nullptr) << sql;
+        EXPECT_EQ(wide->value.type_, TypeId::DECIMAL) << sql;
+        EXPECT_EQ(wide->text, std::optional<std::string>("99999999999999999999")) << sql;
+    }
+
+    // A signed count is read as 64 bits too, in LIMIT, OFFSET and FETCH.
+    EXPECT_EQ(TextOf(Parsed("SELECT a FROM t LIMIT -2147483648")->limit), "NEGATE(BIGINT:2147483648)");
+    EXPECT_EQ(TextOf(Parsed("SELECT a FROM t LIMIT -3000000000 * 2")->limit), "(NEGATE(BIGINT:3000000000) * INTEGER:2)");
+    EXPECT_EQ(TextOf(Parsed("SELECT a FROM t OFFSET 3000000000")->offset), "BIGINT:3000000000");
+    EXPECT_EQ(TextOf(Parsed("SELECT a FROM t OFFSET -2147483648 ROWS")->offset), "NEGATE(BIGINT:2147483648)");
+    EXPECT_EQ(TextOf(Parsed("SELECT a FROM t OFFSET 3000000000 + 1")->offset), "(BIGINT:3000000000 + INTEGER:1)");
+    EXPECT_EQ(TextOf(Parsed("SELECT a FROM t FETCH FIRST 3000000000 ROWS ONLY")->limit), "BIGINT:3000000000");
     EXPECT_EQ(ParseErrorState("SELECT a FROM t LIMIT").substr(0, 5), "42601");
     EXPECT_EQ(ParseErrorState("SELECT a FROM t LIMIT 1, 2").substr(0, 5), "42601");
 }
@@ -734,7 +751,8 @@ TEST(ShapeParserTest, Fetch) {
         EXPECT_TRUE(stmt->fetch) << sql;
     }
 
-    // LIMIT and FETCH together is a syntax error, as is a FETCH count that isn't a lone value.
+    // LIMIT and FETCH together is a syntax error,
+    // as is a FETCH count that isn't a lone value.
     for (const std::string sql : {"SELECT a FROM t LIMIT 1 FETCH FIRST 1 ROWS ONLY", "SELECT a FROM t FETCH FIRST 1 ROW ONLY LIMIT 1",
                                   "SELECT a FROM t LIMIT 1 LIMIT 2", "SELECT a FROM t FETCH FIRST 1 + 1 ROWS ONLY",
                                   "SELECT a FROM t FETCH FIRST 1 ROWS", "SELECT a FROM t FETCH 1 ROWS ONLY", "SELECT a FROM t FETCH FIRST ALL ROWS ONLY",
@@ -799,7 +817,8 @@ TEST(ShapeParserTest, TrueAndFalseAreIntegerLiterals) {
     EXPECT_EQ(WhereText("FALSE"), "INTEGER:0");
     EXPECT_EQ(WhereText("TRUE AND false OR a = True"), "((INTEGER:1 AND INTEGER:0) OR (a@? = INTEGER:1))");
 
-    // Their text marks them, so they are never read as a number such as a position.
+    // Their text marks them, so they are never read as a number, such as
+    // a position.
     const auto truth = ParseWhere("true");
     const auto* lit = As<Literal>(truth->where_clause.get());
     ASSERT_NE(lit, nullptr);

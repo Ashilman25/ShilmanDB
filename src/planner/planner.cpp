@@ -7,6 +7,7 @@
 #include "planner/or_factoring.hpp"
 #include "planner/nullability.hpp"
 #include "planner/name_resolver.hpp"
+#include "planner/row_counts.hpp"
 #include "common/exception.hpp"
 #include "types/value.hpp"
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -366,13 +368,14 @@ void RefuseShapesNotBuilt(const SelectStatement& stmt, bool parallel) {
         if (item.nulls_first && !parallel) refuse(*item.nulls_first ? "NULLS FIRST" : "NULLS LAST");
     }
 
+    if (parallel) return;
+
     if (stmt.fetch) refuse("FETCH");
     if (stmt.limit && !LimitCount(stmt.limit.get())) {
         const auto* lit = dynamic_cast<const Literal*>(stmt.limit.get());
         refuse(lit != nullptr && lit->value.IsNull() ? "LIMIT ALL" : "a LIMIT other than a non-negative integer");
     }
     if (stmt.offset) refuse("OFFSET");
-    if (parallel) return;
 
     for (size_t i = 0; i < stmt.group_by.size(); ++i) {
         const bool plain = stmt.group_by[i]->type == ExprType::COLUMN_REF;
@@ -1468,12 +1471,23 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     }
 
 
-    if (stmt.limit) {
-        const std::optional<int64_t> count = LimitCount(stmt.limit.get());
-        if (!count) throw DatabaseException(sqlstate::kInternalError, "the planner can't build a LIMIT other than a non-negative integer");
-        auto limit_node = std::make_unique<LimitPlanNode>(current->output_schema, *count);
-        limit_node->children.push_back(std::move(current));
-        current = std::move(limit_node);
+    // LIMIT and OFFSET fold here, after every check Postgres makes first.
+    // No limit and no offset need no node.
+    if (stmt.limit || stmt.offset) {
+        RowCounts counts;
+        if (parallel_planning_) {
+            counts = FoldRowCounts(stmt.limit.get(), stmt.offset.get());
+        } else {
+            counts.limit = LimitCount(stmt.limit.get());
+            if (!counts.limit) throw DatabaseException(sqlstate::kInternalError, "the planner can't build a LIMIT other than a non-negative integer");
+        }
+        if (counts.limit || counts.offset > 0) {
+            auto limit_node = std::make_unique<LimitPlanNode>(current->output_schema, counts.limit.value_or(std::numeric_limits<int64_t>::max()));
+            limit_node->offset = counts.offset;
+            limit_node->no_limit = !counts.limit;
+            limit_node->children.push_back(std::move(current));
+            current = std::move(limit_node);
+        }
     }
 
     // A projection on top drops hidden keys, keeping the LIMIT a top n.

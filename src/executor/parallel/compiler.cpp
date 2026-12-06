@@ -12,6 +12,7 @@
 #include "planner/nullability.hpp"
 #include <algorithm>
 #include <cassert>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -243,6 +244,13 @@ bool BuildsLeft(const HashJoinPlanNode& join) {
     return join.est_left_rows >= 0 && join.est_right_rows >= 0 && join.est_left_rows < join.est_right_rows;
 }
 
+// A LIMIT's row count and offset, never negative; no limit is the largest uint64_t.
+std::pair<uint64_t, uint64_t> LimitRows(const LimitPlanNode& limit) {
+    const auto offset = static_cast<uint64_t>(std::max<int64_t>(limit.offset, 0));
+    if (limit.no_limit) return {std::numeric_limits<uint64_t>::max(), offset};
+    return {static_cast<uint64_t>(std::max<int64_t>(limit.limit, 0)), offset};
+}
+
 // A pipeline being built, the limits inside it, and its operators that may
 // answer HAVE_MORE_OUTPUT.
 struct Building {
@@ -416,10 +424,12 @@ private:
         return out;
     }
 
-    // A result sink in this pipeline watches the counter, stopping workers at the limit.
+    // A result sink in this pipeline watches the counter, stopping workers at
+    // offset + limit. Which rows the offset skips is unspecified.
     InputLayout Limit(const LimitPlanNode& limit, const std::vector<uint32_t>& needed) {
         const InputLayout layout = Build(*limit.children[0], needed);
-        auto op = std::make_unique<LimitOperator>(static_cast<uint64_t>(std::max<int64_t>(limit.limit, 0)));
+        const auto [count, offset] = LimitRows(limit);
+        auto op = std::make_unique<LimitOperator>(count, offset);
         current_.limits.push_back(op.get());
         AddOperator(std::move(op), &limit);
         return layout;
@@ -442,9 +452,9 @@ private:
     }
 
     // A breaker: the child's pipeline ends in the sort's sink, and the next pipeline
-    // starts from its source. Slot k holds needed[k]; a LIMIT above becomes its top n,
-    // reporting the rows the top n hands up. Its own time is only the result
-    // sink's, when it is the root.
+    // starts from its source. Slot k holds needed[k]; a LIMIT above becomes its top n
+    // of limit + offset rows, the source dropping the offset's, and reports the rows
+    // handed up. Its own time is only the result sink's, when it is the root.
     InputLayout Sort(const SortPlanNode& sort, const std::vector<uint32_t>& needed, const LimitPlanNode* limit) {
         std::vector<uint32_t> child_needed = needed;
         for (const auto& item : sort.order_by) CollectColumns(*item.expr, child_needed);
@@ -456,7 +466,17 @@ private:
             spec.ascending.push_back(item.ascending);
             spec.nulls_first.push_back(item.nulls_first.value_or(!item.ascending));
         }
-        if (limit != nullptr) spec.limit = limit->limit;
+        if (limit != nullptr) {
+            // LIMIT 0 keeps nothing, so its top n holds no row for the offset.
+            const auto [count, offset] = LimitRows(*limit);
+            constexpr auto kLargest = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+            if (count == 0) {
+                spec.limit = 0;
+            } else {
+                if (!limit->no_limit) spec.limit = static_cast<int64_t>(std::min(SaturatingAdd(count, offset), kLargest));
+                spec.offset = offset;
+            }
+        }
         InputLayout out;
         out.slot_of_column.assign(sort.output_schema.GetColumnCount(), -1);
         for (uint32_t c : needed) {

@@ -235,7 +235,8 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
             const auto& n = static_cast<const LimitPlanNode&>(node);
             line("Limit");
             detail("schema", SchemaText(n.output_schema));
-            detail("limit", std::to_string(n.limit));
+            detail("limit", n.no_limit ? "ALL" : std::to_string(n.limit));
+            if (n.offset != 0) detail("offset", std::to_string(n.offset));
             break;
         }
         case PlanNodeType::DISTINCT_ON: {

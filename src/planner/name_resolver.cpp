@@ -3,6 +3,7 @@
 #include "planner/or_factoring.hpp"
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -23,6 +24,52 @@ constexpr const char* kNestedAggregate = "aggregate function calls cannot be nes
 constexpr const char* kAggregateInWhere = "aggregate functions are not allowed in WHERE";
 constexpr const char* kAggregateInGroupBy = "aggregate functions are not allowed in GROUP BY";
 constexpr const char* kAggregateInJoin = "aggregate functions are not allowed in JOIN conditions";
+constexpr const char* kAggregateInLimit = "aggregate functions are not allowed in LIMIT";
+constexpr const char* kAggregateInOffset = "aggregate functions are not allowed in OFFSET";
+
+// A LIMIT or OFFSET argument's type as Postgres sees it: UNKNOWN for a NULL
+// or string literal, which becomes a bigint; TEXT for a CASE of only those.
+// The numbers come first, narrowest first.
+enum class ArgType { UNKNOWN, INTEGER, BIGINT, NUMERIC, DOUBLE, BOOLEAN, VARCHAR, TEXT, DATE, TIMESTAMP };
+
+// Postgres's name for a type, in its messages.
+const char* TypeName(ArgType type) {
+    switch (type) {
+        case ArgType::UNKNOWN: return "unknown";
+        case ArgType::INTEGER: return "integer";
+        case ArgType::BIGINT: return "bigint";
+        case ArgType::NUMERIC: return "numeric";
+        case ArgType::DOUBLE: return "double precision";
+        case ArgType::BOOLEAN: return "boolean";
+        case ArgType::VARCHAR: return "character varying";
+        case ArgType::TEXT: return "text";
+        case ArgType::DATE: return "date";
+        case ArgType::TIMESTAMP: return "timestamp without time zone";
+    }
+    return "unknown";
+}
+
+// True for a number, or a NULL or string literal: what a count can be.
+bool IsNumberLike(ArgType type) {
+    return type <= ArgType::DOUBLE;
+}
+
+// l op r for the four operators, as Postgres picks the operator: numbers widen,
+// a date takes days, two dates give days apart; anything else is 42883.
+ArgType ArithmeticType(BinaryOp::Op op, ArgType l, ArgType r) {
+    const bool add = op == BinaryOp::Op::ADD;
+    const bool sub = op == BinaryOp::Op::SUB;
+    if (l == ArgType::DATE || r == ArgType::DATE) {
+        const bool unknown = l == ArgType::UNKNOWN || r == ArgType::UNKNOWN;
+        if (sub && (l == r || unknown)) return ArgType::INTEGER;
+        if ((add || sub) && l == ArgType::DATE && (r == ArgType::INTEGER || r == ArgType::UNKNOWN)) return ArgType::DATE;
+        if (add && (l == ArgType::INTEGER || l == ArgType::UNKNOWN) && r == ArgType::DATE) return ArgType::DATE;
+    } else if (IsNumberLike(l) && IsNumberLike(r)) {
+        return std::max(l, r);
+    }
+    const char* sign = add ? "+" : sub ? "-" : op == BinaryOp::Op::MUL ? "*" : "/";
+    throw DatabaseException(sqlstate::kUndefinedFunction, std::string("operator does not exist: ") + TypeName(l) + " " + sign + " " + TypeName(r));
+}
 
 // A bare constant as ORDER BY and GROUP BY read it, as Postgres does.
 struct ListConstant {
@@ -102,6 +149,17 @@ public:
         }
     }
 
+    // Resolves a LIMIT or OFFSET argument, then checks it as Postgres does:
+    // first that it can be a bigint (42804), then that it reads no column (42P10).
+    void RowCount(Expression* expr, const Reach& reach, const std::string& clause, const char* no_aggregate) const {
+        if (expr == nullptr) return;
+        Expr(expr, reach, no_aggregate);
+        bool reads_column = false;
+        const ArgType type = TypeOf(*expr, reads_column);
+        if (!IsNumberLike(type)) throw DatabaseException(sqlstate::kDatatypeMismatch, "argument of " + clause + " must be type bigint, not type " + TypeName(type));
+        if (reads_column) throw DatabaseException(sqlstate::kInvalidColumnReference, "argument of " + clause + " must not contain variables");
+    }
+
     // True when a visible item has a column with this name.
     [[nodiscard]] bool HasColumn(const std::string& name, const Reach& reach) const {
         return std::any_of(reach.visible.begin(), reach.visible.end(), [&](size_t i) {
@@ -128,6 +186,90 @@ public:
     }
 
 private:
+    // A resolved expression's type, as a row count's check reads it; notes any column.
+    // An operator no type pair has is Postgres's 42883.
+    [[nodiscard]] ArgType TypeOf(const Expression& expr, bool& reads_column) const {
+        switch (expr.type) {
+            case ExprType::COLUMN_REF:
+                reads_column = true;
+                return ColumnArgType(static_cast<const ColumnRef&>(expr).column_id);
+            case ExprType::LITERAL: {
+                const auto& lit = static_cast<const Literal&>(expr);
+                if (lit.IsTrueOrFalse()) return ArgType::BOOLEAN;
+                switch (lit.value.type_) {
+                    case TypeId::INTEGER: return ArgType::INTEGER;
+                    case TypeId::BIGINT: return ArgType::BIGINT;
+                    case TypeId::DECIMAL: return ArgType::NUMERIC;
+                    case TypeId::DATE: return ArgType::DATE;
+                    default: return ArgType::UNKNOWN;  // NULL, or a string
+                }
+            }
+            case ExprType::BINARY_OP: {
+                const auto& bin = static_cast<const BinaryOp&>(expr);
+                const ArgType l = TypeOf(*bin.left, reads_column);
+                const ArgType r = TypeOf(*bin.right, reads_column);
+                const bool arithmetic = bin.op == BinaryOp::Op::ADD || bin.op == BinaryOp::Op::SUB || bin.op == BinaryOp::Op::MUL || bin.op == BinaryOp::Op::DIV;
+                return arithmetic ? ArithmeticType(bin.op, l, r) : ArgType::BOOLEAN;
+            }
+            case ExprType::UNARY_OP: {
+                const auto& un = static_cast<const UnaryOp&>(expr);
+                const ArgType operand = TypeOf(*un.operand, reads_column);
+                if (un.op == UnaryOp::Op::NOT) return ArgType::BOOLEAN;
+                if (!IsNumberLike(operand)) throw DatabaseException(sqlstate::kUndefinedFunction, std::string("operator does not exist: - ") + TypeName(operand));
+                // A minus over a written integer folds into it, as Postgres's grammar does,
+                // so -2147483648 is an integer and -9223372036854775808 a bigint.
+                const auto* lit = dynamic_cast<const Literal*>(un.operand.get());
+                const bool int32 = lit != nullptr && lit->value.type_ == TypeId::BIGINT && -lit->value.bigint_ >= std::numeric_limits<int32_t>::min();
+                if (int32) return ArgType::INTEGER;
+                return lit != nullptr && lit->text == "9223372036854775808" ? ArgType::BIGINT : operand;
+            }
+            case ExprType::IS_NULL:
+                (void)TypeOf(*static_cast<const NullTest&>(expr).operand, reads_column);
+                return ArgType::BOOLEAN;
+            case ExprType::CASE: {
+                // The first result with a type types the CASE; with none it's text.
+                const auto& c = static_cast<const CaseExpression&>(expr);
+                ArgType type = ArgType::UNKNOWN;
+                const auto take = [&](const Expression& result) {
+                    const ArgType t = TypeOf(result, reads_column);
+                    if (type == ArgType::UNKNOWN) type = t;
+                };
+                for (const auto& [cond, result] : c.when_clauses) {
+                    (void)TypeOf(*cond, reads_column);
+                    take(*result);
+                }
+                if (c.else_clause) take(*c.else_clause);
+                return type == ArgType::UNKNOWN ? ArgType::TEXT : type;
+            }
+            case ExprType::AGGREGATE:
+            case ExprType::STAR:
+                break;  // refused while resolving
+        }
+        return ArgType::INTEGER;
+    }
+
+    // The type Postgres would give the scope column with this plan id.
+    [[nodiscard]] ArgType ColumnArgType(uint32_t id) const {
+        for (const ScopeItem& item : scope_) {
+            for (const Column& column : item.columns.GetColumns()) {
+                if (column.id != id) continue;
+                switch (column.storage_type.id) {
+                    case ColumnTypeId::BOOLEAN: return ArgType::BOOLEAN;
+                    case ColumnTypeId::SMALLINT:
+                    case ColumnTypeId::INTEGER: return ArgType::INTEGER;
+                    case ColumnTypeId::BIGINT: return ArgType::BIGINT;
+                    case ColumnTypeId::NUMERIC: return ArgType::NUMERIC;
+                    case ColumnTypeId::DOUBLE: return ArgType::DOUBLE;
+                    case ColumnTypeId::DATE: return ArgType::DATE;
+                    case ColumnTypeId::TIMESTAMP: return ArgType::TIMESTAMP;
+                    case ColumnTypeId::VARCHAR: return ArgType::VARCHAR;
+                    case ColumnTypeId::TEXT: return ArgType::TEXT;
+                }
+            }
+        }
+        throw DatabaseException(sqlstate::kInternalError, "name resolution lost column " + std::to_string(id));
+    }
+
     // Points col at the one column it names, or throws Postgres's error.
     void ResolveColumn(ColumnRef& col, const Reach& reach) const {
         const std::string& name = col.column_name;
@@ -514,6 +656,10 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
         }
     }
     if (stmt.distinct || !stmt.distinct_on.empty()) CheckDistinctOrder(stmt);
+
+    // OFFSET, then LIMIT, each wholly, as Postgres checks them.
+    resolver.RowCount(stmt.offset.get(), all, "OFFSET", kAggregateInOffset);
+    resolver.RowCount(stmt.limit.get(), all, "LIMIT", kAggregateInLimit);
 }
 
 bool IsDistinctOnKey(const SelectStatement& stmt, const Expression* expr, const std::optional<size_t>& output) {
