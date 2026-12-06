@@ -194,14 +194,14 @@ std::string AggregatePrefix(Aggregate::Func func) {
     return "agg";
 }
 
-// Points a bare ORDER BY name at the output with that visible name. Aliases and
-// column names come first, two that differ being ambiguous; else the first derived
-// name, unless an input column has it (Postgres never gives an output such a name).
-bool NamesAnOutput(OrderByItem& item, const std::vector<SelectItem>& select_list, const std::vector<std::string>& names,
-                   const std::function<bool(const std::string&)>& is_input) {
-    if (item.expr == nullptr || item.expr->type != ExprType::COLUMN_REF) return false;
-    const auto& col = static_cast<const ColumnRef&>(*item.expr);
-    if (col.table_name) return false;
+// The output whose visible name a bare ORDER BY or DISTINCT ON name is.
+// Aliases and column names come first, two that differ being ambiguous; else the
+// first derived name, unless an input column has it (Postgres never names an output so).
+std::optional<size_t> OutputNamed(const Expression* expr, const std::vector<SelectItem>& select_list, const std::vector<std::string>& names,
+                                  const std::function<bool(const std::string&)>& is_input, const std::string& clause) {
+    if (expr == nullptr || expr->type != ExprType::COLUMN_REF) return std::nullopt;
+    const auto& col = static_cast<const ColumnRef&>(*expr);
+    if (col.table_name) return std::nullopt;
 
     std::optional<size_t> named;
     std::optional<size_t> derived;
@@ -214,12 +214,61 @@ bool NamesAnOutput(OrderByItem& item, const std::vector<SelectItem>& select_list
         } else if (!named) {
             named = i;
         } else if (!ExpressionEquals(select_list[*named].expr.get(), out.expr.get())) {
-            throw DatabaseException(sqlstate::kAmbiguousColumn, "ORDER BY \"" + col.column_name + "\" is ambiguous");
+            throw DatabaseException(sqlstate::kAmbiguousColumn, clause + " \"" + col.column_name + "\" is ambiguous");
         }
     }
     if (!named && derived && is_input(col.column_name)) derived.reset();
-    item.output = named ? named : derived;
-    return item.output.has_value();
+    return named ? named : derived;
+}
+
+// True when two resolved sort keys are one value: the same output,
+// or equal expressions when neither names an output.
+bool SameSortKey(const Expression* a, const std::optional<size_t>& a_output, const Expression* b, const std::optional<size_t>& b_output) {
+    if (a_output || b_output) return a_output == b_output;
+    return ExpressionEquals(a, b);
+}
+
+// The first output whose expression equals expr, as Postgres matches a sort key to one.
+std::optional<size_t> OutputEqualTo(const Expression& expr, const std::vector<SelectItem>& select_list) {
+    for (size_t i = 0; i < select_list.size(); ++i) {
+        if (ExpressionEquals(select_list[i].expr.get(), &expr)) return i;
+    }
+    return std::nullopt;
+}
+
+// With DISTINCT, ORDER BY may name outputs only. With DISTINCT ON, ORDER BY's keys
+// come before its other items, and a key ORDER BY leaves out only follows keys.
+// Sort keys equal to an output read it first.
+void CheckDistinctOrder(SelectStatement& stmt) {
+    for (auto& item : stmt.order_by) {
+        if (!item.output) item.output = OutputEqualTo(*item.expr, stmt.select_list);
+    }
+    for (size_t i = 0; i < stmt.distinct_on.size(); ++i) {
+        if (!stmt.distinct_on_output[i]) stmt.distinct_on_output[i] = OutputEqualTo(*stmt.distinct_on[i], stmt.select_list);
+    }
+
+    if (stmt.distinct) {
+        for (const auto& item : stmt.order_by) {
+            if (!item.output) throw DatabaseException(sqlstate::kInvalidColumnReference, "for SELECT DISTINCT, ORDER BY expressions must appear in select list");
+        }
+        return;
+    }
+
+    const auto mismatch = [] {
+        throw DatabaseException(sqlstate::kInvalidColumnReference, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions");
+    };
+    bool skipped = false;
+    for (const auto& item : stmt.order_by) {
+        if (!IsDistinctOnKey(stmt, item.expr.get(), item.output)) {
+            skipped = true;
+        } else if (skipped) {
+            mismatch();
+        }
+    }
+    if (!skipped) return;
+    for (size_t i = 0; i < stmt.distinct_on.size(); ++i) {
+        if (!InOrderBy(stmt, stmt.distinct_on[i].get(), stmt.distinct_on_output[i])) mismatch();
+    }
 }
 
 // A bare GROUP BY name no input column has names the output with that alias.
@@ -422,8 +471,9 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
             item.output = OutputAt(constant, stmt.select_list.size(), "ORDER BY");
         } else if (constant.kind == ListConstant::Kind::NON_INTEGER) {
             throw DatabaseException(sqlstate::kSyntaxError, "non-integer constant in ORDER BY");
-        } else if (!NamesAnOutput(item, stmt.select_list, names, is_input)) {
-            resolver.Expr(item.expr.get(), all);
+        } else {
+            item.output = OutputNamed(item.expr.get(), stmt.select_list, names, is_input, "ORDER BY");
+            if (!item.output) resolver.Expr(item.expr.get(), all);
         }
     }
 
@@ -448,6 +498,34 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
         if (HasAggregate(stmt.select_list[*output].expr.get())) throw DatabaseException(sqlstate::kGroupingError, kAggregateInGroupBy);
         stmt.group_by_output[i] = output;
     }
+
+    // Each DISTINCT ON key: a position, an output's name, else an expression.
+    stmt.distinct_on_output.assign(stmt.distinct_on.size(), std::nullopt);
+    for (size_t i = 0; i < stmt.distinct_on.size(); ++i) {
+        Expression* expr = stmt.distinct_on[i].get();
+        const ListConstant constant = ReadListConstant(expr);
+        if (constant.kind == ListConstant::Kind::POSITION) {
+            stmt.distinct_on_output[i] = OutputAt(constant, stmt.select_list.size(), "DISTINCT ON");
+        } else if (constant.kind == ListConstant::Kind::NON_INTEGER) {
+            throw DatabaseException(sqlstate::kSyntaxError, "non-integer constant in DISTINCT ON");
+        } else {
+            stmt.distinct_on_output[i] = OutputNamed(expr, stmt.select_list, names, is_input, "DISTINCT ON");
+            if (!stmt.distinct_on_output[i]) resolver.Expr(expr, all);
+        }
+    }
+    if (stmt.distinct || !stmt.distinct_on.empty()) CheckDistinctOrder(stmt);
+}
+
+bool IsDistinctOnKey(const SelectStatement& stmt, const Expression* expr, const std::optional<size_t>& output) {
+    for (size_t i = 0; i < stmt.distinct_on.size(); ++i) {
+        if (SameSortKey(expr, output, stmt.distinct_on[i].get(), stmt.distinct_on_output[i])) return true;
+    }
+    return false;
+}
+
+bool InOrderBy(const SelectStatement& stmt, const Expression* expr, const std::optional<size_t>& output) {
+    return std::any_of(stmt.order_by.begin(), stmt.order_by.end(),
+                       [&](const OrderByItem& item) { return SameSortKey(item.expr.get(), item.output, expr, output); });
 }
 
 }  // namespace shilmandb

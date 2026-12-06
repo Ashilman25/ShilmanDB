@@ -84,7 +84,8 @@ void BindPlan(PlanNode* node) {
     const Schema* child_schema = node->children.empty() ? nullptr : &node->children[0]->output_schema;
 
     // A hand-built node with no child has nothing to bind against; its expressions stay unbound.
-    const bool needs_child = node->type == PlanNodeType::FILTER || node->type == PlanNodeType::AGGREGATE || node->type == PlanNodeType::PROJECTION || node->type == PlanNodeType::SORT;
+    const bool needs_child = node->type == PlanNodeType::FILTER || node->type == PlanNodeType::AGGREGATE || node->type == PlanNodeType::PROJECTION ||
+                             node->type == PlanNodeType::SORT || node->type == PlanNodeType::DISTINCT_ON;
     if (needs_child && child_schema == nullptr) {
         return;
     }
@@ -113,6 +114,11 @@ void BindPlan(PlanNode* node) {
         case PlanNodeType::SORT:
             for (auto& item : static_cast<SortPlanNode*>(node)->order_by) {
                 BindExpression(item.expr.get(), *child_schema);
+            }
+            break;
+        case PlanNodeType::DISTINCT_ON:
+            for (auto& e : static_cast<DistinctOnPlanNode*>(node)->on_exprs) {
+                BindExpression(e.get(), *child_schema);
             }
             break;
         case PlanNodeType::SEQ_SCAN:

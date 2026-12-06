@@ -1106,9 +1106,6 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
 
     const std::string expression_limit = "0A000 a LIMIT other than a non-negative integer isn't supported yet";
     const std::pair<std::string, std::string> cases[] = {
-        {"SELECT DISTINCT id FROM t", "0A000 DISTINCT isn't supported yet"},
-        {"SELECT DISTINCT * FROM t ORDER BY id", "0A000 DISTINCT isn't supported yet"},
-        {"SELECT DISTINCT ON (k) id, k FROM t ORDER BY k", "0A000 DISTINCT ON isn't supported yet"},
         {"SELECT COUNT(DISTINCT k) FROM t", "0A000 DISTINCT inside an aggregate isn't supported yet"},
         {"SELECT k, SUM(DISTINCT id) + 1 FROM t GROUP BY k", "0A000 DISTINCT inside an aggregate isn't supported yet"},
         {"SELECT k FROM t GROUP BY k HAVING COUNT(DISTINCT id) > 1", "0A000 DISTINCT inside an aggregate isn't supported yet"},
@@ -1136,12 +1133,19 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
         EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
     }
 
-    // NULLS FIRST / LAST: the database's planner sorts so, a bare planner refuses it.
-    const std::pair<std::string, std::string> nulls_orders[] = {
+    // DISTINCT, DISTINCT ON and NULLS FIRST / LAST: the database's planner builds them,
+    // a bare planner refuses them, DISTINCT before an ORDER BY position.
+    const std::pair<std::string, std::string> database_only[] = {
+        {"SELECT DISTINCT id FROM t", "0A000 DISTINCT isn't supported yet"},
+        {"SELECT DISTINCT * FROM t ORDER BY id", "0A000 DISTINCT isn't supported yet"},
+        {"SELECT DISTINCT id + 1 FROM t ORDER BY id + 1", "0A000 DISTINCT isn't supported yet"},
+        {"SELECT DISTINCT id FROM t ORDER BY 1", "0A000 DISTINCT isn't supported yet"},
+        {"SELECT DISTINCT ON (k) id, k FROM t ORDER BY k", "0A000 DISTINCT ON isn't supported yet"},
+        {"SELECT DISTINCT ON (1) id, k FROM t", "0A000 DISTINCT ON isn't supported yet"},
         {"SELECT id FROM t ORDER BY id NULLS FIRST", "0A000 NULLS FIRST isn't supported yet"},
         {"SELECT id, k FROM t ORDER BY k, id DESC NULLS LAST", "0A000 NULLS LAST isn't supported yet"},
     };
-    for (const auto& c : nulls_orders) {
+    for (const auto& c : database_only) {
         const std::string& sql = c.first;
         EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "no error") << sql;
         Planner bare(db.GetCatalog());
@@ -1150,8 +1154,33 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
 
     // A bad name comes first wherever names resolve.
     for (const std::string sql : {"SELECT DISTINCT zz FROM t", "SELECT COUNT(DISTINCT zz) FROM t", "SELECT id FROM t ORDER BY zz NULLS FIRST",
-                                  "SELECT zz FROM t OFFSET 1", "SELECT zz FROM t LIMIT ALL"}) {
+                                  "SELECT zz FROM t OFFSET 1", "SELECT zz FROM t LIMIT ALL", "SELECT DISTINCT ON (zz) id FROM t"}) {
         EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "42703 column \"zz\" does not exist") << sql;
+    }
+
+    // DISTINCT ON keys and DISTINCT's sort keys resolve in both planners,
+    // so their errors come before a bare planner's refusal.
+    const std::pair<std::string, std::string> distinct_errors[] = {
+        {"SELECT DISTINCT ON (zz) id FROM t", "42703 column \"zz\" does not exist"},
+        {"SELECT DISTINCT ON (3) id, k FROM t", "42P10 DISTINCT ON position 3 is not in select list"},
+        {"SELECT DISTINCT ON (true) id FROM t", "42601 non-integer constant in DISTINCT ON"},
+        {"SELECT DISTINCT ON (x) id AS x, k AS x FROM t", "42702 DISTINCT ON \"x\" is ambiguous"},
+        {"SELECT DISTINCT ON (k) id, k FROM t ORDER BY id", "42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions"},
+        {"SELECT DISTINCT k FROM t ORDER BY id", "42P10 for SELECT DISTINCT, ORDER BY expressions must appear in select list"},
+    };
+    for (const auto& c : distinct_errors) {
+        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(c.first); }), c.second) << c.first;
+        Planner bare(db.GetCatalog());
+        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(c.first).Parse())); }), c.second) << c.first;
+    }
+
+    // agg(DISTINCT x) in a DISTINCT ON key is refused too, never run as a plain aggregate.
+    for (const std::string sql : {"SELECT DISTINCT ON (COUNT(DISTINCT id)) k FROM t GROUP BY k",
+                                  "SELECT DISTINCT ON (k, SUM(DISTINCT id) + 1) k FROM t GROUP BY k ORDER BY k"}) {
+        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "0A000 DISTINCT inside an aggregate isn't supported yet") << sql;
+        EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), "0A000 DISTINCT inside an aggregate isn't supported yet") << sql;
+        Planner bare(db.GetCatalog());
+        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), "0A000 DISTINCT ON isn't supported yet") << sql;
     }
 
     // WITH TIES is a parse error, and a query with no FROM keeps its old refusal.

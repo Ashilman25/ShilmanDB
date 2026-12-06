@@ -346,17 +346,19 @@ void RefuseShapesNotBuilt(const SelectStatement& stmt, bool parallel) {
         throw DatabaseException(sqlstate::kFeatureNotSupported, shape + " isn't supported yet");
     };
     if (!parallel) {
+        if (stmt.distinct) refuse("DISTINCT");
+        if (!stmt.distinct_on.empty()) refuse("DISTINCT ON");
         for (const auto& item : stmt.order_by) {
             if (item.output && item.expr->type != ExprType::COLUMN_REF) refuse("ORDER BY position");
         }
     }
-    if (stmt.distinct) refuse("DISTINCT");
-    if (!stmt.distinct_on.empty()) refuse("DISTINCT ON");
 
     const auto distinct_in = [](const auto& items) {
         return std::any_of(items.begin(), items.end(), [](const auto& item) { return HasAggregate(item.expr.get(), true); });
     };
-    if (distinct_in(stmt.select_list) || distinct_in(stmt.order_by) || HasAggregate(stmt.having.get(), true)) {
+    const bool distinct_on_key = std::any_of(stmt.distinct_on.begin(), stmt.distinct_on.end(),
+                                             [](const auto& key) { return HasAggregate(key.get(), true); });
+    if (distinct_in(stmt.select_list) || distinct_in(stmt.order_by) || HasAggregate(stmt.having.get(), true) || distinct_on_key) {
         refuse("DISTINCT inside an aggregate");
     }
 
@@ -378,6 +380,33 @@ void RefuseShapesNotBuilt(const SelectStatement& stmt, bool parallel) {
         if (!plain) refuse("GROUP BY an expression");
     }
     if (HasAggregate(stmt.having.get())) refuse("HAVING with an aggregate");
+}
+
+// Fills ORDER BY with what DISTINCT ON sorts by: its own items, then missing keys.
+// With no ORDER BY: the keys, then every other output, fixing the kept row.
+// Returns how many leading items are keys (name resolution put every key first).
+size_t SortForDistinctOn(SelectStatement& stmt) {
+    if (stmt.distinct_on.empty()) return 0;
+    const bool ordered = !stmt.order_by.empty();
+    const auto append = [&](const Expression& expr, const std::optional<size_t>& output) {
+        OrderByItem item;
+        item.expr = expr.Clone();
+        item.output = output;
+        stmt.order_by.push_back(std::move(item));
+    };
+
+    for (size_t i = 0; i < stmt.distinct_on.size(); ++i) {
+        if (!InOrderBy(stmt, stmt.distinct_on[i].get(), stmt.distinct_on_output[i])) append(*stmt.distinct_on[i], stmt.distinct_on_output[i]);
+    }
+    size_t keys = 0;
+    while (keys < stmt.order_by.size() && IsDistinctOnKey(stmt, stmt.order_by[keys].expr.get(), stmt.order_by[keys].output)) ++keys;
+
+    if (!ordered) {
+        for (size_t o = 0; o < stmt.select_list.size(); ++o) {
+            if (!InOrderBy(stmt, stmt.select_list[o].expr.get(), o)) append(*stmt.select_list[o].expr, o);
+        }
+    }
+    return keys;
 }
 
 // The aggregates a query computes, each with its output column's name and id.
@@ -402,6 +431,8 @@ void ExtractAggregates(std::unique_ptr<Expression>& expr, AggregateOutputs& aggs
     if (!expr) return;
 
     if (auto* agg = dynamic_cast<Aggregate*>(expr.get())) {
+        // Never run agg(DISTINCT x) as a plain aggregate, whatever path brought it here.
+        if (agg->distinct) throw DatabaseException(sqlstate::kFeatureNotSupported, "DISTINCT inside an aggregate isn't supported yet");
         for (size_t i = 0; i < aggs.funcs.size(); ++i) {
             if (aggs.funcs[i] == agg->func && ExpressionEquals(aggs.exprs[i].get(), agg->arg.get())) {
                 expr = ReferTo(aggs.names[i], aggs.ids[i]);
@@ -719,6 +750,9 @@ void CollectPlanReads(PlanNode* node, ReadSet& reads, std::vector<PlanNode*>& sc
         case PlanNodeType::PROJECTION:
             for (const auto& e : static_cast<const ProjectionPlanNode*>(node)->expressions) CollectReads(e.get(), reads);
             break;
+        case PlanNodeType::DISTINCT_ON:
+            for (const auto& e : static_cast<const DistinctOnPlanNode*>(node)->on_exprs) CollectReads(e.get(), reads);
+            break;
         case PlanNodeType::LIMIT:
             break;
         default:
@@ -792,6 +826,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     for (size_t i = 0; i < stmt.group_by_output.size(); ++i) {
         if (stmt.group_by_output[i]) stmt.group_by[i] = stmt.select_list[*stmt.group_by_output[i]].expr->Clone();
     }
+    const size_t distinct_on_keys = SortForDistinctOn(stmt);
 #ifndef NDEBUG
     // ORDER BY matched these names; the projection below must give exactly them.
     const std::vector<std::string> visible_names = OutputNames(stmt.select_list);
@@ -1394,10 +1429,42 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     }
     const bool hidden_keys = current->output_schema.GetColumnCount() > outputs;
 
+    // DISTINCT groups by every output, by position, with no aggregate. Its sort keys
+    // name outputs only, so none is hidden, and they read the group columns.
+    if (stmt.distinct) {
+        if (hidden_keys) throw DatabaseException(sqlstate::kInternalError, "a DISTINCT query sorts by a key that isn't selected");
+        std::vector<Column> columns;
+        std::vector<std::unique_ptr<Expression>> keys;
+        std::unordered_map<uint32_t, uint32_t> group_of;
+        for (const Column& out : current->output_schema.GetColumns()) {
+            keys.push_back(ReferTo(out.name, out.id));
+            columns.push_back(out);
+            columns.back().id = next_id++;
+            group_of.emplace(out.id, columns.back().id);
+        }
+        for (auto& item : stmt.order_by) RemapColumns(item.expr.get(), group_of);
+
+        auto distinct = std::make_unique<AggregatePlanNode>(Schema(std::move(columns)));
+        distinct->group_by_exprs = std::move(keys);
+        distinct->children.push_back(std::move(current));
+        current = std::move(distinct);
+    }
+
     if (!stmt.order_by.empty()) {
         auto sort = std::make_unique<SortPlanNode>(current->output_schema, std::move(stmt.order_by));
         sort->children.push_back(std::move(current));
         current = std::move(sort);
+    }
+
+    // DISTINCT ON keeps the first row of each run of the sort's leading keys.
+    // A LIMIT above it stays a plain limit, never the sort's top n.
+    if (distinct_on_keys > 0) {
+        const auto& sorted_by = static_cast<const SortPlanNode&>(*current).order_by;
+        std::vector<std::unique_ptr<Expression>> keys;
+        for (size_t i = 0; i < distinct_on_keys; ++i) keys.push_back(sorted_by[i].expr->Clone());
+        auto distinct_on = std::make_unique<DistinctOnPlanNode>(current->output_schema, std::move(keys));
+        distinct_on->children.push_back(std::move(current));
+        current = std::move(distinct_on);
     }
 
 

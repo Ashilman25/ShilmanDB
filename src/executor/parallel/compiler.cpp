@@ -2,6 +2,7 @@
 #include "catalog/catalog.hpp"
 #include "common/exception.hpp"
 #include "executor/parallel/basic_operators.hpp"
+#include "executor/parallel/distinct_on.hpp"
 #include "executor/parallel/expression.hpp"
 #include "executor/parallel/hash_aggregate.hpp"
 #include "executor/parallel/hash_join.hpp"
@@ -32,6 +33,7 @@ const char* PlanNodeTypeName(PlanNodeType type) {
         case PlanNodeType::AGGREGATE: return "AGGREGATE";
         case PlanNodeType::PROJECTION: return "PROJECTION";
         case PlanNodeType::LIMIT: return "LIMIT";
+        case PlanNodeType::DISTINCT_ON: return "DISTINCT_ON";
     }
     return "UNKNOWN";
 }
@@ -314,6 +316,8 @@ private:
             }
             case PlanNodeType::SORT:
                 return Sort(static_cast<const SortPlanNode&>(node), needed, nullptr);
+            case PlanNodeType::DISTINCT_ON:
+                return DistinctOn(static_cast<const DistinctOnPlanNode&>(node), needed);
             case PlanNodeType::NESTED_LOOP_JOIN:
                 return NestedLoopJoin(static_cast<const NestedLoopJoinPlanNode&>(node), needed);
             case PlanNodeType::HASH_JOIN:
@@ -418,6 +422,22 @@ private:
         auto op = std::make_unique<LimitOperator>(static_cast<uint64_t>(std::max<int64_t>(limit.limit, 0)));
         current_.limits.push_back(op.get());
         AddOperator(std::move(op), &limit);
+        return layout;
+    }
+
+    // Runs in the pipeline its sort starts, whose one ordered morsel makes the runs it
+    // reads. The batch passes through, so its layout is the sort's.
+    InputLayout DistinctOn(const DistinctOnPlanNode& node, const std::vector<uint32_t>& needed) {
+        if (node.children[0]->type != PlanNodeType::SORT) {
+            throw DatabaseException(sqlstate::kInternalError, "the parallel executor runs DISTINCT ON only right above its sort");
+        }
+        std::vector<uint32_t> child_needed = needed;
+        for (const auto& key : node.on_exprs) CollectColumns(*key, child_needed);
+        const InputLayout layout = Build(*node.children[0], child_needed);
+
+        std::vector<std::unique_ptr<CompiledExpr>> keys;
+        for (const auto& key : node.on_exprs) keys.push_back(CompiledExpr::Compile(*key, layout));
+        AddOperator(std::make_unique<DistinctOnOperator>(std::move(keys)), &node);
         return layout;
     }
 

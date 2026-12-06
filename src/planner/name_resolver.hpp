@@ -15,7 +15,7 @@ struct ScopeItem {
 };
 
 // Ties every column name in stmt to one scope item's column, as Postgres does.
-// ORDER BY and GROUP BY positions and aliases name select outputs instead.
+// ORDER BY, GROUP BY and DISTINCT ON positions and aliases name select outputs instead.
 void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope);
 
 // An unaliased select item's output name: count_star, sum_<col>, a column's name, or expr.
@@ -29,5 +29,12 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope);
 
 // SameExpression for pointers: both missing, or both there and the same.
 [[nodiscard]] bool ExpressionEquals(const Expression* a, const Expression* b);
+
+// True when a resolved sort key is one of stmt's DISTINCT ON keys: the same output,
+// or an equal expression when neither names one.
+[[nodiscard]] bool IsDistinctOnKey(const SelectStatement& stmt, const Expression* expr, const std::optional<size_t>& output);
+
+// True when a resolved sort key is already one of stmt's ORDER BY items, by the same rule.
+[[nodiscard]] bool InOrderBy(const SelectStatement& stmt, const Expression* expr, const std::optional<size_t>& output);
 
 }  // namespace shilmandb

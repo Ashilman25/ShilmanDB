@@ -102,6 +102,11 @@ std::vector<uint32_t> ColumnsReadBy(const PlanNode& node) {
                 }
             }
             break;
+        case PlanNodeType::DISTINCT_ON:
+            if (child_schema) {
+                for (const auto& e : static_cast<const DistinctOnPlanNode&>(node).on_exprs) CollectColumns(e.get(), *child_schema, out);
+            }
+            break;
         case PlanNodeType::HASH_JOIN:
             CollectColumns(static_cast<const HashJoinPlanNode&>(node).join_predicate.get(), node.output_schema, out);
             break;
@@ -142,6 +147,7 @@ std::vector<Source> CheckReads(const PlanNode& node, std::vector<UnlistedRead>& 
         case PlanNodeType::FILTER:
         case PlanNodeType::SORT:
         case PlanNodeType::LIMIT:
+        case PlanNodeType::DISTINCT_ON:
             if (!below.empty()) sources = below[0];
             break;
         case PlanNodeType::HASH_JOIN:

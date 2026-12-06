@@ -238,6 +238,13 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
             detail("limit", std::to_string(n.limit));
             break;
         }
+        case PlanNodeType::DISTINCT_ON: {
+            const auto& n = static_cast<const DistinctOnPlanNode&>(node);
+            line("DistinctOn");
+            detail("schema", SchemaText(n.output_schema));
+            detail("keys", ExprListText(n.on_exprs));
+            break;
+        }
         default:
             line("Unknown node type " + std::to_string(static_cast<int>(node.type)));
             break;
@@ -351,6 +358,7 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
         case PlanNodeType::FILTER:
         case PlanNodeType::SORT:
         case PlanNodeType::LIMIT:
+        case PlanNodeType::DISTINCT_ON:
             counts = below[0];
             break;
         case PlanNodeType::HASH_JOIN:

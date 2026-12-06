@@ -90,6 +90,7 @@ std::string NameOf(const PlanNode* node) {
         case PlanNodeType::AGGREGATE: return "Aggregate";
         case PlanNodeType::PROJECTION: return "Projection";
         case PlanNodeType::LIMIT: return "Limit";
+        case PlanNodeType::DISTINCT_ON: return "DistinctOn";
     }
     return "Unknown";
 }

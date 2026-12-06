@@ -183,6 +183,7 @@ struct OrderByItem {
 struct SelectStatement {
     bool distinct{false};  // SELECT DISTINCT; DISTINCT ON fills distinct_on instead
     std::vector<std::unique_ptr<Expression>> distinct_on;
+    std::vector<std::optional<size_t>> distinct_on_output;  // set by name resolution: the output each DISTINCT ON key names
     std::vector<SelectItem> select_list;
     std::vector<TableRef> from_clause;  // empty for a SELECT with no FROM
     std::vector<JoinClause> joins;

@@ -137,6 +137,10 @@ void CheckPlanBound(const PlanNode* node, const std::string& where, int* problem
             for (const auto& item : static_cast<const SortPlanNode*>(node)->order_by)
                 CheckBound(item.expr.get(), node->children[0]->output_schema, where + " Sort", problems);
             break;
+        case PlanNodeType::DISTINCT_ON:
+            for (const auto& e : static_cast<const DistinctOnPlanNode*>(node)->on_exprs)
+                CheckBound(e.get(), node->children[0]->output_schema, where + " DistinctOn", problems);
+            break;
         case PlanNodeType::SEQ_SCAN:
         case PlanNodeType::INDEX_SCAN:
         case PlanNodeType::LIMIT:
