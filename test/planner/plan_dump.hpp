@@ -204,7 +204,9 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
             detail("schema", SchemaText(n.output_schema));
             std::string keys;
             for (size_t i = 0; i < n.order_by.size(); ++i) {
-                keys += (i ? ", " : "") + ExprText(n.order_by[i].expr.get()) + (n.order_by[i].ascending ? " ASC" : " DESC");
+                const auto& item = n.order_by[i];
+                keys += (i ? ", " : "") + ExprText(item.expr.get()) + (item.ascending ? " ASC" : " DESC");
+                if (item.nulls_first) keys += *item.nulls_first ? " NULLS FIRST" : " NULLS LAST";
             }
             detail("keys", keys.empty() ? "none" : keys);
             break;

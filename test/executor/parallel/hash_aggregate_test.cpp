@@ -1387,20 +1387,22 @@ TEST_F(ParallelHashAggregateTest, CountPastInt32Max) {
 
 TEST_F(ParallelHashAggregateTest, IntendedDifferencesFromToday) {
     LoadSmall();
-    const std::string aggregate_error = "Cannot evaluate AGGREGATE or STAR expression in this context";
+    const std::string refused = "HAVING with an aggregate isn't supported yet";
 
-    // Today's planner leaves an aggregate in HAVING unrewritten: today throws once a group
-    // reaches the filter, and gives no rows without one. Here it's refused when compiled.
+    // The reference's bare planner refuses an aggregate in HAVING; the database's planner
+    // computes it in the aggregate and filters on its column.
     const std::string empty = "SELECT x, COUNT(*) FROM e WHERE x < -1000000 GROUP BY x HAVING COUNT(*) > 0";
-    EXPECT_TRUE(Reference(empty).tuples.empty());
-    EXPECT_EQ(ErrorOf([&] { (void)Run(empty, ExecutionMode::PARALLEL); }), aggregate_error);
+    EXPECT_EQ(ErrorOf([&] { (void)Reference(empty); }), refused);
+    EXPECT_TRUE(Run(empty, ExecutionMode::PARALLEL).tuples.empty());
     const std::string with_rows = "SELECT x, COUNT(*) FROM e GROUP BY x HAVING COUNT(*) > 0";
-    EXPECT_EQ(ErrorOf([&] { (void)Reference(with_rows); }), aggregate_error);
-    EXPECT_EQ(ErrorOf([&] { (void)Run(with_rows, ExecutionMode::PARALLEL); }), aggregate_error);
+    EXPECT_EQ(ErrorOf([&] { (void)Reference(with_rows); }), refused);
+    EXPECT_EQ(Run(with_rows, ExecutionMode::PARALLEL).tuples.size(), 100u);
 
-    // The planner gives a GROUP BY expression no output column, so it's refused here.
-    EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT x + 1, COUNT(*) FROM e GROUP BY x + 1", ExecutionMode::PARALLEL); }),
-              "the parallel executor groups only by plain columns");
+    // A GROUP BY expression is an output column of its own.
+    const QueryResult by_expression = Run("SELECT x / 10 + 1, COUNT(*) FROM e GROUP BY x / 10 + 1 ORDER BY 1", ExecutionMode::PARALLEL);
+    ASSERT_EQ(by_expression.tuples.size(), 10u);
+    EXPECT_EQ(by_expression.tuples[0].GetValue(by_expression.schema, 0).integer_, 1);
+    EXPECT_EQ(by_expression.tuples[0].GetValue(by_expression.schema, 1).bigint_, 10);
 }
 
 //  Hash collisions and double ties

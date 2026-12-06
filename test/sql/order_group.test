@@ -1,0 +1,748 @@
+# ORDER BY and GROUP BY by position, alias and expression, and NULLS FIRST / LAST,
+# as Postgres 17 reads them. Every ordered block sorts by enough to make its order total.
+
+# ORDER BY a position
+
+query o ORDER BY positions
+SELECT k, name FROM t ORDER BY 1, 2
+---- 2
+1|apple
+1|banana
+2|apple
+2|cherry
+2|\N
+3|date
+3|fig
+4|Apple
+4|grape
+5|
+\N|elder
+\N|\N
+
+query o ORDER BY a position descending, NULLS LAST
+SELECT k, id FROM t ORDER BY 1 DESC NULLS LAST, 2
+---- 2
+5|10
+4|8
+4|12
+3|5
+3|7
+2|3
+2|4
+2|11
+1|1
+1|2
+\N|6
+\N|9
+
+query o ORDER BY a position in parentheses
+SELECT name, id FROM t ORDER BY (2) DESC
+---- 2
+Apple|12
+apple|11
+|10
+\N|9
+grape|8
+fig|7
+elder|6
+date|5
+\N|4
+cherry|3
+banana|2
+apple|1
+
+query o ORDER BY positions after a star
+SELECT * FROM v ORDER BY 2, 1
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+3|c
+\N|d
+4|\N
+\N|\N
+\N|\N
+
+query o ORDER BY a position naming an aggregate
+SELECT k, COUNT(*) FROM t GROUP BY k ORDER BY 2 DESC, 1
+---- 2
+2|3
+1|2
+3|2
+4|2
+\N|2
+5|1
+
+error 42P10 ORDER BY a position past the outputs
+SELECT id FROM t ORDER BY 2
+
+error 42P10 ORDER BY position zero
+SELECT id FROM t ORDER BY 0
+
+error 42P10 ORDER BY a negative position
+SELECT id, k FROM t ORDER BY -1
+
+error 42P10 ORDER BY a negative position in parentheses
+SELECT id FROM t ORDER BY -(1)
+
+query o ORDER BY a position under two minus signs
+SELECT k, id FROM t ORDER BY - -1, 2
+---- 2
+1|1
+1|2
+2|3
+2|4
+2|11
+3|5
+3|7
+4|8
+4|12
+5|10
+\N|6
+\N|9
+
+query o ORDER BY a negated negative position
+SELECT name, id FROM t ORDER BY -(-2) DESC
+---- 2
+Apple|12
+apple|11
+|10
+\N|9
+grape|8
+fig|7
+elder|6
+date|5
+\N|4
+cherry|3
+banana|2
+apple|1
+
+error 42P10 ORDER BY a position under two minus signs, past the outputs
+SELECT id FROM t ORDER BY - -3
+
+# ORDER BY a constant that isn't a position
+
+error 42601 ORDER BY a string constant
+SELECT id FROM t ORDER BY 'x'
+
+error 42601 ORDER BY a decimal constant
+SELECT id FROM t ORDER BY 1.5
+
+error 42601 ORDER BY NULL
+SELECT id FROM t ORDER BY NULL
+
+error 42601 ORDER BY a negative decimal constant
+SELECT id FROM t ORDER BY -1.5
+
+error 42601 ORDER BY a decimal under two minus signs
+SELECT id FROM t ORDER BY - - 1.5
+
+error 42601 a string constant after a sort key
+SELECT id FROM t ORDER BY id, 'x'
+
+query o ORDER BY a constant expression sorts by its value
+SELECT id FROM t ORDER BY 1 + 0, id
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o ORDER BY a date constant sorts by its value
+SELECT id FROM t ORDER BY DATE '2024-01-01', id DESC
+---- 1
+12
+11
+10
+9
+8
+7
+6
+5
+4
+3
+2
+1
+
+# ORDER BY an output alias
+
+query o ORDER BY an alias
+SELECT k AS x, id FROM t ORDER BY x DESC, id
+---- 2
+\N|6
+\N|9
+5|10
+4|8
+4|12
+3|5
+3|7
+2|3
+2|4
+2|11
+1|1
+1|2
+
+error 42703 an alias inside an ORDER BY expression
+SELECT id AS x FROM t ORDER BY x + 1
+
+query o ORDER BY aliases that are the other output's input column
+SELECT b AS id, id AS b FROM t ORDER BY id, b
+---- 2
+-2500000000|8
+-7|2
+0|6
+7|11
+12|7
+42|4
+100|10
+3000000000|1
+5000000000|5
+\N|3
+\N|9
+\N|12
+
+error 42702 ORDER BY an alias two different outputs share
+SELECT name AS x, k AS x FROM t ORDER BY x
+
+query o ORDER BY an aggregate's alias
+SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY n DESC, k
+---- 2
+2|3
+1|2
+3|2
+4|2
+\N|2
+5|1
+
+# ORDER BY something not selected: a hidden sort key
+
+query o ORDER BY a column not selected, NULLS FIRST
+SELECT id FROM t ORDER BY k NULLS FIRST, id
+---- 1
+6
+9
+1
+2
+3
+4
+11
+5
+7
+8
+12
+10
+
+query o ORDER BY an expression not selected
+SELECT id FROM t ORDER BY k * -1, id
+---- 1
+10
+8
+12
+5
+7
+3
+4
+11
+1
+2
+6
+9
+
+query o ORDER BY a string column not selected
+SELECT id FROM t ORDER BY name, id
+---- 1
+10
+12
+1
+11
+2
+3
+5
+6
+7
+8
+4
+9
+
+query o ORDER BY a string column not selected, descending NULLS LAST, with LIMIT
+SELECT id FROM t ORDER BY name DESC NULLS LAST, id LIMIT 4
+---- 1
+8
+7
+6
+5
+
+query o ORDER BY a column not selected, with LIMIT
+SELECT id FROM t ORDER BY b, id LIMIT 3
+---- 1
+8
+2
+6
+
+query u ORDER BY a column not selected, with LIMIT, as a set
+SELECT id FROM t ORDER BY k LIMIT 2
+---- 1
+1
+2
+
+query o ORDER BY a hidden key NULLS FIRST, with LIMIT
+SELECT id FROM t ORDER BY f NULLS FIRST, id LIMIT 4
+---- 1
+5
+9
+12
+7
+
+query o ORDER BY the other table's column in a join
+SELECT t.id FROM t JOIN u ON t.id = u.id ORDER BY u.qty DESC, t.id
+---- 1
+5
+8
+3
+10
+1
+7
+2
+9
+4
+6
+
+query o ORDER BY a column of a LEFT join's nullable table
+SELECT t.id FROM t LEFT JOIN u ON t.k = u.id ORDER BY u.price NULLS FIRST, t.id
+---- 1
+6
+9
+8
+12
+3
+4
+11
+5
+7
+1
+2
+10
+
+query o ORDER BY a column not selected, in a self-join
+SELECT x.id FROM t x JOIN t y ON x.id = y.id + 1 ORDER BY y.name NULLS FIRST, x.id
+---- 1
+5
+10
+11
+2
+12
+3
+4
+6
+7
+8
+9
+
+query o ORDER BY an expression over selected columns
+SELECT id, k FROM t ORDER BY k + id, id
+---- 2
+1|1
+2|1
+3|2
+4|2
+5|3
+7|3
+8|4
+11|2
+10|5
+12|4
+6|\N
+9|\N
+
+query o ORDER BY an aggregate not selected
+SELECT k FROM t GROUP BY k ORDER BY SUM(b) DESC NULLS LAST, k
+---- 1
+3
+1
+5
+2
+\N
+4
+
+query o ORDER BY an aggregate not selected, with LIMIT
+SELECT grp FROM p GROUP BY grp ORDER BY SUM(amt) DESC, grp LIMIT 3
+---- 1
+4
+5
+3
+
+query o ORDER BY an expression over aggregates not selected
+SELECT k FROM t GROUP BY k ORDER BY MAX(id) - MIN(id) DESC, k
+---- 1
+2
+4
+\N
+3
+1
+5
+
+query o ORDER BY a group key not selected
+SELECT COUNT(*) FROM t GROUP BY k ORDER BY k DESC NULLS LAST
+---- 1
+1
+2
+2
+3
+2
+2
+
+query o ORDER BY an aggregate whose literal differs from a selected one only in text
+SELECT k, SUM(m * 2.0) AS s FROM t GROUP BY k ORDER BY SUM(m * 2.00) DESC, k
+---- 2
+4|18.980
+2|12.000
+\N|9.500
+1|7.500
+5|3.000
+3|-2.500
+
+# NULLS FIRST and NULLS LAST
+
+query o NULLS FIRST
+SELECT k FROM t ORDER BY k NULLS FIRST
+---- 1
+\N
+\N
+1
+1
+2
+2
+2
+3
+3
+4
+4
+5
+
+query o NULLS LAST, descending
+SELECT k FROM t ORDER BY k DESC NULLS LAST
+---- 1
+5
+4
+4
+3
+3
+2
+2
+2
+1
+1
+\N
+\N
+
+query o NULLS LAST ascending, the default written out
+SELECT k FROM t ORDER BY k ASC NULLS LAST
+---- 1
+1
+1
+2
+2
+2
+3
+3
+4
+4
+5
+\N
+\N
+
+query o NULLS FIRST descending, the default written out
+SELECT k FROM t ORDER BY k DESC NULLS FIRST
+---- 1
+\N
+\N
+5
+4
+4
+3
+3
+2
+2
+2
+1
+1
+
+query o NULLS FIRST and LAST on dates, doubles and decimals
+SELECT id FROM t ORDER BY d NULLS FIRST, f DESC NULLS LAST, m NULLS FIRST, id
+---- 1
+9
+5
+6
+1
+2
+11
+3
+4
+12
+7
+8
+10
+
+query o NULLS FIRST on a string key
+SELECT name, id FROM t ORDER BY name NULLS FIRST, id DESC
+---- 2
+\N|9
+\N|4
+|10
+Apple|12
+apple|11
+apple|1
+banana|2
+cherry|3
+date|5
+elder|6
+fig|7
+grape|8
+
+query o NULLS FIRST on a group key
+SELECT k, COUNT(*) FROM t GROUP BY k ORDER BY k NULLS FIRST
+---- 2
+\N|2
+1|2
+2|3
+3|2
+4|2
+5|1
+
+query o NULLS FIRST on an aggregate
+SELECT k, MAX(s) FROM v GROUP BY k ORDER BY MAX(s) NULLS FIRST, k
+---- 2
+4|\N
+1|a
+2|b
+3|c
+\N|d
+
+# GROUP BY a position, an alias or an expression
+
+query o GROUP BY a position
+SELECT k, COUNT(*) FROM t GROUP BY 1 ORDER BY 1
+---- 2
+1|2
+2|3
+3|2
+4|2
+5|1
+\N|2
+
+query o GROUP BY an alias
+SELECT k / 2 AS p, COUNT(*) FROM t GROUP BY p ORDER BY p
+---- 2
+0|2
+1|5
+2|3
+\N|2
+
+query o GROUP BY an expression's alias, ORDER BY the alias
+SELECT k + 1 AS x, COUNT(*) FROM t GROUP BY x ORDER BY x
+---- 2
+2|2
+3|3
+4|2
+5|2
+6|1
+\N|2
+
+error 42803 GROUP BY a name that is an input column before it's an alias
+SELECT b AS k, COUNT(*) FROM t GROUP BY k ORDER BY 1
+
+query o GROUP BY an alias two outputs share that are one expression
+SELECT k AS x, k AS x FROM t GROUP BY x ORDER BY 1
+---- 2
+1|1
+2|2
+3|3
+4|4
+5|5
+\N|\N
+
+error 42702 GROUP BY an alias two different outputs share
+SELECT k AS x, id AS x FROM t GROUP BY x
+
+query o GROUP BY an expression
+SELECT k / 2, COUNT(*) FROM t GROUP BY k / 2 ORDER BY 1
+---- 2
+0|2
+1|5
+2|3
+\N|2
+
+query o GROUP BY an expression selected inside a bigger one
+SELECT (k + 1) * 2, COUNT(*) FROM t GROUP BY k + 1 ORDER BY 1
+---- 2
+4|2
+6|3
+8|2
+10|2
+12|1
+\N|2
+
+query o GROUP BY a column selected inside an expression
+SELECT k + 1, COUNT(*) FROM t GROUP BY k ORDER BY 1
+---- 2
+2|2
+3|3
+4|2
+5|2
+6|1
+\N|2
+
+query o GROUP BY a predicate
+SELECT name LIKE 'a%', COUNT(*) FROM t GROUP BY name LIKE 'a%' ORDER BY 1
+---- 2
+0|8
+1|2
+\N|2
+
+query o GROUP BY a CASE under an alias
+SELECT CASE WHEN amt > 10 THEN 'high' ELSE 'low' END AS band, COUNT(*) FROM p GROUP BY band ORDER BY band
+---- 2
+high|13
+low|27
+
+query o GROUP BY a position and an expression
+SELECT grp, amt > 8, COUNT(*) FROM p GROUP BY 1, amt > 8 ORDER BY 1, 2
+---- 3
+1|0|6
+2|0|4
+2|1|2
+2|\N|1
+3|0|3
+3|1|4
+4|0|1
+4|1|6
+5|0|2
+5|1|5
+6|0|4
+6|1|1
+6|\N|1
+
+query o GROUP BY an expression over two columns
+SELECT grp + id / 10, SUM(amt) FROM p GROUP BY grp + id / 10 ORDER BY 1
+---- 2
+1|1.25
+2|35.00
+3|30.00
+4|48.75
+5|41.25
+6|50.00
+7|47.50
+8|20.00
+9|23.75
+
+query o GROUP BY an expression over a LEFT join's nullable table
+SELECT u.qty * 2, COUNT(*) FROM t LEFT JOIN u ON t.k = u.id GROUP BY u.qty * 2 ORDER BY 1 NULLS FIRST
+---- 2
+\N|2
+2|2
+6|3
+10|2
+16|2
+24|1
+
+query u GROUP BY a date constant
+SELECT COUNT(*) FROM t GROUP BY DATE '2024-01-01'
+---- 1
+12
+
+error 42P10 GROUP BY a position past the outputs
+SELECT k FROM t GROUP BY 3
+
+error 42P10 GROUP BY position zero
+SELECT k, COUNT(*) FROM t GROUP BY 0
+
+error 42P10 GROUP BY a negative position
+SELECT k, COUNT(*) FROM t GROUP BY -1
+
+query o GROUP BY a position under two minus signs
+SELECT k, COUNT(*) FROM t GROUP BY - -1 ORDER BY 1
+---- 2
+1|2
+2|3
+3|2
+4|2
+5|1
+\N|2
+
+error 42803 GROUP BY a negated negative position naming an aggregate
+SELECT k, COUNT(*) FROM t GROUP BY -(-2)
+
+error 42601 GROUP BY a decimal under two minus signs
+SELECT k FROM t GROUP BY - - 1.5
+
+error 42803 GROUP BY a position naming an aggregate
+SELECT k, COUNT(*) FROM t GROUP BY 2
+
+error 42803 GROUP BY an aggregate
+SELECT k FROM t GROUP BY COUNT(*)
+
+error 42803 GROUP BY an expression holding an aggregate
+SELECT k FROM t GROUP BY k + COUNT(*)
+
+error 42601 GROUP BY a string constant
+SELECT k, COUNT(*) FROM t GROUP BY 'x'
+
+error 42601 GROUP BY NULL
+SELECT k, COUNT(*) FROM t GROUP BY NULL
+
+error 42601 GROUP BY a decimal constant
+SELECT k, COUNT(*) FROM t GROUP BY 1.5
+
+error 42601 GROUP BY TRUE
+SELECT k, COUNT(*) FROM t GROUP BY true
+
+# Columns outside GROUP BY, and aggregates where they aren't allowed
+
+error 42803 a column outside GROUP BY, under an alias
+SELECT x.id, x.k FROM t x GROUP BY x.id
+
+error 42803 a column outside GROUP BY in ORDER BY
+SELECT k FROM t GROUP BY k ORDER BY id
+
+error 42803 a column outside GROUP BY inside an ORDER BY expression
+SELECT k FROM t GROUP BY k ORDER BY k + id
+
+error 42803 a column outside the GROUP BY expression
+SELECT k FROM t GROUP BY k + 1
+
+error 42803 a column beside an aggregate with no GROUP BY
+SELECT id, COUNT(*) FROM t
+
+error 42803 an aggregate in WHERE
+SELECT k FROM t WHERE COUNT(*) > 1 GROUP BY k
+
+error 42803 an aggregate in a JOIN condition
+SELECT t.id FROM t JOIN u ON COUNT(*) > 1
+
+error 42703 a bad name inside an aggregate in WHERE
+SELECT id FROM t WHERE COUNT(zz) > 1
+
+error 42703 a bad name inside a nested aggregate
+SELECT SUM(COUNT(zz)) FROM t
+
+error 42703 a bad name inside an aggregate in GROUP BY
+SELECT k FROM t GROUP BY COUNT(zz)
+
+error 42703 a bad name inside an aggregate in a JOIN condition
+SELECT t.id FROM t JOIN u ON COUNT(zz) > 1
+
+error 42803 an aggregate inside an aggregate in WHERE
+SELECT id FROM t WHERE COUNT(SUM(id)) > 1
+
+error 42803 a nested aggregate
+SELECT SUM(COUNT(id)) FROM t

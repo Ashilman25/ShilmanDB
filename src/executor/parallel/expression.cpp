@@ -1946,7 +1946,7 @@ public:
             case ExprType::STAR:
                 break;
         }
-        throw DatabaseException(sqlstate::kFeatureNotSupported, "Cannot evaluate AGGREGATE or STAR expression in this context");
+        throw DatabaseException(sqlstate::kGroupingError, "Cannot evaluate AGGREGATE or STAR expression in this context");
     }
 
 private:

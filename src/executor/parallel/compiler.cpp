@@ -434,6 +434,7 @@ private:
         for (const auto& item : sort.order_by) {
             spec.keys.push_back(CompiledExpr::Compile(*item.expr, in));
             spec.ascending.push_back(item.ascending);
+            spec.nulls_first.push_back(item.nulls_first.value_or(!item.ascending));
         }
         if (limit != nullptr) spec.limit = limit->limit;
         InputLayout out;

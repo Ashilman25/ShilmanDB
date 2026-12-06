@@ -95,7 +95,6 @@ SELECT v.k, w.s FROM v FULL JOIN w ON v.s = w.s ORDER BY v.k, w.s
 \N|\N
 
 query o GROUP BY an expression
-differs 12c 0A000: grouping only by plain columns, refused with 0A000
 SELECT k + 1 FROM t GROUP BY k + 1 ORDER BY k + 1
 ---- 1
 2
@@ -106,7 +105,6 @@ SELECT k + 1 FROM t GROUP BY k + 1 ORDER BY k + 1
 \N
 
 query o HAVING over an aggregate
-differs 12c 0A000: HAVING with an aggregate is refused with 0A000
 SELECT k, COUNT(*) FROM t GROUP BY k HAVING COUNT(*) > 1 ORDER BY k
 ---- 2
 1|2

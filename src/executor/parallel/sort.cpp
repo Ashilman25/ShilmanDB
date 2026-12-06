@@ -189,6 +189,7 @@ struct SortColumns {
 struct SortLayout {
     std::vector<VType> key_types;
     std::vector<bool> ascending;         // one per key
+    std::vector<bool> nulls_first;       // one per key
     std::vector<VType> kept_types;
     std::optional<size_t> limit;         // the spec's limit, at least 0
     std::vector<ValueArray> arrays;      // a run block's columns: keys, then kept
@@ -199,8 +200,11 @@ struct SortLayout {
     // Types and estimates from the spec.
     explicit SortLayout(const SortSpec& spec) : ascending(spec.ascending), kept_types(spec.types) {
         assert(spec.keys.size() == spec.ascending.size() && "one direction per key");
+        assert((spec.nulls_first.empty() || spec.nulls_first.size() == spec.keys.size()) && "one NULL order per key");
         assert(spec.columns.size() == spec.types.size() && "one type per kept column");
         for (const auto& key : spec.keys) key_types.push_back(key->Type());
+        nulls_first = spec.nulls_first;
+        if (nulls_first.empty()) std::transform(ascending.begin(), ascending.end(), std::back_inserter(nulls_first), [](bool asc) { return !asc; });
         if (spec.limit) limit = static_cast<size_t>(std::max<int64_t>(*spec.limit, 0));
         for (const VType& t : key_types) arrays.push_back(ArrayOf(t));
         for (const VType& t : kept_types) arrays.push_back(ArrayOf(t));
@@ -213,12 +217,19 @@ struct SortLayout {
     }
 
     // True when row a of x sorts first: keys as Value orders them, NaN last,
-    // then kept columns ascending. With kNulls, NULL after every value, NaN included:
-    // last ascending, first descending. The in-memory sort and the merge both use it.
+    // then kept columns ascending. With kNulls, a NULL key goes where nulls_first
+    // says, a NULL kept column after every value. The sort and merge both use it.
     template <bool kNulls>
     [[nodiscard]] bool Before(const SortColumns& x, uint32_t a, const SortColumns& y, uint32_t b) const {
         for (size_t i = 0; i < key_types.size(); ++i) {
-            const int c = CompareAt<kNulls>(x.keys[i], a, y.keys[i], b, key_types[i]);
+            if constexpr (kNulls) {
+                int n = 0;
+                if (EitherNull(x.keys[i], a, y.keys[i], b, n)) {
+                    if (n != 0) return (n > 0) == nulls_first[i];  // n > 0: only x is NULL
+                    continue;
+                }
+            }
+            const int c = CompareAt<false>(x.keys[i], a, y.keys[i], b, key_types[i]);
             if (c != 0) return ascending[i] ? c < 0 : c > 0;
         }
         for (size_t k = 0; k < kept_types.size(); ++k) {

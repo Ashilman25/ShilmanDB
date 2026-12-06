@@ -1,0 +1,112 @@
+# HAVING over aggregates, with and without GROUP BY, as Postgres 17 reads it.
+
+query o HAVING over an aggregate not selected
+SELECT k, COUNT(*) FROM t GROUP BY k HAVING SUM(b) > 15 ORDER BY k
+---- 2
+1|2
+2|3
+3|2
+5|1
+
+query o HAVING over an aggregate also selected
+SELECT k, SUM(id) FROM t GROUP BY k HAVING SUM(id) > 10 ORDER BY k
+---- 2
+2|18
+3|12
+4|20
+\N|15
+
+query o HAVING over two aggregates
+SELECT k FROM t GROUP BY k HAVING MAX(id) > 5 AND MIN(id) < 8 ORDER BY k
+---- 1
+2
+3
+\N
+
+query o HAVING over an expression of aggregates
+SELECT grp, AVG(amt) FROM p GROUP BY grp HAVING SUM(amt) / COUNT(amt) > 8 ORDER BY grp
+---- 2
+3|8.0357142857142857
+4|10.1785714285714286
+5|10.0000000000000000
+
+query o HAVING over a group key and an aggregate
+SELECT grp FROM p GROUP BY grp HAVING grp > 2 AND COUNT(*) > 6 ORDER BY grp
+---- 1
+3
+4
+5
+
+query o HAVING over a group expression
+SELECT k / 2, COUNT(*) FROM t GROUP BY k / 2 HAVING k / 2 > 0 ORDER BY 1
+---- 2
+1|5
+2|3
+
+query o HAVING an IS NULL over an aggregate
+SELECT k, MAX(s) FROM v GROUP BY k HAVING MAX(s) IS NULL ORDER BY k
+---- 2
+4|\N
+
+query o HAVING over a LEFT join's count
+SELECT t.id, COUNT(u.id) FROM t LEFT JOIN u ON t.k = u.k GROUP BY t.id HAVING COUNT(u.id) = 0 ORDER BY t.id
+---- 2
+6|0
+9|0
+
+query o HAVING and ORDER BY share an aggregate not selected
+SELECT tag FROM p GROUP BY tag HAVING SUM(amt) > 20 ORDER BY SUM(amt) DESC, tag
+---- 1
+red
+green
+gold
+teal
+blue
+
+query o HAVING a CASE over an aggregate
+SELECT grp, COUNT(*) FROM p GROUP BY grp HAVING CASE WHEN MIN(amt) < 2 THEN 1 ELSE 0 END = 1 ORDER BY grp
+---- 2
+1|6
+2|7
+3|7
+4|7
+
+query u HAVING with no GROUP BY, true
+SELECT COUNT(*) FROM t HAVING COUNT(*) > 1
+---- 1
+12
+
+query u HAVING with no GROUP BY, false
+SELECT COUNT(*) FROM t HAVING COUNT(*) > 100
+---- 1
+
+query u HAVING with no GROUP BY, over an empty table
+SELECT COUNT(*), SUM(b) FROM e HAVING COUNT(*) = 0
+---- 2
+0|\N
+
+query u HAVING with no GROUP BY, an aggregate not selected
+SELECT SUM(amt) FROM p HAVING MAX(dt) > DATE '2024-12-01'
+---- 1
+297.50
+
+query u HAVING false with no GROUP BY
+SELECT COUNT(*) FROM t HAVING false
+---- 1
+
+query u HAVING with no GROUP BY and no aggregate
+SELECT 1 FROM t HAVING 1 = 1
+---- 1
+1
+
+error 42703 HAVING an output alias
+SELECT k, COUNT(*) AS n FROM t GROUP BY k HAVING n > 1
+
+error 42803 HAVING a column outside GROUP BY
+SELECT k FROM t GROUP BY k HAVING id > 1
+
+error 42803 HAVING a column with no GROUP BY
+SELECT COUNT(*) FROM t HAVING k > 1
+
+error 42803 a selected column with HAVING and no GROUP BY
+SELECT id FROM t HAVING id > 1

@@ -325,7 +325,6 @@ SELECT k + 1, COUNT(*), SUM(b), k FROM t GROUP BY k
 \N|2|0|\N
 
 error 42803 an ungrouped column
-differs 12c 42703: an ungrouped column is refused as unbound (42703)
 SELECT id, k FROM t GROUP BY id
 
 # ORDER BY names
@@ -396,7 +395,6 @@ SELECT u.id AS n, u.qty FROM u ORDER BY u.id
 10|6
 
 query o ORDER BY a column that isn't selected
-differs 12c 42703: an ORDER BY column that isn't selected is refused (42703)
 SELECT id FROM t ORDER BY k, id
 ---- 1
 1
@@ -521,7 +519,6 @@ SELECT id / 2 AS a, id / 2.0 AS a FROM t ORDER BY a
 # ORDER BY a position
 
 query o ORDER BY positions
-differs 12c 0A000: ORDER BY a position is refused until it's supported
 SELECT id, k FROM t ORDER BY 2 DESC, 1
 ---- 2
 6|\N

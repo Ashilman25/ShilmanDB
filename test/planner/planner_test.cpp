@@ -313,11 +313,21 @@ TEST_F(PlannerTest, HavingFilter) {
         Column("y", TypeId::INTEGER)
     }));
 
-    Parser parser("SELECT x, COUNT(*) FROM t GROUP BY x HAVING COUNT(*) > 1");
-    auto stmt = parser.Parse();
+    const std::string sql = "SELECT x, COUNT(*) FROM t GROUP BY x HAVING COUNT(*) > 1";
+
+    // A bare planner, the frozen reference's, refuses an aggregate in HAVING.
+    Planner bare(&catalog);
+    try {
+        (void)bare.Plan(std::move(*Parser(sql).Parse()));
+        ADD_FAILURE() << "a bare planner planned HAVING over an aggregate";
+    } catch (const DatabaseException& e) {
+        EXPECT_EQ(std::string(e.what()), "HAVING with an aggregate isn't supported yet");
+        EXPECT_EQ(e.State(), sqlstate::kFeatureNotSupported);
+    }
 
     Planner planner(&catalog);
-    auto plan = planner.Plan(std::move(*stmt));
+    planner.SetParallelPlanning(true);
+    auto plan = planner.Plan(std::move(*Parser(sql).Parse()));
 
     // Projection -> Filter (HAVING) -> Aggregate -> SeqScan
     ASSERT_EQ(plan->type, PlanNodeType::PROJECTION);
@@ -327,6 +337,11 @@ TEST_F(PlannerTest, HavingFilter) {
     auto* having = dynamic_cast<FilterPlanNode*>(plan->children[0].get());
     ASSERT_NE(having, nullptr);
     ASSERT_NE(having->predicate, nullptr);
+    // HAVING's COUNT(*) is the select list's: one aggregate, read as a column.
+    const auto* gt = dynamic_cast<const BinaryOp*>(having->predicate.get());
+    ASSERT_NE(gt, nullptr);
+    EXPECT_NE(dynamic_cast<const ColumnRef*>(gt->left.get()), nullptr);
+    EXPECT_EQ(static_cast<const AggregatePlanNode&>(*having->children[0]).aggregate_funcs.size(), 1u);
 
     ASSERT_EQ(having->children.size(), 1u);
     ASSERT_EQ(having->children[0]->type, PlanNodeType::AGGREGATE);
@@ -1032,8 +1047,9 @@ TEST_F(PlannerTest, BarePlannerStillRefusesLeftJoin) {
     }
 }
 
-// ORDER BY a bare integer names a select position, which neither planner builds yet.
-TEST_F(PlannerTest, OrderByPositionIsRefused) {
+// ORDER BY a bare integer names a select position: the database's planner sorts by it,
+// a bare planner (the frozen reference's) refuses it.
+TEST_F(PlannerTest, OrderByPositionSortsAndBarePlannerRefusesIt) {
     Database db(test_file_);
     test::LoadColumnarInts(db, "t", Schema({Column("id", TypeId::INTEGER), Column("k", TypeId::INTEGER)}), {{1, 20}, {2, 10}, {3, 30}});
     const auto state_of = [](const std::function<void()>& fn) -> std::string {
@@ -1047,11 +1063,14 @@ TEST_F(PlannerTest, OrderByPositionIsRefused) {
 
     const std::string refused = "0A000 ORDER BY position isn't supported yet";
     for (const std::string sql : {"SELECT id FROM t ORDER BY 1 DESC", "SELECT id, k FROM t ORDER BY 2 DESC, 1", "SELECT id FROM t ORDER BY id, (1)"}) {
-        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), refused) << sql;
-        EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), refused) << sql;
+        EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), "no error") << sql;
         Planner bare(db.GetCatalog());
         EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
     }
+    const QueryResult by_position = db.ExecuteSQL("SELECT id, k FROM t ORDER BY 2 DESC, 1");
+    ASSERT_EQ(by_position.tuples.size(), 3u);
+    EXPECT_EQ(by_position.tuples[0].GetValue(by_position.schema, 0).integer_, 3);
+    EXPECT_EQ(by_position.tuples[2].GetValue(by_position.schema, 0).integer_, 2);
 
     // TRUE and FALSE aren't positions: as in Postgres, a non-integer constant is refused.
     for (const std::string sql : {"SELECT id FROM t ORDER BY true", "SELECT id, k FROM t ORDER BY k, false DESC", "SELECT id FROM t ORDER BY (TRUE)"}) {
@@ -1094,8 +1113,6 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
         {"SELECT k, SUM(DISTINCT id) + 1 FROM t GROUP BY k", "0A000 DISTINCT inside an aggregate isn't supported yet"},
         {"SELECT k FROM t GROUP BY k HAVING COUNT(DISTINCT id) > 1", "0A000 DISTINCT inside an aggregate isn't supported yet"},
         {"SELECT k FROM t GROUP BY k ORDER BY MAX(DISTINCT id)", "0A000 DISTINCT inside an aggregate isn't supported yet"},
-        {"SELECT id FROM t ORDER BY id NULLS FIRST", "0A000 NULLS FIRST isn't supported yet"},
-        {"SELECT id, k FROM t ORDER BY k, id DESC NULLS LAST", "0A000 NULLS LAST isn't supported yet"},
         {"SELECT id FROM t ORDER BY id OFFSET 1", "0A000 OFFSET isn't supported yet"},
         {"SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 0 ROWS", "0A000 OFFSET isn't supported yet"},
         {"SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY", "0A000 FETCH isn't supported yet"},
@@ -1117,6 +1134,18 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
         EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), refused) << sql;
         Planner bare(db.GetCatalog());
         EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
+    }
+
+    // NULLS FIRST / LAST: the database's planner sorts so, a bare planner refuses it.
+    const std::pair<std::string, std::string> nulls_orders[] = {
+        {"SELECT id FROM t ORDER BY id NULLS FIRST", "0A000 NULLS FIRST isn't supported yet"},
+        {"SELECT id, k FROM t ORDER BY k, id DESC NULLS LAST", "0A000 NULLS LAST isn't supported yet"},
+    };
+    for (const auto& c : nulls_orders) {
+        const std::string& sql = c.first;
+        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "no error") << sql;
+        Planner bare(db.GetCatalog());
+        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), c.second) << sql;
     }
 
     // A bad name comes first wherever names resolve.

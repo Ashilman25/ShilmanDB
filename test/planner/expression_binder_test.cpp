@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "common/exception.hpp"
 #include "engine/database.hpp"
 #include "integration/columnar_rows.hpp"
 #include "parser/parser.hpp"
@@ -192,7 +193,15 @@ TEST_F(ExpressionBinderTest, CountStarPlans) {
 
 TEST_F(ExpressionBinderTest, HavingWithAggregatePlans) {
     MakeTable("t", Schema({Column("x", TypeId::INTEGER), Column("y", TypeId::INTEGER)}), {});
-    EXPECT_NO_THROW(PlanSql("SELECT x, COUNT(*) FROM t GROUP BY x HAVING COUNT(*) > 1"));
+    const std::string sql = "SELECT x, COUNT(*) FROM t GROUP BY x HAVING COUNT(*) > 1";
+    // A bare planner refuses it; the database's planner binds HAVING to the aggregate's column.
+    EXPECT_THROW(PlanSql(sql), DatabaseException);
+    std::unique_ptr<PlanNode> plan;
+    EXPECT_NO_THROW(plan = db_->MakePlanner(QueryOptions{}).Plan(std::move(*Parser(sql).Parse())));
+    ASSERT_NE(plan, nullptr);
+    const auto* having = static_cast<const FilterPlanNode*>(FindNode(plan.get(), PlanNodeType::FILTER));
+    ASSERT_NE(having, nullptr);
+    EXPECT_EQ(AsRef(AsBin(having->predicate.get())->left.get())->bound_index, 1u);
 }
 
 TEST_F(ExpressionBinderTest, BindPlanSkipsNullPredicate) {

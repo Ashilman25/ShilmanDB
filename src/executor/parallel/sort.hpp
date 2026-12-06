@@ -18,6 +18,7 @@ namespace shilmandb::parallel {
 struct SortSpec {
     std::vector<std::unique_ptr<CompiledExpr>> keys;  // compiled over the input batch
     std::vector<bool> ascending;                      // one per key
+    std::vector<bool> nulls_first;                    // one per key; empty: last ascending, first descending
     std::optional<int64_t> limit;                     // from a LIMIT directly above the SORT
     std::vector<uint32_t> columns;                    // input slots kept; the source emits them as slots 0..n-1
     std::vector<VType> types;                         // one per kept column
@@ -26,8 +27,9 @@ struct SortSpec {
 // The sink takes every row. After its Finalize the source hands them out sorted,
 // at most max(limit, 0) of them, in one morsel so the order holds.
 // Keys compare as Value's < and > do: integers and dates as integers,
-// decimals exactly, doubles as doubles, strings bytewise. NULL comes after every
-// value, NaN included, in keys and tie-breaks: last ascending, first descending.
+// decimals exactly, doubles as doubles, strings bytewise. A NULL key goes first or
+// last as nulls_first says, by default after every value, NaN included: last ascending,
+// first descending. Tie-breaks always put NULL after every value.
 // Rows past a worker's budget go to temp files as sorted runs;
 // the source merges them into the same order, byte for byte.
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeSort(SortSpec spec);

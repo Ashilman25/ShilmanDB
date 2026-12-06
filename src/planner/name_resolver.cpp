@@ -1,6 +1,8 @@
 #include "planner/name_resolver.hpp"
 #include "common/exception.hpp"
 #include "planner/or_factoring.hpp"
+#include <algorithm>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -16,11 +18,47 @@ struct Reach {
     size_t known{0};              // items before this one are in the FROM list so far
 };
 
+// Postgres's texts for an aggregate where none may stand.
+constexpr const char* kNestedAggregate = "aggregate function calls cannot be nested";
+constexpr const char* kAggregateInWhere = "aggregate functions are not allowed in WHERE";
+constexpr const char* kAggregateInGroupBy = "aggregate functions are not allowed in GROUP BY";
+constexpr const char* kAggregateInJoin = "aggregate functions are not allowed in JOIN conditions";
+
+// A bare constant as ORDER BY and GROUP BY read it, as Postgres does.
+struct ListConstant {
+    enum class Kind { NONE, POSITION, NON_INTEGER };
+    Kind kind{Kind::NONE};
+    int64_t position{0};  // 1-based, as written; for a POSITION only
+};
+
+// A written integer under any number of minus signs is an output position; NULL,
+// text, decimals, TRUE and FALSE are non-integer constants. A DATE constant is a value.
+ListConstant ReadListConstant(const Expression* expr) {
+    bool negated = false;
+    int minuses = 0;
+    while (expr != nullptr && expr->type == ExprType::UNARY_OP && static_cast<const UnaryOp*>(expr)->op == UnaryOp::Op::NEGATE) {
+        expr = static_cast<const UnaryOp*>(expr)->operand.get();
+        negated = !negated;
+        ++minuses;
+    }
+    if (expr == nullptr || expr->type != ExprType::LITERAL) return {};
+
+    const auto& lit = static_cast<const Literal&>(*expr);
+    if (lit.IsWrittenInteger()) {
+        const int64_t value = lit.value.type_ == TypeId::INTEGER ? lit.value.integer_ : lit.value.bigint_;
+        return {ListConstant::Kind::POSITION, negated ? -value : value};
+    }
+    // Minus signs fold only into a number.
+    if (lit.value.type_ == TypeId::DATE || (minuses > 0 && lit.value.type_ != TypeId::DECIMAL)) return {};
+    return {ListConstant::Kind::NON_INTEGER, 0};
+}
+
 class Resolver {
 public:
     explicit Resolver(const std::vector<ScopeItem>& scope) : scope_(scope) {}
 
-    void Expr(Expression* expr, const Reach& reach) const {
+    // Resolves every name in expr. An aggregate where no_aggregate is set is refused with it.
+    void Expr(Expression* expr, const Reach& reach, const char* no_aggregate = nullptr) const {
         if (expr == nullptr) return;
         switch (expr->type) {
             case ExprType::COLUMN_REF:
@@ -28,26 +66,28 @@ public:
                 return;
             case ExprType::BINARY_OP: {
                 auto* bin = static_cast<BinaryOp*>(expr);
-                Expr(bin->left.get(), reach);
-                Expr(bin->right.get(), reach);
+                Expr(bin->left.get(), reach, no_aggregate);
+                Expr(bin->right.get(), reach, no_aggregate);
                 return;
             }
             case ExprType::UNARY_OP:
-                Expr(static_cast<UnaryOp*>(expr)->operand.get(), reach);
+                Expr(static_cast<UnaryOp*>(expr)->operand.get(), reach, no_aggregate);
                 return;
             case ExprType::IS_NULL:
-                Expr(static_cast<NullTest*>(expr)->operand.get(), reach);
+                Expr(static_cast<NullTest*>(expr)->operand.get(), reach, no_aggregate);
                 return;
             case ExprType::AGGREGATE:
-                Expr(static_cast<Aggregate*>(expr)->arg.get(), reach);
+                // The argument first, as Postgres does: a bad name in it is reported first.
+                Expr(static_cast<Aggregate*>(expr)->arg.get(), reach, no_aggregate != nullptr ? no_aggregate : kNestedAggregate);
+                if (no_aggregate != nullptr) throw DatabaseException(sqlstate::kGroupingError, no_aggregate);
                 return;
             case ExprType::CASE: {
                 auto* c = static_cast<CaseExpression*>(expr);
                 for (auto& [cond, result] : c->when_clauses) {
-                    Expr(cond.get(), reach);
-                    Expr(result.get(), reach);
+                    Expr(cond.get(), reach, no_aggregate);
+                    Expr(result.get(), reach, no_aggregate);
                 }
-                Expr(c->else_clause.get(), reach);
+                Expr(c->else_clause.get(), reach, no_aggregate);
                 return;
             }
             case ExprType::STAR: {
@@ -60,6 +100,14 @@ public:
             case ExprType::LITERAL:
                 return;
         }
+    }
+
+    // True when a visible item has a column with this name.
+    [[nodiscard]] bool HasColumn(const std::string& name, const Reach& reach) const {
+        return std::any_of(reach.visible.begin(), reach.visible.end(), [&](size_t i) {
+            const auto& columns = scope_[i].columns.GetColumns();
+            return std::any_of(columns.begin(), columns.end(), [&](const Column& c) { return c.name == name; });
+        });
     }
 
     // A star's columns as resolved references: every visible item, or the one t.* names.
@@ -147,8 +195,10 @@ std::string AggregatePrefix(Aggregate::Func func) {
 }
 
 // Points a bare ORDER BY name at the output with that visible name. Aliases and
-// column names come first, two that differ being ambiguous; else the first derived name.
-bool NamesAnOutput(OrderByItem& item, const std::vector<SelectItem>& select_list, const std::vector<std::string>& names) {
+// column names come first, two that differ being ambiguous; else the first derived
+// name, unless an input column has it (Postgres never gives an output such a name).
+bool NamesAnOutput(OrderByItem& item, const std::vector<SelectItem>& select_list, const std::vector<std::string>& names,
+                   const std::function<bool(const std::string&)>& is_input) {
     if (item.expr == nullptr || item.expr->type != ExprType::COLUMN_REF) return false;
     const auto& col = static_cast<const ColumnRef&>(*item.expr);
     if (col.table_name) return false;
@@ -167,8 +217,37 @@ bool NamesAnOutput(OrderByItem& item, const std::vector<SelectItem>& select_list
             throw DatabaseException(sqlstate::kAmbiguousColumn, "ORDER BY \"" + col.column_name + "\" is ambiguous");
         }
     }
+    if (!named && derived && is_input(col.column_name)) derived.reset();
     item.output = named ? named : derived;
     return item.output.has_value();
+}
+
+// A bare GROUP BY name no input column has names the output with that alias.
+// Two outputs with the alias that differ are ambiguous.
+std::optional<size_t> GroupByAlias(const Expression& expr, const std::vector<SelectItem>& select_list,
+                                   const std::function<bool(const std::string&)>& is_input) {
+    if (expr.type != ExprType::COLUMN_REF) return std::nullopt;
+    const auto& col = static_cast<const ColumnRef&>(expr);
+    if (col.table_name || is_input(col.column_name)) return std::nullopt;
+
+    std::optional<size_t> found;
+    for (size_t i = 0; i < select_list.size(); ++i) {
+        if (select_list[i].alias != col.column_name) continue;
+        if (!found) {
+            found = i;
+        } else if (!ExpressionEquals(select_list[*found].expr.get(), select_list[i].expr.get())) {
+            throw DatabaseException(sqlstate::kAmbiguousColumn, "GROUP BY \"" + col.column_name + "\" is ambiguous");
+        }
+    }
+    return found;
+}
+
+// Checks a position against the output count; returns its 0-based index.
+size_t OutputAt(const ListConstant& constant, size_t outputs, const std::string& clause) {
+    if (constant.position < 1 || static_cast<uint64_t>(constant.position) > outputs) {
+        throw DatabaseException(sqlstate::kInvalidColumnReference, clause + " position " + std::to_string(constant.position) + " is not in select list");
+    }
+    return static_cast<size_t>(constant.position - 1);
 }
 
 // Names expr's aggregates in the planner's extraction order; one equal to an earlier one
@@ -217,6 +296,34 @@ std::string NameAggregates(const Expression* expr, std::vector<const Aggregate*>
 }
 
 }  // namespace
+
+bool HasAggregate(const Expression* expr, bool distinct_only) {
+    if (expr == nullptr) return false;
+    switch (expr->type) {
+        case ExprType::AGGREGATE:
+            return !distinct_only || static_cast<const Aggregate*>(expr)->distinct;
+        case ExprType::BINARY_OP: {
+            const auto* bin = static_cast<const BinaryOp*>(expr);
+            return HasAggregate(bin->left.get(), distinct_only) || HasAggregate(bin->right.get(), distinct_only);
+        }
+        case ExprType::UNARY_OP:
+            return HasAggregate(static_cast<const UnaryOp*>(expr)->operand.get(), distinct_only);
+        case ExprType::IS_NULL:
+            return HasAggregate(static_cast<const NullTest*>(expr)->operand.get(), distinct_only);
+        case ExprType::CASE: {
+            const auto* ce = static_cast<const CaseExpression*>(expr);
+            for (const auto& [cond, result] : ce->when_clauses) {
+                if (HasAggregate(cond.get(), distinct_only) || HasAggregate(result.get(), distinct_only)) return true;
+            }
+            return HasAggregate(ce->else_clause.get(), distinct_only);
+        }
+        case ExprType::COLUMN_REF:
+        case ExprType::LITERAL:
+        case ExprType::STAR:
+            return false;
+    }
+    return false;
+}
 
 bool ExpressionEquals(const Expression* a, const Expression* b) {
     if (a == nullptr || b == nullptr) return a == b;
@@ -275,7 +382,7 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
             const size_t right = commas + j;
             CheckNewName(scope, joined, right);
             joined.push_back(right);
-            resolver.Expr(stmt.joins[j].on_condition.get(), Reach{joined, right + 1});
+            resolver.Expr(stmt.joins[j].on_condition.get(), Reach{joined, right + 1}, kAggregateInJoin);
         }
         for (size_t i : joined) CheckNewName(scope, before, i);
     }
@@ -303,13 +410,44 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
     stmt.select_list = std::move(items);
 
     // Then the clauses in Postgres's order, so I report the bad name it would report.
-    resolver.Expr(stmt.where_clause.get(), all);
+    resolver.Expr(stmt.where_clause.get(), all, kAggregateInWhere);
     resolver.Expr(stmt.having.get(), all);
+
+    // ORDER BY: a position, an output's name, else an expression over the input.
+    const auto is_input = [&](const std::string& name) { return resolver.HasColumn(name, all); };
     const std::vector<std::string> names = OutputNames(stmt.select_list);
     for (auto& item : stmt.order_by) {
-        if (!NamesAnOutput(item, stmt.select_list, names)) resolver.Expr(item.expr.get(), all);
+        const ListConstant constant = ReadListConstant(item.expr.get());
+        if (constant.kind == ListConstant::Kind::POSITION) {
+            item.output = OutputAt(constant, stmt.select_list.size(), "ORDER BY");
+        } else if (constant.kind == ListConstant::Kind::NON_INTEGER) {
+            throw DatabaseException(sqlstate::kSyntaxError, "non-integer constant in ORDER BY");
+        } else if (!NamesAnOutput(item, stmt.select_list, names, is_input)) {
+            resolver.Expr(item.expr.get(), all);
+        }
     }
-    for (auto& expr : stmt.group_by) resolver.Expr(expr.get(), all);
+
+    // GROUP BY: a position, else an input column, else an alias, else an expression.
+    stmt.group_by_output.assign(stmt.group_by.size(), std::nullopt);
+    for (size_t i = 0; i < stmt.group_by.size(); ++i) {
+        Expression& expr = *stmt.group_by[i];
+        const ListConstant constant = ReadListConstant(&expr);
+        std::optional<size_t> output;
+        if (constant.kind == ListConstant::Kind::POSITION) {
+            output = OutputAt(constant, stmt.select_list.size(), "GROUP BY");
+        } else if (constant.kind == ListConstant::Kind::NON_INTEGER) {
+            throw DatabaseException(sqlstate::kSyntaxError, "non-integer constant in GROUP BY");
+        } else {
+            output = GroupByAlias(expr, stmt.select_list, is_input);
+        }
+
+        if (!output) {
+            resolver.Expr(&expr, all, kAggregateInGroupBy);
+            continue;
+        }
+        if (HasAggregate(stmt.select_list[*output].expr.get())) throw DatabaseException(sqlstate::kGroupingError, kAggregateInGroupBy);
+        stmt.group_by_output[i] = output;
+    }
 }
 
 }  // namespace shilmandb

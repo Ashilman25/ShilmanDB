@@ -1103,6 +1103,7 @@ struct SortCase {
     std::string label;
     bool computed_keys{false};  // each key behind a CASE that gives it back unchanged
     bool nullable{false};       // every slot may hold NULLs
+    std::vector<bool> nulls_first;  // one per key; empty: NULL last ascending, first descending
 };
 
 // The spill input's slots as a layout, every slot nullable when asked.
@@ -1143,6 +1144,7 @@ SortSpec SpecFor(const SortCase& c) {
         spec.keys.push_back(c.computed_keys ? SameValue(slot, c.nullable) : CompiledExpr::Compile(*SlotRef(slot), in));
         spec.ascending.push_back(ascending);
     }
+    spec.nulls_first = c.nulls_first;
     for (const uint32_t slot : c.kept) {
         spec.columns.push_back(slot);
         spec.types.push_back(SpillTypes()[slot]);
@@ -2340,7 +2342,14 @@ std::vector<std::string> ExpectedSort(const SortCase& c, uint32_t rows, const Ro
     std::vector<uint32_t> order(rows);
     std::iota(order.begin(), order.end(), 0u);
     std::sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) {
-        for (const auto& [slot, ascending] : c.keys) {
+        for (size_t i = 0; i < c.keys.size(); ++i) {
+            const auto [slot, ascending] = c.keys[i];
+            // A NULL key goes first or last as asked; two NULLs tie.
+            const bool first = c.nulls_first.empty() ? !ascending : c.nulls_first[i];
+            const bool x_null = (all[x].nulls >> slot & 1) != 0;
+            const bool y_null = (all[y].nulls >> slot & 1) != 0;
+            if (x_null != y_null) return x_null == first;
+            if (x_null) continue;
             const int v = SlotOrder(all[x], all[y], slot, false);
             if (v != 0) return ascending ? v < 0 : v > 0;
         }
@@ -2409,6 +2418,38 @@ TEST_F(ParallelSortTest, NullTiesBreakTheSameAtAnyThreadCount) {
                     EXPECT_EQ(FirstDifference(got.rows, want), "") << where;
                     if (cfg.spill_everything) EXPECT_GT(got.files, 0u) << where;
                 }
+            }
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(ParallelSortTest, NullsFirstAndLastHoldAtAnyThreadCount) {
+    // NULLS FIRST / LAST as written, against an order written by hand: keys, then
+    // kept columns with NULL last. In memory and spilled, at 1, 2 and 18 threads.
+    constexpr uint32_t kRows = 12000;
+    constexpr size_t kMorsels = 36;
+    std::vector<SortCase> cases = {
+        {{{0, true}}, {0, 1, 2, 3, 4}, std::nullopt, "k NULLS FIRST", false, true, {true}},
+        {{{0, false}}, {0, 1, 2, 3, 4}, std::nullopt, "k DESC NULLS LAST", false, true, {false}},
+        {{{1, true}, {0, false}}, {0, 1, 2, 3, 4}, std::nullopt, "s NULLS FIRST, k DESC NULLS LAST", false, true, {true, false}},
+        {{{2, true}}, {0, 1, 2, 3, 4}, std::nullopt, "f NULLS FIRST: NULLs before NaNs", false, true, {true}},
+        {{{3, false}, {4, true}}, {1, 4}, 2049, "w DESC NULLS LAST, id NULLS FIRST LIMIT 2049", false, true, {false, true}},
+        {{{0, true}, {1, false}}, {0, 1, 2, 3, 4}, 100, "k NULLS FIRST, s DESC NULLS FIRST LIMIT 100, computed", true, true, {true, true}},
+        {{{0, true}}, {0, 1, 2, 3, 4}, std::nullopt, "k NULLS LAST, the default written out", false, true, {false}},
+    };
+
+    WorkerPool pool(18);
+    const std::string dir = TempPath("_nulls_first_dir");
+    std::filesystem::remove_all(dir);
+    for (const SortCase& c : cases) {
+        const std::vector<std::string> want = ExpectedSort(c, kRows, NullTieRow);
+        for (const unsigned threads : {1u, 2u, 18u}) {
+            for (const SpillConfig& cfg : {Unspilled(threads), Everything(threads)}) {
+                const SpillResult got = RunSortIn(dir, &pool, c, kRows, kMorsels, NullTieRow, false, cfg);
+                const std::string where = c.label + ", " + std::to_string(threads) + " threads" + (cfg.spill_everything ? ", spilled" : "");
+                EXPECT_EQ(FirstDifference(got.rows, want), "") << where;
+                if (cfg.spill_everything) EXPECT_GT(got.files, 0u) << where;
             }
         }
     }

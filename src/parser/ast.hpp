@@ -188,6 +188,7 @@ struct SelectStatement {
     std::vector<JoinClause> joins;
     std::unique_ptr<Expression> where_clause;
     std::vector<std::unique_ptr<Expression>> group_by;
+    std::vector<std::optional<size_t>> group_by_output;  // set by name resolution: the output a position or alias names
     std::unique_ptr<Expression> having;
     std::vector<OrderByItem> order_by;
     std::unique_ptr<Expression> limit;   // null for none; LIMIT ALL is a NULL literal
