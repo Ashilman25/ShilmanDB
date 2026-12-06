@@ -131,6 +131,7 @@ target_compile_definitions(left_join_placement_test PRIVATE JOIN_MODEL_PATH="${C
 shilmandb_add_test(name_resolver_test planner/name_resolver_test.cpp)
 shilmandb_add_test(order_group_test planner/order_group_test.cpp)
 shilmandb_add_test(distinct_aggregate_plan_test planner/distinct_aggregate_plan_test.cpp)
+shilmandb_add_test(constant_folder_test planner/constant_folder_test.cpp)
 
 # Parallel executor tests
 shilmandb_add_test(parallel_vector_test executor/parallel/vector_test.cpp)
@@ -158,6 +159,7 @@ shilmandb_add_test(parallel_spill_writer_test executor/parallel/spill_writer_tes
 shilmandb_add_test(parallel_distinct_test executor/parallel/parallel_distinct_test.cpp)
 shilmandb_add_test(parallel_paging_test executor/parallel/parallel_paging_test.cpp)
 shilmandb_add_test(parallel_distinct_aggregate_test executor/parallel/parallel_distinct_aggregate_test.cpp)
+shilmandb_add_test(parallel_constant_where_test executor/parallel/parallel_constant_where_test.cpp)
 
 # Integration tests
 shilmandb_add_test(end_to_end_test integration/end_to_end_test.cpp)

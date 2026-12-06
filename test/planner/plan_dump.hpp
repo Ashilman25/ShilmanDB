@@ -247,6 +247,16 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
             detail("keys", ExprListText(n.on_exprs));
             break;
         }
+        case PlanNodeType::VALUES: {
+            const auto& n = static_cast<const ValuesPlanNode&>(node);
+            line("Values");
+            detail("schema", SchemaText(n.output_schema));
+            detail("rows", std::to_string(n.rows.size()));
+            for (const auto& row : n.rows) {
+                if (!row.empty()) detail("row", ExprListText(row));
+            }
+            break;
+        }
         default:
             line("Unknown node type " + std::to_string(static_cast<int>(node.type)));
             break;

@@ -340,8 +340,7 @@ std::string AggregatePrefix(Aggregate::Func func) {
 // The output whose visible name a bare ORDER BY or DISTINCT ON name is.
 // Aliases and column names come first, two that differ being ambiguous; else the
 // first derived name, unless an input column has it (Postgres never names an output so).
-std::optional<size_t> OutputNamed(const Expression* expr, const std::vector<SelectItem>& select_list, const std::vector<std::string>& names,
-                                  const std::function<bool(const std::string&)>& is_input, const std::string& clause) {
+std::optional<size_t> OutputNamed(const Expression* expr, const std::vector<SelectItem>& select_list, const std::vector<std::string>& names, const std::function<bool(const std::string&)>& is_input, const std::string& clause) {
     if (expr == nullptr || expr->type != ExprType::COLUMN_REF) return std::nullopt;
     const auto& col = static_cast<const ColumnRef&>(*expr);
     if (col.table_name) return std::nullopt;
@@ -416,8 +415,7 @@ void CheckDistinctOrder(SelectStatement& stmt) {
 
 // A bare GROUP BY name no input column has names the output with that alias.
 // Two outputs with the alias that differ are ambiguous.
-std::optional<size_t> GroupByAlias(const Expression& expr, const std::vector<SelectItem>& select_list,
-                                   const std::function<bool(const std::string&)>& is_input) {
+std::optional<size_t> GroupByAlias(const Expression& expr, const std::vector<SelectItem>& select_list, const std::function<bool(const std::string&)>& is_input) {
     if (expr.type != ExprType::COLUMN_REF) return std::nullopt;
     const auto& col = static_cast<const ColumnRef&>(expr);
     if (col.table_name || is_input(col.column_name)) return std::nullopt;
@@ -589,7 +587,9 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
     items.reserve(stmt.select_list.size());
     for (auto& item : stmt.select_list) {
         if (item.expr && item.expr->type == ExprType::STAR) {
-            for (auto& ref : resolver.Star(static_cast<const StarExpr&>(*item.expr), all)) {
+            const auto& star = static_cast<const StarExpr&>(*item.expr);
+            if (scope.empty() && !star.table) throw DatabaseException(sqlstate::kSyntaxError, "SELECT * with no tables specified is not valid");
+            for (auto& ref : resolver.Star(star, all)) {
                 SelectItem expanded;
                 expanded.expr = std::move(ref);
                 items.push_back(std::move(expanded));
@@ -671,8 +671,7 @@ bool IsDistinctOnKey(const SelectStatement& stmt, const Expression* expr, const 
 }
 
 bool InOrderBy(const SelectStatement& stmt, const Expression* expr, const std::optional<size_t>& output) {
-    return std::any_of(stmt.order_by.begin(), stmt.order_by.end(),
-                       [&](const OrderByItem& item) { return SameSortKey(item.expr.get(), item.output, expr, output); });
+    return std::any_of(stmt.order_by.begin(), stmt.order_by.end(), [&](const OrderByItem& item) { return SameSortKey(item.expr.get(), item.output, expr, output); });
 }
 
 }  // namespace shilmandb

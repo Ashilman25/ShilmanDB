@@ -124,6 +124,7 @@ void BindPlan(PlanNode* node) {
         case PlanNodeType::SEQ_SCAN:
         case PlanNodeType::INDEX_SCAN:
         case PlanNodeType::LIMIT:
+        case PlanNodeType::VALUES:
             break;
     }
 

@@ -478,9 +478,356 @@ def names_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[Query, "s
     return q, sql_file.Case("query", render(q), ordered=bool(q.order))
 
 
+# The shapes topic: ORDER BY, GROUP BY, HAVING, DISTINCT, DISTINCT ON, paging, distinct
+# aggregates, SELECT without FROM and constant WHERE terms, one table or a join at a time.
+# Every ordered block sorts by all its outputs, so its rows come in one order.
+
+KEYED = ("t", "u", "p")  # tables whose id is unique: a DISTINCT ON can keep the smallest
+NUMBERS = ("INTEGER", "BIGINT", "NUMERIC")  # exact sums; DOUBLE sums stay out of keys and HAVING
+
+# Constants as Postgres and ShilmanDB both type them; NULL is never summed, sorted only in one row.
+CONSTANTS = ("1", "2 + 3", "7 / 2", "-4", "2.50", "0.1 + 0.2", "'abc'", "DATE '2024-03-01'", "true", "false", "1 = 1", "CASE WHEN 1 < 2 THEN 'yes' ELSE 'no' END", "NULL")
+
+# Terms that read no column, each with how it folds.
+FALSE_TERMS = ("false", "1 = 0", "NULL", "1 IN (2, NULL)", "NOT true", "2 < 1", "'a' > 'b'", "(1 = NULL) IS NOT NULL", "1 NOT IN (2, NULL)", "(false AND 1 / 0 = 1)", "(NULL AND false)")
+TRUE_TERMS = ("true", "1 = 1", "NOT false", "(NULL OR true)", "1 NOT IN (2, 3)", "0.1 + 0.2 = 0.3", "NULL IS NULL", "2 BETWEEN 1 AND 3", "CASE WHEN 1 = 1 THEN true ELSE false END", "(true OR 1 / 0 = 1)", "DATE '2024-01-01' < DATE '2024-02-01'")
+SIMPLE_TERMS = ("false", "1 = 0", "NULL", "true", "1 = 1", "NOT false")  # for a LEFT join's ON
+
+
+@dataclass(frozen=True)
+class Out:
+    sql: str  # the select item's expression
+    alias: Optional[str] = None
+    plain: Optional[str] = None  # the column's name when the item is one bare column
+
+    def item(self) -> str:
+        return self.sql + (f" AS {self.alias}" if self.alias else "")
+
+
+@dataclass(frozen=True)
+class ShapeQuery:
+    sql: str
+    ordered: bool
+    state: Optional[str] = None  # Postgres's code, when it refuses
+
+
+def _columns(table: Table, bases: Sequence[str] = ()) -> List[Column]:
+    return [c for c in table.columns if not bases or c.base in bases]
+
+
+# An expression over one column, of the column's own kind, or the column itself.
+def _expr(rng: random.Random, column: Column, name: str) -> str:
+    base = column.base
+    if base in ("INTEGER", "BIGINT"):
+        forms = (name, name, f"{name} + 1", f"{name} * 2", f"{name} / 2", f"-{name}", f"{name} - 3")
+    elif base == "NUMERIC":
+        forms = (name, name, f"{name} * 2", f"{name} + 1", f"-{name}")
+    elif base == "DOUBLE":
+        forms = (name, name, f"{name} * 2")
+    elif base == "VARCHAR":
+        forms = (name, name, f"CASE WHEN {name} < 'm' THEN 'early' ELSE 'late' END")
+    else:
+        forms = (name,)
+    return rng.choice(forms)
+
+
+# An output for one column: the column, or an expression over it; maybe aliased.
+def _out(rng: random.Random, column: Column, alias: str, qualifier: Optional[str] = None) -> Out:
+    name = f"{qualifier}.{column.name}" if qualifier else column.name
+    sql = _expr(rng, column, name)
+    return Out(sql, alias if rng.random() < 0.3 else None, column.name if sql == name and not qualifier else None)
+
+
+# One sort key's direction and NULL order, maybe written out.
+def _direction(rng: random.Random) -> str:
+    out = rng.choice(("", "", " ASC", " DESC", " DESC"))
+    roll = rng.random()
+    if roll < 0.2:
+        out += " NULLS FIRST"
+    elif roll < 0.35:
+        out += " NULLS LAST"
+    return out
+
+
+# How a sort key names output i: its position, its alias or its bare column.
+def _name_of(rng: random.Random, outs: Sequence[Out], i: int) -> str:
+    names = [str(i + 1)]
+    if outs[i].alias:
+        names.append(outs[i].alias)
+    elif outs[i].plain and sum(o.plain == outs[i].plain or o.alias == outs[i].plain for o in outs) == 1:
+        names.append(outs[i].plain)
+    return rng.choice(names)
+
+
+# ORDER BY: the leading keys given, then every output not yet named, by position.
+def _order_by(outs: Sequence[Out], lead: Sequence[Tuple[str, Optional[int]]]) -> str:
+    named = {i for _, i in lead if i is not None}
+    keys = [sql for sql, _ in lead] + [str(i + 1) for i in range(len(outs)) if i not in named]
+    return " ORDER BY " + ", ".join(keys)
+
+
+# A paging clause, about a third of the time.
+def _paging(rng: random.Random) -> str:
+    if rng.random() > 0.35:
+        return ""
+    n = rng.choice((0, 1, 2, 3, 5))
+    m = rng.choice((0, 1, 2, 4, 9, 40))
+    return rng.choice((f" LIMIT {n}", f" LIMIT {n} OFFSET {m}", f" OFFSET {m}", f" OFFSET {m} ROWS FETCH FIRST {n} ROWS ONLY", f" FETCH NEXT {n} ROWS ONLY", f" LIMIT ALL OFFSET {m}", f" OFFSET {m} LIMIT {n}"))
+
+
+# A WHERE clause: nothing, a filter on one column, or that and a constant term.
+def _where(rng: random.Random, table: Table) -> str:
+    terms = []
+    if rng.random() < 0.4:
+        column = rng.choice(table.columns)
+        terms.append(f"{column.name} {rng.choice(OPS)} {_literal(rng, table, column)}")
+        
+    if rng.random() < 0.15:
+        terms.insert(rng.randrange(len(terms) + 1), rng.choice(FALSE_TERMS + TRUE_TERMS))
+    return " WHERE " + " AND ".join(terms) if terms else ""
+
+
+# A table for one query; the empty one comes up now and then.
+def _table(rng: random.Random, schemas: Dict[str, Table], names: Sequence[str] = ()) -> Table:
+    pool = list(names or schemas)
+    return schemas[rng.choice([n for n in pool for _ in range(4 if schemas[n].row_count else 1)])]
+
+
+# ORDER BY positions, aliases, bare columns, hidden keys, NULLS FIRST / LAST; maybe paged.
+def _ordered_case(rng: random.Random, schemas: Dict[str, Table]) -> ShapeQuery:
+    table = _table(rng, schemas)
+    outs = [_out(rng, rng.choice(table.columns), f"c{n}") for n in range(1, rng.randint(1, 3) + 1)]
+    lead: List[Tuple[str, Optional[int]]] = []
+    for _ in range(rng.randint(1, 2)):
+        if rng.random() < 0.3:
+            column = rng.choice(table.columns)  # a key that isn't selected, sorted on, then dropped
+            lead.append((_expr(rng, column, column.name) + _direction(rng), None))
+        else:
+            i = rng.randrange(len(outs))
+            lead.append((_name_of(rng, outs, i) + _direction(rng), i))
+            
+    sql = f"SELECT {', '.join(o.item() for o in outs)} FROM {table.name}{_where(rng, table)}{_order_by(outs, lead)}{_paging(rng)}"
+    return ShapeQuery(sql, True)
+
+
+# Aggregates of a table's columns: never AVG in a sort or HAVING, whose doubles may tie differently.
+def _aggregates(rng: random.Random, table: Table, count: int, qualifier: Optional[str] = None) -> List[str]:
+    q = f"{qualifier}." if qualifier else ""
+    picks = []
+    for _ in range(count):
+        column = rng.choice(table.columns)
+        kinds = ["count(*)", f"count({q}{column.name})", f"min({q}{column.name})", f"max({q}{column.name})"]
+        if column.base in NUMBERS:
+            kinds += [f"sum({q}{column.name})", f"sum({q}{column.name})"]
+        picks.append(rng.choice(kinds))
+        
+    return picks
+
+
+# A HAVING over aggregates, or none.
+def _having(rng: random.Random, table: Table) -> str:
+    if rng.random() > 0.35:
+        return ""
+    
+    numbers = _columns(table, ("INTEGER", "BIGINT"))
+    column = rng.choice(numbers) if numbers else None
+    forms = [f"count(*) > {rng.choice((1, 2, 3))}", "count(*) >= 1"]
+    if column is not None:
+        forms += [f"sum({column.name}) > {rng.choice((0, 5, 20))}", f"max({column.name}) >= {rng.choice((1, 3, 8))}", f"min({column.name}) IS NOT NULL", f"count({column.name}) < count(*)"]
+    return " HAVING " + " AND ".join(rng.sample(forms, rng.choice((1, 1, 2))))
+
+
+# GROUP BY columns, expressions, positions and aliases, with HAVING and sorted aggregates.
+def _grouped_case(rng: random.Random, schemas: Dict[str, Table]) -> ShapeQuery:
+    table = _table(rng, schemas)
+    key_columns = rng.sample([c for c in table.columns if c.base != "DOUBLE"], rng.choice((1, 1, 2)))
+    keys = [_out(rng, c, f"g{n}") for n, c in enumerate(key_columns, start=1)]
+    aggs = [Out(a, f"a{n}" if rng.random() < 0.3 else None) for n, a in enumerate(_aggregates(rng, table, rng.randint(1, 2)), start=1)]
+    hidden_key = len(keys) > 1 and rng.random() < 0.2  # one key grouped on but not selected
+    outs = (keys[:-1] if hidden_key else keys) + aggs
+    if rng.random() < 0.15:
+        outs = aggs + outs[:len(outs) - len(aggs)]  # aggregates first: positions still name keys
+
+    # A key by its expression, or by the position or alias of its output.
+    def group_name(k: int) -> str:
+        i = next((j for j, o in enumerate(outs) if o is keys[k]), None)
+        if i is None:
+            return keys[k].sql
+        
+        forms = [keys[k].sql, str(i + 1)]
+        if keys[k].alias:
+            forms.append(keys[k].alias)
+        return rng.choice(forms)
+
+    lead: List[Tuple[str, Optional[int]]] = []
+    if rng.random() < 0.6:
+        i = rng.randrange(len(outs))
+        lead.append((_name_of(rng, outs, i) + _direction(rng), i))
+    if rng.random() < 0.3:
+        lead.append((rng.choice(_aggregates(rng, table, 1)) + _direction(rng), None))  # an aggregate sorted on, maybe hidden
+    sql = (f"SELECT {', '.join(o.item() for o in outs)} FROM {table.name}{_where(rng, table)} GROUP BY {', '.join(group_name(k) for k in range(len(keys)))}{_having(rng, table)}{_order_by(outs, lead)}{_paging(rng)}")
+    return ShapeQuery(sql, True)
+
+
+# SELECT DISTINCT over columns and expressions, sorted by outputs; maybe paged.
+def _distinct_case(rng: random.Random, schemas: Dict[str, Table]) -> ShapeQuery:
+    table = _table(rng, schemas)
+    outs = [_out(rng, rng.choice(table.columns), f"c{n}") for n in range(1, rng.randint(1, 3) + 1)]
+    lead = []
+    if rng.random() < 0.6:
+        i = rng.randrange(len(outs))
+        lead.append((_name_of(rng, outs, i) + _direction(rng), i))
+        
+    sql = f"SELECT DISTINCT {', '.join(o.item() for o in outs)} FROM {table.name}{_where(rng, table)}{_order_by(outs, lead)}{_paging(rng)}"
+    return ShapeQuery(sql, True)
+
+
+# DISTINCT ON keys, sorted first, then the smallest id or every other output picks the row kept.
+def _distinct_on_case(rng: random.Random, schemas: Dict[str, Table]) -> ShapeQuery:
+    table = _table(rng, schemas)
+    columns = rng.sample(table.columns, min(len(table.columns), rng.randint(2, 3)))
+    outs = [_out(rng, c, f"c{n}") for n, c in enumerate(columns, start=1)]
+    key_count = rng.choice((1, 1, 2)) if len(outs) > 2 else 1
+    on, lead = [], []
+    for i in range(key_count):
+        name = rng.choice([str(i + 1), outs[i].sql] + ([outs[i].alias] if outs[i].alias else []))
+        on.append(name)
+        lead.append((name + _direction(rng), i))
+        
+    if table.name in KEYED and rng.random() < 0.5:
+        lead.append(("id" + rng.choice(("", " DESC")), None))  # a hidden key: the row kept is fixed
+        
+    sql = (f"SELECT DISTINCT ON ({', '.join(on)}) {', '.join(o.item() for o in outs)} FROM {table.name}{_where(rng, table)}{_order_by(outs, lead)}{_paging(rng)}")
+    return ShapeQuery(sql, True)
+
+
+# agg(DISTINCT x) over one x a level, beside plain COUNT, SUM, MIN and MAX; global or grouped.
+def _distinct_aggregate_case(rng: random.Random, schemas: Dict[str, Table]) -> ShapeQuery:
+    table = _table(rng, schemas)
+    x = rng.choice(table.columns)
+    funcs = ["count", "min", "max"] + (["sum", "avg"] if x.base in NUMBERS else [])
+    
+    aggs = [f"{f}(DISTINCT {x.name})" for f in rng.sample(funcs, rng.choice((1, 1, 2)))]
+    aggs += _aggregates(rng, table, rng.choice((0, 1, 2)))
+    rng.shuffle(aggs)
+    having = f" HAVING count(DISTINCT {x.name}) > {rng.choice((0, 1, 2))}" if rng.random() < 0.25 else ""
+    if rng.random() < 0.35:
+        return ShapeQuery(f"SELECT {', '.join(aggs)} FROM {table.name}{_where(rng, table)}{having}", False)
+    
+    key = rng.choice([c for c in table.columns if c.base != "DOUBLE" and c.name != x.name])
+    outs = [Out(key.name, plain=key.name)] + [Out(a) for a in aggs]
+    lead = [("1" + _direction(rng), 0)] if rng.random() < 0.5 else []
+    sql = f"SELECT {', '.join(o.item() for o in outs)} FROM {table.name}{_where(rng, table)} GROUP BY {key.name}{having}{_order_by(outs, lead)}{_paging(rng)}"
+    return ShapeQuery(sql, True)
+
+
+# SELECT without FROM: constants or aggregates of constants, maybe filtered, sorted or paged.
+def _no_from_case(rng: random.Random, schemas: Dict[str, Table]) -> ShapeQuery:
+    where = f" WHERE {rng.choice(FALSE_TERMS + TRUE_TERMS)}" if rng.random() < 0.4 else ""
+    if rng.random() < 0.3:
+        aggs = rng.sample(("count(*)", "sum(2)", "min(3)", "max(4)", "count(DISTINCT 1)", "sum(1.50)", "count(5)"), rng.choice((1, 2)))
+        having = " HAVING count(*) > 0" if rng.random() < 0.2 else ""
+        return ShapeQuery(f"SELECT {', '.join(aggs)}{where}{having}", False)
+        
+    outs = [Out(c, f"x{n}" if rng.random() < 0.4 else None) for n, c in enumerate(rng.sample(CONSTANTS, rng.randint(1, 3)), start=1)]
+    distinct = "DISTINCT " if rng.random() < 0.15 else ""
+    group = " GROUP BY " + ", ".join(str(i + 1) for i in range(len(outs))) if not distinct and rng.random() < 0.15 else ""
+    tail = ""
+    ordered = rng.random() < 0.4
+    if ordered:
+        tail = _order_by(outs, []) + _paging(rng)
+    return ShapeQuery(f"SELECT {distinct}{', '.join(o.item() for o in outs)}{where}{group}{tail}", ordered)
+
+
+# Constant terms in WHERE, in an inner ON or in a LEFT join's ON, over one, two or three tables.
+def _constant_where_case(rng: random.Random, schemas: Dict[str, Table]) -> ShapeQuery:
+    term = rng.choice(FALSE_TERMS + TRUE_TERMS)
+    shape = rng.random()
+    if shape < 0.4:
+        table = _table(rng, schemas)
+        source, qualifier, tables = table.name, None, [table]
+        place = "where"
+        
+    elif shape < 0.8:
+        a, b = rng.sample(["t", "u", "p"], 2)
+        tables = [schemas[a], schemas[b]]
+        place = rng.choice(("where", "where", "on", "left"))
+        on = f"{a}.id = {b}.id"
+        if place == "on":
+            on += f" AND {term}"
+        elif place == "left":
+            term = rng.choice(SIMPLE_TERMS)
+            on += f" AND {term}"
+        source = f"{a} {'LEFT ' if place == 'left' else ''}JOIN {b} ON {on}"
+        qualifier = a
+        
+    else:
+        tables = [schemas["t"], schemas["u"], schemas["v"]]
+        source = "t JOIN u ON t.id = u.id JOIN v ON v.k = u.k" if rng.random() < 0.5 else "t, u, v"
+        qualifier = "t"
+        place = "where"
+        
+    where_terms = [] if place != "where" else [term]
+    if source == "t, u, v":
+        where_terms = ["t.id = u.id", "v.k = t.k"] + where_terms
+    where = " WHERE " + " AND ".join(where_terms) if where_terms else ""
+
+    first = tables[0]
+    if rng.random() < 0.5:
+        q = qualifier or first.name
+        aggs = _aggregates(rng, first, rng.randint(1, 2), qualifier=q if len(tables) > 1 else None)
+        return ShapeQuery(f"SELECT {', '.join(aggs)} FROM {source}{where}", False)
+    
+    columns = rng.sample(first.columns, min(2, len(first.columns)))
+    outs = [Out(f"{qualifier}.{c.name}" if len(tables) > 1 else c.name) for c in columns]
+    if len(tables) > 1 and rng.random() < 0.5:
+        other = tables[1]
+        column = rng.choice(other.columns)
+        outs.append(Out(f"{other.name}.{column.name}"))
+    return ShapeQuery(f"SELECT {', '.join(o.item() for o in outs)} FROM {source}{where}{_order_by(outs, [])}{_paging(rng)}", True)
+
+
+# One refusal Postgres gives in this order, in an otherwise good query.
+def _refused_case(rng: random.Random, schemas: Dict[str, Table]) -> ShapeQuery:
+    table = _table(rng, schemas, ("t", "u", "p", "v", "e"))
+    column = rng.choice(table.columns)
+    other = rng.choice([c for c in table.columns if c.name != column.name])
+    kind = rng.choice(("22012", "22012", "42P10", "42P10g", "2201W", "2201X", "42803", "42P10d"))
+    if kind == "22012":
+        tail = rng.choice(("", f" AND {column.name} IS NOT NULL"))
+        return ShapeQuery(f"SELECT {column.name} FROM {table.name} WHERE 1 / 0 = 1{tail} ORDER BY 1", False, "22012")
+    if kind == "42P10":
+        return ShapeQuery(f"SELECT {column.name}, {other.name} FROM {table.name} ORDER BY {rng.choice((3, 4, 0))}", False, "42P10")
+    if kind == "42P10g":
+        return ShapeQuery(f"SELECT {column.name}, count(*) FROM {table.name} GROUP BY {rng.choice((3, 0))}", False, "42P10")
+    if kind == "42P10d":
+        return ShapeQuery(f"SELECT DISTINCT {column.name} FROM {table.name} ORDER BY {other.name}", False, "42P10")
+    if kind == "2201W":
+        return ShapeQuery(f"SELECT {column.name} FROM {table.name} ORDER BY 1 LIMIT -{rng.choice((1, 3))}", False, "2201W")
+    if kind == "2201X":
+        return ShapeQuery(f"SELECT {column.name} FROM {table.name} ORDER BY 1 OFFSET -{rng.choice((1, 2))}", False, "2201X")
+    return ShapeQuery(f"SELECT {column.name}, count(*) FROM {table.name}", False, "42803")
+
+
+SHAPES: Tuple[Tuple[Callable[[random.Random, Dict[str, Table]], ShapeQuery], int], ...] = (
+    (_ordered_case, 18), (_grouped_case, 18), (_distinct_case, 10), (_distinct_on_case, 10),
+    (_distinct_aggregate_case, 12), (_no_from_case, 10), (_constant_where_case, 14), (_refused_case, 8),
+)
+
+
+# One shapes block: a query of one shape, ordered when it sorts, or a refusal.
+def shapes_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[ShapeQuery, "sql_file.Case"]:
+    make = rng.choices([s for s, _ in SHAPES], weights=[w for _, w in SHAPES])[0]
+    q = make(rng, schemas)
+    if q.state:
+        return q, sql_file.Case("error", q.sql, state=q.state)
+    return q, sql_file.Case("query", q.sql, ordered=q.ordered)
+
+
 # Each topic gives one (query, unrecorded case) per call from its generator.
-TOPICS: Dict[str, Callable[[random.Random, Dict[str, Table]], Tuple[Query, "sql_file.Case"]]] = {
+TOPICS: Dict[str, Callable[[random.Random, Dict[str, Table]], Tuple[object, "sql_file.Case"]]] = {
     "names": names_case,
+    "shapes": shapes_case,
 }
 
 

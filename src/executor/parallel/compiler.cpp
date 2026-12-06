@@ -9,6 +9,7 @@
 #include "executor/parallel/nested_loop_join.hpp"
 #include "executor/parallel/scan_source.hpp"
 #include "executor/parallel/sort.hpp"
+#include "executor/parallel/values_source.hpp"
 #include "planner/nullability.hpp"
 #include <algorithm>
 #include <cassert>
@@ -35,6 +36,7 @@ const char* PlanNodeTypeName(PlanNodeType type) {
         case PlanNodeType::PROJECTION: return "PROJECTION";
         case PlanNodeType::LIMIT: return "LIMIT";
         case PlanNodeType::DISTINCT_ON: return "DISTINCT_ON";
+        case PlanNodeType::VALUES: return "VALUES";
     }
     return "UNKNOWN";
 }
@@ -332,6 +334,8 @@ private:
                 return HashJoin(static_cast<const HashJoinPlanNode&>(node), needed);
             case PlanNodeType::AGGREGATE:
                 return HashAggregate(static_cast<const AggregatePlanNode&>(node));
+            case PlanNodeType::VALUES:
+                return Values(static_cast<const ValuesPlanNode&>(node), needed);
             default:
                 break;
         }
@@ -386,6 +390,22 @@ private:
         SetSource(MakeIndexScanSource(std::move(spec), scan.index_name, scan.low_key, scan.high_key), &scan, filter);
         InputLayout layout = ScanLayout(*ctx_.catalog->GetTable(scan.table_name)->columnar, needed);
         MarkNullable(layout, scan.output_schema, needed);
+        return layout;
+    }
+
+    // Rows of constants in one morsel; no page is read. Slot k holds needed[k],
+    // typed as a scan types that column, so what reads it compiles the same.
+    InputLayout Values(const ValuesPlanNode& values, const std::vector<uint32_t>& needed) {
+        InputLayout layout;
+        layout.slot_of_column.assign(values.output_schema.GetColumnCount(), -1);
+        for (size_t k = 0; k < needed.size(); ++k) {
+            const Column& column = values.output_schema.GetColumn(needed[k]);
+            layout.slot_of_column[needed[k]] = static_cast<int>(k);
+            layout.slot_types.push_back(VTypeOf(column.storage_type));
+            layout.slot_precision.push_back(column.storage_type.id == ColumnTypeId::NUMERIC ? column.storage_type.precision : 0);
+            layout.slot_nullable.push_back(column.nullable ? 1 : 0);
+        }
+        SetSource(MakeValuesSource(values.rows.size(), layout.slot_types), &values);
         return layout;
     }
 

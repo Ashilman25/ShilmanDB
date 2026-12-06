@@ -13,7 +13,7 @@ namespace shilmandb {
 
 enum class PlanNodeType {
     SEQ_SCAN, INDEX_SCAN, FILTER, HASH_JOIN, NESTED_LOOP_JOIN,
-    SORT, AGGREGATE, PROJECTION, LIMIT, DISTINCT_ON
+    SORT, AGGREGATE, PROJECTION, LIMIT, DISTINCT_ON, VALUES
 };
 
 struct PlanNode {
@@ -96,6 +96,14 @@ struct LimitPlanNode : PlanNode {
 struct DistinctOnPlanNode : PlanNode {
     std::vector<std::unique_ptr<Expression>> on_exprs;  // the keys, over the sort's output; NULLs are equal
     DistinctOnPlanNode(Schema schema, std::vector<std::unique_ptr<Expression>> keys) : PlanNode(PlanNodeType::DISTINCT_ON, std::move(schema)), on_exprs(std::move(keys)) {}
+};
+
+// Rows of constants, one expression per column; it reads no table.
+// A SELECT with no FROM is one row with no columns. A FROM whose WHERE
+// folds to false is no rows, with the FROM's columns.
+struct ValuesPlanNode : PlanNode {
+    std::vector<std::vector<std::unique_ptr<Expression>>> rows;
+    explicit ValuesPlanNode(Schema schema) : PlanNode(PlanNodeType::VALUES, std::move(schema)) {}
 };
 
 } //namespace shilmandb

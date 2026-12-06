@@ -144,6 +144,7 @@ void CheckPlanBound(const PlanNode* node, const std::string& where, int* problem
         case PlanNodeType::SEQ_SCAN:
         case PlanNodeType::INDEX_SCAN:
         case PlanNodeType::LIMIT:
+        case PlanNodeType::VALUES:
             break;
     }
     for (const auto& child : node->children) CheckPlanBound(child.get(), where, problems);

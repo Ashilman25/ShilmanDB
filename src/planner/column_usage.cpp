@@ -116,6 +116,7 @@ std::vector<uint32_t> ColumnsReadBy(const PlanNode& node) {
         case PlanNodeType::SEQ_SCAN:
         case PlanNodeType::INDEX_SCAN:
         case PlanNodeType::LIMIT:
+        case PlanNodeType::VALUES:
             break;
     }
     return out;
@@ -160,6 +161,7 @@ std::vector<Source> CheckReads(const PlanNode& node, std::vector<UnlistedRead>& 
             break;
         case PlanNodeType::PROJECTION:
         case PlanNodeType::AGGREGATE:
+        case PlanNodeType::VALUES:
             break;
     }
 

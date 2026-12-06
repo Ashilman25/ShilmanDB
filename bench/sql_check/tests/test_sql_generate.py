@@ -32,21 +32,22 @@ sf = _load("sc_sql_file", "sql_file.py")
 gen = _load("sc_generate", "generate.py")
 
 # Shapes no generator may write yet: each arrives with the work that builds it.
-NOT_YET = re.compile(r"\b(DISTINCT|OFFSET|UNION|INTERSECT|EXCEPT|WITH|VALUES|HAVING|FETCH|RIGHT|FULL|LEFT)\b|\(\s*SELECT\b",
-                     re.IGNORECASE)
+NOT_YET = re.compile(r"\b(UNION|INTERSECT|EXCEPT|WITH|VALUES|RIGHT|FULL)\b|\(\s*SELECT\b", re.IGNORECASE)
 
 
-def test_generator_is_deterministic():
-    one = sf.render(gen.generate("names", seed=7, count=60))
-    assert one == sf.render(gen.generate("names", seed=7, count=60))
-    assert one != sf.render(gen.generate("names", seed=8, count=60))
+@pytest.mark.parametrize("topic", sorted(gen.TOPICS))
+def test_generator_is_deterministic(topic):
+    one = sf.render(gen.generate(topic, seed=7, count=60))
+    assert one == sf.render(gen.generate(topic, seed=7, count=60))
+    assert one != sf.render(gen.generate(topic, seed=8, count=60))
     # A longer run starts with the same blocks.
-    longer = sf.cases_of(gen.generate("names", seed=7, count=80))
-    assert [c.sql for c in longer[:60]] == [c.sql for c in sf.cases_of(gen.generate("names", seed=7, count=60))]
+    longer = sf.cases_of(gen.generate(topic, seed=7, count=80))
+    assert [c.sql for c in longer[:60]] == [c.sql for c in sf.cases_of(gen.generate(topic, seed=7, count=60))]
 
 
-def test_generator_stays_inside_the_shapes_built_so_far():
-    cases = sf.cases_of(gen.generate("names", seed=1, count=400))
+@pytest.mark.parametrize("topic", sorted(gen.TOPICS))
+def test_generator_stays_inside_the_shapes_built_so_far(topic):
+    cases = sf.cases_of(gen.generate(topic, seed=1, count=400))
     assert len(cases) == 400
     assert len({c.sql for c in cases}) == 400  # no repeats
     for case in cases:
@@ -54,6 +55,53 @@ def test_generator_stays_inside_the_shapes_built_so_far():
         assert case.rows is None and case.differs is None  # the recorder fills rows
         if case.kind == "query" and case.ordered:
             assert " ORDER BY " in case.sql
+
+
+def test_not_yet_refuses_only_what_isnt_built():
+    for sql in ("SELECT k FROM v UNION SELECT k FROM w", "WITH x AS (SELECT 1) SELECT * FROM x", "VALUES (1)",
+                "SELECT * FROM (SELECT 1) s", "SELECT * FROM t RIGHT JOIN u ON t.id = u.id", "SELECT * FROM t FULL JOIN u ON t.id = u.id",
+                "SELECT k FROM v EXCEPT SELECT k FROM w", "SELECT k FROM v INTERSECT SELECT k FROM w"):
+        assert NOT_YET.search(sql), sql
+    for sql in ("SELECT DISTINCT k FROM v ORDER BY 1 OFFSET 1", "SELECT DISTINCT ON (k) k, s FROM v ORDER BY k, s",
+                "SELECT k, count(*) FROM v GROUP BY k HAVING count(*) > 1 ORDER BY 1 FETCH FIRST 2 ROWS ONLY",
+                "SELECT count(DISTINCT k) FROM v", "SELECT 1 WHERE false", "SELECT t.id FROM t LEFT JOIN u ON false ORDER BY 1"):
+        assert not NOT_YET.search(sql), sql
+
+
+# Every shape the shapes topic writes, and every refusal it predicts.
+def test_every_shape_appears():
+    cases = sf.cases_of(gen.generate("shapes", seed=1, count=300))
+    sqls = [c.sql for c in cases]
+
+    def some(pattern: str) -> bool:
+        return any(re.search(pattern, sql) for sql in sqls)
+
+    assert {c.state for c in cases if c.kind == "error"} >= {"22012", "42P10", "2201X", "42803"}
+    assert sum(c.kind == "query" for c in cases) >= 240
+    assert sum(c.kind == "query" and c.ordered for c in cases) >= 150
+    assert some(r"ORDER BY .*\b\d+ (ASC |DESC )?NULLS (FIRST|LAST)") and some(r"ORDER BY (.*, )?c\d")  # positions, aliases
+    assert some(r" GROUP BY \d") and some(r" GROUP BY g\d") and some(r" GROUP BY \w+ [-+*/] ")  # positions, aliases, expressions
+    assert some(r" HAVING (count|sum|max|min)\(")
+    assert some(r"^SELECT DISTINCT (?!ON)") and some(r"^SELECT DISTINCT ON \(")
+    assert some(r" OFFSET \d") and some(r" LIMIT \d") and some(r" FETCH (FIRST|NEXT) \d") and some(r" LIMIT ALL")
+    assert some(r"\b(count|sum|avg|min|max)\(DISTINCT ")
+    assert any(" FROM " not in sql for sql in sqls)  # SELECT without FROM
+    assert some(r" WHERE .*\b(false|NULL|1 = 0)\b") and some(r" JOIN .* ON .* AND (false|NULL|1 = 0|true)")
+    assert some(r" LEFT JOIN ")
+    # Every ordered block sorts by each of its outputs, by position or name, so its order is total.
+    for case in cases:
+        if case.kind == "query" and case.ordered:
+            assert " ORDER BY " in case.sql, case.sql
+
+
+def test_shapes_refusals_are_predicted():
+    shape = gen.ShapeQuery("SELECT k FROM v ORDER BY 1 OFFSET -1", False, "2201X")
+    assert shape.state == "2201X"
+    rng = random.Random(3)
+    for _ in range(200):
+        q = gen._refused_case(rng, SCHEMAS)
+        assert q.state in {"22012", "42P10", "2201W", "2201X", "42803"}, q
+        assert not q.ordered
 
 
 def test_every_kind_appears():

@@ -146,7 +146,7 @@ TEST_F(JoinPredicatePlacementTest, ThreeTableOnAllOrdersSameRows) {
 }
 
 // An inner ON term reading one table, or none, applies as it would in WHERE:
-// it filters its table's scan, or the whole result.
+// it filters its table's scan, or folds as a constant.
 // An ON of joining terms stays as written.
 TEST_F(JoinPredicatePlacementTest, OneTableOnTermsFilterLikeWhereTerms) {
     LoadSimpleTable("a", Schema({Column("a_id", TypeId::INTEGER), Column("a_k", TypeId::INTEGER)}), {{1, 1}, {2, 1}, {3, 2}});
@@ -191,12 +191,20 @@ TEST_F(JoinPredicatePlacementTest, OneTableOnTermsFilterLikeWhereTerms) {
     EXPECT_EQ(filter_of(plan_for(self).scans[0]), "none");
     EXPECT_EQ(filter_of(plan_for(self).scans[1]), "(y.a_id@0 = INTEGER:3)");
 
-    // A term reading no column filters the whole result.
+    // A term reading no column folds, as its WHERE form does: false reads nothing,
+    // true drops out. A bare planner keeps it as the filter on the whole result.
     const std::string none = "SELECT a.a_id, b.b_id FROM a JOIN b ON 1 = 0";
     EXPECT_TRUE(rows_of(none).empty());
     const Planned no_column = plan_for(none, false);
-    ASSERT_EQ(no_column.plan->children[0]->type, PlanNodeType::FILTER);
-    EXPECT_EQ(filter_of(no_column.plan->children[0].get()), "(INTEGER:1 = INTEGER:0)");
+    ASSERT_EQ(no_column.plan->children[0]->type, PlanNodeType::VALUES);
+    EXPECT_TRUE(no_column.scans.empty());
+    Planner bare(db_->GetCatalog());
+    const auto bare_plan = bare.Plan(std::move(*Parser(none).Parse()));
+    ASSERT_EQ(bare_plan->children[0]->type, PlanNodeType::FILTER);
+    EXPECT_EQ(filter_of(bare_plan->children[0].get()), "(INTEGER:1 = INTEGER:0)");
+    const std::string always = "SELECT a.a_id, b.b_id FROM a JOIN b ON a.a_id = b.b_a AND 1 = 1";
+    EXPECT_EQ(rows_of(always), (std::vector<std::string>{"1|10|", "1|13|", "2|11|", "3|12|"}));
+    EXPECT_EQ(test::DumpPlan(*plan_for(always, false).plan), test::DumpPlan(*plan_for("SELECT a.a_id, b.b_id FROM a JOIN b ON a.a_id = b.b_a", false).plan));
 
     // Joining terms only: the ON reaches the join exactly as written.
     const std::string joining = "SELECT a.a_id, b.b_id FROM a JOIN b ON a.a_id = b.b_a AND a.a_k = b.b_k";

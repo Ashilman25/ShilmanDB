@@ -1203,15 +1203,17 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
         EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), "0A000 DISTINCT ON isn't supported yet") << sql;
     }
 
-    // WITH TIES is a parse error, and a query with no FROM
-    // keeps its old refusal.
+    // WITH TIES is a parse error. A query with no FROM answers in the database's
+    // planner; a bare one refuses it once names resolve.
     EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL("SELECT id FROM t ORDER BY id FETCH FIRST 1 ROWS WITH TIES"); }),
               "0A000 Parse error at line 1, column 49: WITH TIES isn't supported yet");
     for (const std::string sql : {"SELECT 1", "SELECT 1 + 2 AS x WHERE false", "SELECT COUNT(*)"}) {
-        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "0A000 No tables in FROM clause") << sql;
+        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "no error") << sql;
         Planner bare(db.GetCatalog());
-        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), "0A000 No tables in FROM clause") << sql;
+        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), "0A000 SELECT without FROM isn't supported yet") << sql;
     }
+    Planner bare_name(db.GetCatalog());
+    EXPECT_EQ(state_of([&] { (void)bare_name.Plan(std::move(*Parser("SELECT nope").Parse())); }), "42703 column \"nope\" does not exist");
 
     // What answers as before: LIMIT n, ALL, TRUE and FALSE.
     const auto count_of = [&](const std::string& sql) { return db.ExecuteSQL(sql).tuples.size(); };

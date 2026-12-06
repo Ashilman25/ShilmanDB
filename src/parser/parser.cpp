@@ -704,8 +704,7 @@ void Parser::ParsePaging(SelectStatement& stmt) {
 std::unique_ptr<Expression> Parser::ParseLimit() {
     Expect(TokenType::LIMIT);
     if (Match(TokenType::ALL)) return std::make_unique<Literal>();
-    const bool count_first = current_token_.type == TokenType::INTEGER_LITERAL ||
-                             (current_token_.type == TokenType::MINUS && lexer_.PeekToken().type == TokenType::INTEGER_LITERAL);
+    const bool count_first = current_token_.type == TokenType::INTEGER_LITERAL || (current_token_.type == TokenType::MINUS && lexer_.PeekToken().type == TokenType::INTEGER_LITERAL);
     if (!count_first) return ParseExpression();
     return ParseExpression(ParseFetchValue());
 }
@@ -714,8 +713,7 @@ std::unique_ptr<Expression> Parser::ParseLimit() {
 // only a lone value comes before ROW or ROWS
 std::unique_ptr<Expression> Parser::ParseOffset() {
     Expect(TokenType::OFFSET);
-    const bool lone_start = current_token_.type != TokenType::NOT &&
-                            (current_token_.type != TokenType::MINUS || IsNumber(lexer_.PeekToken().type));
+    const bool lone_start = current_token_.type != TokenType::NOT && (current_token_.type != TokenType::MINUS || IsNumber(lexer_.PeekToken().type));
     if (!lone_start) return ParseExpression();
 
     auto value = ParseFetchValue();

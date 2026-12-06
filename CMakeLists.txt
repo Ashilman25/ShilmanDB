@@ -103,6 +103,7 @@ file(GLOB_RECURSE CORE_SOURCES
     src/planner/nullability.cpp
     src/planner/name_resolver.cpp
     src/planner/row_counts.cpp
+    src/planner/constant_folder.cpp
     src/executor/*.cpp
     src/engine/*.cpp
 )

@@ -55,6 +55,7 @@ namespace {
         case PlanNodeType::PROJECTION: return "Projection";
         case PlanNodeType::LIMIT: return "Limit";
         case PlanNodeType::DISTINCT_ON: return "DistinctOn";
+        case PlanNodeType::VALUES: return "Values";
     }
     return "Unknown";
 }
@@ -88,9 +89,12 @@ void FillAnalyzeProfile(const Planner& planner, const PlanNode* root, const Oper
         profile.step_rows.push_back(StatsFor(op_stats, step).rows);
     }
 
+    // Only slots with a scan node: a FROM folded away, or none, has no order.
     const auto& scans = planner.GetScanNodes();
     for (int slot : profile.join.order) {
-        profile.scan_rows.push_back(StatsFor(op_stats, scans[slot]).rows);
+        if (slot >= 0 && static_cast<size_t>(slot) < scans.size() && scans[static_cast<size_t>(slot)] != nullptr) {
+            profile.scan_rows.push_back(StatsFor(op_stats, scans[static_cast<size_t>(slot)]).rows);
+        }
     }
 
     CollectOperators(root, 0, op_stats, profile.operators);

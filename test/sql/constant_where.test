@@ -1,0 +1,348 @@
+# WHERE and ON terms that read no column, folded at plan time as Postgres folds them.
+# False or NULL reads nothing, true drops the term, and AND stops at a false.
+
+# One table.
+
+query u WHERE false
+SELECT id FROM t WHERE false
+---- 1
+
+query u WHERE 1 = 0
+SELECT id, name FROM t WHERE 1 = 0
+---- 2
+
+query u WHERE NULL
+SELECT id FROM t WHERE NULL
+---- 1
+
+query u WHERE 1 IN (2, NULL)
+SELECT id FROM t WHERE 1 IN (2, NULL)
+---- 1
+
+query u WHERE a term and false
+SELECT id FROM t WHERE k > 1 AND false
+---- 1
+
+query u count over WHERE false
+SELECT count(*) FROM t WHERE false
+---- 1
+0
+
+query u aggregates over WHERE NULL
+SELECT count(*), count(k), sum(b), min(name), max(d), avg(m) FROM t WHERE NULL
+---- 6
+0|0|\N|\N|\N|\N
+
+query u grouped over WHERE false
+SELECT k, count(*) FROM t WHERE false GROUP BY k
+---- 2
+
+query u HAVING over WHERE false
+SELECT count(*) FROM t WHERE false HAVING count(*) = 0
+---- 1
+0
+
+query u DISTINCT over WHERE 1 = 0
+SELECT DISTINCT k FROM t WHERE 1 = 0
+---- 1
+
+query u the empty table, WHERE false
+SELECT count(*), sum(b) FROM e WHERE false
+---- 2
+0|\N
+
+# Two tables.
+
+query u two tables, WHERE false
+SELECT t.id, u.qty FROM t, u WHERE t.id = u.id AND false
+---- 2
+
+query u two tables joined, WHERE 1 = 0, count
+SELECT count(*) FROM t JOIN u ON t.id = u.id WHERE 1 = 0
+---- 1
+0
+
+query u two tables, WHERE NULL, aggregates
+SELECT count(*), sum(u.qty) FROM t JOIN u ON t.k = u.k WHERE NULL
+---- 2
+0|\N
+
+query u two tables, WHERE 1 IN (2, NULL)
+SELECT t.name, u.name FROM t, u WHERE t.id = u.id AND 1 IN (2, NULL)
+---- 2
+
+query u a LEFT join, WHERE false
+SELECT count(*) FROM t LEFT JOIN u ON t.id = u.id WHERE false
+---- 1
+0
+
+query u a LEFT join, WHERE NULL, grouped
+SELECT t.k, count(u.id) FROM t LEFT JOIN u ON t.id = u.id WHERE NULL GROUP BY t.k
+---- 2
+
+# Three tables.
+
+query u three tables, WHERE false
+SELECT count(*) FROM t JOIN u ON t.id = u.id JOIN v ON v.k = u.k WHERE false
+---- 1
+0
+
+query u three tables, WHERE 1 = 0
+SELECT t.id, v.s FROM t, u, v WHERE t.id = u.id AND v.k = t.k AND 1 = 0
+---- 2
+
+query u three tables, WHERE NULL, grouped
+SELECT v.s, count(*) FROM t JOIN u ON t.id = u.id JOIN v ON v.k = u.k WHERE NULL GROUP BY v.s
+---- 2
+
+query u three tables, WHERE 1 IN (2, NULL), count
+SELECT count(*) FROM t, u, v WHERE 1 IN (2, NULL)
+---- 1
+0
+
+# Inner ON terms with no column mean what the same WHERE term means.
+
+query u inner ON false
+SELECT count(*) FROM t JOIN u ON false
+---- 1
+0
+
+query u inner ON a key and 1 = 0
+SELECT t.id FROM t JOIN u ON t.id = u.id AND 1 = 0
+---- 1
+
+query u inner ON NULL after comma items
+SELECT count(*) FROM t, u JOIN v ON NULL
+---- 1
+0
+
+query u inner ON true is a cross join
+SELECT count(*) FROM u JOIN v ON true
+---- 1
+100
+
+query o inner ON a key and 2 > 1
+SELECT t.id, u.qty FROM t JOIN u ON t.id = u.id AND 2 > 1 ORDER BY t.id
+---- 2
+1|5
+2|3
+3|8
+4|1
+5|12
+6|0
+7|4
+8|9
+9|2
+10|6
+
+# A LEFT join's own ON never empties its left side: a false ON pads every row.
+
+query o LEFT ON false
+SELECT t.id, u.qty FROM t LEFT JOIN u ON false ORDER BY t.id
+---- 2
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+10|\N
+11|\N
+12|\N
+
+query o LEFT ON NULL
+SELECT u.id, v.s FROM u LEFT JOIN v ON NULL ORDER BY u.id
+---- 2
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+10|\N
+
+query o LEFT ON a key and 1 = 0
+SELECT u.id, v.s FROM u LEFT JOIN v ON u.k = v.k AND 1 = 0 ORDER BY u.id
+---- 2
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+10|\N
+
+query o LEFT ON false and a key
+SELECT u.id, v.s FROM u LEFT JOIN v ON false AND u.k = v.k ORDER BY u.id
+---- 2
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+10|\N
+
+query u LEFT ON true
+SELECT count(*), count(v.k) FROM u LEFT JOIN v ON true
+---- 2
+100|70
+
+# TRUE, FALSE and three-valued logic.
+
+query o WHERE true
+SELECT id FROM t WHERE true ORDER BY id
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o WHERE NOT false and a term
+SELECT id FROM t WHERE NOT false AND id < 4 ORDER BY id
+---- 1
+1
+2
+3
+
+query o WHERE 1 = 1 and a term
+SELECT id FROM t WHERE 1 = 1 AND k = 2 ORDER BY id
+---- 1
+3
+4
+11
+
+query o WHERE NULL OR true
+SELECT id FROM t WHERE (NULL OR true) AND id < 4 ORDER BY id
+---- 1
+1
+2
+3
+
+query u WHERE NULL AND false
+SELECT id FROM t WHERE NULL AND false
+---- 1
+
+query u WHERE false OR NULL
+SELECT id FROM t WHERE false OR NULL
+---- 1
+
+query o WHERE (1 = NULL) IS NULL
+SELECT id FROM t WHERE (1 = NULL) IS NULL AND id < 3 ORDER BY id
+---- 1
+1
+2
+
+query u WHERE NOT (1 = NULL)
+SELECT id FROM t WHERE NOT (1 = NULL)
+---- 1
+
+query o WHERE 1 NOT IN (2, 3)
+SELECT id FROM t WHERE 1 NOT IN (2, 3) AND id < 3 ORDER BY id
+---- 1
+1
+2
+
+query u WHERE 1 NOT IN (2, NULL)
+SELECT id FROM t WHERE 1 NOT IN (2, NULL)
+---- 1
+
+query o WHERE an exact decimal sum
+SELECT id FROM t WHERE 0.1 + 0.2 = 0.3 AND id < 3 ORDER BY id
+---- 1
+1
+2
+
+query o WHERE a CASE
+SELECT id FROM t WHERE CASE WHEN 1 = 1 THEN true ELSE false END AND id < 3 ORDER BY id
+---- 1
+1
+2
+
+query u WHERE strings compared
+SELECT id FROM t WHERE 'abc' > 'abd'
+---- 1
+
+query o WHERE dates compared
+SELECT id FROM t WHERE DATE '2024-01-01' < DATE '2024-01-02' AND id < 3 ORDER BY id
+---- 1
+1
+2
+
+query o WHERE BETWEEN
+SELECT id FROM t WHERE 2 BETWEEN 1 AND 3 AND id < 3 ORDER BY id
+---- 1
+1
+2
+
+# Value errors: raised at plan time, even over no rows; AND and OR stop
+# at the first false or true, and CASE skips an arm it never takes.
+
+error 22012 WHERE 1 / 0 = 1
+SELECT id FROM t WHERE 1 / 0 = 1
+
+error 22012 WHERE 1 / 0 = 1 over the empty table
+SELECT k FROM e WHERE 1 / 0 = 1
+
+error 22012 WHERE a decimal divided by zero
+SELECT k FROM e WHERE 1.0 / 0 = 1
+
+error 22003 WHERE an integer overflow
+SELECT k FROM e WHERE 2147483647 + 1 > 0
+
+error 22012 1 / 0 before a false
+SELECT id FROM t WHERE 1 / 0 = 1 AND false
+
+query u a false before 1 / 0
+SELECT id FROM t WHERE false AND 1 / 0 = 1
+---- 1
+
+error 22012 NULL before 1 / 0
+SELECT id FROM t WHERE NULL AND 1 / 0 = 1
+
+query o true OR 1 / 0
+SELECT id FROM t WHERE (true OR 1 / 0 = 1) AND id < 3 ORDER BY id
+---- 1
+1
+2
+
+error 22012 1 / 0 OR true
+SELECT id FROM t WHERE 1 / 0 = 1 OR true
+
+query o CASE skips its false arm
+SELECT id FROM t WHERE CASE WHEN false THEN 1 / 0 = 1 ELSE true END AND id < 3 ORDER BY id
+---- 1
+1
+2
+
+error 22012 inner ON 1 / 0 over the empty table
+SELECT count(*) FROM e JOIN u ON 1 / 0 = 1
+
+error 22012 LEFT ON 1 / 0 over the empty table
+SELECT count(*) FROM e LEFT JOIN u ON 1 / 0 = 1
+
+error 22012 ON false, then WHERE 1 / 0
+SELECT count(*) FROM t JOIN u ON false WHERE 1 / 0 = 1
+
+error 42803 an ungrouped column before the fold
+SELECT k, count(*) FROM t WHERE 1 / 0 = 1

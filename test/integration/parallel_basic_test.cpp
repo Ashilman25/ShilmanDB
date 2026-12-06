@@ -362,17 +362,36 @@ TEST_F(ParallelBasicTest, ColumnFreeWhereOnOneTable) {
         EXPECT_EQ(Difference(Run(sql, ExecutionMode::PARALLEL), Reference(sql)), "") << sql;
     }
 
-    // Terms with a NULL literal are kept as the filter on top, never dropped.
-    const std::vector<std::pair<std::string, std::string>> kept = {
-        {"SELECT a FROM t WHERE 1 IN (2, NULL)", "((INTEGER:1 = INTEGER:2) OR (INTEGER:1 = NULL))"},
-        {"SELECT a FROM t WHERE NOT (1 = NULL)", "NOT((INTEGER:1 = NULL))"},
-        {"SELECT a FROM t WHERE c > 1 AND NULL = NULL", "(NULL = NULL)"},
+    // Terms with a NULL literal fold to NULL, so the database's plan reads no table:
+    // its FROM is rows of constants, under what still reads a column.
+    // The reference's planner keeps them as the filter on top, never dropped.
+    struct Kept {
+        std::string sql;
+        std::string predicate;  // the reference's filter on top
+        bool column_filter;     // the database's plan keeps a filter reading a column
     };
-    for (const auto& [sql, predicate] : kept) {
-        const auto plan = PlanFor(sql, ExecutionMode::PARALLEL);
-        ASSERT_EQ(plan->type, PlanNodeType::PROJECTION) << sql;
-        ASSERT_EQ(plan->children[0]->type, PlanNodeType::FILTER) << sql;
-        EXPECT_EQ(test::ExprText(static_cast<const FilterPlanNode&>(*plan->children[0]).predicate.get()), predicate) << sql;
+    const std::vector<Kept> kept = {
+        {"SELECT a FROM t WHERE 1 IN (2, NULL)", "((INTEGER:1 = INTEGER:2) OR (INTEGER:1 = NULL))", false},
+        {"SELECT a FROM t WHERE NOT (1 = NULL)", "NOT((INTEGER:1 = NULL))", false},
+        {"SELECT a FROM t WHERE c > 1 AND NULL = NULL", "(NULL = NULL)", true},
+    };
+    for (const auto& k : kept) {
+        EXPECT_TRUE(Run(k.sql, ExecutionMode::PARALLEL).tuples.empty()) << k.sql;
+        const auto plan = PlanFor(k.sql, ExecutionMode::PARALLEL);
+        ASSERT_EQ(plan->type, PlanNodeType::PROJECTION) << k.sql;
+        const PlanNode* below = plan->children[0].get();
+        if (k.column_filter) {
+            ASSERT_EQ(below->type, PlanNodeType::FILTER) << k.sql;
+            EXPECT_EQ(test::ExprText(static_cast<const FilterPlanNode&>(*below).predicate.get()), "(c@2 > INTEGER:1)") << k.sql;
+            below = below->children[0].get();
+        }
+        ASSERT_EQ(below->type, PlanNodeType::VALUES) << k.sql;
+        EXPECT_TRUE(static_cast<const ValuesPlanNode&>(*below).rows.empty()) << k.sql;
+
+        Planner bare(db_->GetCatalog());
+        const auto reference = bare.Plan(std::move(*Parser(k.sql).Parse()));
+        ASSERT_EQ(reference->children[0]->type, PlanNodeType::FILTER) << k.sql;
+        EXPECT_EQ(test::ExprText(static_cast<const FilterPlanNode&>(*reference->children[0]).predicate.get()), k.predicate) << k.sql;
     }
 }
 

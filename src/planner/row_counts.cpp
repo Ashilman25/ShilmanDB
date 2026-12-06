@@ -125,8 +125,7 @@ Constant FromDecimalText(const std::string& text) {
         }
         I128 next_num = 0;
         I128 next_den = 0;
-        const bool fits = !MulOverflow128(num, 10, &next_num) && !__builtin_add_overflow(next_num, digit, &next_num) &&
-                          !MulOverflow128(den, 10, &next_den);
+        const bool fits = !MulOverflow128(num, 10, &next_num) && !__builtin_add_overflow(next_num, digit, &next_num) && !MulOverflow128(den, 10, &next_den);
         if (!fits) break;
         num = next_num;
         den = next_den;
@@ -182,8 +181,7 @@ Constant DateArith(BinaryOp::Op op, const Constant& a, const Constant& b) {
     if (op == BinaryOp::Op::ADD && a.kind == Kind::DATE && b_days) return {Kind::DATE, a.num + b.num, 1};
     if (op == BinaryOp::Op::ADD && a_days && b.kind == Kind::DATE) return {Kind::DATE, a.num + b.num, 1};
     if (op == BinaryOp::Op::SUB && a.kind == Kind::DATE && b_days) return {Kind::DATE, a.num - b.num, 1};
-    throw DatabaseException(sqlstate::kUndefinedFunction,
-                            std::string("operator does not exist: ") + TypeName(a.kind) + " " + OpText(op) + " " + TypeName(b.kind));
+    throw DatabaseException(sqlstate::kUndefinedFunction, std::string("operator does not exist: ") + TypeName(a.kind) + " " + OpText(op) + " " + TypeName(b.kind));
 }
 
 // a op b for the four operators, as Postgres computes it: integers in their type,
