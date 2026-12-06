@@ -94,6 +94,7 @@ def check_reversed(reversed_run: Run, item, oids: Sequence[int], rows, where: st
         reversed_rows = nc.answer_rows(raw, reversed_oids, item.ordered)
     except (nc.Refused, ValueError) as e:
         raise Stop(f"{where}: over the tables in reverse row order Postgres gave no answer ({e})") from e
+    
     if list(reversed_oids) != list(oids) or reversed_rows != rows:
         why = "its ORDER BY isn't a total order" if item.ordered else "its LIMIT or OFFSET picks rows the query doesn't fix"
         raise Stop(f"{where}: the answer changes when the tables' rows come in reverse order, so {why}")

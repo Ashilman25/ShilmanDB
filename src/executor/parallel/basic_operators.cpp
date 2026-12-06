@@ -77,8 +77,10 @@ LimitTake LimitCounter::Take(uint64_t wanted) const {
 OpResult LimitOperator::Execute(Batch& in, Batch& out, LocalState*) const {
     const uint32_t active = in.Active();
     const LimitTake take = counter_.Take(active);
+    
     const auto skipped = static_cast<uint32_t>(take.skipped);
     const auto kept = static_cast<uint32_t>(take.kept);
+
     if (skipped > 0) {
         uint16_t* rows = in.sel.Data();
         std::copy(rows + skipped, rows + skipped + kept, rows);
