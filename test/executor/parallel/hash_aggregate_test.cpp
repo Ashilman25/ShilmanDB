@@ -2806,6 +2806,56 @@ TEST_F(ParallelHashAggregateSpillTest, EmptyInputKeepsTheNullRow) {
     }
 }
 
+TEST_F(ParallelHashAggregateSpillTest, SumCountsAddsCountsAndMerges) {
+    // Slot 0 holds partial counts: SUM_COUNTS adds them as COUNT adds rows, merged
+    // and spilled alike; over no rows it gives 0, never NULL.
+    constexpr uint32_t kRows = 30000;
+    const AggRowMaker make = [](uint32_t i) {
+        AggRow r;
+        r.k = static_cast<int64_t>(i * 7 % 50) + 1;
+        r.d = 9000 + (i * 37) % 3000;
+        return r;
+    };
+    std::map<int64_t, std::pair<int64_t, int64_t>> by_key;
+    int64_t total = 0;
+    for (uint32_t i = 0; i < kRows; ++i) {
+        const AggRow r = make(i);
+        by_key[r.d].first += r.k;
+        ++by_key[r.d].second;
+        total += r.k;
+    }
+    const auto row_of = [](std::initializer_list<int64_t> cells) {
+        OutRow row;
+        for (int64_t cell : cells) AppendRaw(row.exact, &cell, sizeof(cell));
+        return row;
+    };
+    std::vector<OutRow> grouped;
+    for (const auto& [key, sums] : by_key) grouped.push_back(row_of({key, sums.first, sums.second}));
+    const std::vector<OutRow> global = {row_of({total, int64_t{kRows}})};
+
+    const std::vector<std::pair<Func, int>> aggs = {{Func::SUM_COUNTS, 0}, {Func::COUNT, -1}};
+    const AggData data{kRows, make};
+    for (const auto& [c, want] : {std::make_pair(AggCase{{5}, aggs, "grouped"}, grouped), std::make_pair(AggCase{{}, aggs, "global"}, global)}) {
+        EXPECT_EQ(AggregateOutputType(Func::SUM_COUNTS, SpecOf(c).args[0].get()), kBig);
+        for (const unsigned threads : {1u, kSpillThreads}) {
+            EXPECT_EQ(GroupDifference(RunAgg(c, data, Unspilled(threads)).rows, want), "") << c.label << ", " << threads << " threads";
+            for (const AggSpillConfig& cfg : {Everything(threads), FloorsOnly(threads, kWorkerMinimumBytes)}) {
+                const AggSpillResult got = RunAgg(c, data, cfg);
+                EXPECT_EQ(GroupDifference(got.rows, want), "") << c.label << ", " << threads << " threads";
+                EXPECT_GT(got.written, 0u) << c.label << ", " << threads << " threads";
+            }
+        }
+    }
+
+    // No rows: the global row's SUM_COUNTS is 0, like its COUNT.
+    const AggData none{0, [](uint32_t) { return AggRow{}; }};
+    const AggCase empty{{}, aggs, "empty global"};
+    for (const unsigned threads : {1u, kSpillThreads}) {
+        EXPECT_EQ(GroupDifference(RunAgg(empty, none, Unspilled(threads)).rows, {row_of({0, 0})}), "") << threads << " threads";
+        EXPECT_EQ(GroupDifference(RunAgg(empty, none, Everything(threads)).rows, {row_of({0, 0})}), "") << threads << " threads";
+    }
+}
+
 TEST_F(ParallelHashAggregateSpillTest, StringKeysSurvive) {
     // Empty, multibyte and 8,000-byte strings; the input wipes each morsel's bytes.
     const auto note = [](uint32_t i) -> std::string {

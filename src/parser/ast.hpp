@@ -106,7 +106,8 @@ struct NullTest : Expression {
 };
 
 struct Aggregate : Expression {
-    enum class Func {COUNT, SUM, AVG, MIN, MAX};
+    // SUM_COUNTS only the planner writes: it adds partial counts, a BIGINT, 0 over no rows.
+    enum class Func {COUNT, SUM, AVG, MIN, MAX, SUM_COUNTS};
     Func func;
 
     std::unique_ptr<Expression> arg; //nullptr for COUNT(*)

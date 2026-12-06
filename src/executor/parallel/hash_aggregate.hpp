@@ -28,8 +28,8 @@ struct AggregateSpec {
     bool global{false};                               // no GROUP BY: one row, even on empty input
 };
 
-// What an aggregate emits. COUNT: BIGINT. SUM of an integer or decimal: an exact
-// wide decimal at the argument's scale; of anything else: DOUBLE. AVG: DOUBLE.
+// What an aggregate emits. COUNT and SUM_COUNTS: BIGINT. SUM of an integer or decimal:
+// an exact wide decimal at the argument's scale; of anything else: DOUBLE. AVG: DOUBLE.
 // MIN / MAX: the argument's type. Throws when a non-COUNT has no argument.
 [[nodiscard]] VType AggregateOutputType(Aggregate::Func func, const CompiledExpr* arg);
 

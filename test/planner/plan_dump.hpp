@@ -74,6 +74,7 @@ inline std::string FuncText(Aggregate::Func func) {
         case Aggregate::Func::AVG: return "AVG";
         case Aggregate::Func::MIN: return "MIN";
         case Aggregate::Func::MAX: return "MAX";
+        case Aggregate::Func::SUM_COUNTS: return "SUM_COUNTS";
     }
     return "?";
 }
@@ -273,7 +274,8 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
     if (const auto* lit = dynamic_cast<const Literal*>(expr)) return lit->value.type_;
     if (const auto* agg = dynamic_cast<const Aggregate*>(expr)) {
         switch (agg->func) {
-            case Aggregate::Func::COUNT: return TypeId::BIGINT;
+            case Aggregate::Func::COUNT:
+            case Aggregate::Func::SUM_COUNTS: return TypeId::BIGINT;
             case Aggregate::Func::SUM:
             case Aggregate::Func::AVG: return TypeId::DECIMAL;
             case Aggregate::Func::MIN:

@@ -58,7 +58,8 @@ enum class StateKind : uint8_t { COUNT, SUM_EXACT, SUM_DOUBLE, AVG_EXACT, AVG_DO
 StateKind StateKindOf(Aggregate::Func func, const VType& arg) {
     const bool exact = arg.kind == Kind::DECIMAL || arg.kind == Kind::INTEGER;
     switch (func) {
-        case Aggregate::Func::COUNT: return StateKind::COUNT;
+        case Aggregate::Func::COUNT:
+        case Aggregate::Func::SUM_COUNTS: return StateKind::COUNT;
         case Aggregate::Func::SUM: return exact ? StateKind::SUM_EXACT : (arg.kind == Kind::DOUBLE ? StateKind::SUM_DOUBLE : StateKind::NOT_NUMERIC);
         case Aggregate::Func::AVG: return exact ? StateKind::AVG_EXACT : (arg.kind == Kind::DOUBLE ? StateKind::AVG_DOUBLE : StateKind::NOT_NUMERIC);
         case Aggregate::Func::MIN: return StateKind::MIN;
@@ -74,6 +75,7 @@ struct AggInfo {
     VType out;
     bool nullable{false};      // the argument may be NULL: only its values take part
     bool out_nullable{false};  // what it emits may be NULL: not a COUNT, and nullable or global
+    bool adds_counts{false};   // SUM_COUNTS: a COUNT state that adds each value, not 1
 };
 
 // True when the state counts rows beside its value: COUNT, AVG, and a nullable SUM,
@@ -1482,7 +1484,7 @@ private:
         const uint32_t* group = l.group_of.data();
         const bool global = shape_->global;
 
-        if (info.kind == StateKind::COUNT && !info.nullable) {
+        if (info.kind == StateKind::COUNT && !info.nullable && !info.adds_counts) {
             CountRows(s.count, group, n, global);
             return;
         }
@@ -1514,10 +1516,26 @@ private:
                 UpdateExtreme(info, v, sel, n, group, s, l);
                 break;
             case StateKind::COUNT:
+                if (info.adds_counts) {
+                    AddCounts(v.I64(), sel, n, group, global, s.count);
+                    return;
+                }
+                break;
             case StateKind::NOT_NUMERIC:
                 break;
         }
         if (KeepsCount(info)) CountRows(s.count, group, n, global);
+    }
+
+    // SUM_COUNTS: adds each row's partial count to its group's count.
+    static void AddCounts(const int64_t* x, const Selection& sel, uint32_t n, const uint32_t* group, bool global, std::vector<int64_t>& count) {
+        if (global) {
+            int64_t batch = 0;
+            for (uint32_t i = 0; i < n; ++i) batch += x[sel[i]];
+            count[0] += batch;
+            return;
+        }
+        for (uint32_t i = 0; i < n; ++i) count[group[i]] += x[sel[i]];
     }
 
     // Exact sums. A batch of 64-bit values can't pass 2^75, so a global sum
@@ -1949,9 +1967,9 @@ private:
 
 }  // namespace
 
-// Parallel plans type COUNT BIGINT, SUM and AVG DECIMAL, MIN / MAX as the argument.
+// COUNT and SUM_COUNTS are BIGINT, SUM and AVG DECIMAL, MIN / MAX the argument's type.
 VType AggregateOutputType(Aggregate::Func func, const CompiledExpr* arg) {
-    if (func == Aggregate::Func::COUNT) return VType{Kind::INTEGER, 0, false, TypeId::BIGINT};
+    if (func == Aggregate::Func::COUNT || func == Aggregate::Func::SUM_COUNTS) return VType{Kind::INTEGER, 0, false, TypeId::BIGINT};
     if (arg == nullptr) throw DatabaseException(sqlstate::kInternalError, "the parallel executor needs an argument for this aggregate");
     const VType t = arg->Type();
     const VType real{Kind::DOUBLE, 0, false, TypeId::DECIMAL};
@@ -1966,6 +1984,7 @@ VType AggregateOutputType(Aggregate::Func func, const CompiledExpr* arg) {
         case Aggregate::Func::MAX:
             return t;
         case Aggregate::Func::COUNT:
+        case Aggregate::Func::SUM_COUNTS:
             break;
     }
     return VType{Kind::INTEGER, 0, false, TypeId::INTEGER};
@@ -2011,10 +2030,14 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeHashAggregate(Aggr
         info.out = AggregateOutputType(spec.funcs[a], arg);
         info.arg = arg != nullptr ? arg->Type() : VType{};
         info.kind = StateKindOf(spec.funcs[a], info.arg);
+        info.adds_counts = spec.funcs[a] == Aggregate::Func::SUM_COUNTS;
+        if (info.adds_counts && (arg == nullptr || info.arg.kind != Kind::INTEGER)) {
+            throw DatabaseException(sqlstate::kInternalError, "the parallel executor adds up counts only from integers");
+        }
         info.nullable = spec.args[a] != nullptr && nullable(spec.arg_nullable, a, spec.args[a].get());
         info.out_nullable = info.kind != StateKind::COUNT && (info.nullable || spec.global);
         if (spec.out_types[spec.keys.size() + a] != info.out) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's aggregate output types don't match");
-        if (info.kind == StateKind::COUNT && !info.nullable) spec.args[a].reset();  // COUNT(*) never reads an argument
+        if (info.kind == StateKind::COUNT && !info.nullable && !info.adds_counts) spec.args[a].reset();  // COUNT(*) never reads an argument
         shape->aggs.push_back(info);
     }
     FillSpillLayout(*shape);

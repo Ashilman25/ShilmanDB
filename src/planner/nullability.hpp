@@ -8,7 +8,7 @@ namespace shilmandb {
 // global_aggregate: the query has no GROUP BY.
 [[nodiscard]] bool MayBeNull(const Expression& expr, const Schema& input, bool global_aggregate = false);
 
-// True when this aggregate may give NULL. COUNT never does;
+// True when this aggregate may give NULL. COUNT and SUM_COUNTS never do;
 // the others do on empty input or a NULL argument.
 [[nodiscard]] bool AggregateMayBeNull(Aggregate::Func func, const Expression* arg, const Schema& input, bool global_aggregate);
 

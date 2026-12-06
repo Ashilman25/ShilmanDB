@@ -1,0 +1,385 @@
+# COUNT, SUM, AVG, MIN and MAX over DISTINCT x, as Postgres 17 answers them.
+
+# COUNT(DISTINCT x), global and grouped
+
+query u COUNT(DISTINCT x) global
+SELECT COUNT(DISTINCT k) FROM t
+---- 1
+5
+
+query u COUNT(DISTINCT x) over strings, case and empty string kept apart
+SELECT COUNT(DISTINCT name) FROM t
+---- 1
+9
+
+query u COUNT(DISTINCT x) over duplicate rows and all-NULL rows
+SELECT COUNT(DISTINCT k), COUNT(k), COUNT(*) FROM v
+---- 3
+4|7|10
+
+query o COUNT(DISTINCT x) grouped
+SELECT grp, COUNT(DISTINCT tag) FROM p GROUP BY grp ORDER BY grp
+---- 2
+1|5
+2|4
+3|5
+4|5
+5|5
+6|4
+
+query u COUNT(DISTINCT x) grouped, unordered
+SELECT k, COUNT(DISTINCT s) FROM v GROUP BY k
+---- 2
+1|1
+2|1
+3|1
+4|0
+\N|1
+
+query u COUNT(DISTINCT x) beside COUNT(*)
+SELECT COUNT(DISTINCT b), COUNT(*) FROM t
+---- 2
+9|12
+
+query o COUNT(DISTINCT x) beside COUNT(*), COUNT, SUM, MIN and MAX
+SELECT grp, COUNT(DISTINCT tag), COUNT(*), COUNT(tag), SUM(amt), MIN(amt), MAX(dt) FROM p GROUP BY grp ORDER BY grp
+---- 7
+1|5|6|6|26.25|1.25|2024-09-11
+2|4|7|6|41.25|1.25|2024-10-22
+3|5|7|6|56.25|0.00|2024-12-02
+4|5|7|7|71.25|0.00|2024-09-15
+5|5|7|7|70.00|6.25|2024-10-26
+6|4|6|6|32.50|3.75|2024-12-06
+
+query u the plain aggregates over x itself
+SELECT COUNT(DISTINCT k), COUNT(k), SUM(k), MIN(k), MAX(DISTINCT k) FROM t
+---- 5
+5|10|27|1|5
+
+query u the same argument written two ways
+SELECT COUNT(DISTINCT k), SUM(DISTINCT t.k) FROM t
+---- 2
+5|15
+
+query o COUNT(DISTINCT x) of a group key
+SELECT grp, COUNT(DISTINCT grp), COUNT(*) FROM p GROUP BY grp ORDER BY grp
+---- 3
+1|1|6
+2|1|7
+3|1|7
+4|1|7
+5|1|7
+6|1|6
+
+query u COUNT(ALL x) is COUNT(x)
+SELECT COUNT(ALL k), COUNT(DISTINCT k) FROM t
+---- 2
+10|5
+
+# Empty input and NULL arguments
+
+query u empty input: 0, NULL, NULL
+SELECT COUNT(DISTINCT b), SUM(b), MAX(b) FROM t WHERE false
+---- 3
+0|\N|\N
+
+query u an empty table
+SELECT COUNT(DISTINCT k), COUNT(*), SUM(DISTINCT k), MIN(m), MAX(d) FROM e
+---- 5
+0|0|\N|\N|\N
+
+query u every distinct aggregate over an empty table
+SELECT COUNT(DISTINCT m), SUM(DISTINCT m), AVG(DISTINCT m), MIN(DISTINCT m), MAX(DISTINCT m) FROM e
+---- 5
+0|\N|\N|\N|\N
+
+query u empty input grouped gives no rows
+SELECT k, COUNT(DISTINCT b), COUNT(*) FROM t WHERE false GROUP BY k
+---- 3
+
+query o groups whose every argument is NULL
+SELECT k, COUNT(DISTINCT b), COUNT(b), COUNT(*), SUM(DISTINCT b), MIN(DISTINCT b) FROM t WHERE id IN (3, 9, 12) GROUP BY k ORDER BY k
+---- 6
+2|0|0|1|\N|\N
+4|0|0|1|\N|\N
+\N|0|0|1|\N|\N
+
+query o a group of one NULL argument beside groups with values
+SELECT k, COUNT(DISTINCT s), COUNT(*), MIN(s), MAX(DISTINCT s) FROM v GROUP BY k ORDER BY k
+---- 5
+1|1|2|a|a
+2|1|3|b|b
+3|1|1|c|c
+4|0|1|\N|\N
+\N|1|3|d|d
+
+query o only NULL arguments, grouped
+SELECT grp, COUNT(DISTINCT amt), COUNT(*), SUM(DISTINCT amt) FROM p WHERE amt IS NULL GROUP BY grp ORDER BY grp
+---- 4
+2|0|1|\N
+6|0|1|\N
+
+query u only NULL arguments, global
+SELECT COUNT(DISTINCT amt), COUNT(*), AVG(DISTINCT amt), MAX(id) FROM p WHERE amt IS NULL
+---- 4
+0|2|\N|29
+
+# SUM, AVG, MIN and MAX over DISTINCT x
+
+query u over NUMERIC, with repeats
+SELECT SUM(DISTINCT m), AVG(DISTINCT m), MIN(DISTINCT m), MAX(DISTINCT m), COUNT(DISTINCT m) FROM t
+---- 5
+19.74|2.4675000000000000|-1.25|9.99|8
+
+query o over NUMERIC, grouped
+SELECT grp, SUM(DISTINCT amt), AVG(DISTINCT amt), MIN(DISTINCT amt), MAX(DISTINCT amt), COUNT(DISTINCT amt) FROM p GROUP BY grp ORDER BY grp
+---- 6
+1|26.25|4.3750000000000000|1.25|7.50|6
+2|41.25|6.8750000000000000|1.25|15.00|6
+3|56.25|8.0357142857142857|0.00|15.00|7
+4|71.25|10.1785714285714286|0.00|15.00|7
+5|70.00|10.0000000000000000|6.25|13.75|7
+6|32.50|6.5000000000000000|3.75|10.00|5
+
+query u over DOUBLE
+SELECT SUM(DISTINCT f), AVG(DISTINCT f), MIN(DISTINCT f), MAX(DISTINCT f), COUNT(DISTINCT f) FROM t
+---- 5
+1029.3750000000000|128.67187500000000|-2.2500000000000000|1024.5000000000000|8
+
+query u over BIGINT
+SELECT SUM(DISTINCT b), AVG(DISTINCT b), MIN(DISTINCT b), MAX(DISTINCT b) FROM t
+---- 4
+5500000154|611111128.22222222|-2500000000|5000000000
+
+query u over INTEGER
+SELECT SUM(DISTINCT k), AVG(DISTINCT k), COUNT(DISTINCT k) FROM t
+---- 3
+15|3.0000000000000000|5
+
+query u over VARCHAR
+SELECT MIN(DISTINCT name), MAX(DISTINCT name), COUNT(DISTINCT name) FROM t
+---- 3
+|grape|9
+
+query u over DATE
+SELECT MIN(DISTINCT d), MAX(DISTINCT d), COUNT(DISTINCT d) FROM t
+---- 3
+2023-12-31|2025-01-01|8
+
+query o SUM(DISTINCT x) beside SUM(x)
+SELECT grp, SUM(DISTINCT amt), SUM(amt), COUNT(DISTINCT amt), COUNT(amt) FROM p GROUP BY grp ORDER BY grp
+---- 5
+1|26.25|26.25|6|6
+2|41.25|41.25|6|6
+3|56.25|56.25|7|7
+4|71.25|71.25|7|7
+5|70.00|70.00|7|7
+6|32.50|32.50|5|5
+
+query o AVG(DISTINCT x) beside COUNT(DISTINCT x) and MAX(x)
+SELECT grp, AVG(DISTINCT amt), COUNT(DISTINCT amt), MAX(amt) FROM p GROUP BY grp ORDER BY grp
+---- 4
+1|4.3750000000000000|6|7.50
+2|6.8750000000000000|6|15.00
+3|8.0357142857142857|7|15.00
+4|10.1785714285714286|7|15.00
+5|10.0000000000000000|7|13.75
+6|6.5000000000000000|5|10.00
+
+# Expressions
+
+query u a distinct expression
+SELECT COUNT(DISTINCT id / 4), SUM(DISTINCT id / 4), MAX(DISTINCT id / 4) FROM t
+---- 3
+4|6|3
+
+query o a distinct NUMERIC expression, grouped
+SELECT grp, COUNT(DISTINCT amt * 2), SUM(DISTINCT amt * 2), COUNT(*) FROM p GROUP BY grp ORDER BY grp
+---- 4
+1|6|52.50|6
+2|6|82.50|7
+3|7|112.50|7
+4|7|142.50|7
+5|7|140.00|7
+6|5|65.00|6
+
+query o grouped by an expression
+SELECT grp / 2, COUNT(DISTINCT tag), COUNT(*) FROM p GROUP BY grp / 2 ORDER BY 1
+---- 3
+0|5|6
+1|5|14
+2|5|14
+3|4|6
+
+query o grouped by a position
+SELECT id / 4, COUNT(DISTINCT k), SUM(k) FROM t GROUP BY 1 ORDER BY 1
+---- 3
+0|2|4
+1|2|8
+2|3|11
+3|1|4
+
+query u a distinct aggregate inside an expression
+SELECT COUNT(DISTINCT k) * 10 + COUNT(*) FROM t
+---- 1
+62
+
+query u a distinct aggregate inside a CASE
+SELECT CASE WHEN COUNT(DISTINCT k) > 3 THEN 'many' ELSE 'few' END FROM t
+---- 1
+many
+
+query u a constant argument
+SELECT COUNT(DISTINCT 1), COUNT(*) FROM t
+---- 2
+1|12
+
+query u a constant argument over an empty table
+SELECT COUNT(DISTINCT 1), COUNT(*) FROM e
+---- 2
+0|0
+
+# HAVING, ORDER BY, DISTINCT and paging
+
+query o HAVING over a distinct aggregate
+SELECT grp FROM p GROUP BY grp HAVING COUNT(DISTINCT tag) > 4 ORDER BY grp
+---- 1
+1
+3
+4
+5
+
+query o HAVING comparing a distinct aggregate with a plain one
+SELECT grp, COUNT(*) FROM p GROUP BY grp HAVING COUNT(DISTINCT tag) < COUNT(*) - 1 ORDER BY grp
+---- 2
+2|7
+3|7
+4|7
+5|7
+6|6
+
+query u HAVING over a distinct aggregate, global
+SELECT COUNT(*) FROM t HAVING COUNT(DISTINCT k) > 3
+---- 1
+12
+
+query u HAVING over a distinct aggregate, global, no row
+SELECT 1 FROM t HAVING COUNT(DISTINCT k) > 100
+---- 1
+
+query o ORDER BY a distinct aggregate not selected
+SELECT grp FROM p GROUP BY grp ORDER BY COUNT(DISTINCT tag), grp
+---- 1
+2
+6
+1
+3
+4
+5
+
+query o ORDER BY a distinct aggregate by its alias
+SELECT grp, COUNT(DISTINCT tag) AS n FROM p GROUP BY grp ORDER BY n DESC, grp
+---- 2
+1|5
+3|5
+4|5
+5|5
+2|4
+6|4
+
+query o SELECT DISTINCT over a distinct aggregate
+SELECT DISTINCT COUNT(DISTINCT tag) FROM p GROUP BY grp ORDER BY 1
+---- 1
+4
+5
+
+query o DISTINCT ON a distinct aggregate
+SELECT DISTINCT ON (COUNT(DISTINCT tag)) COUNT(DISTINCT tag), MIN(grp) FROM p GROUP BY grp ORDER BY COUNT(DISTINCT tag), MIN(grp)
+---- 2
+4|2
+5|1
+
+query o LIMIT and OFFSET over distinct aggregates
+SELECT grp, COUNT(DISTINCT tag) FROM p GROUP BY grp ORDER BY grp LIMIT 2 OFFSET 1
+---- 2
+2|4
+3|5
+
+# Joins
+
+query o over an inner join
+SELECT u.k, COUNT(DISTINCT t.name), SUM(u.qty) FROM t JOIN u ON t.k = u.k GROUP BY u.k ORDER BY u.k
+---- 3
+1|2|18
+2|2|33
+3|2|20
+4|2|12
+5|1|12
+
+query o over a LEFT join's padded rows
+SELECT t.k, COUNT(DISTINCT u.name), COUNT(*), COUNT(u.qty) FROM t LEFT JOIN u ON u.k = t.k GROUP BY t.k ORDER BY t.k
+---- 4
+1|2|4|4
+2|2|6|6
+3|2|4|4
+4|1|2|2
+5|1|1|1
+\N|0|2|0
+
+# Refused until a later step: two distinct arguments, a plain AVG beside a distinct aggregate
+
+query u two distinct arguments
+differs 12b 0A000: distinct aggregates over two different expressions are refused (0A000)
+SELECT COUNT(DISTINCT k), COUNT(DISTINCT b) FROM t
+---- 2
+5|9
+
+query o two distinct arguments, one in HAVING
+differs 12b 0A000: distinct aggregates over two different expressions are refused (0A000)
+SELECT grp, COUNT(DISTINCT tag) FROM p GROUP BY grp HAVING COUNT(DISTINCT amt) > 5 ORDER BY grp
+---- 2
+1|5
+2|4
+3|5
+4|5
+5|5
+
+query u a plain AVG beside a distinct aggregate
+differs 12b 0A000: a plain AVG beside a distinct aggregate is refused (0A000)
+SELECT AVG(k), COUNT(DISTINCT k) FROM t
+---- 2
+2.7000000000000000|5
+
+query o a plain AVG beside a distinct aggregate, grouped
+differs 12b 0A000: a plain AVG beside a distinct aggregate is refused (0A000)
+SELECT grp, AVG(amt), SUM(DISTINCT amt) FROM p GROUP BY grp ORDER BY grp
+---- 3
+1|4.3750000000000000|26.25
+2|6.8750000000000000|41.25
+3|8.0357142857142857|56.25
+4|10.1785714285714286|71.25
+5|10.0000000000000000|70.00
+6|6.5000000000000000|32.50
+
+# Errors Postgres raises first
+
+error 42703 an unknown name inside
+SELECT COUNT(DISTINCT zz) FROM t
+
+error 42803 a column not grouped
+SELECT k, COUNT(DISTINCT b) FROM t
+
+error 42803 a column not grouped comes before two distinct arguments
+SELECT k, COUNT(DISTINCT b), COUNT(DISTINCT m) FROM t
+
+error 42703 an unknown name comes before a plain AVG
+SELECT AVG(k), COUNT(DISTINCT k), zz FROM t
+
+error 42803 a nested aggregate
+SELECT COUNT(DISTINCT COUNT(k)) FROM t
+
+error 42803 in WHERE
+SELECT id FROM t WHERE COUNT(DISTINCT k) > 1
+
+error 42883 SUM over a string
+SELECT SUM(DISTINCT name) FROM t

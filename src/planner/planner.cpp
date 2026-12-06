@@ -360,7 +360,7 @@ void RefuseShapesNotBuilt(const SelectStatement& stmt, bool parallel) {
     };
     const bool distinct_on_key = std::any_of(stmt.distinct_on.begin(), stmt.distinct_on.end(),
                                              [](const auto& key) { return HasAggregate(key.get(), true); });
-    if (distinct_in(stmt.select_list) || distinct_in(stmt.order_by) || HasAggregate(stmt.having.get(), true) || distinct_on_key) {
+    if (!parallel && (distinct_in(stmt.select_list) || distinct_in(stmt.order_by) || HasAggregate(stmt.having.get(), true) || distinct_on_key)) {
         refuse("DISTINCT inside an aggregate");
     }
 
@@ -416,6 +416,7 @@ size_t SortForDistinctOn(SelectStatement& stmt) {
 struct AggregateOutputs {
     std::vector<std::unique_ptr<Expression>> exprs;
     std::vector<Aggregate::Func> funcs;
+    std::vector<uint8_t> distinct;  // 1 for agg(DISTINCT x)
     std::vector<std::string> names;
     std::vector<uint32_t> ids;
 };
@@ -434,10 +435,8 @@ void ExtractAggregates(std::unique_ptr<Expression>& expr, AggregateOutputs& aggs
     if (!expr) return;
 
     if (auto* agg = dynamic_cast<Aggregate*>(expr.get())) {
-        // Never run agg(DISTINCT x) as a plain aggregate, whatever path brought it here.
-        if (agg->distinct) throw DatabaseException(sqlstate::kFeatureNotSupported, "DISTINCT inside an aggregate isn't supported yet");
         for (size_t i = 0; i < aggs.funcs.size(); ++i) {
-            if (aggs.funcs[i] == agg->func && ExpressionEquals(aggs.exprs[i].get(), agg->arg.get())) {
+            if (aggs.funcs[i] == agg->func && (aggs.distinct[i] != 0) == agg->distinct && ExpressionEquals(aggs.exprs[i].get(), agg->arg.get())) {
                 expr = ReferTo(aggs.names[i], aggs.ids[i]);
                 return;
             }
@@ -448,6 +447,7 @@ void ExtractAggregates(std::unique_ptr<Expression>& expr, AggregateOutputs& aggs
         if (agg->arg && agg->arg->type != ExprType::COLUMN_REF) out_name += "_" + std::to_string(aggs.exprs.size());
 
         aggs.funcs.push_back(agg->func);
+        aggs.distinct.push_back(agg->distinct ? 1 : 0);
         aggs.exprs.push_back(agg->arg ? agg->arg->Clone() : nullptr);
         aggs.names.push_back(out_name);
         aggs.ids.push_back(next_id++);
@@ -596,6 +596,7 @@ auto ResolveTypeOrUnknown(const Expression* expr, const Schema& schema, TypeId c
     if (const auto* agg = dynamic_cast<const Aggregate*>(expr)) {
         switch (agg->func) {
             case Aggregate::Func::COUNT:
+            case Aggregate::Func::SUM_COUNTS:
                 return count_type;
             case Aggregate::Func::SUM:
                 return TypeId::DECIMAL;
@@ -667,6 +668,105 @@ auto ResolveTypeOrUnknown(const Expression* expr, const Schema& schema, TypeId c
 auto ResolveExprType(const Expression* expr, const Schema& schema, TypeId count_type = TypeId::INTEGER) -> TypeId {
     const TypeId type = ResolveTypeOrUnknown(expr, schema, count_type);
     return type == TypeId::INVALID ? TypeId::VARCHAR : type;
+}
+
+// An aggregate's type: COUNT is count_type, SUM and AVG DECIMAL, MIN / MAX the argument's.
+TypeId AggregateType(Aggregate::Func func, const Expression* arg, const Schema& input, TypeId count_type) {
+    switch (func) {
+        case Aggregate::Func::COUNT:
+        case Aggregate::Func::SUM_COUNTS:
+            return count_type;
+        case Aggregate::Func::SUM:
+        case Aggregate::Func::AVG:
+            return TypeId::DECIMAL;
+        case Aggregate::Func::MIN:
+        case Aggregate::Func::MAX:
+            return arg ? ResolveExprType(arg, input, count_type) : TypeId::INTEGER;
+    }
+    return TypeId::INTEGER;
+}
+
+// The column a GROUP BY key makes: a plain column copies its input column,
+// an expression gets its derived name, type and nullability. The id is fresh.
+Column KeyColumn(const Expression& key, const Schema& input, TypeId count_type, uint32_t& next_id) {
+    const auto* col = dynamic_cast<const ColumnRef*>(&key);
+    const auto& columns = input.GetColumns();
+    const auto found = col == nullptr || col->column_id == 0
+                           ? columns.end()
+                           : std::find_if(columns.begin(), columns.end(), [col](const Column& c) { return c.id == col->column_id; });
+    Column column = found != columns.end() ? *found : Column(DeriveColumnName(&key), ResolveExprType(&key, input, count_type), MayBeNull(key, input));
+    column.id = next_id++;
+    return column;
+}
+
+// The first distinct aggregate's index, or the count when there's none.
+size_t FirstDistinct(const AggregateOutputs& aggs) {
+    return static_cast<size_t>(std::find(aggs.distinct.begin(), aggs.distinct.end(), uint8_t{1}) - aggs.distinct.begin());
+}
+
+// Distinct aggregates over more than one expression, or beside a plain AVG, need
+// another plan; until then they're refused.
+void RefuseDistinctAggregatesNotBuilt(const AggregateOutputs& aggs) {
+    const size_t first = FirstDistinct(aggs);
+    if (first == aggs.funcs.size()) return;
+    const Expression* x = aggs.exprs[first].get();
+    for (size_t i = 0; i < aggs.funcs.size(); ++i) {
+        if (aggs.distinct[i] != 0 && !ExpressionEquals(aggs.exprs[i].get(), x)) {
+            throw DatabaseException(sqlstate::kFeatureNotSupported, "a second DISTINCT aggregate argument isn't supported yet");
+        }
+    }
+    for (size_t i = 0; i < aggs.funcs.size(); ++i) {
+        if (aggs.distinct[i] == 0 && aggs.funcs[i] == Aggregate::Func::AVG) {
+            throw DatabaseException(sqlstate::kFeatureNotSupported, "AVG without DISTINCT beside a DISTINCT aggregate isn't supported yet");
+        }
+    }
+}
+
+// Fills `outer` to read distinct x from an inner aggregate grouped by keys and x.
+// Returns that inner aggregate, which also computes the plain aggregates in part.
+std::unique_ptr<PlanNode> SplitDistinctAggregates(std::vector<std::unique_ptr<Expression>> keys, AggregateOutputs& aggs, std::unique_ptr<PlanNode> input,
+                                                  AggregatePlanNode& outer, TypeId count_type, uint32_t& next_id) {
+    const Schema& in = input->output_schema;
+    if (outer.output_schema.GetColumnCount() != keys.size() + aggs.funcs.size()) {
+        throw DatabaseException(sqlstate::kInternalError, "a distinct aggregate's keys don't match its columns");
+    }
+
+    // The inner keys copy the outer ones with fresh ids; x comes last.
+    std::vector<Column> columns;
+    for (size_t k = 0; k < keys.size(); ++k) {
+        columns.push_back(outer.output_schema.GetColumn(static_cast<uint32_t>(k)));
+        columns.back().id = next_id++;
+        outer.group_by_exprs.push_back(ReferTo(columns.back().name, columns.back().id));
+    }
+    std::unique_ptr<Expression> x = aggs.exprs[FirstDistinct(aggs)]->Clone();
+    columns.push_back(KeyColumn(*x, in, count_type, next_id));
+    const Column x_column = columns.back();
+    keys.push_back(std::move(x));
+
+    std::vector<std::unique_ptr<Expression>> partial_args;
+    std::vector<Aggregate::Func> partial_funcs;
+    for (size_t i = 0; i < aggs.funcs.size(); ++i) {
+        const Aggregate::Func func = aggs.funcs[i];
+        if (aggs.distinct[i] != 0) {
+            outer.aggregate_funcs.push_back(func);
+            outer.aggregate_exprs.push_back(ReferTo(x_column.name, x_column.id));
+            continue;
+        }
+        // A part of each group: its counts add up, sums sum, and extremes take theirs.
+        columns.emplace_back(aggs.names[i], AggregateType(func, aggs.exprs[i].get(), in, count_type), AggregateMayBeNull(func, aggs.exprs[i].get(), in, false));
+        columns.back().id = next_id++;
+        partial_funcs.push_back(func);
+        partial_args.push_back(std::move(aggs.exprs[i]));
+        outer.aggregate_funcs.push_back(func == Aggregate::Func::COUNT ? Aggregate::Func::SUM_COUNTS : func);
+        outer.aggregate_exprs.push_back(ReferTo(columns.back().name, columns.back().id));
+    }
+
+    auto inner = std::make_unique<AggregatePlanNode>(Schema(std::move(columns)));
+    inner->group_by_exprs = std::move(keys);
+    inner->aggregate_exprs = std::move(partial_args);
+    inner->aggregate_funcs = std::move(partial_funcs);
+    inner->children.push_back(std::move(input));
+    return inner;
 }
 
 // What a plan's expressions read: resolved column ids, names of unresolved columns, or everything.
@@ -1324,21 +1424,9 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
             expression_keys.push_back(ExpressionKey{gb_expr.get(), agg_columns.back().name, agg_columns.back().id});
         }
 
+        // A distinct aggregate's output is typed as the plain one over the distinct values.
         for (size_t i = 0; i < aggs.funcs.size(); ++i) {
-            TypeId col_type = TypeId::INTEGER;
-            switch (aggs.funcs[i]) {
-                case Aggregate::Func::COUNT:
-                    col_type = count_type;
-                    break;
-                case Aggregate::Func::SUM:
-                case Aggregate::Func::AVG:
-                    col_type = TypeId::DECIMAL;
-                    break;
-                case Aggregate::Func::MIN:
-                case Aggregate::Func::MAX:
-                    col_type = aggs.exprs[i] ? ResolveExprType(aggs.exprs[i].get(), current->output_schema, count_type) : TypeId::INTEGER;
-                    break;
-            }
+            const TypeId col_type = AggregateType(aggs.funcs[i], aggs.exprs[i].get(), current->output_schema, count_type);
             const bool nullable = AggregateMayBeNull(aggs.funcs[i], aggs.exprs[i].get(), current->output_schema, global);
             agg_columns.emplace_back(aggs.names[i], col_type, nullable);
             agg_columns.back().id = aggs.ids[i];
@@ -1367,9 +1455,16 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         Schema agg_schema(std::move(agg_columns));
         auto agg_node = std::make_unique<AggregatePlanNode>(std::move(agg_schema));
 
-        agg_node->group_by_exprs = std::move(stmt.group_by);
-        agg_node->aggregate_exprs = std::move(aggs.exprs);
-        agg_node->aggregate_funcs = std::move(aggs.funcs);
+        // agg(DISTINCT x) reads the distinct values from an aggregate below.
+        if (FirstDistinct(aggs) < aggs.funcs.size()) {
+            if (!parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, "DISTINCT inside an aggregate isn't supported yet");
+            RefuseDistinctAggregatesNotBuilt(aggs);
+            current = SplitDistinctAggregates(std::move(stmt.group_by), aggs, std::move(current), *agg_node, count_type, next_id);
+        } else {
+            agg_node->group_by_exprs = std::move(stmt.group_by);
+            agg_node->aggregate_exprs = std::move(aggs.exprs);
+            agg_node->aggregate_funcs = std::move(aggs.funcs);
+        }
         agg_node->children.push_back(std::move(current));
 
         current = std::move(agg_node);

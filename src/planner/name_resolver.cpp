@@ -332,6 +332,7 @@ std::string AggregatePrefix(Aggregate::Func func) {
         case Aggregate::Func::AVG: return "avg";
         case Aggregate::Func::MIN: return "min";
         case Aggregate::Func::MAX: return "max";
+        case Aggregate::Func::SUM_COUNTS: break;  // the planner's own, never written
     }
     return "agg";
 }
@@ -449,7 +450,7 @@ std::string NameAggregates(const Expression* expr, std::vector<const Aggregate*>
         case ExprType::AGGREGATE: {
             const auto* agg = static_cast<const Aggregate*>(expr);
             for (size_t i = 0; i < seen.size(); ++i) {
-                if (seen[i]->func == agg->func && ExpressionEquals(seen[i]->arg.get(), agg->arg.get())) return names[i];
+                if (ExpressionEquals(seen[i], agg)) return names[i];
             }
             std::string name = DeriveColumnName(agg);
             if (agg->arg && agg->arg->type != ExprType::COLUMN_REF) name += "_" + std::to_string(seen.size());

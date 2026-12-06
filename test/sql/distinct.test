@@ -745,17 +745,15 @@ SELECT DISTINCT ON (b) k FROM t GROUP BY k
 error 42803 an output not grouped
 SELECT DISTINCT ON (k) k FROM t GROUP BY id
 
-# A distinct aggregate as a DISTINCT ON key is refused until it's built, never run as a plain aggregate
+# A distinct aggregate as a DISTINCT ON key counts distinct values, never runs as a plain aggregate
 
 query u a distinct aggregate as the key
-differs 12c 0A000: DISTINCT inside an aggregate is refused (0A000) until it's built
 SELECT DISTINCT ON (count(DISTINCT tag)) 1 FROM p GROUP BY grp
 ---- 1
 1
 1
 
 query u a distinct aggregate inside a key
-differs 12c 0A000: DISTINCT inside an aggregate is refused (0A000) until it's built
 SELECT DISTINCT ON (k, sum(DISTINCT id) + 1) k FROM t GROUP BY k
 ---- 1
 1

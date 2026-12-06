@@ -552,7 +552,8 @@ private:
         // What the aggregate may emit as NULL, beside what the plan says.
         for (size_t k = 0; k < key_count; ++k) out.slot_nullable[k] |= spec.key_nullable[k];
         for (size_t i = 0; i < agg_count; ++i) {
-            if (agg.aggregate_funcs[i] != Aggregate::Func::COUNT && (spec.global || spec.arg_nullable[i] != 0)) out.slot_nullable[key_count + i] = 1;
+            const bool counts = agg.aggregate_funcs[i] == Aggregate::Func::COUNT || agg.aggregate_funcs[i] == Aggregate::Func::SUM_COUNTS;
+            if (!counts && (spec.global || spec.arg_nullable[i] != 0)) out.slot_nullable[key_count + i] = 1;
         }
 
         auto parts = MakeHashAggregate(std::move(spec));
