@@ -172,7 +172,7 @@ bool SameExpression(const Expression& a, const Expression& b) {
         case ExprType::AGGREGATE: {
             const auto& aa = static_cast<const Aggregate&>(a);
             const auto& ba = static_cast<const Aggregate&>(b);
-            return aa.func == ba.func && SameChild(aa.arg.get(), ba.arg.get());
+            return aa.func == ba.func && aa.distinct == ba.distinct && SameChild(aa.arg.get(), ba.arg.get());
         }
         case ExprType::STAR:
             return static_cast<const StarExpr&>(a).table == static_cast<const StarExpr&>(b).table;

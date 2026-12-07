@@ -1,0 +1,764 @@
+# SELECT DISTINCT and DISTINCT ON, as Postgres 17 answers them.
+
+# SELECT DISTINCT: one row per distinct output row, NULLs equal
+
+query o distinct
+SELECT DISTINCT k FROM t ORDER BY k
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o NULLs form one row
+SELECT DISTINCT k, s FROM v ORDER BY k, s
+---- 2
+1|a
+2|b
+3|c
+4|\N
+\N|d
+\N|\N
+
+query u NULLs form one row, unordered
+SELECT DISTINCT k, s FROM v
+---- 2
+1|a
+2|b
+3|c
+4|\N
+\N|\N
+\N|d
+
+query u NULL keys only
+SELECT DISTINCT s FROM v WHERE k IS NULL
+---- 1
+\N
+d
+
+query o strings
+SELECT DISTINCT name FROM t ORDER BY name
+---- 1
+\E
+Apple
+apple
+banana
+cherry
+date
+elder
+fig
+grape
+\N
+
+query o numeric
+SELECT DISTINCT m FROM t ORDER BY m
+---- 1
+-1.25
+-0.50
+0.00
+1.50
+2.25
+3.00
+4.75
+9.99
+\N
+
+query o doubles
+SELECT DISTINCT f FROM t ORDER BY f
+---- 1
+-2.2500000000000000
+-0.50000000000000000
+0.0000000000000000
+0.12500000000000000
+1.5000000000000000
+2.2500000000000000
+3.7500000000000000
+1024.5000000000000
+\N
+
+query o dates
+SELECT DISTINCT d FROM t ORDER BY d
+---- 1
+2023-12-31
+2024-01-15
+2024-02-29
+2024-03-01
+2024-06-30
+2024-07-04
+2024-12-25
+2025-01-01
+\N
+
+query o bigint
+SELECT DISTINCT b FROM t ORDER BY b
+---- 1
+-2500000000
+-7
+0
+7
+12
+42
+100
+3000000000
+5000000000
+\N
+
+query o star
+SELECT DISTINCT * FROM v ORDER BY 1, 2
+---- 2
+1|a
+2|b
+3|c
+4|\N
+\N|d
+\N|\N
+
+query o outputs that share a name
+SELECT DISTINCT k, k FROM t ORDER BY 1
+---- 2
+1|1
+2|2
+3|3
+4|4
+5|5
+\N|\N
+
+query o two outputs with one alias stay two keys
+SELECT DISTINCT k AS x, b AS x FROM t ORDER BY 1, 2
+---- 2
+1|-7
+1|3000000000
+2|7
+2|42
+2|\N
+3|12
+3|5000000000
+4|-2500000000
+4|\N
+5|100
+\N|0
+\N|\N
+
+query o two tables' columns with one name
+SELECT DISTINCT t.k, u.k FROM t JOIN u ON u.id = t.id ORDER BY 1, 2
+---- 2
+1|1
+1|2
+2|2
+2|3
+3|1
+3|5
+4|3
+5|4
+\N|6
+\N|7
+
+query o a LEFT join's padded rows and real NULLs
+SELECT DISTINCT v.k, w.s FROM v LEFT JOIN w ON w.k = v.k ORDER BY 1, 2
+---- 2
+1|a
+2|b
+2|x
+3|\N
+4|\N
+\N|\N
+
+query u a LEFT join padding rows on a string key
+SELECT DISTINCT v.s, w.k FROM v LEFT JOIN w ON w.s = v.s
+---- 2
+\N|\N
+a|1
+b|2
+c|\N
+d|\N
+
+query o an expression
+SELECT DISTINCT grp / 2 FROM p ORDER BY 1
+---- 1
+0
+1
+2
+3
+
+query u a constant
+SELECT DISTINCT 1 + 1 FROM t
+---- 1
+2
+
+query u over GROUP BY
+SELECT DISTINCT count(*) FROM t GROUP BY k
+---- 1
+1
+2
+3
+
+query o over GROUP BY and HAVING
+SELECT DISTINCT k, count(*) FROM t GROUP BY k HAVING count(*) > 1 ORDER BY 1
+---- 2
+1|2
+2|3
+3|2
+4|2
+\N|2
+
+query o ordered by a selected aggregate
+SELECT DISTINCT k, count(*) FROM t GROUP BY k ORDER BY count(*), k
+---- 2
+5|1
+1|2
+3|2
+4|2
+\N|2
+2|3
+
+query o grouped by a column not selected
+SELECT DISTINCT k FROM t GROUP BY k, name ORDER BY k
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o with WHERE
+SELECT DISTINCT k FROM t WHERE id > 4 ORDER BY k
+---- 1
+2
+3
+4
+5
+\N
+
+query u an empty table
+SELECT DISTINCT k, s FROM e
+---- 2
+
+query o with LIMIT
+SELECT DISTINCT k FROM t ORDER BY k LIMIT 2
+---- 1
+1
+2
+
+query o with LIMIT, descending
+SELECT DISTINCT k FROM t ORDER BY k DESC LIMIT 3
+---- 1
+\N
+5
+4
+
+query u LIMIT 0
+SELECT DISTINCT k FROM t LIMIT 0
+---- 1
+
+# With DISTINCT, ORDER BY names outputs only
+
+query o ORDER BY an alias
+SELECT DISTINCT k AS x FROM t ORDER BY x DESC NULLS LAST
+---- 1
+5
+4
+3
+2
+1
+\N
+
+query o ORDER BY the column an output selects
+SELECT DISTINCT k AS x FROM t ORDER BY k
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o ORDER BY the expression an output selects
+SELECT DISTINCT k + 1 FROM t ORDER BY k + 1
+---- 1
+2
+3
+4
+5
+6
+\N
+
+error 42P10 ORDER BY a column not selected
+SELECT DISTINCT k FROM t ORDER BY id
+
+error 42P10 ORDER BY an expression over selected columns
+SELECT DISTINCT id, k FROM t ORDER BY id + k
+
+error 42P10 ORDER BY an expression over a selected column
+SELECT DISTINCT k FROM t ORDER BY k + 0
+
+error 42P10 refused before the grouping check
+SELECT DISTINCT k FROM t GROUP BY k ORDER BY id
+
+error 42P10 ORDER BY a position past the outputs
+SELECT DISTINCT k FROM t ORDER BY 2
+
+error 42702 ORDER BY an alias two outputs share
+SELECT DISTINCT k AS x, id AS x FROM t ORDER BY x
+
+error 42703 an unknown ORDER BY name
+SELECT DISTINCT k FROM t ORDER BY zz
+
+# DISTINCT ON: the first row of each key, in ORDER BY order
+
+query o keeps the first row by ORDER BY
+SELECT DISTINCT ON (k) k, id FROM t ORDER BY k, id DESC
+---- 2
+1|2
+2|11
+3|7
+4|12
+5|10
+\N|9
+
+query o an expression key
+SELECT DISTINCT ON (k / 2) k, id FROM t ORDER BY k / 2, id DESC
+---- 2
+1|2
+2|11
+4|12
+\N|9
+
+query o a position key
+SELECT DISTINCT ON (1) k, id FROM t ORDER BY 1, 2
+---- 2
+1|1
+2|3
+3|5
+4|8
+5|10
+\N|6
+
+query u no ORDER BY
+SELECT DISTINCT ON (k) k FROM t
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query u no ORDER BY, a bigger table
+SELECT DISTINCT ON (grp) grp FROM p
+---- 1
+1
+2
+3
+4
+5
+6
+
+query o keys ORDER BY leaves out sort after it
+SELECT DISTINCT ON (k, name) k, name FROM t ORDER BY k
+---- 2
+1|apple
+1|banana
+2|apple
+2|cherry
+2|\N
+3|date
+3|fig
+4|Apple
+4|grape
+5|
+\N|elder
+\N|\N
+
+query o keys in another order than ORDER BY
+SELECT DISTINCT ON (s, k) k, s FROM v ORDER BY k, s
+---- 2
+1|a
+2|b
+3|c
+4|\N
+\N|d
+\N|\N
+
+query o a key written twice
+SELECT DISTINCT ON (k, k) k FROM t ORDER BY k
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o a key sorted twice
+SELECT DISTINCT ON (k) k FROM t ORDER BY k, k DESC
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o an unselected sort key after the key
+SELECT DISTINCT ON (k) k, id FROM t ORDER BY k, k + 0, id
+---- 2
+1|1
+2|3
+3|5
+4|8
+5|10
+\N|6
+
+query o a column not selected after the key
+SELECT DISTINCT ON (k) k FROM t ORDER BY k, id
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o an alias two outputs share for one value
+SELECT DISTINCT ON (x) k AS x, k AS x FROM t ORDER BY x
+---- 2
+1|1
+2|2
+3|3
+4|4
+5|5
+\N|\N
+
+query o a qualified key
+SELECT DISTINCT ON (t.k) k FROM t ORDER BY k
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o an expression key ORDER BY names by its alias
+SELECT DISTINCT ON (k + 1) k + 1 AS x, id FROM t ORDER BY x, id
+---- 2
+2|1
+3|3
+4|5
+5|8
+6|10
+\N|6
+
+query o a key an aliased output selects
+SELECT DISTINCT ON (k) k AS x, name FROM t ORDER BY k, name
+---- 2
+1|apple
+2|apple
+3|date
+4|Apple
+5|
+\N|elder
+
+query o a key not selected
+SELECT DISTINCT ON (k) id FROM t ORDER BY k, id
+---- 1
+1
+3
+5
+8
+10
+6
+
+query o an expression key not selected
+SELECT DISTINCT ON (k + 1) id FROM t ORDER BY k + 1, id DESC
+---- 1
+2
+11
+7
+12
+10
+9
+
+query o later sort keys not selected
+SELECT DISTINCT ON (grp) id FROM p ORDER BY grp, amt DESC NULLS LAST, id
+---- 1
+36
+7
+20
+33
+40
+35
+
+query o the biggest amount per group
+SELECT DISTINCT ON (grp) grp, id, amt FROM p ORDER BY grp, amt DESC NULLS LAST, id
+---- 3
+1|36|7.50
+2|7|15.00
+3|20|15.00
+4|33|15.00
+5|40|13.75
+6|35|10.00
+
+query o two keys, ORDER BY the first
+SELECT DISTINCT ON (grp, tag) grp, tag FROM p ORDER BY grp
+---- 2
+1|blue
+1|gold
+1|green
+1|red
+1|teal
+2|gold
+2|green
+2|red
+2|teal
+2|\N
+3|blue
+3|gold
+3|green
+3|red
+3|teal
+3|\N
+4|blue
+4|gold
+4|green
+4|red
+4|teal
+5|blue
+5|gold
+5|green
+5|red
+5|teal
+6|blue
+6|gold
+6|green
+6|red
+
+query o NULL keys are equal
+SELECT DISTINCT ON (k) k, s FROM v ORDER BY k, s NULLS FIRST
+---- 2
+1|a
+2|b
+3|c
+4|\N
+\N|\N
+
+query o NULL keys first when descending
+SELECT DISTINCT ON (k) k, s FROM v ORDER BY k DESC, s
+---- 2
+\N|d
+4|\N
+3|c
+2|b
+1|a
+
+query o NULLS FIRST on the key
+SELECT DISTINCT ON (k) k FROM t ORDER BY k NULLS FIRST
+---- 1
+\N
+1
+2
+3
+4
+5
+
+query o a string key
+SELECT DISTINCT ON (name) name, id FROM t ORDER BY name, id
+---- 2
+|10
+Apple|12
+apple|1
+banana|2
+cherry|3
+date|5
+elder|6
+fig|7
+grape|8
+\N|4
+
+query o a date key
+SELECT DISTINCT ON (d) d, id FROM t ORDER BY d DESC NULLS LAST, id
+---- 2
+2025-01-01|10
+2024-12-25|8
+2024-07-04|7
+2024-06-30|12
+2024-03-01|3
+2024-02-29|2
+2024-01-15|1
+2023-12-31|6
+\N|5
+
+query o a double key
+SELECT DISTINCT ON (f) f, id FROM t ORDER BY f, id
+---- 2
+-2.2500000000000000|7
+-0.50000000000000000|2
+0.0000000000000000|4
+0.12500000000000000|8
+1.5000000000000000|1
+2.2500000000000000|3
+3.7500000000000000|11
+1024.5000000000000|6
+\N|5
+
+query o a numeric key
+SELECT DISTINCT ON (m) m FROM t ORDER BY m DESC
+---- 1
+\N
+9.99
+4.75
+3.00
+2.25
+1.50
+0.00
+-0.50
+-1.25
+
+query o star
+SELECT DISTINCT ON (k) * FROM v ORDER BY k, s
+---- 2
+1|a
+2|b
+3|c
+4|\N
+\N|d
+
+query o an aggregate key
+SELECT DISTINCT ON (count(*)) count(*), k FROM t GROUP BY k ORDER BY count(*), k
+---- 2
+1|5
+2|1
+3|2
+
+query o over GROUP BY, ordered by an aggregate
+SELECT DISTINCT ON (k) k, count(*) FROM t GROUP BY k, name ORDER BY k, count(*) DESC, name
+---- 2
+1|1
+2|1
+3|1
+4|1
+5|1
+\N|1
+
+query o over GROUP BY
+SELECT DISTINCT ON (k) k, name FROM t GROUP BY k, name ORDER BY k, name
+---- 2
+1|apple
+2|apple
+3|date
+4|Apple
+5|
+\N|elder
+
+query o over a LEFT join
+SELECT DISTINCT ON (v.k) v.k, w.s FROM v LEFT JOIN w ON w.k = v.k ORDER BY v.k, w.s DESC
+---- 2
+1|a
+2|x
+3|\N
+4|\N
+\N|\N
+
+query o over a LEFT join's padded rows
+SELECT DISTINCT ON (u.k) u.k, t.name FROM u LEFT JOIN t ON t.id = u.id + 5 ORDER BY u.k, t.name NULLS FIRST
+---- 2
+1|Apple
+2|fig
+3|\N
+4|\N
+5|
+6|apple
+7|\N
+
+query o LIMIT counts kept rows
+SELECT DISTINCT ON (k) k, id FROM t ORDER BY k, id DESC LIMIT 2
+---- 2
+1|2
+2|11
+
+query o LIMIT over a bigger table
+SELECT DISTINCT ON (grp) grp, id FROM p ORDER BY grp, id LIMIT 3
+---- 2
+1|6
+2|1
+3|2
+
+query o LIMIT 0
+SELECT DISTINCT ON (k) k, id FROM t ORDER BY k, id LIMIT 0
+---- 2
+
+query o no rows
+SELECT DISTINCT ON (k) k, id FROM t WHERE false ORDER BY k
+---- 2
+
+error 42P10 ORDER BY doesn't start with the key
+SELECT DISTINCT ON (k) k, id FROM t ORDER BY id
+
+error 42P10 the key after another sort key
+SELECT DISTINCT ON (k) k, id FROM t ORDER BY id, k
+
+error 42P10 a key ORDER BY leaves out after another sort key
+SELECT DISTINCT ON (name) k FROM t ORDER BY k
+
+error 42P10 a position past the outputs
+SELECT DISTINCT ON (3) k, id FROM t
+
+error 42P10 position 0
+SELECT DISTINCT ON (0) k, id FROM t
+
+error 42P10 a negative position
+SELECT DISTINCT ON (-1) k FROM t
+
+error 42601 a string constant
+SELECT DISTINCT ON ('x') k FROM t
+
+error 42601 NULL
+SELECT DISTINCT ON (NULL) k FROM t
+
+error 42601 a decimal constant
+SELECT DISTINCT ON (1.5) k FROM t
+
+error 42601 TRUE is a constant, not a position
+SELECT DISTINCT ON (true) k FROM t
+
+error 42702 an alias two outputs share
+SELECT DISTINCT ON (x) k AS x, id AS x FROM t
+
+error 42703 an unknown name
+SELECT DISTINCT ON (zz) k FROM t
+
+error 42703 GROUP BY's names resolve first
+SELECT DISTINCT ON (zz) k FROM t GROUP BY yy
+
+error 42703 ORDER BY's names resolve first
+SELECT DISTINCT ON (k) k FROM t ORDER BY zz
+
+error 42P10 ORDER BY positions resolve first
+SELECT DISTINCT ON (k) k FROM t ORDER BY 2
+
+error 42803 a key not grouped
+SELECT DISTINCT ON (b) k FROM t GROUP BY k
+
+error 42803 an output not grouped
+SELECT DISTINCT ON (k) k FROM t GROUP BY id
+
+# A distinct aggregate as a DISTINCT ON key counts distinct values, never runs as a plain aggregate
+
+query u a distinct aggregate as the key
+SELECT DISTINCT ON (count(DISTINCT tag)) 1 FROM p GROUP BY grp
+---- 1
+1
+1
+
+query u a distinct aggregate inside a key
+SELECT DISTINCT ON (k, sum(DISTINCT id) + 1) k FROM t GROUP BY k
+---- 1
+1
+2
+3
+4
+5
+\N

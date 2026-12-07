@@ -1,0 +1,871 @@
+# Paging: OFFSET, LIMIT ALL, LIMIT NULL and FETCH FIRST, with LIMIT and OFFSET over
+# constant expressions, as Postgres 17 answers them. Every ordered block sorts by enough
+# to make its order total, so the rows a LIMIT or OFFSET picks are fixed.
+
+# The shapes
+
+query o OFFSET after LIMIT
+SELECT id, k FROM t ORDER BY id LIMIT 2 OFFSET 1
+---- 2
+2|1
+3|2
+
+query o OFFSET alone
+SELECT id FROM t ORDER BY k, id OFFSET 3
+---- 1
+4
+11
+5
+7
+8
+12
+10
+6
+9
+
+query o OFFSET before LIMIT
+SELECT id FROM t ORDER BY id OFFSET 1 LIMIT 2
+---- 1
+2
+3
+
+query o LIMIT ALL
+SELECT id FROM t ORDER BY id LIMIT ALL
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o LIMIT NULL
+SELECT id FROM t ORDER BY id LIMIT NULL
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o LIMIT NULL in parentheses
+SELECT id FROM t ORDER BY id LIMIT (NULL)
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o LIMIT ALL with an OFFSET
+SELECT id FROM t ORDER BY id LIMIT ALL OFFSET 10
+---- 1
+11
+12
+
+query o LIMIT NULL with an OFFSET
+SELECT id FROM t ORDER BY id LIMIT NULL OFFSET 11
+---- 1
+12
+
+query o OFFSET NULL is no offset
+SELECT id FROM t ORDER BY id OFFSET NULL
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o OFFSET NULL with a LIMIT
+SELECT id FROM t ORDER BY id OFFSET NULL LIMIT 2
+---- 1
+1
+2
+
+query o OFFSET 0
+SELECT id FROM t ORDER BY id DESC OFFSET 0
+---- 1
+12
+11
+10
+9
+8
+7
+6
+5
+4
+3
+2
+1
+
+error 42601 LIMIT and FETCH together
+SELECT id FROM t ORDER BY id LIMIT 1 FETCH FIRST 1 ROWS ONLY
+
+query o FETCH FIRST n ROWS ONLY
+SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY
+---- 1
+1
+2
+
+query o FETCH FIRST ROW ONLY
+SELECT id FROM t ORDER BY id FETCH FIRST ROW ONLY
+---- 1
+1
+
+query o FETCH NEXT after OFFSET ROWS
+SELECT id FROM t ORDER BY id OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY
+---- 1
+2
+3
+
+query o OFFSET ROWS after FETCH
+SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY OFFSET 4 ROW
+---- 1
+5
+6
+
+query o OFFSET ROWS then FETCH FIRST ROW
+SELECT id FROM t ORDER BY id OFFSET 10 ROWS FETCH FIRST ROW ONLY
+---- 1
+11
+
+query o FETCH FIRST 0 ROWS
+SELECT id FROM t ORDER BY id FETCH FIRST 0 ROWS ONLY
+---- 1
+
+query o FETCH FIRST NULL ROWS is no limit
+SELECT id FROM t ORDER BY id FETCH FIRST NULL ROWS ONLY
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o FETCH FIRST a decimal
+SELECT id FROM t ORDER BY id FETCH FIRST 2.5 ROWS ONLY
+---- 1
+1
+2
+3
+
+query o FETCH FIRST an expression in parentheses
+SELECT id FROM t ORDER BY id FETCH FIRST (1 + 1) ROWS ONLY
+---- 1
+1
+2
+
+# OFFSET at the edges of the result (t has 12 rows)
+
+query o OFFSET one short of the rows
+SELECT id FROM t ORDER BY id OFFSET 11
+---- 1
+12
+
+query o OFFSET equal to the rows
+SELECT id FROM t ORDER BY id OFFSET 12
+---- 1
+
+query o OFFSET one past the rows
+SELECT id FROM t ORDER BY id OFFSET 13
+---- 1
+
+query o LIMIT across the last row
+SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 11
+---- 1
+12
+
+query o LIMIT at the end
+SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 12
+---- 1
+
+query o LIMIT past the end
+SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 13
+---- 1
+
+query o LIMIT 0 with an OFFSET
+SELECT id FROM t ORDER BY k, id LIMIT 0 OFFSET 3
+---- 1
+
+query u LIMIT 0 with OFFSET 0
+SELECT id FROM t LIMIT 0 OFFSET 0
+---- 1
+
+query u OFFSET past the rows, unordered
+SELECT id FROM t OFFSET 12
+---- 1
+
+query o OFFSET over an empty table
+SELECT id FROM e ORDER BY id OFFSET 0
+---- 1
+
+query u OFFSET over no rows
+SELECT id FROM t WHERE false OFFSET 1
+---- 1
+
+query u OFFSET past a global aggregate's row
+SELECT COUNT(*) FROM t OFFSET 1
+---- 1
+
+query u OFFSET 0 keeps a global aggregate's row
+SELECT COUNT(*) FROM t OFFSET 0
+---- 1
+12
+
+# Over ties, NULLs, hidden keys, groups and joins
+
+query o ties broken by id, near the end
+SELECT id, amt FROM p ORDER BY amt, id LIMIT 3 OFFSET 37
+---- 2
+33|15.00
+13|\N
+29|\N
+
+query o NULLs last descending, past the values
+SELECT id FROM p ORDER BY amt DESC NULLS LAST, id OFFSET 38
+---- 1
+13
+29
+
+query o NULLs first, a hidden key
+SELECT id FROM p ORDER BY amt NULLS FIRST, id LIMIT 3 OFFSET 1
+---- 1
+29
+26
+39
+
+query o a hidden key, one page in the middle
+SELECT id FROM p ORDER BY tag DESC, dt, id LIMIT 5 OFFSET 10
+---- 1
+29
+21
+14
+15
+7
+
+query o groups with NULLs first
+SELECT k, COUNT(*) FROM t GROUP BY k ORDER BY k NULLS FIRST OFFSET 2 LIMIT 3
+---- 2
+2|3
+3|2
+4|2
+
+query o HAVING, then a page
+SELECT grp, SUM(amt) AS s FROM p GROUP BY grp HAVING COUNT(*) > 5 ORDER BY s DESC, grp LIMIT 2 OFFSET 1
+---- 2
+5|70.00
+3|56.25
+
+query o a LEFT join's padded rows
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.id = u.qty ORDER BY u.qty NULLS FIRST, t.id OFFSET 2 LIMIT 4
+---- 2
+11|\N
+1|1
+2|2
+3|3
+
+query o DISTINCT, then OFFSET
+SELECT DISTINCT grp FROM p ORDER BY grp OFFSET 4
+---- 1
+5
+6
+
+query o DISTINCT ON, then a page
+SELECT DISTINCT ON (grp) grp, id FROM p ORDER BY grp, id OFFSET 2 LIMIT 3
+---- 2
+3|2
+4|3
+5|4
+
+query o DISTINCT ON descending, OFFSET past most keys
+SELECT DISTINCT ON (grp) grp, id FROM p ORDER BY grp, id DESC OFFSET 5
+---- 2
+6|35
+
+query o DISTINCT ON with a hidden key
+SELECT DISTINCT ON (grp) id FROM p ORDER BY grp, amt DESC NULLS LAST, id LIMIT 2 OFFSET 3
+---- 1
+33
+40
+
+# LIMIT and OFFSET folded from expressions
+
+query o LIMIT over an expression
+SELECT id FROM t ORDER BY id LIMIT 1 + 1
+---- 1
+1
+2
+
+query o LIMIT 1.5 rounds to 2
+SELECT id FROM t ORDER BY id LIMIT 1.5
+---- 1
+1
+2
+
+query o LIMIT 2.5 rounds away from zero
+SELECT id FROM t ORDER BY id LIMIT 2.5
+---- 1
+1
+2
+3
+
+query o LIMIT 3.5 rounds away from zero
+SELECT id FROM t ORDER BY id LIMIT 3.5
+---- 1
+1
+2
+3
+4
+
+query o LIMIT 2.4999 rounds down
+SELECT id FROM t ORDER BY id LIMIT 2.4999
+---- 1
+1
+2
+
+query o LIMIT 0.5 is one row
+SELECT id FROM t ORDER BY id LIMIT 0.5
+---- 1
+1
+
+query o LIMIT 0.49 is no row
+SELECT id FROM t ORDER BY id LIMIT 0.49
+---- 1
+
+query o LIMIT -0.4 rounds to 0
+SELECT id FROM t ORDER BY id LIMIT -0.4
+---- 1
+
+query o OFFSET -0.4 rounds to 0
+SELECT id FROM t ORDER BY id OFFSET -0.4
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o OFFSET 2.5 rounds to 3
+SELECT id FROM t ORDER BY id OFFSET 2.5
+---- 1
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o OFFSET and LIMIT both decimals
+SELECT id FROM t ORDER BY id OFFSET 1.5 LIMIT 2.5
+---- 1
+3
+4
+5
+
+query o integer division truncates
+SELECT id FROM t ORDER BY id LIMIT 7 / 2
+---- 1
+1
+2
+3
+
+query o NUMERIC division rounds
+SELECT id FROM t ORDER BY id LIMIT 7.0 / 2
+---- 1
+1
+2
+3
+4
+
+query o NUMERIC division of 10 by 4.0
+SELECT id FROM t ORDER BY id LIMIT 10 / 4.0
+---- 1
+1
+2
+3
+
+query o integer division before a NUMERIC product
+SELECT id FROM t ORDER BY id LIMIT 5 / 2 * 1.0
+---- 1
+1
+2
+
+query o a NUMERIC product
+SELECT id FROM t ORDER BY id LIMIT 1.5 * 1.5
+---- 1
+1
+2
+
+query o a tiny NUMERIC rounds to 0
+SELECT id FROM t ORDER BY id LIMIT 0.0000000000000000000000000000000000000000001
+---- 1
+
+query o NULL in arithmetic is no limit
+SELECT id FROM t ORDER BY id LIMIT NULL + 1
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o NULL in an OFFSET's arithmetic is no offset
+SELECT id FROM t ORDER BY id LIMIT 3 OFFSET NULL + 1
+---- 1
+1
+2
+3
+
+query o a string that reads as a count
+SELECT id FROM t ORDER BY id LIMIT '3'
+---- 1
+1
+2
+3
+
+query o a string with spaces around its count
+SELECT id FROM t ORDER BY id LIMIT ' 3 '
+---- 1
+1
+2
+3
+
+query o a string with a plus sign
+SELECT id FROM t ORDER BY id LIMIT '+4'
+---- 1
+1
+2
+3
+4
+
+query o a string in arithmetic
+SELECT id FROM t ORDER BY id LIMIT '3' + 1
+---- 1
+1
+2
+3
+4
+
+query o the days between two dates
+SELECT id FROM t ORDER BY id LIMIT DATE '2024-01-03' - DATE '2024-01-01'
+---- 1
+1
+2
+
+query o the largest LIMIT
+SELECT id FROM t ORDER BY id LIMIT 9223372036854775807
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o the largest OFFSET
+SELECT id FROM t ORDER BY id OFFSET 9223372036854775807
+---- 1
+
+query o the largest LIMIT and OFFSET together
+SELECT id FROM t ORDER BY id LIMIT 9223372036854775807 OFFSET 9223372036854775807
+---- 1
+
+query o a decimal just under the largest LIMIT
+SELECT id FROM t ORDER BY id LIMIT 9223372036854775807.4
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o OFFSET past 32 bits
+SELECT id FROM t ORDER BY id OFFSET 3000000000
+---- 1
+
+query o OFFSET just past 32 bits, with a LIMIT
+SELECT id FROM t ORDER BY id LIMIT 3 OFFSET 2147483648
+---- 1
+
+query o FETCH FIRST past 32 bits
+SELECT id FROM t ORDER BY id FETCH FIRST 3000000000 ROWS ONLY
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+# Names, types and columns, in Postgres's order: OFFSET first, then LIMIT
+
+error 42703 an unknown name in LIMIT
+SELECT id FROM t ORDER BY id LIMIT zz
+
+error 42703 an unknown name in OFFSET
+SELECT id FROM t ORDER BY id OFFSET zz
+
+error 42703 an unknown name inside an aggregate in LIMIT
+SELECT id FROM t ORDER BY id LIMIT SUM(zz)
+
+error 42P01 a qualifier naming no table
+SELECT id FROM t ORDER BY id LIMIT u.id
+
+error 42P01 a table named after its alias
+SELECT id FROM t x ORDER BY id LIMIT t.id
+
+error 42P10 a column in LIMIT
+SELECT id FROM t LIMIT k
+
+error 42P10 a column in OFFSET
+SELECT id FROM t ORDER BY id OFFSET k
+
+error 42P10 a qualified column in LIMIT
+SELECT id FROM t ORDER BY id LIMIT t.id
+
+error 42P10 a column in arithmetic
+SELECT id FROM t ORDER BY id LIMIT k + 1
+
+error 42P10 a DOUBLE column
+SELECT id FROM t ORDER BY id LIMIT f
+
+error 42P10 a NUMERIC column
+SELECT id FROM t ORDER BY id LIMIT m
+
+error 42P10 the days between two date columns
+SELECT id FROM t ORDER BY id LIMIT d - d
+
+error 42P10 a column in FETCH FIRST
+SELECT id FROM t ORDER BY id FETCH FIRST k ROWS ONLY
+
+error 42P10 a column inside CASE
+SELECT id FROM t ORDER BY id LIMIT CASE WHEN id = 1 THEN 2 ELSE 3 END
+
+error 42804 a string column in LIMIT
+SELECT id FROM t ORDER BY id LIMIT name
+
+error 42804 a string column in OFFSET
+SELECT id FROM t ORDER BY id OFFSET name
+
+error 42804 a date column
+SELECT id FROM t ORDER BY id LIMIT d
+
+error 42804 a date literal
+SELECT id FROM t ORDER BY id LIMIT DATE '2024-01-01'
+
+error 42804 FALSE
+SELECT id FROM t ORDER BY id LIMIT false
+
+error 42804 TRUE in OFFSET
+SELECT id FROM t ORDER BY id OFFSET true
+
+error 42804 a comparison
+SELECT id FROM t ORDER BY id LIMIT 1 = 1
+
+error 42804 IS NULL over a column
+SELECT id FROM t ORDER BY id LIMIT k IS NULL
+
+error 42804 NOT
+SELECT id FROM t ORDER BY id LIMIT NOT 1
+
+error 42804 LIKE over a column
+SELECT id FROM t ORDER BY id LIMIT name LIKE 'x'
+
+error 42804 IN
+SELECT id FROM t ORDER BY id LIMIT 2 IN (1, 2)
+
+error 42804 BETWEEN
+SELECT id FROM t ORDER BY id LIMIT 2 BETWEEN 1 AND 3
+
+error 42804 a CASE of strings
+SELECT id FROM t ORDER BY id LIMIT CASE WHEN true THEN '3' END
+
+error 42804 a CASE of NULL
+SELECT id FROM t ORDER BY id LIMIT CASE WHEN true THEN NULL END
+
+error 42803 an aggregate in LIMIT
+SELECT id FROM t ORDER BY id LIMIT COUNT(*)
+
+error 42803 an aggregate in OFFSET
+SELECT id FROM t ORDER BY id OFFSET COUNT(*)
+
+error 42703 OFFSET's unknown name before LIMIT's column
+SELECT id FROM t ORDER BY id LIMIT k OFFSET zz
+
+error 42P10 OFFSET's column before LIMIT's unknown name
+SELECT id FROM t ORDER BY id OFFSET k LIMIT zz
+
+error 42804 OFFSET's type before LIMIT's column
+SELECT id FROM t ORDER BY id LIMIT k OFFSET name
+
+error 42703 the select list's unknown name first
+SELECT zz FROM t LIMIT k
+
+error 42703 ORDER BY's unknown name first
+SELECT id FROM t ORDER BY zz LIMIT k
+
+error 42803 WHERE's aggregate first
+SELECT id FROM t WHERE COUNT(*) > 1 LIMIT k
+
+error 42P10 DISTINCT ON's order first
+SELECT DISTINCT ON (k) id FROM t ORDER BY id LIMIT k
+
+error 42P10 LIMIT's column before an ungrouped column
+SELECT k FROM t GROUP BY id LIMIT k
+
+# Operators, picked as Postgres picks them, before the type check
+
+error 42883 a date times a number
+SELECT id FROM t ORDER BY id LIMIT DATE '2024-01-01' * 2
+
+error 42883 a date column times a number
+SELECT id FROM t ORDER BY id LIMIT d * 2
+
+error 42883 a date plus a NUMERIC
+SELECT id FROM t ORDER BY id LIMIT d + 1.5
+
+error 42883 a date plus a BIGINT column
+SELECT id FROM t ORDER BY id LIMIT DATE '2024-01-01' + b
+
+error 42883 a date plus a date
+SELECT id FROM t ORDER BY id LIMIT DATE '2024-01-02' + DATE '2024-01-01'
+
+error 42883 a number minus a date
+SELECT id FROM t ORDER BY id LIMIT 1 - DATE '2024-01-01'
+
+error 42883 a number plus TRUE
+SELECT id FROM t ORDER BY id LIMIT 1 + TRUE
+
+error 42883 a NUMERIC plus TRUE
+SELECT id FROM t ORDER BY id LIMIT 1.5 + TRUE
+
+error 42883 a comparison plus a number
+SELECT id FROM t ORDER BY id LIMIT (1 = 1) + 1
+
+error 42883 a string column plus a number
+SELECT id FROM t ORDER BY id LIMIT name + 1
+
+error 42883 a CASE of strings plus a number
+SELECT id FROM t ORDER BY id LIMIT CASE WHEN true THEN '3' END + 1
+
+error 42883 minus TRUE
+SELECT id FROM t ORDER BY id LIMIT -TRUE
+
+error 42883 minus a date
+SELECT id FROM t ORDER BY id LIMIT -DATE '2024-01-01'
+
+error 42883 minus a string column
+SELECT id FROM t ORDER BY id LIMIT -name
+
+error 42804 a date column plus days is a date
+SELECT id FROM t ORDER BY id LIMIT d + 1
+
+query o NULL minus a date is a NULL count of days
+SELECT id FROM t ORDER BY id LIMIT NULL - DATE '2024-01-01'
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o a date plus a string times a number, minus a date
+SELECT id FROM t ORDER BY id LIMIT DATE '2024-01-01' + '3' * 1 - DATE '2024-01-01'
+---- 1
+1
+2
+3
+
+query o a date plus a number times a string, minus a date
+SELECT id FROM t ORDER BY id LIMIT DATE '2024-01-01' + 1 * '3' - DATE '2024-01-01'
+---- 1
+1
+2
+3
+
+query o a number plus a date, minus a date
+SELECT id FROM t ORDER BY id LIMIT 2 + DATE '2024-01-03' - DATE '2024-01-01'
+---- 1
+1
+2
+3
+4
+
+# Values: their signs, ranges and the errors folding them reaches
+
+error 2201W a negative LIMIT
+SELECT id FROM t LIMIT -1
+
+error 2201X a negative OFFSET
+SELECT id FROM t OFFSET -1
+
+error 2201W a negative LIMIT from arithmetic
+SELECT id FROM t ORDER BY id LIMIT 5 - 7
+
+error 2201W -0.5 rounds to -1
+SELECT id FROM t ORDER BY id LIMIT -0.5
+
+error 2201X -0.5 rounds to -1 in OFFSET
+SELECT id FROM t ORDER BY id OFFSET -0.5
+
+error 2201W integer division of a negative
+SELECT id FROM t ORDER BY id LIMIT -5 / 2
+
+error 2201W a negative NUMERIC
+SELECT id FROM t ORDER BY id LIMIT 2 - 2.5
+
+error 2201W a negative FETCH FIRST
+SELECT id FROM t ORDER BY id FETCH FIRST -1 ROWS ONLY
+
+error 2201W the smallest INTEGER
+SELECT id FROM t ORDER BY id LIMIT -2147483648
+
+error 2201W a negative string
+SELECT id FROM t ORDER BY id LIMIT '-1'
+
+error 2201X OFFSET's sign before LIMIT's
+SELECT id FROM t ORDER BY id LIMIT -1 OFFSET -1
+
+error 2201X OFFSET's sign, OFFSET written first
+SELECT id FROM t ORDER BY id OFFSET -1 LIMIT -1
+
+error 42803 an ungrouped column before LIMIT's sign
+SELECT k FROM t GROUP BY id LIMIT -1
+
+error 22003 a minus folds into INTEGER -2147483648, so doubling it overflows
+SELECT id FROM t ORDER BY id LIMIT -2147483648 * 2
+
+error 22003 the same minus fold in OFFSET
+SELECT id FROM t ORDER BY id OFFSET -2147483648 * 2
+
+error 2201W a minus folds into BIGINT -9223372036854775808
+SELECT id FROM t ORDER BY id LIMIT -9223372036854775808 * 1
+
+error 22003 a count of 40 digits
+SELECT id FROM t ORDER BY id LIMIT 1000000000000000000000000000000000000000
+
+error 22003 a product past 128 bits
+SELECT id FROM t ORDER BY id LIMIT 99999999999999999999 * 9999999999999999999.9
+
+error 22003 OFFSET past 64 bits
+SELECT id FROM t ORDER BY id OFFSET 99999999999999999999
+
+error 22003 LIMIT just past 64 bits
+SELECT id FROM t ORDER BY id LIMIT 9223372036854775808
+
+error 22003 a decimal that rounds past 64 bits
+SELECT id FROM t ORDER BY id LIMIT 9223372036854775807.5
+
+error 22003 INTEGER arithmetic past 32 bits
+SELECT id FROM t ORDER BY id LIMIT 2147483647 * 2
+
+error 22003 BIGINT arithmetic past 64 bits
+SELECT id FROM t ORDER BY id LIMIT 9223372036854775807 + 1
+
+error 22003 a string past 64 bits
+SELECT id FROM t ORDER BY id LIMIT '99999999999999999999'
+
+error 22012 integer division by zero in LIMIT
+SELECT id FROM t ORDER BY id LIMIT 1 / 0
+
+error 22012 integer division by zero in OFFSET
+SELECT id FROM t ORDER BY id OFFSET 1 / 0
+
+error 22012 NUMERIC division by zero
+SELECT id FROM t ORDER BY id LIMIT 1.0 / 0
+
+error 22012 LIMIT's division before OFFSET's sign
+SELECT id FROM t ORDER BY id LIMIT 1 / 0 OFFSET -1
+
+error 22012 OFFSET's division before LIMIT's sign
+SELECT id FROM t ORDER BY id LIMIT -1 OFFSET 1 / 0
+
+error 22P02 a string that isn't a number
+SELECT id FROM t ORDER BY id LIMIT 'x'
+
+error 22P02 a decimal string
+SELECT id FROM t ORDER BY id LIMIT '2.5'
+
+error 22P02 an empty string
+SELECT id FROM t ORDER BY id LIMIT ''
+
+error 22P02 a string that isn't a number, in OFFSET
+SELECT id FROM t ORDER BY id OFFSET 'x'

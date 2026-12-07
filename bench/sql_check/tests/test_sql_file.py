@@ -346,3 +346,102 @@ def test_main_stops_without_writing_or_a_traceback(tmp_path, monkeypatch, capsys
         assert rec.main(argv) == 1
         assert capsys.readouterr().out.startswith("Stopped: ")
         assert a.read_text() == "query u\nSELECT id FROM t\n"
+
+
+def test_reversed_fixtures_reverse_every_table():
+    tables = rec.read_fixtures(FIXTURES)
+    flipped = rec.reversed_fixtures(tables)
+    assert [t.name for t in flipped] == [t.name for t in tables]
+    for table, back in zip(tables, flipped):
+        assert back.columns == table.columns
+        assert back.rows == list(reversed(table.rows)), table.name
+    assert tables[0].rows != flipped[0].rows  # the originals are untouched
+
+
+def test_recorder_stops_when_reversed_rows_reorder_an_ordered_block():
+    items = sf.parse("query o ties\nSELECT id, k FROM t ORDER BY k\n", "r.test")
+    run = _fake_run({"SELECT id, k FROM t ORDER BY k": ([INT4, INT4], [["1", "1"], ["2", "1"]])})
+    flipped = _fake_run({"SELECT id, k FROM t ORDER BY k": ([INT4, INT4], [["2", "1"], ["1", "1"]])})
+    with pytest.raises(rec.Stop, match=r"r\.test:1 \(ties\): the answer changes when the tables' rows come in reverse order, so its ORDER BY isn't a total order"):
+        rec.record_items(run, items, "r.test", flipped)
+    # The same rows both ways record as usual.
+    out = rec.record_items(run, items, "r.test", run)
+    assert sf.cases_of(out)[0].rows == [["1", "1"], ["2", "1"]]
+
+
+def test_recorder_stops_when_a_limit_picks_other_rows():
+    sql = "SELECT id FROM t LIMIT 2"
+    items = sf.parse(f"query u\n{sql}\n", "l.test")
+    run = _fake_run({sql: ([INT4], [["1"], ["2"]])})
+    with pytest.raises(rec.Stop, match=r"l\.test:1: the answer changes .* so its LIMIT or OFFSET picks rows the query doesn't fix"):
+        rec.record_items(run, items, "l.test", _fake_run({sql: ([INT4], [["12"], ["11"]])}))
+    # An unordered block compares as a multiset: the same rows in another order pass.
+    out = rec.record_items(run, items, "l.test", _fake_run({sql: ([INT4], [["2"], ["1"]])}))
+    assert sf.cases_of(out)[0].rows == [["1"], ["2"]]
+
+
+def test_recorder_reruns_only_blocks_whose_rows_depend_on_storage_order():
+    text = ("query u\nSELECT k FROM t\n\nerror 42703\nSELECT zz FROM t\n\nquery u paged\nSELECT k FROM t OFFSET 1\n\n"
+            "query o\nSELECT k FROM t ORDER BY k\n")
+    items = sf.parse(text, "s.test")
+    answers = {"SELECT k FROM t": ([INT4], [["1"]]), "SELECT k FROM t OFFSET 1": ([INT4], [["2"]]), "SELECT k FROM t ORDER BY k": ([INT4], [["1"]])}
+    asked = []
+
+    def flipped(sql):
+        asked.append(sql)
+        return answers[sql]
+
+    rec.record_items(_fake_run(answers, {"SELECT zz FROM t": "42703"}), items, "s.test", flipped)
+    assert asked == ["SELECT k FROM t OFFSET 1", "SELECT k FROM t ORDER BY k"]
+    assert [rec.order_sensitive(c) for c in sf.cases_of(items)] == [False, False, True, True]
+
+
+def test_recorder_reruns_distinct_on_blocks_and_stops_when_they_keep_other_rows():
+    sql = "SELECT DISTINCT ON (k) k, id FROM t"
+    items = sf.parse(f"query u\n{sql}\n\nquery u\nSELECT DISTINCT k FROM t\n", "d.test")
+    assert [rec.order_sensitive(c) for c in sf.cases_of(items)] == [True, False]
+    run = _fake_run({sql: ([INT4, INT4], [["1", "1"]]), "SELECT DISTINCT k FROM t": ([INT4], [["1"]])})
+    with pytest.raises(rec.Stop, match=r"d\.test:1: the answer changes .* so its DISTINCT ON keeps rows the query doesn't fix"):
+        rec.record_items(run, items, "d.test", _fake_run({sql: ([INT4, INT4], [["1", "2"]])}))
+    # Lower case and a line break between the words count too.
+    assert rec.order_sensitive(sf.cases_of(sf.parse("query u\nselect distinct\non (k) k from t\n", "e.test"))[0])
+
+
+def test_recorder_stops_when_the_reversed_tables_refuse_a_block():
+    sql = "SELECT id FROM t ORDER BY id"
+    items = sf.parse(f"query o\n{sql}\n", "x.test")
+    with pytest.raises(rec.Stop, match=r"x\.test:1: over the tables in reverse row order Postgres gave no answer"):
+        rec.record_items(_fake_run({sql: ([INT4], [["1"]])}), items, "x.test", _fake_run({}, {sql: "XX000"}))
+
+
+def test_record_loads_a_second_database_in_reverse_row_order(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    loaded = {}
+    asked = {}
+
+    @contextmanager
+    def scratch(port, name, tables):
+        loaded[name] = tables
+        asked[name] = []
+        rows = {t.name: t.rows for t in tables}
+
+        def run(sql):
+            asked[name].append(sql)
+            return [INT4], [[str(len(rows["t"]))], [rows["t"][0][0]]]
+
+        yield run
+
+    monkeypatch.setattr(rec.nc, "scratch_runner", scratch)
+    path = tmp_path / "a.test"
+    path.write_text("query o\nSELECT id FROM t ORDER BY id\n")
+    # The fake answers with the first row's id, so the reversed tables give another answer.
+    with pytest.raises(rec.Stop, match="rows come in reverse order"):
+        rec.record(5434, [path])
+    plain, flipped = sorted(loaded, key=len)
+    assert flipped == plain + "_reversed"
+    assert [t.rows for t in loaded[flipped]] == [list(reversed(t.rows)) for t in loaded[plain]]
+    # Hash aggregates go off only in the reversed database,
+    # so a tie behind GROUP BY can move.
+    assert asked[flipped][0] == "SELECT set_config('enable_hashagg', 'off', false)"
+    assert not any("enable_hashagg" in sql for sql in asked[plain])

@@ -112,7 +112,7 @@ What is left is mostly speed per core (P1 takes 1.876× `duckdb_1thread`'s time 
 **Main limits today:**
 
 - `RIGHT JOIN` and `FULL JOIN` are refused with a clear error. `LEFT JOIN` works, but a query with one runs its joins in the order it writes them. Column names resolve to their table as in Postgres (`t.c` reads table `t`; an ambiguous or unknown name is refused), and errors carry Postgres's error codes (SQLSTATE). NULLs follow the SQL standard (aggregates over no rows give NULL, `COUNT` gives 0).
-- No functions (`extract`, `substring`, casts) and no subqueries, `DISTINCT` or `WITH`.
+- No functions (`extract`, `substring`, casts) and no subqueries or `WITH`. `DISTINCT`, `DISTINCT ON`, `OFFSET`, `HAVING` over aggregates, `COUNT(DISTINCT x)` (one distinct argument per query level), sorting and grouping by position, alias or expression, and `SELECT` without `FROM` work as in Postgres.
 - A query's result is collected in memory, outside the memory limit.
 - A tight memory limit is correct but slow where queries spill: at SF=100 with 256 MiB, Q5 took 31.0 s against 1.68 s, writing 28.2-35.5 GB to disk per run (*measured*).
 - Indexes are built one insert at a time: 33.6 min at SF=100, against 47.9 s for the load (*measured*).

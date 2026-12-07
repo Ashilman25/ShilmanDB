@@ -1,0 +1,193 @@
+# SELECT without FROM, as Postgres 17 answers it: one row of constants.
+# TRUE and FALSE come back as 1 and 0 until BOOLEAN lands.
+
+query u select 1
+SELECT 1
+---- 1
+1
+
+query u select expressions
+SELECT 1 + 2 AS x, 'a' AS y, NULL AS z, 2.50 AS w
+---- 4
+3|a|\N|2.50
+
+query u select text literal type
+SELECT 'abc'
+---- 1
+abc
+
+query u select date literal
+SELECT DATE '2024-02-29' AS d
+---- 1
+2024-02-29
+
+query u select true and false
+SELECT true, false
+---- 2
+1|0
+
+query u select a CASE
+SELECT CASE WHEN 1 < 2 THEN 'yes' ELSE 'no' END
+---- 1
+yes
+
+query u select integer division
+SELECT -7 / 2, 7 / 2
+---- 2
+-3|3
+
+query u select exact decimals
+SELECT 0.1 + 0.2, 1.5 * 2
+---- 2
+0.3|3.0
+
+query u select where false
+SELECT 1 WHERE false
+---- 1
+
+query u select where 1 = 0
+SELECT 1 WHERE 1 = 0
+---- 1
+
+query u select where NULL
+SELECT 1 WHERE NULL
+---- 1
+
+query u select where 1 IN (2, NULL)
+SELECT 1 WHERE 1 IN (2, NULL)
+---- 1
+
+query u select where true
+SELECT 1 WHERE true
+---- 1
+1
+
+query u select where NOT false
+SELECT true WHERE NOT false
+---- 1
+1
+
+query u select where an exact sum
+SELECT 1 WHERE 0.1 + 0.2 = 0.3
+---- 1
+1
+
+query u select where LIKE
+SELECT 1 WHERE 'abc' LIKE 'a%'
+---- 1
+1
+
+query u select where LIKE fails
+SELECT 1 WHERE 'abc' LIKE 'b%'
+---- 1
+
+query u select where false stops before 1 / 0
+SELECT 1 WHERE false AND 1 / 0 = 1
+---- 1
+
+query u select where CASE skips its false arm
+SELECT 1 WHERE CASE WHEN false THEN 1 / 0 = 1 ELSE true END
+---- 1
+1
+
+query u select count star
+SELECT count(*)
+---- 1
+1
+
+query u select count star where false
+SELECT count(*) WHERE false
+---- 1
+0
+
+query u select aggregates where false
+SELECT count(*), sum(1), max(2) WHERE false
+---- 3
+0|\N|\N
+
+query u select aggregates of constants
+SELECT sum(2), min(3), max(4), avg(6)
+---- 4
+2|3|4|6.0000000000000000
+
+query u select count distinct constant
+SELECT count(DISTINCT 1)
+---- 1
+1
+
+query o select order by
+SELECT 1 AS x ORDER BY x
+---- 1
+1
+
+query o select order by two outputs
+SELECT 1 AS x, 2 AS y ORDER BY y DESC, x
+---- 2
+1|2
+
+query u select distinct
+SELECT DISTINCT 1, 2
+---- 2
+1|2
+
+query u select distinct on
+SELECT DISTINCT ON (1) 1, 2
+---- 2
+1|2
+
+query u select group by position
+SELECT 1 GROUP BY 1
+---- 1
+1
+
+query u select having false
+SELECT 1 HAVING 1 = 0
+---- 1
+
+query u select having count
+SELECT 1 HAVING count(*) = 1
+---- 1
+1
+
+query u select limit 0
+SELECT 1 LIMIT 0
+---- 1
+
+query u select offset 1
+SELECT 1 OFFSET 1
+---- 1
+
+query u select fetch first
+SELECT 1 FETCH FIRST 1 ROWS ONLY
+---- 1
+1
+
+error 42703 select column
+SELECT a
+
+error 42P01 select qualified column
+SELECT t.id
+
+error 42P01 select a table's star
+SELECT t.*
+
+error 42P01 count of a table's star
+SELECT count(t.*)
+
+error 42601 select star
+SELECT *
+
+error 42601 select star and a constant
+SELECT *, 1
+
+error 22012 select division by zero
+SELECT 1 / 0
+
+error 22012 select where division by zero
+SELECT 1 WHERE 1 / 0 = 1
+
+error 22003 select where integer overflow
+SELECT 1 WHERE 2147483647 + 1 > 0
+
+error 42P10 select order by a missing position
+SELECT 1 ORDER BY 2

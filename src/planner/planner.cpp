@@ -7,18 +7,23 @@
 #include "planner/or_factoring.hpp"
 #include "planner/nullability.hpp"
 #include "planner/name_resolver.hpp"
+#include "planner/row_counts.hpp"
+#include "planner/constant_folder.hpp"
 #include "common/exception.hpp"
 #include "types/value.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <exception>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #ifdef SHILMANDB_HAS_LIBTORCH
 #include "planner/learned_join_optimizer.hpp"
@@ -329,34 +334,91 @@ auto IsEquiJoin(const Expression* expr) -> bool {
 }
 
 
-// Tree-walking aggregate detector. Returns true if `expr` contains an
-// Aggregate node anywhere in its tree.
-bool HasAggregate(const Expression* expr) {
-    if (!expr) return false;
-    if (dynamic_cast<const Aggregate*>(expr)) return true;
+// The row count of LIMIT n, a non-negative integer written as a number;
+// empty for any other LIMIT.
+std::optional<int64_t> LimitCount(const Expression* limit) {
+    const auto* lit = dynamic_cast<const Literal*>(limit);
+    if (lit == nullptr || !lit->IsWrittenInteger()) return std::nullopt;
+    const int64_t count = lit->value.type_ == TypeId::INTEGER ? lit->value.integer_ : lit->value.bigint_;
+    return count >= 0 ? std::optional<int64_t>(count) : std::nullopt;
+}
 
-    if (const auto* bin = dynamic_cast<const BinaryOp*>(expr)) {
-        return HasAggregate(bin->left.get()) || HasAggregate(bin->right.get());
-    }
-    if (const auto* un = dynamic_cast<const UnaryOp*>(expr)) {
-        return HasAggregate(un->operand.get());
-    }
-    if (const auto* test = dynamic_cast<const NullTest*>(expr)) {
-        return HasAggregate(test->operand.get());
-    }
-    if (const auto* ce = dynamic_cast<const CaseExpression*>(expr)) {
-        for (const auto& [cond, result] : ce->when_clauses) {
-            if (HasAggregate(cond.get()) || HasAggregate(result.get())) return true;
+// Refuses the query shapes that parse but aren't built. Without parallel planning
+// the planner builds only what the frozen test reference runs.
+void RefuseShapesNotBuilt(const SelectStatement& stmt, bool parallel) {
+    const auto refuse = [](const std::string& shape) {
+        throw DatabaseException(sqlstate::kFeatureNotSupported, shape + " isn't supported yet");
+    };
+    if (!parallel) {
+        if (stmt.from_clause.empty()) refuse("SELECT without FROM");
+        if (stmt.distinct) refuse("DISTINCT");
+        if (!stmt.distinct_on.empty()) refuse("DISTINCT ON");
+        for (const auto& item : stmt.order_by) {
+            if (item.output && item.expr->type != ExprType::COLUMN_REF) refuse("ORDER BY position");
         }
-        return HasAggregate(ce->else_clause.get());
     }
-    return false;
+
+    const auto distinct_in = [](const auto& items) {
+        return std::any_of(items.begin(), items.end(), [](const auto& item) { return HasAggregate(item.expr.get(), true); });
+    };
+    const bool distinct_on_key = std::any_of(stmt.distinct_on.begin(), stmt.distinct_on.end(), [](const auto& key) { return HasAggregate(key.get(), true); });
+    if (!parallel && (distinct_in(stmt.select_list) || distinct_in(stmt.order_by) || HasAggregate(stmt.having.get(), true) || distinct_on_key)) {
+        refuse("DISTINCT inside an aggregate");
+    }
+
+    for (const auto& item : stmt.order_by) {
+        if (item.nulls_first && !parallel) refuse(*item.nulls_first ? "NULLS FIRST" : "NULLS LAST");
+    }
+
+    if (parallel) return;
+
+    if (stmt.fetch) refuse("FETCH");
+    if (stmt.limit && !LimitCount(stmt.limit.get())) {
+        const auto* lit = dynamic_cast<const Literal*>(stmt.limit.get());
+        refuse(lit != nullptr && lit->value.IsNull() ? "LIMIT ALL" : "a LIMIT other than a non-negative integer");
+    }
+    if (stmt.offset) refuse("OFFSET");
+
+    for (size_t i = 0; i < stmt.group_by.size(); ++i) {
+        const bool plain = stmt.group_by[i]->type == ExprType::COLUMN_REF;
+        if (i < stmt.group_by_output.size() && stmt.group_by_output[i]) refuse(plain ? "GROUP BY an alias" : "GROUP BY position");
+        if (!plain) refuse("GROUP BY an expression");
+    }
+    if (HasAggregate(stmt.having.get())) refuse("HAVING with an aggregate");
+}
+
+// Fills ORDER BY with what DISTINCT ON sorts by: its own items, then missing keys.
+// With no ORDER BY: the keys, then every other output, fixing the kept row.
+// Returns how many leading items are keys (name resolution put every key first).
+size_t SortForDistinctOn(SelectStatement& stmt) {
+    if (stmt.distinct_on.empty()) return 0;
+    const bool ordered = !stmt.order_by.empty();
+    const auto append = [&](const Expression& expr, const std::optional<size_t>& output) {
+        OrderByItem item;
+        item.expr = expr.Clone();
+        item.output = output;
+        stmt.order_by.push_back(std::move(item));
+    };
+
+    for (size_t i = 0; i < stmt.distinct_on.size(); ++i) {
+        if (!InOrderBy(stmt, stmt.distinct_on[i].get(), stmt.distinct_on_output[i])) append(*stmt.distinct_on[i], stmt.distinct_on_output[i]);
+    }
+    size_t keys = 0;
+    while (keys < stmt.order_by.size() && IsDistinctOnKey(stmt, stmt.order_by[keys].expr.get(), stmt.order_by[keys].output)) ++keys;
+
+    if (!ordered) {
+        for (size_t o = 0; o < stmt.select_list.size(); ++o) {
+            if (!InOrderBy(stmt, stmt.select_list[o].expr.get(), o)) append(*stmt.select_list[o].expr, o);
+        }
+    }
+    return keys;
 }
 
 // The aggregates a query computes, each with its output column's name and id.
 struct AggregateOutputs {
     std::vector<std::unique_ptr<Expression>> exprs;
     std::vector<Aggregate::Func> funcs;
+    std::vector<uint8_t> distinct;  // 1 for agg(DISTINCT x)
     std::vector<std::string> names;
     std::vector<uint32_t> ids;
 };
@@ -376,7 +438,7 @@ void ExtractAggregates(std::unique_ptr<Expression>& expr, AggregateOutputs& aggs
 
     if (auto* agg = dynamic_cast<Aggregate*>(expr.get())) {
         for (size_t i = 0; i < aggs.funcs.size(); ++i) {
-            if (aggs.funcs[i] == agg->func && ExpressionEquals(aggs.exprs[i].get(), agg->arg.get())) {
+            if (aggs.funcs[i] == agg->func && (aggs.distinct[i] != 0) == agg->distinct && ExpressionEquals(aggs.exprs[i].get(), agg->arg.get())) {
                 expr = ReferTo(aggs.names[i], aggs.ids[i]);
                 return;
             }
@@ -387,6 +449,7 @@ void ExtractAggregates(std::unique_ptr<Expression>& expr, AggregateOutputs& aggs
         if (agg->arg && agg->arg->type != ExprType::COLUMN_REF) out_name += "_" + std::to_string(aggs.exprs.size());
 
         aggs.funcs.push_back(agg->func);
+        aggs.distinct.push_back(agg->distinct ? 1 : 0);
         aggs.exprs.push_back(agg->arg ? agg->arg->Clone() : nullptr);
         aggs.names.push_back(out_name);
         aggs.ids.push_back(next_id++);
@@ -457,6 +520,66 @@ void RemapColumns(Expression* expr, const std::unordered_map<uint32_t, uint32_t>
     }
 }
 
+// A GROUP BY expression and the aggregate output column holding its value.
+struct ExpressionKey {
+    const Expression* expr;
+    std::string name;
+    uint32_t id;
+};
+
+// Replaces each part of expr equal to an expression key with its column.
+void ReadExpressionKeys(std::unique_ptr<Expression>& expr, const std::vector<ExpressionKey>& keys) {
+    if (!expr || keys.empty()) return;
+    for (const auto& key : keys) {
+        if (ExpressionEquals(expr.get(), key.expr)) {
+            expr = ReferTo(key.name, key.id);
+            return;
+        }
+    }
+    switch (expr->type) {
+        case ExprType::BINARY_OP: {
+            auto* bin = static_cast<BinaryOp*>(expr.get());
+            ReadExpressionKeys(bin->left, keys);
+            ReadExpressionKeys(bin->right, keys);
+            return;
+        }
+        case ExprType::UNARY_OP:
+            ReadExpressionKeys(static_cast<UnaryOp*>(expr.get())->operand, keys);
+            return;
+        case ExprType::IS_NULL:
+            ReadExpressionKeys(static_cast<NullTest*>(expr.get())->operand, keys);
+            return;
+        case ExprType::CASE: {
+            auto* ce = static_cast<CaseExpression*>(expr.get());
+            for (auto& [cond, result] : ce->when_clauses) {
+                ReadExpressionKeys(cond, keys);
+                ReadExpressionKeys(result, keys);
+            }
+            ReadExpressionKeys(ce->else_clause, keys);
+            return;
+        }
+        case ExprType::COLUMN_REF:
+        case ExprType::LITERAL:
+        case ExprType::AGGREGATE:
+        case ExprType::STAR:
+            return;
+    }
+}
+
+// Throws Postgres's 42803 for the first column in expr still read from a FROM item:
+// it is in no GROUP BY key and no aggregate.
+void CheckGrouped(const Expression* expr, const ScanColumns& ids, const std::vector<ScopeItem>& scope) {
+    const ColumnRef* col = FirstColumn(expr, [&](const ColumnRef& c) { return ids.SlotOf(c) >= 0; });
+    if (col == nullptr) return;
+    const std::string& range = scope[static_cast<size_t>(ids.SlotOf(*col))].range_name;
+    throw DatabaseException(sqlstate::kGroupingError, "column \"" + range + "." + col->column_name + "\" must appear in the GROUP BY clause or be used in an aggregate function");
+}
+
+// True when every resolved column expr reads is a selected output's column.
+bool ReadsOnlyOutputs(const Expression* expr, const std::unordered_map<uint32_t, uint32_t>& output_of) {
+    return FirstColumn(expr, [&](const ColumnRef& c) { return c.column_id != 0 && output_of.find(c.column_id) == output_of.end(); }) == nullptr;
+}
+
 // An expression's result type, or INVALID when only NULL literals decide it.
 // COUNT gives count_type: BIGINT in parallel plans, else INTEGER.
 auto ResolveTypeOrUnknown(const Expression* expr, const Schema& schema, TypeId count_type) -> TypeId {
@@ -474,6 +597,7 @@ auto ResolveTypeOrUnknown(const Expression* expr, const Schema& schema, TypeId c
     if (const auto* agg = dynamic_cast<const Aggregate*>(expr)) {
         switch (agg->func) {
             case Aggregate::Func::COUNT:
+            case Aggregate::Func::SUM_COUNTS:
                 return count_type;
             case Aggregate::Func::SUM:
                 return TypeId::DECIMAL;
@@ -546,6 +670,151 @@ auto ResolveExprType(const Expression* expr, const Schema& schema, TypeId count_
     const TypeId type = ResolveTypeOrUnknown(expr, schema, count_type);
     return type == TypeId::INVALID ? TypeId::VARCHAR : type;
 }
+
+// An aggregate's type: COUNT is count_type, SUM and AVG DECIMAL, MIN / MAX the argument's.
+TypeId AggregateType(Aggregate::Func func, const Expression* arg, const Schema& input, TypeId count_type) {
+    switch (func) {
+        case Aggregate::Func::COUNT:
+        case Aggregate::Func::SUM_COUNTS:
+            return count_type;
+        case Aggregate::Func::SUM:
+        case Aggregate::Func::AVG:
+            return TypeId::DECIMAL;
+        case Aggregate::Func::MIN:
+        case Aggregate::Func::MAX:
+            return arg ? ResolveExprType(arg, input, count_type) : TypeId::INTEGER;
+    }
+    return TypeId::INTEGER;
+}
+
+// The column a GROUP BY key makes: a plain column copies its input column,
+// an expression gets its derived name, type and nullability. The id is fresh.
+Column KeyColumn(const Expression& key, const Schema& input, TypeId count_type, uint32_t& next_id) {
+    const auto* col = dynamic_cast<const ColumnRef*>(&key);
+    const auto& columns = input.GetColumns();
+    const auto found = col == nullptr || col->column_id == 0 ? columns.end() : std::find_if(columns.begin(), columns.end(), [col](const Column& c) { return c.id == col->column_id; });
+    Column column = found != columns.end() ? *found : Column(DeriveColumnName(&key), ResolveExprType(&key, input, count_type), MayBeNull(key, input));
+    column.id = next_id++;
+    return column;
+}
+
+// The first distinct aggregate's index, or the count when there's none.
+size_t FirstDistinct(const AggregateOutputs& aggs) {
+    return static_cast<size_t>(std::find(aggs.distinct.begin(), aggs.distinct.end(), uint8_t{1}) - aggs.distinct.begin());
+}
+
+// Distinct aggregates over more than one expression, or beside a plain AVG, need
+// another plan; until then they're refused.
+void RefuseDistinctAggregatesNotBuilt(const AggregateOutputs& aggs) {
+    const size_t first = FirstDistinct(aggs);
+    if (first == aggs.funcs.size()) return;
+    const Expression* x = aggs.exprs[first].get();
+    for (size_t i = 0; i < aggs.funcs.size(); ++i) {
+        if (aggs.distinct[i] != 0 && !ExpressionEquals(aggs.exprs[i].get(), x)) {
+            throw DatabaseException(sqlstate::kFeatureNotSupported, "a second DISTINCT aggregate argument isn't supported yet");
+        }
+    }
+    for (size_t i = 0; i < aggs.funcs.size(); ++i) {
+        if (aggs.distinct[i] == 0 && aggs.funcs[i] == Aggregate::Func::AVG) {
+            throw DatabaseException(sqlstate::kFeatureNotSupported, "AVG without DISTINCT beside a DISTINCT aggregate isn't supported yet");
+        }
+    }
+}
+
+// Fills `outer` to read distinct x from an inner aggregate grouped by keys and x.
+// Returns that inner aggregate, which also computes the plain aggregates in part.
+std::unique_ptr<PlanNode> SplitDistinctAggregates(std::vector<std::unique_ptr<Expression>> keys, AggregateOutputs& aggs, std::unique_ptr<PlanNode> input, AggregatePlanNode& outer, TypeId count_type, uint32_t& next_id) {
+    const Schema& in = input->output_schema;
+    if (outer.output_schema.GetColumnCount() != keys.size() + aggs.funcs.size()) {
+        throw DatabaseException(sqlstate::kInternalError, "a distinct aggregate's keys don't match its columns");
+    }
+
+    // The inner keys copy the outer ones with fresh ids; x comes last.
+    std::vector<Column> columns;
+    for (size_t k = 0; k < keys.size(); ++k) {
+        columns.push_back(outer.output_schema.GetColumn(static_cast<uint32_t>(k)));
+        columns.back().id = next_id++;
+        outer.group_by_exprs.push_back(ReferTo(columns.back().name, columns.back().id));
+    }
+    std::unique_ptr<Expression> x = aggs.exprs[FirstDistinct(aggs)]->Clone();
+    columns.push_back(KeyColumn(*x, in, count_type, next_id));
+    const Column x_column = columns.back();
+    keys.push_back(std::move(x));
+
+    std::vector<std::unique_ptr<Expression>> partial_args;
+    std::vector<Aggregate::Func> partial_funcs;
+    for (size_t i = 0; i < aggs.funcs.size(); ++i) {
+        const Aggregate::Func func = aggs.funcs[i];
+        if (aggs.distinct[i] != 0) {
+            outer.aggregate_funcs.push_back(func);
+            outer.aggregate_exprs.push_back(ReferTo(x_column.name, x_column.id));
+            continue;
+        }
+        // A part of each group: its counts add up, sums sum, and extremes take theirs.
+        columns.emplace_back(aggs.names[i], AggregateType(func, aggs.exprs[i].get(), in, count_type), AggregateMayBeNull(func, aggs.exprs[i].get(), in, false));
+        columns.back().id = next_id++;
+        partial_funcs.push_back(func);
+        partial_args.push_back(std::move(aggs.exprs[i]));
+        outer.aggregate_funcs.push_back(func == Aggregate::Func::COUNT ? Aggregate::Func::SUM_COUNTS : func);
+        outer.aggregate_exprs.push_back(ReferTo(columns.back().name, columns.back().id));
+    }
+
+    auto inner = std::make_unique<AggregatePlanNode>(Schema(std::move(columns)));
+    inner->group_by_exprs = std::move(keys);
+    inner->aggregate_exprs = std::move(partial_args);
+    inner->aggregate_funcs = std::move(partial_funcs);
+    inner->children.push_back(std::move(input));
+    return inner;
+}
+
+// Folds the constant terms of each AND list (an ON, then WHERE) in order, as
+// Postgres simplifies one: true drops a term, false or NULL empties the FROM,
+// and after a false the list's later constants are never evaluated.
+// A value error waits until the checks Postgres makes first have run.
+class ConstantTerms {
+public:
+    explicit ConstantTerms(std::function<bool(const Expression*)> reads_columns) : reads_columns_(std::move(reads_columns)) {}
+
+    // The terms left to plan: those reading columns, and constants that don't fold.
+    // A LEFT join's ON can't empty the FROM, so with may_empty off every term stays.
+    std::vector<std::unique_ptr<Expression>> Fold(std::vector<std::unique_ptr<Expression>> terms, bool may_empty = true) {
+        enum class Outcome { kTrue, kFalse, kNull, kUnknown, kError };
+        std::vector<std::unique_ptr<Expression>> kept;
+        bool stopped = false;
+        for (auto& term : terms) {
+            if (reads_columns_(term.get())) {
+                kept.push_back(std::move(term));
+                continue;
+            }
+            Outcome outcome = Outcome::kUnknown;
+            try {
+                const std::optional<Value> v = FoldConstant(*term);
+                if (v && v->IsNull()) outcome = Outcome::kNull;
+                if (v && v->type_ == TypeId::INTEGER) outcome = v->integer_ != 0 ? Outcome::kTrue : Outcome::kFalse;
+            } catch (const DatabaseException&) {
+                if (!stopped && !error_) error_ = std::current_exception();
+                outcome = Outcome::kError;
+            }
+            if (may_empty && (outcome == Outcome::kFalse || outcome == Outcome::kNull)) reads_nothing_ = true;
+            if (outcome == Outcome::kFalse) stopped = true;
+            if (outcome == Outcome::kUnknown || !may_empty) kept.push_back(std::move(term));
+        }
+        return kept;
+    }
+
+    // True once a term folded to false or NULL.
+    [[nodiscard]] bool ReadsNothing() const { return reads_nothing_; }
+
+    // Throws the first value error a fold met, if any.
+    void RaiseError() const {
+        if (error_) std::rethrow_exception(error_);
+    }
+
+private:
+    std::function<bool(const Expression*)> reads_columns_;
+    bool reads_nothing_{false};
+    std::exception_ptr error_;
+};
 
 // What a plan's expressions read: resolved column ids, names of unresolved columns, or everything.
 struct ReadSet {
@@ -631,6 +900,14 @@ void CollectPlanReads(PlanNode* node, ReadSet& reads, std::vector<PlanNode*>& sc
         case PlanNodeType::PROJECTION:
             for (const auto& e : static_cast<const ProjectionPlanNode*>(node)->expressions) CollectReads(e.get(), reads);
             break;
+        case PlanNodeType::DISTINCT_ON:
+            for (const auto& e : static_cast<const DistinctOnPlanNode*>(node)->on_exprs) CollectReads(e.get(), reads);
+            break;
+        case PlanNodeType::VALUES:
+            for (const auto& row : static_cast<const ValuesPlanNode*>(node)->rows) {
+                for (const auto& e : row) CollectReads(e.get(), reads);
+            }
+            break;
         case PlanNodeType::LIMIT:
             break;
         default:
@@ -675,10 +952,6 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         table_infos.push_back(info);
     }
 
-    if (tables.empty()) {
-        throw DatabaseException(sqlstate::kFeatureNotSupported, "No tables in FROM clause");
-    }
-
     if (stmt.select_list.empty()) {
         throw DatabaseException(sqlstate::kFeatureNotSupported, "Empty select list");
     }
@@ -699,12 +972,12 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         scope.push_back(ScopeItem{tables[i].alias.value_or(tables[i].table_name), tables[i].table_name, Schema(std::move(columns))});
     }
     ResolveNames(stmt, scope);
-    for (const auto& item : stmt.order_by) {
-        const auto* lit = dynamic_cast<const Literal*>(item.expr.get());
-        if (lit != nullptr && (lit->value.type_ == TypeId::INTEGER || lit->value.type_ == TypeId::BIGINT)) {
-            throw DatabaseException(sqlstate::kFeatureNotSupported, "ORDER BY position isn't supported yet");
-        }
+    RefuseShapesNotBuilt(stmt, parallel_planning_);
+    // A GROUP BY position or alias groups by a copy of the output it names.
+    for (size_t i = 0; i < stmt.group_by_output.size(); ++i) {
+        if (stmt.group_by_output[i]) stmt.group_by[i] = stmt.select_list[*stmt.group_by_output[i]].expr->Clone();
     }
+    const size_t distinct_on_keys = SortForDistinctOn(stmt);
 #ifndef NDEBUG
     // ORDER BY matched these names; the projection below must give exactly them.
     const std::vector<std::string> visible_names = OutputNames(stmt.select_list);
@@ -736,13 +1009,24 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         return refs.size() < 2;
     };
 
+    // With parallel planning, terms reading no column fold at plan time: each inner ON's,
+    // each LEFT join's (for its errors only), then WHERE's.
+    ConstantTerms constants([&](const Expression* term) {
+        std::unordered_set<int> refs;
+        CollectTableIndices(term, ids, refs);
+        return !refs.empty();
+    });
+
     std::vector<std::unique_ptr<Expression>> on_filters;
     for (auto& join : stmt.joins) {
         if (join.join_type == JoinType::LEFT || !AnyConjunct(join.on_condition.get(), under_two_tables)) continue;
         std::vector<std::unique_ptr<Expression>> kept;
+        std::vector<std::unique_ptr<Expression>> moved;
         for (auto& term : SplitConjuncts(std::move(join.on_condition))) {
-            (under_two_tables(term.get()) ? on_filters : kept).push_back(std::move(term));
+            (under_two_tables(term.get()) ? moved : kept).push_back(std::move(term));
         }
+        if (parallel_planning_) moved = constants.Fold(std::move(moved));
+        for (auto& term : moved) on_filters.push_back(std::move(term));
         join.on_condition = CombinePredicates(kept);
     }
 
@@ -797,7 +1081,9 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     for (size_t j = 0; j < stmt.joins.size(); ++j) {
         if (stmt.joins[j].join_type != JoinType::LEFT) continue;
         const int right = static_cast<int>(stmt.from_clause.size() + j);
-        for (auto& term : SplitConjuncts(std::move(stmt.joins[j].on_condition))) {
+        auto terms = SplitConjuncts(std::move(stmt.joins[j].on_condition));
+        if (parallel_planning_) terms = constants.Fold(std::move(terms), false);
+        for (auto& term : terms) {
             // A table joined later isn't there yet; name resolution refuses that first.
             if (const ColumnRef* later = ColumnAfter(term.get(), right, ids)) {
                 throw DatabaseException(sqlstate::kUndefinedColumn, "column '" + later->column_name + "' is not bound");
@@ -810,6 +1096,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
 
     if (stmt.where_clause || !on_filters.empty()) {
         auto conjuncts = SplitConjuncts(std::move(stmt.where_clause));
+        if (parallel_planning_) conjuncts = constants.Fold(std::move(conjuncts));
         // Parallel planning also pushes filters implied by an OR below the joins.
         if (parallel_planning_) {
             const auto tables_of = [&](const Expression& expr) {
@@ -871,9 +1158,12 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         info.est_scan_rows.push_back(std::round(CostModel::EstimateFilteredRows(filters, table_infos[i]->stats)));
     }
 
+    // No FROM, or a term folded to false or NULL: rows of constants, no scan.
+    const bool from_values = tables.empty() || constants.ReadsNothing();
+
     std::vector<std::unique_ptr<PlanNode>> scans;
     scans.reserve(tables.size());
-    for (size_t i = 0; i < tables.size(); ++i) {
+    for (size_t i = 0; i < tables.size() && !from_values; ++i) {
         // Copies of the table's predicates, taken before the scan choice uses them up.
         std::vector<std::unique_ptr<Expression>> skip_hints;
         skip_hints.reserve(table_predicates[i].size());
@@ -900,7 +1190,46 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     //join tree
     std::unique_ptr<PlanNode> current;
 
-    if (tables.size() <= 1) {
+    if (from_values) {
+        // No FROM is one row with no columns. A FROM folded away is no rows,
+        // with its columns; every term still reading them filters above.
+        std::vector<Column> columns;
+        for (size_t i = 0; i < tables.size(); ++i) {
+            for (Column column : scope[i].columns.GetColumns()) {
+                column.nullable = column.nullable || nullable_slot[i];
+                columns.push_back(std::move(column));
+            }
+        }
+        auto values = std::make_unique<ValuesPlanNode>(Schema(std::move(columns)));
+        if (!constants.ReadsNothing()) values->rows.emplace_back();
+        current = std::move(values);
+
+        if (constants.ReadsNothing()) {
+            std::vector<std::unique_ptr<Expression>> kept;
+            const auto take = [&](std::vector<std::unique_ptr<Expression>>& from) {
+                for (auto& term : from) kept.push_back(std::move(term));
+                from.clear();
+            };
+            for (auto& preds : table_predicates) take(preds);
+            for (auto& terms : left_join_terms) take(terms);
+            for (auto& join : stmt.joins) {
+                if (join.on_condition) kept.push_back(std::move(join.on_condition));
+            }
+            take(residual_predicates);
+            if (!kept.empty()) {
+                auto filter = std::make_unique<FilterPlanNode>(current->output_schema, CombinePredicates(kept));
+                filter->children.push_back(std::move(current));
+                current = std::move(filter);
+            }
+        }
+
+        // The report: the tables as written, none expected to keep a row, and no order.
+        info.est_scan_rows.assign(tables.size(), 0.0);
+        info.order.clear();
+        info.source = JoinOrderSource::SINGLE_TABLE;
+        info.est_step_rows.clear();
+        info.est_cost = 0.0;
+    } else if (tables.size() <= 1) {
         info.order = {0};
         info.source = forced_order_ ? JoinOrderSource::FORCED : JoinOrderSource::SINGLE_TABLE;
         info.est_step_rows = {info.est_scan_rows[0]};
@@ -1132,8 +1461,8 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         }
     }
 
-    // The terms no scan or join step took filter the whole result here:
-    // terms that read no column, such as WHERE 1 = 0.
+    // The terms no scan or join step took filter the whole result here: terms reading
+    // no column that didn't fold, or every one without parallel planning (WHERE 1 = 0).
     if (!residual_predicates.empty()) {
         auto residual = CombinePredicates(residual_predicates);
         auto filter = std::make_unique<FilterPlanNode>(current->output_schema, std::move(residual));
@@ -1157,12 +1486,13 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
             });
     };
 
-    if (!stmt.group_by.empty() || has_aggregate_in_select() || has_aggregate_in_order_by()) {
+    // With parallel planning, HAVING groups the query as Postgres does, even with no aggregate.
+    if (!stmt.group_by.empty() || has_aggregate_in_select() || has_aggregate_in_order_by() || (parallel_planning_ && stmt.having)) {
         // With no GROUP BY, empty input gives one row of NULL SUM, AVG, MIN, MAX.
         const bool global = stmt.group_by.empty();
         AggregateOutputs aggs;
 
-        // In-place rewrite: aggregates inside SELECT/ORDER BY expressions are
+        // In-place rewrite: aggregates inside SELECT, ORDER BY and HAVING are
         // replaced with ColumnRefs pointing at the AggregatePlanNode's output
         // columns. ORDER BY is walked here (not after projection) so the Sort
         // node above it can resolve the columns against the agg schema.
@@ -1172,10 +1502,13 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         for (auto& ob_item : stmt.order_by) {
             ExtractAggregates(ob_item.expr, aggs, next_id);
         }
+        ExtractAggregates(stmt.having, aggs, next_id);
 
-        // Each plain key is a new column; what reads the key above reads that column.
+        // Each key is a new column: a plain key copies its input column, an expression
+        // key holds its value. What reads a key above reads that column.
         std::vector<Column> agg_columns;
         std::unordered_map<uint32_t, uint32_t> key_of;
+        std::vector<ExpressionKey> expression_keys;
         for (const auto& gb_expr : stmt.group_by) {
             if (const auto* col = dynamic_cast<const ColumnRef*>(gb_expr.get())) {
                 for (uint32_t c = 0; c < current->output_schema.GetColumnCount(); ++c) {
@@ -1187,43 +1520,62 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
                         break;
                     }
                 }
+                continue;
             }
+            const Schema& input = current->output_schema;
+            agg_columns.emplace_back(DeriveColumnName(gb_expr.get()), ResolveExprType(gb_expr.get(), input, count_type), MayBeNull(*gb_expr, input));
+            agg_columns.back().id = next_id++;
+            expression_keys.push_back(ExpressionKey{gb_expr.get(), agg_columns.back().name, agg_columns.back().id});
         }
 
+        // A distinct aggregate's output is typed as the plain one over the distinct values.
         for (size_t i = 0; i < aggs.funcs.size(); ++i) {
-            TypeId col_type = TypeId::INTEGER;
-            switch (aggs.funcs[i]) {
-                case Aggregate::Func::COUNT:
-                    col_type = count_type;
-                    break;
-                case Aggregate::Func::SUM:
-                case Aggregate::Func::AVG:
-                    col_type = TypeId::DECIMAL;
-                    break;
-                case Aggregate::Func::MIN:
-                case Aggregate::Func::MAX:
-                    col_type = aggs.exprs[i] ? ResolveExprType(aggs.exprs[i].get(), current->output_schema, count_type) : TypeId::INTEGER;
-                    break;
-            }
+            const TypeId col_type = AggregateType(aggs.funcs[i], aggs.exprs[i].get(), current->output_schema, count_type);
             const bool nullable = AggregateMayBeNull(aggs.funcs[i], aggs.exprs[i].get(), current->output_schema, global);
             agg_columns.emplace_back(aggs.names[i], col_type, nullable);
             agg_columns.back().id = aggs.ids[i];
         }
 
-        for (auto& item : stmt.select_list) RemapColumns(item.expr.get(), key_of);
-        for (auto& item : stmt.order_by) RemapColumns(item.expr.get(), key_of);
-        RemapColumns(stmt.having.get(), key_of);
+        // Expressions equal to an expression key read it first, then plain keys are remapped.
+        const auto read_keys = [&](std::unique_ptr<Expression>& expr) {
+            ReadExpressionKeys(expr, expression_keys);
+            RemapColumns(expr.get(), key_of);
+        };
+        // A sort key naming an output reads that output, so it's left alone here.
+        for (auto& item : stmt.select_list) read_keys(item.expr);
+        for (auto& item : stmt.order_by) {
+            if (!item.output) read_keys(item.expr);
+        }
+        read_keys(stmt.having);
+
+        // What still reads a FROM item is outside every key and aggregate, checked in
+        // Postgres's order: the select list, sort keys, then HAVING.
+        for (const auto& item : stmt.select_list) CheckGrouped(item.expr.get(), ids, scope);
+        for (const auto& item : stmt.order_by) {
+            if (!item.output) CheckGrouped(item.expr.get(), ids, scope);
+        }
+        CheckGrouped(stmt.having.get(), ids, scope);
 
         Schema agg_schema(std::move(agg_columns));
         auto agg_node = std::make_unique<AggregatePlanNode>(std::move(agg_schema));
 
-        agg_node->group_by_exprs = std::move(stmt.group_by);
-        agg_node->aggregate_exprs = std::move(aggs.exprs);
-        agg_node->aggregate_funcs = std::move(aggs.funcs);
+        // agg(DISTINCT x) reads the distinct values from an aggregate below.
+        if (FirstDistinct(aggs) < aggs.funcs.size()) {
+            if (!parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, "DISTINCT inside an aggregate isn't supported yet");
+            RefuseDistinctAggregatesNotBuilt(aggs);
+            current = SplitDistinctAggregates(std::move(stmt.group_by), aggs, std::move(current), *agg_node, count_type, next_id);
+        } else {
+            agg_node->group_by_exprs = std::move(stmt.group_by);
+            agg_node->aggregate_exprs = std::move(aggs.exprs);
+            agg_node->aggregate_funcs = std::move(aggs.funcs);
+        }
         agg_node->children.push_back(std::move(current));
 
         current = std::move(agg_node);
     }
+
+    // A constant term's value error comes after Postgres's grouping errors.
+    constants.RaiseError();
 
     if (stmt.having) {
         auto having_filter = std::make_unique<FilterPlanNode>(current->output_schema, std::move(stmt.having));
@@ -1234,7 +1586,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     // Each output is a new column. A plain column selected is what an ORDER BY
     // reading that column sorts by (output_of: the column's id to its output's id).
     std::unordered_map<uint32_t, uint32_t> output_of;
-    std::vector<uint32_t> output_ids;
+    size_t outputs = 0;
     {
         std::vector<Column> proj_columns;
         std::vector<std::unique_ptr<Expression>> proj_exprs;
@@ -1245,12 +1597,33 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
 
             proj_columns.emplace_back(col_name, col_type, MayBeNull(*item.expr, current->output_schema));
             proj_columns.back().id = next_id++;
-            output_ids.push_back(proj_columns.back().id);
-            assert(col_name == visible_names[output_ids.size() - 1] && "an output's name differs from the one ORDER BY matched");
+            assert(col_name == visible_names[proj_columns.size() - 1] && "an output's name differs from the one ORDER BY matched");
             if (const auto* col = dynamic_cast<const ColumnRef*>(item.expr.get()); col != nullptr && col->column_id != 0) {
                 output_of.emplace(col->column_id, proj_columns.back().id);
             }
             proj_exprs.push_back(std::move(item.expr));
+        }
+        outputs = proj_columns.size();
+
+        // A sort key naming an output sorts by it; one reading only selected columns
+        // reads their outputs. Any other is a hidden key: computed here, dropped above.
+        for (auto& item : stmt.order_by) {
+            if (item.output) {
+                const Column& out = proj_columns[*item.output];
+                if (auto* col = dynamic_cast<ColumnRef*>(item.expr.get())) {
+                    col->column_id = out.id;
+                } else {
+                    item.expr = ReferTo(out.name, out.id);  // a position
+                }
+            } else if (ReadsOnlyOutputs(item.expr.get(), output_of)) {
+                RemapColumns(item.expr.get(), output_of);
+            } else {
+                if (!parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, "ORDER BY a key that isn't selected isn't supported yet");
+                const Schema& input = current->output_schema;
+                proj_columns.emplace_back(DeriveColumnName(item.expr.get()), ResolveExprType(item.expr.get(), input, count_type), MayBeNull(*item.expr, input));
+                proj_columns.back().id = next_id++;
+                proj_exprs.push_back(std::exchange(item.expr, ReferTo(proj_columns.back().name, proj_columns.back().id)));
+            }
         }
 
         Schema proj_schema(std::move(proj_columns));
@@ -1259,27 +1632,79 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         proj->children.push_back(std::move(current));
         current = std::move(proj);
     }
+    const bool hidden_keys = current->output_schema.GetColumnCount() > outputs;
+
+    // DISTINCT groups by every output, by position, with no aggregate. Its sort keys
+    // name outputs only, so none is hidden, and they read the group columns.
+    if (stmt.distinct) {
+        if (hidden_keys) throw DatabaseException(sqlstate::kInternalError, "a DISTINCT query sorts by a key that isn't selected");
+        std::vector<Column> columns;
+        std::vector<std::unique_ptr<Expression>> keys;
+        std::unordered_map<uint32_t, uint32_t> group_of;
+        for (const Column& out : current->output_schema.GetColumns()) {
+            keys.push_back(ReferTo(out.name, out.id));
+            columns.push_back(out);
+            columns.back().id = next_id++;
+            group_of.emplace(out.id, columns.back().id);
+        }
+        for (auto& item : stmt.order_by) RemapColumns(item.expr.get(), group_of);
+
+        auto distinct = std::make_unique<AggregatePlanNode>(Schema(std::move(columns)));
+        distinct->group_by_exprs = std::move(keys);
+        distinct->children.push_back(std::move(current));
+        current = std::move(distinct);
+    }
 
     if (!stmt.order_by.empty()) {
-        // An item naming an output sorts by it; any other reads the outputs whose
-        // plain columns it names. An unselected column stays unbound and is refused.
-        for (auto& item : stmt.order_by) {
-            if (item.output) {
-                static_cast<ColumnRef*>(item.expr.get())->column_id = output_ids[*item.output];
-            } else {
-                RemapColumns(item.expr.get(), output_of);
-            }
-        }
         auto sort = std::make_unique<SortPlanNode>(current->output_schema, std::move(stmt.order_by));
         sort->children.push_back(std::move(current));
         current = std::move(sort);
     }
 
+    // DISTINCT ON keeps the first row of each run of the sort's leading keys.
+    // A LIMIT above it stays a plain limit, never the sort's top n.
+    if (distinct_on_keys > 0) {
+        const auto& sorted_by = static_cast<const SortPlanNode&>(*current).order_by;
+        std::vector<std::unique_ptr<Expression>> keys;
+        for (size_t i = 0; i < distinct_on_keys; ++i) keys.push_back(sorted_by[i].expr->Clone());
+        auto distinct_on = std::make_unique<DistinctOnPlanNode>(current->output_schema, std::move(keys));
+        distinct_on->children.push_back(std::move(current));
+        current = std::move(distinct_on);
+    }
 
-    if (stmt.limit.has_value()) {
-        auto limit_node = std::make_unique<LimitPlanNode>(current->output_schema, stmt.limit.value());
-        limit_node->children.push_back(std::move(current));
-        current = std::move(limit_node);
+
+    // LIMIT and OFFSET fold here, after every check Postgres makes first.
+    // No limit and no offset need no node.
+    if (stmt.limit || stmt.offset) {
+        RowCounts counts;
+        if (parallel_planning_) {
+            counts = FoldRowCounts(stmt.limit.get(), stmt.offset.get());
+        } else {
+            counts.limit = LimitCount(stmt.limit.get());
+            if (!counts.limit) throw DatabaseException(sqlstate::kInternalError, "the planner can't build a LIMIT other than a non-negative integer");
+        }
+        if (counts.limit || counts.offset > 0) {
+            auto limit_node = std::make_unique<LimitPlanNode>(current->output_schema, counts.limit.value_or(std::numeric_limits<int64_t>::max()));
+            limit_node->offset = counts.offset;
+            limit_node->no_limit = !counts.limit;
+            limit_node->children.push_back(std::move(current));
+            current = std::move(limit_node);
+        }
+    }
+
+    // A projection on top drops hidden keys, keeping the LIMIT a top n.
+    if (hidden_keys) {
+        std::vector<Column> columns;
+        std::vector<std::unique_ptr<Expression>> exprs;
+        for (uint32_t c = 0; c < outputs; ++c) {
+            const Column& inner = current->output_schema.GetColumn(c);
+            exprs.push_back(ReferTo(inner.name, inner.id));
+            columns.push_back(inner);
+            columns.back().id = next_id++;
+        }
+        auto drop = std::make_unique<ProjectionPlanNode>(Schema(std::move(columns)), std::move(exprs));
+        drop->children.push_back(std::move(current));
+        current = std::move(drop);
     }
 
     BindPlan(current.get());

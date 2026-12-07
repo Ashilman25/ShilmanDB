@@ -74,6 +74,7 @@ inline std::string FuncText(Aggregate::Func func) {
         case Aggregate::Func::AVG: return "AVG";
         case Aggregate::Func::MIN: return "MIN";
         case Aggregate::Func::MAX: return "MAX";
+        case Aggregate::Func::SUM_COUNTS: return "SUM_COUNTS";
     }
     return "?";
 }
@@ -102,7 +103,7 @@ inline std::string ExprText(const Expression* expr) {
         }
         case ExprType::AGGREGATE: {
             const auto* agg = static_cast<const Aggregate*>(expr);
-            return FuncText(agg->func) + "(" + (agg->arg ? ExprText(agg->arg.get()) : "*") + ")";
+            return FuncText(agg->func) + "(" + (agg->distinct ? "DISTINCT " : "") + (agg->arg ? ExprText(agg->arg.get()) : "*") + ")";
         }
         case ExprType::STAR:
             return "*";
@@ -204,7 +205,9 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
             detail("schema", SchemaText(n.output_schema));
             std::string keys;
             for (size_t i = 0; i < n.order_by.size(); ++i) {
-                keys += (i ? ", " : "") + ExprText(n.order_by[i].expr.get()) + (n.order_by[i].ascending ? " ASC" : " DESC");
+                const auto& item = n.order_by[i];
+                keys += (i ? ", " : "") + ExprText(item.expr.get()) + (item.ascending ? " ASC" : " DESC");
+                if (item.nulls_first) keys += *item.nulls_first ? " NULLS FIRST" : " NULLS LAST";
             }
             detail("keys", keys.empty() ? "none" : keys);
             break;
@@ -233,7 +236,25 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
             const auto& n = static_cast<const LimitPlanNode&>(node);
             line("Limit");
             detail("schema", SchemaText(n.output_schema));
-            detail("limit", std::to_string(n.limit));
+            detail("limit", n.no_limit ? "ALL" : std::to_string(n.limit));
+            if (n.offset != 0) detail("offset", std::to_string(n.offset));
+            break;
+        }
+        case PlanNodeType::DISTINCT_ON: {
+            const auto& n = static_cast<const DistinctOnPlanNode&>(node);
+            line("DistinctOn");
+            detail("schema", SchemaText(n.output_schema));
+            detail("keys", ExprListText(n.on_exprs));
+            break;
+        }
+        case PlanNodeType::VALUES: {
+            const auto& n = static_cast<const ValuesPlanNode&>(node);
+            line("Values");
+            detail("schema", SchemaText(n.output_schema));
+            detail("rows", std::to_string(n.rows.size()));
+            for (const auto& row : n.rows) {
+                if (!row.empty()) detail("row", ExprListText(row));
+            }
             break;
         }
         default:
@@ -263,7 +284,8 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
     if (const auto* lit = dynamic_cast<const Literal*>(expr)) return lit->value.type_;
     if (const auto* agg = dynamic_cast<const Aggregate*>(expr)) {
         switch (agg->func) {
-            case Aggregate::Func::COUNT: return TypeId::BIGINT;
+            case Aggregate::Func::COUNT:
+            case Aggregate::Func::SUM_COUNTS: return TypeId::BIGINT;
             case Aggregate::Func::SUM:
             case Aggregate::Func::AVG: return TypeId::DECIMAL;
             case Aggregate::Func::MIN:
@@ -349,6 +371,7 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
         case PlanNodeType::FILTER:
         case PlanNodeType::SORT:
         case PlanNodeType::LIMIT:
+        case PlanNodeType::DISTINCT_ON:
             counts = below[0];
             break;
         case PlanNodeType::HASH_JOIN:

@@ -45,6 +45,20 @@ static const std::unordered_map<std::string, TokenType> kKeywords = {
     {"OUTER", TokenType::OUTER},
     {"RIGHT", TokenType::RIGHT},
     {"FULL", TokenType::FULL},
+    {"DISTINCT", TokenType::DISTINCT},
+    {"OFFSET", TokenType::OFFSET},
+    {"FETCH", TokenType::FETCH},
+    {"FIRST", TokenType::FIRST},
+    {"NEXT", TokenType::NEXT},
+    {"ROW", TokenType::ROW},
+    {"ROWS", TokenType::ROWS},
+    {"ONLY", TokenType::ONLY},
+    {"ALL", TokenType::ALL},
+    {"TIES", TokenType::TIES},
+    {"NULLS", TokenType::NULLS},
+    {"LAST", TokenType::LAST},
+    {"TRUE", TokenType::TRUE_LITERAL},
+    {"FALSE", TokenType::FALSE_LITERAL},
 };
 
 Lexer::Lexer(const std::string& input) : input_(input) {}
@@ -162,10 +176,10 @@ Token Lexer::ReadIdentifier() {
 
     auto it = kKeywords.find(upper);
     if (it != kKeywords.end()) {
-        return {it->second, std::move(upper), start_line, start_col};
+        return {it->second, std::move(upper), start_line, start_col, std::move(ident)};
     }
 
-    return {TokenType::IDENTIFIER, std::move(ident), start_line, start_col};
+    return {TokenType::IDENTIFIER, ident, start_line, start_col, std::move(ident)};
 }
 
 

@@ -19,7 +19,7 @@ bool ColumnMayBeNull(const ColumnRef& col, const Schema& input) {
 }  // namespace
 
 bool AggregateMayBeNull(Aggregate::Func func, const Expression* arg, const Schema& input, bool global_aggregate) {
-    if (func == Aggregate::Func::COUNT) return false;
+    if (func == Aggregate::Func::COUNT || func == Aggregate::Func::SUM_COUNTS) return false;
     return global_aggregate || (arg != nullptr && MayBeNull(*arg, input, global_aggregate));
 }
 

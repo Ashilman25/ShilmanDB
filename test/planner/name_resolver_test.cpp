@@ -185,8 +185,9 @@ TEST_F(NameResolverTest, UnknownColumn) {
     EXPECT_EQ(ErrorOf("SELECT zz FROM t"), "42703 column \"zz\" does not exist");
     EXPECT_EQ(ErrorOf("SELECT t.zz FROM t"), "42703 column t.zz does not exist");
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE e = 1"), "42703 column \"e\" does not exist");
-    // Postgres sorts by a column that isn't selected; it's refused with 42703 until it's supported.
-    EXPECT_EQ(ErrorOf("SELECT id FROM t ORDER BY k"), "42703 column 'k' is not bound");
+    // A column that isn't selected sorts as a hidden key, as in Postgres.
+    EXPECT_EQ(OrderedRowsOf("SELECT id FROM t ORDER BY k DESC, id"), (std::vector<std::string>{"4", "3", "1", "2"}));
+    EXPECT_EQ(ErrorOf("SELECT id FROM t ORDER BY zz"), "42703 column \"zz\" does not exist");
 }
 
 TEST_F(NameResolverTest, QualifierNamingNoTable) {

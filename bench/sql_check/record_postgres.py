@@ -18,6 +18,10 @@ REPO = HERE.parents[1]
 SQL_DIR = REPO / "test" / "sql"
 FIXTURES = SQL_DIR / "fixtures"
 ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
+PAGING = re.compile(r"\b(LIMIT|OFFSET|FETCH)\b", re.IGNORECASE)
+DISTINCT_ON = re.compile(r"\bDISTINCT\s+ON\b", re.IGNORECASE)
+# Hash aggregates off in the reversed database, so a tie behind GROUP BY can move.
+NO_HASH_AGGREGATES = "SELECT set_config('enable_hashagg', 'off', false)"
 
 Run = Callable[[str], Tuple[List[int], List[List[Optional[str]]]]]
 
@@ -76,8 +80,37 @@ def read_fixtures(directory: Path = FIXTURES) -> List:
     return out
 
 
+# The fixtures with every table's rows in reverse order.
+def reversed_fixtures(tables: Sequence) -> List:
+    return [replace(t, rows=list(reversed(t.rows))) for t in tables]
+
+
+# True when a block's rows could depend on the order rows are stored in.
+def order_sensitive(case) -> bool:
+    return case.kind == "query" and (case.ordered or bool(PAGING.search(case.sql)) or bool(DISTINCT_ON.search(case.sql)))
+
+
+# Stops when the block answers differently over the reversed tables: its order isn't total.
+def check_reversed(reversed_run: Run, item, oids: Sequence[int], rows, where: str) -> None:
+    try:
+        reversed_oids, raw = reversed_run(item.sql)
+        reversed_rows = nc.answer_rows(raw, reversed_oids, item.ordered)
+    except (nc.Refused, ValueError) as e:
+        raise Stop(f"{where}: over the tables in reverse row order Postgres gave no answer ({e})") from e
+    
+    if list(reversed_oids) != list(oids) or reversed_rows != rows:
+        if item.ordered:
+            why = "its ORDER BY isn't a total order"
+        elif PAGING.search(item.sql):
+            why = "its LIMIT or OFFSET picks rows the query doesn't fix"
+        else:
+            why = "its DISTINCT ON keeps rows the query doesn't fix"
+        raise Stop(f"{where}: the answer changes when the tables' rows come in reverse order, so {why}")
+
+
 # The items with each query block's rows from Postgres; error blocks are checked only.
-def record_items(run: Run, items: Sequence, name: str) -> List:
+# With reversed_run, order-sensitive blocks must answer the same over the reversed tables.
+def record_items(run: Run, items: Sequence, name: str, reversed_run: Optional[Run] = None) -> List:
     out = []
     for item in items:
         if isinstance(item, str):
@@ -106,13 +139,15 @@ def record_items(run: Run, items: Sequence, name: str) -> List:
             rows = nc.answer_rows(raw, oids, item.ordered)
         except ValueError as e:
             raise Stop(f"{where}: {e}") from e
+        if reversed_run is not None and order_sensitive(item):
+            check_reversed(reversed_run, item, oids, rows, where)
         out.append(replace(item, rows=rows, columns=len(oids)))
     return out
 
 
 # Each file with its recorded items, in the order given.
-def record_files(run: Run, files: Sequence[Path]) -> List[Tuple[Path, List]]:
-    return [(Path(f), record_items(run, sql_file.read(f), shown(f))) for f in files]
+def record_files(run: Run, files: Sequence[Path], reversed_run: Optional[Run] = None) -> List[Tuple[Path, List]]:
+    return [(Path(f), record_items(run, sql_file.read(f), shown(f), reversed_run)) for f in files]
 
 
 # Writes every file, rendering them all first, so a refusal writes nothing.
@@ -144,10 +179,14 @@ def default_files() -> List[Path]:
     return sorted(SQL_DIR.rglob("*.test"))
 
 
-# Loads the fixtures into a scratch database and records every file.
+# Loads the fixtures into a scratch database, and in reverse row order into a second one,
+# and records every file.
 def record(port: int, files: Sequence[Path]) -> List[Tuple[Path, List]]:
-    with nc.scratch_runner(port, f"sql_check_{os.getpid()}", read_fixtures()) as run:
-        return record_files(run, files)
+    tables = read_fixtures()
+    with nc.scratch_runner(port, f"sql_check_{os.getpid()}", tables) as run, \
+            nc.scratch_runner(port, f"sql_check_{os.getpid()}_reversed", reversed_fixtures(tables)) as reversed_run:
+        reversed_run(NO_HASH_AGGREGATES)
+        return record_files(run, files, reversed_run)
 
 
 def _summary(recorded: Sequence[Tuple[Path, List]]) -> str:

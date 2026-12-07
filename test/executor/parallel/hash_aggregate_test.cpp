@@ -1387,20 +1387,22 @@ TEST_F(ParallelHashAggregateTest, CountPastInt32Max) {
 
 TEST_F(ParallelHashAggregateTest, IntendedDifferencesFromToday) {
     LoadSmall();
-    const std::string aggregate_error = "Cannot evaluate AGGREGATE or STAR expression in this context";
+    const std::string refused = "HAVING with an aggregate isn't supported yet";
 
-    // Today's planner leaves an aggregate in HAVING unrewritten: today throws once a group
-    // reaches the filter, and gives no rows without one. Here it's refused when compiled.
+    // The reference's bare planner refuses an aggregate in HAVING; the database's planner
+    // computes it in the aggregate and filters on its column.
     const std::string empty = "SELECT x, COUNT(*) FROM e WHERE x < -1000000 GROUP BY x HAVING COUNT(*) > 0";
-    EXPECT_TRUE(Reference(empty).tuples.empty());
-    EXPECT_EQ(ErrorOf([&] { (void)Run(empty, ExecutionMode::PARALLEL); }), aggregate_error);
+    EXPECT_EQ(ErrorOf([&] { (void)Reference(empty); }), refused);
+    EXPECT_TRUE(Run(empty, ExecutionMode::PARALLEL).tuples.empty());
     const std::string with_rows = "SELECT x, COUNT(*) FROM e GROUP BY x HAVING COUNT(*) > 0";
-    EXPECT_EQ(ErrorOf([&] { (void)Reference(with_rows); }), aggregate_error);
-    EXPECT_EQ(ErrorOf([&] { (void)Run(with_rows, ExecutionMode::PARALLEL); }), aggregate_error);
+    EXPECT_EQ(ErrorOf([&] { (void)Reference(with_rows); }), refused);
+    EXPECT_EQ(Run(with_rows, ExecutionMode::PARALLEL).tuples.size(), 100u);
 
-    // The planner gives a GROUP BY expression no output column, so it's refused here.
-    EXPECT_EQ(ErrorOf([&] { (void)Run("SELECT x + 1, COUNT(*) FROM e GROUP BY x + 1", ExecutionMode::PARALLEL); }),
-              "the parallel executor groups only by plain columns");
+    // A GROUP BY expression is an output column of its own.
+    const QueryResult by_expression = Run("SELECT x / 10 + 1, COUNT(*) FROM e GROUP BY x / 10 + 1 ORDER BY 1", ExecutionMode::PARALLEL);
+    ASSERT_EQ(by_expression.tuples.size(), 10u);
+    EXPECT_EQ(by_expression.tuples[0].GetValue(by_expression.schema, 0).integer_, 1);
+    EXPECT_EQ(by_expression.tuples[0].GetValue(by_expression.schema, 1).bigint_, 10);
 }
 
 //  Hash collisions and double ties
@@ -2801,6 +2803,56 @@ TEST_F(ParallelHashAggregateSpillTest, EmptyInputKeepsTheNullRow) {
                 EXPECT_EQ(got.files, 0u) << c.label << ", " << threads << " threads";
             }
         }
+    }
+}
+
+TEST_F(ParallelHashAggregateSpillTest, SumCountsAddsCountsAndMerges) {
+    // Slot 0 holds partial counts: SUM_COUNTS adds them as COUNT adds rows, merged
+    // and spilled alike; over no rows it gives 0, never NULL.
+    constexpr uint32_t kRows = 30000;
+    const AggRowMaker make = [](uint32_t i) {
+        AggRow r;
+        r.k = static_cast<int64_t>(i * 7 % 50) + 1;
+        r.d = 9000 + (i * 37) % 3000;
+        return r;
+    };
+    std::map<int64_t, std::pair<int64_t, int64_t>> by_key;
+    int64_t total = 0;
+    for (uint32_t i = 0; i < kRows; ++i) {
+        const AggRow r = make(i);
+        by_key[r.d].first += r.k;
+        ++by_key[r.d].second;
+        total += r.k;
+    }
+    const auto row_of = [](std::initializer_list<int64_t> cells) {
+        OutRow row;
+        for (int64_t cell : cells) AppendRaw(row.exact, &cell, sizeof(cell));
+        return row;
+    };
+    std::vector<OutRow> grouped;
+    for (const auto& [key, sums] : by_key) grouped.push_back(row_of({key, sums.first, sums.second}));
+    const std::vector<OutRow> global = {row_of({total, int64_t{kRows}})};
+
+    const std::vector<std::pair<Func, int>> aggs = {{Func::SUM_COUNTS, 0}, {Func::COUNT, -1}};
+    const AggData data{kRows, make};
+    for (const auto& [c, want] : {std::make_pair(AggCase{{5}, aggs, "grouped"}, grouped), std::make_pair(AggCase{{}, aggs, "global"}, global)}) {
+        EXPECT_EQ(AggregateOutputType(Func::SUM_COUNTS, SpecOf(c).args[0].get()), kBig);
+        for (const unsigned threads : {1u, kSpillThreads}) {
+            EXPECT_EQ(GroupDifference(RunAgg(c, data, Unspilled(threads)).rows, want), "") << c.label << ", " << threads << " threads";
+            for (const AggSpillConfig& cfg : {Everything(threads), FloorsOnly(threads, kWorkerMinimumBytes)}) {
+                const AggSpillResult got = RunAgg(c, data, cfg);
+                EXPECT_EQ(GroupDifference(got.rows, want), "") << c.label << ", " << threads << " threads";
+                EXPECT_GT(got.written, 0u) << c.label << ", " << threads << " threads";
+            }
+        }
+    }
+
+    // No rows: the global row's SUM_COUNTS is 0, like its COUNT.
+    const AggData none{0, [](uint32_t) { return AggRow{}; }};
+    const AggCase empty{{}, aggs, "empty global"};
+    for (const unsigned threads : {1u, kSpillThreads}) {
+        EXPECT_EQ(GroupDifference(RunAgg(empty, none, Unspilled(threads)).rows, {row_of({0, 0})}), "") << threads << " threads";
+        EXPECT_EQ(GroupDifference(RunAgg(empty, none, Everything(threads)).rows, {row_of({0, 0})}), "") << threads << " threads";
     }
 }
 

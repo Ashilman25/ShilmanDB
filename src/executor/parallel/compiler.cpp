@@ -2,15 +2,18 @@
 #include "catalog/catalog.hpp"
 #include "common/exception.hpp"
 #include "executor/parallel/basic_operators.hpp"
+#include "executor/parallel/distinct_on.hpp"
 #include "executor/parallel/expression.hpp"
 #include "executor/parallel/hash_aggregate.hpp"
 #include "executor/parallel/hash_join.hpp"
 #include "executor/parallel/nested_loop_join.hpp"
 #include "executor/parallel/scan_source.hpp"
 #include "executor/parallel/sort.hpp"
+#include "executor/parallel/values_source.hpp"
 #include "planner/nullability.hpp"
 #include <algorithm>
 #include <cassert>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -32,6 +35,8 @@ const char* PlanNodeTypeName(PlanNodeType type) {
         case PlanNodeType::AGGREGATE: return "AGGREGATE";
         case PlanNodeType::PROJECTION: return "PROJECTION";
         case PlanNodeType::LIMIT: return "LIMIT";
+        case PlanNodeType::DISTINCT_ON: return "DISTINCT_ON";
+        case PlanNodeType::VALUES: return "VALUES";
     }
     return "UNKNOWN";
 }
@@ -241,6 +246,13 @@ bool BuildsLeft(const HashJoinPlanNode& join) {
     return join.est_left_rows >= 0 && join.est_right_rows >= 0 && join.est_left_rows < join.est_right_rows;
 }
 
+// A LIMIT's row count and offset, never negative; no limit is the largest uint64_t.
+std::pair<uint64_t, uint64_t> LimitRows(const LimitPlanNode& limit) {
+    const auto offset = static_cast<uint64_t>(std::max<int64_t>(limit.offset, 0));
+    if (limit.no_limit) return {std::numeric_limits<uint64_t>::max(), offset};
+    return {static_cast<uint64_t>(std::max<int64_t>(limit.limit, 0)), offset};
+}
+
 // A pipeline being built, the limits inside it, and its operators that may
 // answer HAVE_MORE_OUTPUT.
 struct Building {
@@ -314,12 +326,16 @@ private:
             }
             case PlanNodeType::SORT:
                 return Sort(static_cast<const SortPlanNode&>(node), needed, nullptr);
+            case PlanNodeType::DISTINCT_ON:
+                return DistinctOn(static_cast<const DistinctOnPlanNode&>(node), needed);
             case PlanNodeType::NESTED_LOOP_JOIN:
                 return NestedLoopJoin(static_cast<const NestedLoopJoinPlanNode&>(node), needed);
             case PlanNodeType::HASH_JOIN:
                 return HashJoin(static_cast<const HashJoinPlanNode&>(node), needed);
             case PlanNodeType::AGGREGATE:
                 return HashAggregate(static_cast<const AggregatePlanNode&>(node));
+            case PlanNodeType::VALUES:
+                return Values(static_cast<const ValuesPlanNode&>(node), needed);
             default:
                 break;
         }
@@ -377,6 +393,22 @@ private:
         return layout;
     }
 
+    // Rows of constants in one morsel; no page is read. Slot k holds needed[k],
+    // typed as a scan types that column, so what reads it compiles the same.
+    InputLayout Values(const ValuesPlanNode& values, const std::vector<uint32_t>& needed) {
+        InputLayout layout;
+        layout.slot_of_column.assign(values.output_schema.GetColumnCount(), -1);
+        for (size_t k = 0; k < needed.size(); ++k) {
+            const Column& column = values.output_schema.GetColumn(needed[k]);
+            layout.slot_of_column[needed[k]] = static_cast<int>(k);
+            layout.slot_types.push_back(VTypeOf(column.storage_type));
+            layout.slot_precision.push_back(column.storage_type.id == ColumnTypeId::NUMERIC ? column.storage_type.precision : 0);
+            layout.slot_nullable.push_back(column.nullable ? 1 : 0);
+        }
+        SetSource(MakeValuesSource(values.rows.size(), layout.slot_types), &values);
+        return layout;
+    }
+
     // The batch passes through, so the filter's layout is its child's.
     // Columns only the predicate reads ride upward too, so a sink that keeps
     // its input must copy just the columns it needs, never every slot.
@@ -412,19 +444,37 @@ private:
         return out;
     }
 
-    // A result sink in this pipeline watches the counter, stopping workers at the limit.
+    // A result sink in this pipeline watches the counter, stopping workers at
+    // offset + limit. Which rows the offset skips is unspecified.
     InputLayout Limit(const LimitPlanNode& limit, const std::vector<uint32_t>& needed) {
         const InputLayout layout = Build(*limit.children[0], needed);
-        auto op = std::make_unique<LimitOperator>(static_cast<uint64_t>(std::max<int64_t>(limit.limit, 0)));
+        const auto [count, offset] = LimitRows(limit);
+        auto op = std::make_unique<LimitOperator>(count, offset);
         current_.limits.push_back(op.get());
         AddOperator(std::move(op), &limit);
         return layout;
     }
 
+    // Runs in the pipeline its sort starts, whose one ordered morsel makes the runs it
+    // reads. The batch passes through, so its layout is the sort's.
+    InputLayout DistinctOn(const DistinctOnPlanNode& node, const std::vector<uint32_t>& needed) {
+        if (node.children[0]->type != PlanNodeType::SORT) {
+            throw DatabaseException(sqlstate::kInternalError, "the parallel executor runs DISTINCT ON only right above its sort");
+        }
+        std::vector<uint32_t> child_needed = needed;
+        for (const auto& key : node.on_exprs) CollectColumns(*key, child_needed);
+        const InputLayout layout = Build(*node.children[0], child_needed);
+
+        std::vector<std::unique_ptr<CompiledExpr>> keys;
+        for (const auto& key : node.on_exprs) keys.push_back(CompiledExpr::Compile(*key, layout));
+        AddOperator(std::make_unique<DistinctOnOperator>(std::move(keys)), &node);
+        return layout;
+    }
+
     // A breaker: the child's pipeline ends in the sort's sink, and the next pipeline
-    // starts from its source. Slot k holds needed[k]; a LIMIT above becomes its top n,
-    // reporting the rows the top n hands up. Its own time is only the result
-    // sink's, when it is the root.
+    // starts from its source. Slot k holds needed[k]; a LIMIT above becomes its top n
+    // of limit + offset rows, the source dropping the offset's, and reports the rows
+    // handed up. Its own time is only the result sink's, when it is the root.
     InputLayout Sort(const SortPlanNode& sort, const std::vector<uint32_t>& needed, const LimitPlanNode* limit) {
         std::vector<uint32_t> child_needed = needed;
         for (const auto& item : sort.order_by) CollectColumns(*item.expr, child_needed);
@@ -434,8 +484,19 @@ private:
         for (const auto& item : sort.order_by) {
             spec.keys.push_back(CompiledExpr::Compile(*item.expr, in));
             spec.ascending.push_back(item.ascending);
+            spec.nulls_first.push_back(item.nulls_first.value_or(!item.ascending));
         }
-        if (limit != nullptr) spec.limit = limit->limit;
+        if (limit != nullptr) {
+            // LIMIT 0 keeps nothing, so its top n holds no row for the offset.
+            const auto [count, offset] = LimitRows(*limit);
+            constexpr auto kLargest = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+            if (count == 0) {
+                spec.limit = 0;
+            } else {
+                if (!limit->no_limit) spec.limit = static_cast<int64_t>(std::min(SaturatingAdd(count, offset), kLargest));
+                spec.offset = offset;
+            }
+        }
         InputLayout out;
         out.slot_of_column.assign(sort.output_schema.GetColumnCount(), -1);
         for (uint32_t c : needed) {
@@ -511,7 +572,8 @@ private:
         // What the aggregate may emit as NULL, beside what the plan says.
         for (size_t k = 0; k < key_count; ++k) out.slot_nullable[k] |= spec.key_nullable[k];
         for (size_t i = 0; i < agg_count; ++i) {
-            if (agg.aggregate_funcs[i] != Aggregate::Func::COUNT && (spec.global || spec.arg_nullable[i] != 0)) out.slot_nullable[key_count + i] = 1;
+            const bool counts = agg.aggregate_funcs[i] == Aggregate::Func::COUNT || agg.aggregate_funcs[i] == Aggregate::Func::SUM_COUNTS;
+            if (!counts && (spec.global || spec.arg_nullable[i] != 0)) out.slot_nullable[key_count + i] = 1;
         }
 
         auto parts = MakeHashAggregate(std::move(spec));

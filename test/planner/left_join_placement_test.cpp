@@ -412,11 +412,20 @@ TEST_F(LeftJoinPlacementTest, SharedColumnNamesInALeftQueryResolve) {
     const std::string alias = "SELECT p.p_v AS id, q.q_w FROM p LEFT JOIN q ON p.p_v = q.q_p ORDER BY id";
     EXPECT_EQ(RowsAt(alias), (std::vector<std::string>{"10|100", "10|200", "20|NULL", "30|300"}));
     EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(alias); }), "no error");
-    // Sorting by a column or an aggregate that isn't selected is refused, for now.
-    EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL("SELECT p.p_v AS id FROM p LEFT JOIN q ON p.p_v = q.q_p ORDER BY q.id"); }),
-              "column 'id' is not bound");
-    EXPECT_EQ(ErrorOf([&] { (void)db_->ExecuteSQL("SELECT p.p_v, COUNT(*) FROM p LEFT JOIN q ON p.p_v = q.q_p GROUP BY p.p_v ORDER BY COUNT(q.id)"); }),
-              "column 'count_id' is not bound");
+    // A column or an aggregate that isn't selected sorts as a hidden key; NULL last ascending.
+    const auto in_order = [&](const std::string& sql) {
+        const QueryResult result = db_->ExecuteSQL(sql);
+        std::vector<std::string> rows;
+        for (const Tuple& tuple : result.tuples) {
+            std::string row;
+            for (uint32_t c = 0; c < result.schema.GetColumnCount(); ++c) row += (c > 0 ? "|" : "") + tuple.GetValue(result.schema, c).ToString();
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    };
+    EXPECT_EQ(in_order("SELECT p.p_v AS id FROM p LEFT JOIN q ON p.p_v = q.q_p ORDER BY q.id"), (std::vector<std::string>{"10", "10", "30", "20"}));
+    EXPECT_EQ(in_order("SELECT p.p_v, COUNT(*) FROM p LEFT JOIN q ON p.p_v = q.q_p GROUP BY p.p_v ORDER BY COUNT(q.id)"),
+              (std::vector<std::string>{"20|1", "30|1", "10|2"}));
 
     // Inner joins read the same way.
     EXPECT_TRUE(RowsAt("SELECT p.id FROM p JOIN q ON p.id = q.q_p WHERE q.id IS NULL").empty());

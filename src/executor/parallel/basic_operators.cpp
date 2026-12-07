@@ -59,25 +59,37 @@ OpResult ProjectionOperator::Execute(Batch& in, Batch& out, LocalState* local) c
     return OpResult::NEED_INPUT;
 }
 
-// A compare-and-swap loop, so racing workers never take more than the limit.
-uint64_t LimitCounter::Reserve(uint64_t wanted) const {
-    uint64_t taken = taken_.load(std::memory_order_relaxed);
+// A compare-and-swap loop, so racing workers take runs that never overlap or pass the end.
+LimitTake LimitCounter::Take(uint64_t wanted) const {
+    uint64_t first = taken_.load(std::memory_order_relaxed);
+    uint64_t granted = 0;
     for (;;) {
-        if (taken >= limit_) return 0;
-        const uint64_t granted = std::min(wanted, limit_ - taken);
-        if (taken_.compare_exchange_weak(taken, taken + granted, std::memory_order_relaxed)) return granted;
+        if (first >= end_) return {};
+        granted = std::min(wanted, end_ - first);
+        if (taken_.compare_exchange_weak(first, first + granted, std::memory_order_relaxed)) break;
     }
+    const uint64_t skipped = first < offset_ ? std::min(granted, offset_ - first) : 0;
+    return {skipped, granted - skipped};
 }
 
-// Keeps the first rows the counter grants, then hands the batch on by swapping.
+// Keeps the rows the counter keeps, then hands the batch on by swapping.
+// Rows the offset skips come first, so the kept ones shift to the front.
 OpResult LimitOperator::Execute(Batch& in, Batch& out, LocalState*) const {
     const uint32_t active = in.Active();
-    const auto granted = static_cast<uint32_t>(counter_.Reserve(active));
-    if (granted < active) {
+    const LimitTake take = counter_.Take(active);
+    
+    const auto skipped = static_cast<uint32_t>(take.skipped);
+    const auto kept = static_cast<uint32_t>(take.kept);
+
+    if (skipped > 0) {
+        uint16_t* rows = in.sel.Data();
+        std::copy(rows + skipped, rows + skipped + kept, rows);
+        in.sel.Resize(kept);
+    } else if (kept < active) {
         if (in.sel.IsAll()) {
-            in.sel.SetAll(granted);
+            in.sel.SetAll(kept);
         } else {
-            in.sel.Resize(granted);
+            in.sel.Resize(kept);
         }
     }
     std::swap(in, out);

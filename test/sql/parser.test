@@ -1,6 +1,6 @@
 # Precedence: BETWEEN, IN and LIKE bind tighter than comparisons, as in Postgres.
 # Arithmetic binds tighter still; IS, NOT, AND and OR bind looser.
-# There is no TRUE literal yet, so a comparison such as (k = 1) stands in for a boolean.
+# A comparison such as (k = 1) stands in for a boolean.
 
 # BETWEEN, IN and LIKE on the left of a comparison
 
@@ -169,3 +169,119 @@ SELECT id FROM t WHERE name BETWEEN 'a' AND 'c' NOT LIKE 'a%'
 
 error 42601 NOT IN after LIKE
 SELECT id FROM t WHERE name LIKE 'a%' NOT IN ('apple')
+
+# Comparisons don't chain, as in Postgres
+
+error 42601 a comparison chained to another
+SELECT id FROM t WHERE id = k = b
+
+error 42601 two less-thans in a row
+SELECT id FROM t WHERE id < k < b
+
+# A bare star only stands alone or inside COUNT
+
+error 42601 a star in parentheses inside COUNT
+SELECT COUNT((*)) FROM t
+
+error 42601 a star inside arithmetic
+SELECT COUNT(id + *) FROM t
+
+error 42601 a star in parentheses as a select item
+SELECT (*) FROM t
+
+# TRUE and FALSE
+
+query o TRUE and FALSE as values
+SELECT id, true, FALSE FROM t WHERE id < 3 ORDER BY id
+---- 3
+1|1|0
+2|1|0
+
+query o WHERE true with another term
+SELECT id FROM t WHERE true AND id < 4 ORDER BY id
+---- 1
+1
+2
+3
+
+query o a comparison against TRUE
+SELECT id FROM t WHERE (k = 1) = true ORDER BY id
+---- 1
+1
+2
+
+# Paging, DISTINCT and NULLS words in the wrong places
+
+error 42601 LIMIT with FETCH
+SELECT id FROM t LIMIT 1 FETCH FIRST 1 ROWS ONLY
+
+error 42601 FETCH with LIMIT
+SELECT id FROM t FETCH FIRST 1 ROWS ONLY LIMIT 1
+
+error 42601 two LIMITs
+SELECT id FROM t LIMIT 1 LIMIT 2
+
+error 42601 two OFFSETs
+SELECT id FROM t OFFSET 1 OFFSET 2
+
+error 42601 an expression before ROWS
+SELECT id FROM t OFFSET 1 + 0 ROWS
+
+error 42601 an expression as the FETCH count
+SELECT id FROM t FETCH FIRST 1 + 1 ROWS ONLY
+
+error 42601 FETCH without ONLY
+SELECT id FROM t ORDER BY id FETCH FIRST 1 ROWS
+
+error 42601 LIMIT with a comma
+SELECT id FROM t LIMIT 1, 2
+
+error 42601 a star after DISTINCT inside COUNT
+SELECT COUNT(DISTINCT *) FROM t
+
+error 42601 DISTINCT ON without parentheses
+SELECT DISTINCT ON id id FROM t
+
+error 42601 NULLS FIRST before DESC
+SELECT id FROM t ORDER BY id NULLS FIRST DESC
+
+error 42601 OFFSET as a column name
+SELECT offset FROM t
+
+# Words that stay names
+
+query o non-reserved words as aliases
+SELECT rows.id first, rows.k last, rows.b nulls FROM t rows WHERE rows.id < 4 ORDER BY first
+---- 3
+1|1|3000000000
+2|1|-7
+3|2|\N
+
+error 42703 a reserved word as a column after a dot
+SELECT t.distinct FROM t
+
+# TRUE and FALSE are never positions
+
+error 42601 ORDER BY TRUE
+SELECT id FROM t ORDER BY true
+
+error 42601 ORDER BY FALSE after a column
+SELECT id FROM t ORDER BY id, false DESC
+
+query o an expression over TRUE in ORDER BY
+SELECT id FROM t WHERE id < 4 ORDER BY NOT true, id
+---- 1
+1
+2
+3
+
+error 42804 LIMIT TRUE
+SELECT id FROM t LIMIT true
+
+# An aggregate other than COUNT over a star
+
+error 42883 SUM over a star
+SELECT SUM(*) FROM t
+
+error 42883 MAX over a star
+SELECT k, MAX(*) FROM t GROUP BY k

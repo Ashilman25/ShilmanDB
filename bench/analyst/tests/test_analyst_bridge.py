@@ -236,6 +236,31 @@ def test_real_bridge_types_profile_and_escaping(tmp_path):
 
 
 @needs_bridge
+def test_real_bridge_select_without_from_and_a_folded_where(tmp_path):
+    with mod.Bridge(_tiny(tmp_path)) as b:
+        one = b.query("SELECT 1 + 2 AS x")
+        assert one["ok"] is True and one["rows"] == [[3]] and [c["type"] for c in one["columns"]] == ["INTEGER"]
+        join = one["profile"]["join"]
+        assert join["tables"] == [] and join["order"] == [] and join["source"] == "single_table"
+        assert join["est_scan_rows"] == [] and join["est_step_rows"] == [] and join["edges"] == []
+        assert one["profile"]["step_rows"] == [] and one["profile"]["scan_rows"] == []
+        assert [o["name"] for o in one["profile"]["operators"]] == ["Projection", "Values"]
+
+        # A WHERE that folds to false reads nothing: the report keeps the tables, no order.
+        folded = b.query("SELECT COUNT(*) FROM t JOIN u ON tk = uk WHERE 1 = 0")
+        assert folded["ok"] is True and folded["rows"] == [[0]]
+        join = folded["profile"]["join"]
+        assert join["tables"] == ["t", "u"] and join["order"] == [] and join["est_scan_rows"] == [0, 0]
+        assert folded["profile"]["step_rows"] == [] and folded["profile"]["scan_rows"] == []
+        names = [o["name"] for o in folded["profile"]["operators"]]
+        assert "Values" in names and not any(n.startswith(("SeqScan", "IndexScan", "HashJoin", "NestedLoopJoin")) for n in names)
+
+        assert b.query("SELECT 1 WHERE false")["rows"] == []
+        assert b.query("SELECT COUNT(*) FROM u WHERE NULL")["rows"] == [[0]]
+        assert b.restarts == 0
+
+
+@needs_bridge
 def test_real_bridge_error_kinds(tmp_path):
     with mod.Bridge(_tiny(tmp_path)) as b:
         assert b.query("SELEC 1")["error"]["kind"] == "parse"

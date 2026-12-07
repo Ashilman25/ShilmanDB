@@ -189,18 +189,23 @@ struct SortColumns {
 struct SortLayout {
     std::vector<VType> key_types;
     std::vector<bool> ascending;         // one per key
+    std::vector<bool> nulls_first;       // one per key
     std::vector<VType> kept_types;
     std::optional<size_t> limit;         // the spec's limit, at least 0
+    size_t offset{0};                    // rows the source drops first
     std::vector<ValueArray> arrays;      // a run block's columns: keys, then kept
     std::vector<size_t> string_columns;  // which of those hold strings
     size_t key_bytes{0};                 // the keys' fixed bytes per row
     size_t row_bytes{0};                 // 8 per 64-bit value, 16 per wide decimal or string ref, plus 4
 
     // Types and estimates from the spec.
-    explicit SortLayout(const SortSpec& spec) : ascending(spec.ascending), kept_types(spec.types) {
+    explicit SortLayout(const SortSpec& spec) : ascending(spec.ascending), kept_types(spec.types), offset(spec.offset) {
         assert(spec.keys.size() == spec.ascending.size() && "one direction per key");
+        assert((spec.nulls_first.empty() || spec.nulls_first.size() == spec.keys.size()) && "one NULL order per key");
         assert(spec.columns.size() == spec.types.size() && "one type per kept column");
         for (const auto& key : spec.keys) key_types.push_back(key->Type());
+        nulls_first = spec.nulls_first;
+        if (nulls_first.empty()) std::transform(ascending.begin(), ascending.end(), std::back_inserter(nulls_first), [](bool asc) { return !asc; });
         if (spec.limit) limit = static_cast<size_t>(std::max<int64_t>(*spec.limit, 0));
         for (const VType& t : key_types) arrays.push_back(ArrayOf(t));
         for (const VType& t : kept_types) arrays.push_back(ArrayOf(t));
@@ -213,12 +218,19 @@ struct SortLayout {
     }
 
     // True when row a of x sorts first: keys as Value orders them, NaN last,
-    // then kept columns ascending. With kNulls, NULL after every value, NaN included:
-    // last ascending, first descending. The in-memory sort and the merge both use it.
+    // then kept columns ascending. With kNulls, a NULL key goes where nulls_first
+    // says, a NULL kept column after every value. The sort and merge both use it.
     template <bool kNulls>
     [[nodiscard]] bool Before(const SortColumns& x, uint32_t a, const SortColumns& y, uint32_t b) const {
         for (size_t i = 0; i < key_types.size(); ++i) {
-            const int c = CompareAt<kNulls>(x.keys[i], a, y.keys[i], b, key_types[i]);
+            if constexpr (kNulls) {
+                int n = 0;
+                if (EitherNull(x.keys[i], a, y.keys[i], b, n)) {
+                    if (n != 0) return (n > 0) == nulls_first[i];  // n > 0: only x is NULL
+                    continue;
+                }
+            }
+            const int c = CompareAt<false>(x.keys[i], a, y.keys[i], b, key_types[i]);
             if (c != 0) return ascending[i] ? c < 0 : c > 0;
         }
         for (size_t k = 0; k < kept_types.size(); ++k) {
@@ -833,7 +845,7 @@ struct SortSourceLocal : LocalState {
     std::unique_ptr<MergedRuns> merged;  // the newest merge pass, if runs were merged down
     std::unique_ptr<RunMerge> merge;     // the final merge; declared after what it reads
     std::vector<Pick> picks;
-    size_t emitted{0};
+    size_t emitted{0};                   // merged: rows taken so far, the offset's included
 };
 
 // Hands out the sorted rows in order, kBatchSize at a time, merging any runs.
@@ -858,10 +870,10 @@ public:
         return local;
     }
 
-    // Starts from the first sorted row; with runs, sets up their merge.
+    // Starts past the offset's rows; with runs, sets up their merge.
     void StartMorsel(size_t, LocalState& local) const override {
         auto& l = static_cast<SortSourceLocal&>(local);
-        l.next = 0;
+        l.next = layout_->offset;
         l.emitted = 0;
         if (!rows_->runs.empty()) StartMerge(l);
     }
@@ -892,23 +904,28 @@ private:
     }
 
     // Strings point into the merge's blocks, which last until the next call.
-    // When done, the blocks, merged files and slots go back.
+    // The offset's rows are merged and dropped first. When done, the blocks,
+    // merged files and slots go back.
     bool NextMerged(SortSourceLocal& l, Batch& out) const {
         if (!l.merge) return false;
-        const size_t left = RowsWanted() - l.emitted;
-        if (left > 0) l.merge->Next(std::min<size_t>(kBatchSize, left), kNoByteLimit, l.picks);
-        if (left == 0 || l.picks.empty()) {
-            l.merge.reset();
-            l.merged.reset();
-            l.reservation = MemoryReservation();
-            return false;
+        for (;;) {
+            const size_t left = RowsWanted() - l.emitted;
+            const size_t skip = l.emitted < layout_->offset ? layout_->offset - l.emitted : 0;
+            if (left > 0) l.merge->Next(std::min<size_t>({kBatchSize, left, skip > 0 ? skip : left}), kNoByteLimit, l.picks);
+            if (left == 0 || l.picks.empty()) {
+                l.merge.reset();
+                l.merged.reset();
+                l.reservation = MemoryReservation();
+                return false;
+            }
+            l.emitted += l.picks.size();
+            if (skip == 0) break;
         }
-        
+
         const auto n = static_cast<uint32_t>(l.picks.size());
         ShapeBatch(out, layout_->kept_types);
         out.Reset(n);
         for (size_t k = 0; k < layout_->kept_types.size(); ++k) GatherPicks(*l.merge, layout_->key_types.size() + k, l.picks, out.slots[k]);
-        l.emitted += n;
         return true;
     }
 

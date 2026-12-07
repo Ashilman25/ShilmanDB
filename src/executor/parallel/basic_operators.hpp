@@ -3,6 +3,7 @@
 #include "executor/parallel/pipeline.hpp"
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -36,27 +37,41 @@ private:
     std::vector<VType> types_;
 };
 
-// Rows a LIMIT has let through, shared by every worker; never more than the limit.
+// a + b, or the largest uint64_t when that passes it.
+[[nodiscard]] constexpr uint64_t SaturatingAdd(uint64_t a, uint64_t b) {
+    return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
+}
+
+// Rows a worker took from a LIMIT: it drops the first `skipped`,
+// then keeps the next `kept`.
+struct LimitTake {
+    uint64_t skipped{0};
+    uint64_t kept{0};
+};
+
+// Row numbers a LIMIT hands out, shared by every worker. Rows numbered
+// offset up to offset + limit are kept; then the counter is used up.
 class LimitCounter {
 public:
-    explicit LimitCounter(uint64_t limit) : limit_(limit) {}
+    explicit LimitCounter(uint64_t limit, uint64_t offset = 0) : offset_(offset), end_(SaturatingAdd(offset, limit)) {}
 
-    // Takes up to `wanted` of the rows left and returns how many it got.
+    // Takes the next run of up to `wanted` row numbers and says which are kept.
     // Const, so a shared operator can call it; the count is atomic.
-    [[nodiscard]] uint64_t Reserve(uint64_t wanted) const;
+    [[nodiscard]] LimitTake Take(uint64_t wanted) const;
 
-    // True once every row the limit allows is taken.
-    [[nodiscard]] bool Reached() const { return taken_.load(std::memory_order_relaxed) >= limit_; }
+    // True once every row the limit keeps is taken.
+    [[nodiscard]] bool Reached() const { return taken_.load(std::memory_order_relaxed) >= end_; }
 
 private:
-    const uint64_t limit_;
+    const uint64_t offset_;
+    const uint64_t end_;  // one past the last row kept; the largest uint64_t for no limit
     mutable std::atomic<uint64_t> taken_{0};
 };
 
-// Passes on rows until its counter is used up; the pipeline's sink watches the counter.
+// Passes on the rows its counter keeps; the pipeline's sink watches the counter.
 class LimitOperator : public Operator {
 public:
-    explicit LimitOperator(uint64_t limit) : counter_(limit) {}
+    explicit LimitOperator(uint64_t limit, uint64_t offset = 0) : counter_(limit, offset) {}
 
     [[nodiscard]] const LimitCounter& Counter() const { return counter_; }
 
