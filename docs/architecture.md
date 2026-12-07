@@ -27,7 +27,8 @@ A query takes this path through the engine:
   +-------------------+     | BindPlan, AssignReadColumns        |
       |                     +------------------------------------+
       |  physical plan tree: scans -> filters -> joins -> aggregate
-      |  -> HAVING filter -> projection -> sort -> limit
+      |  -> HAVING filter -> projection -> DISTINCT -> sort
+      |  -> DISTINCT ON -> limit / offset
       v
   +---------------------+
   |  Parallel executor  |  CompilePlan cuts the plan into pipelines;
@@ -188,7 +189,7 @@ A miss served from the OS file cache costs about 0.56 µs (*measured*), so on ca
 
 - `LoadColumnarTable` loads a table and commits it. Loading a table that already exists with the same columns replaces it atomically, its indexes rebuilt in the same commit.
 - `CreateIndex` builds a B+tree in row order and commits it.
-- `CreateTable` registers a table with no storage behind it. It can be planned (`ExplainJoinOrder`), but every read throws `table '<name>' was created but never loaded`, and loading over its name is refused.
+- `CreateTable` registers a table with no storage behind it. It can be planned (`ExplainJoinOrder`), but every read throws `table '<name>' was created but never loaded` (a query whose `WHERE` folds to false reads nothing, so it answers empty), and loading over its name is refused.
 
 **TableStats** is what the planner estimates with. The loader writes it into the file with the table:
 
@@ -211,9 +212,11 @@ A miss served from the OS file cache costs about 0.56 µs (*measured*), so on ca
 
 ## Parser (`src/parser/`)
 
-A hand-written lexer and a recursive descent parser turn a `SELECT` into a `SelectStatement`: the select list (expressions, aliases, `*` and `t.*`), `FROM` tables, `JOIN ... ON` clauses (`INNER` or `LEFT`), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT`.
+A hand-written lexer and a recursive descent parser turn a `SELECT` into a `SelectStatement`: `DISTINCT` or `DISTINCT ON (...)`, the select list (expressions, aliases, `*` and `t.*`), `FROM` tables (or none, as in `SELECT 1`), `JOIN ... ON` clauses (`INNER` or `LEFT`), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` (with `NULLS FIRST` / `NULLS LAST`), and `LIMIT` / `OFFSET` / `FETCH FIRST n ROWS ONLY`, whose counts are expressions.
 
-Expressions are `ColumnRef`, `Literal`, `BinaryOp` (comparisons, `AND`/`OR`, arithmetic, `LIKE`), `UnaryOp` (`NOT`, negation), `NullTest` (`IS [NOT] NULL`), `Aggregate` (COUNT, SUM, AVG, MIN, MAX), `StarExpr` and `CaseExpression`; the `NULL` literal is a `Literal` holding a NULL value. `NOT` binds below comparisons and `IS NULL`, as in Postgres, so `NOT a = 1` means `NOT (a = 1)`. `BETWEEN`, `IN` and `LIKE` bind tighter than comparisons, also as in Postgres, so `x BETWEEN 1 AND 2 = y` means `(x BETWEEN 1 AND 2) = y`. `BETWEEN` is rewritten to `>= AND <=` and `IN (...)` to a chain of `=` joined by `OR`. The negated forms work too: `NOT BETWEEN` and `NOT LIKE` wrap the same expression in `NOT`, and `NOT IN (...)` becomes a chain of `<>` joined by `AND`. `DATE 'YYYY-MM-DD'` becomes a date literal. Every node has `Clone()`. A syntax error is a `ParseException`, which names the line and column and carries SQLSTATE 42601 (see Engine, below).
+As in Postgres, some keywords are reserved and can never be a name (`DISTINCT`, `OFFSET`, `FETCH`, `ALL`, `TRUE`, `FALSE`, besides `SELECT`, `FROM` and the like), while others still work as names (`FIRST`, `LAST`, `NEXT`, `ROW`, `ROWS`, `ONLY`, `TIES`, `NULLS`). Comparisons don't chain (`a = b = c` is a syntax error), and a bare `*` stands only as a whole select item or in `COUNT(*)`.
+
+Expressions are `ColumnRef`, `Literal`, `BinaryOp` (comparisons, `AND`/`OR`, arithmetic, `LIKE`), `UnaryOp` (`NOT`, negation), `NullTest` (`IS [NOT] NULL`), `Aggregate` (COUNT, SUM, AVG, MIN, MAX, each also over `DISTINCT x`), `StarExpr` and `CaseExpression`; the `NULL` literal is a `Literal` holding a NULL value, and `TRUE` / `FALSE` are the integers 1 and 0 (until a real boolean type). `NOT` binds below comparisons and `IS NULL`, as in Postgres, so `NOT a = 1` means `NOT (a = 1)`. `BETWEEN`, `IN` and `LIKE` bind tighter than comparisons, also as in Postgres, so `x BETWEEN 1 AND 2 = y` means `(x BETWEEN 1 AND 2) = y`. `BETWEEN` is rewritten to `>= AND <=` and `IN (...)` to a chain of `=` joined by `OR`. The negated forms work too: `NOT BETWEEN` and `NOT LIKE` wrap the same expression in `NOT`, and `NOT IN (...)` becomes a chain of `<>` joined by `AND`. `DATE 'YYYY-MM-DD'` becomes a date literal. Every node has `Clone()`. A syntax error is a `ParseException`, which names the line and column and carries SQLSTATE 42601 (see Engine, below).
 
 SQL is read-only: tables come in through `Database::LoadTable`, not `CREATE` or `INSERT`.
 
@@ -227,6 +230,14 @@ scan (SeqScan or IndexScan) per table
   -> join tree (hash or nested loop joins, with filters for non-equality join conditions)
   -> Aggregate -> Filter (HAVING) -> Projection -> Sort -> Limit
 ```
+
+The one-query shapes fit around that spine:
+
+- **`ORDER BY` and `GROUP BY`** take an output's position (`ORDER BY 2`), an alias or an expression, by Postgres's two rules: `ORDER BY` reads an output name first, `GROUP BY` an input column first. A `GROUP BY` expression becomes a column of the aggregate. A sort key that isn't selected is computed as a hidden column and dropped by a projection above the sort. A column read outside an aggregate and not grouped is refused at planning (42803). `HAVING` may use any aggregate.
+- **`DISTINCT`** is a hash aggregate over the outputs with no aggregates, right above the projection. **`DISTINCT ON`** sorts by its keys and then the rest of `ORDER BY`, and a `DistinctOn` node above the sort keeps the first row of each key.
+- **`LIMIT` and `OFFSET`** are folded to numbers while planning, with Postgres's errors for bad values (a negative `LIMIT` is 2201W); the `Limit` node carries both.
+- **`COUNT(DISTINCT x)`** and the other distinct aggregates are two stacked aggregates: the lower one groups by the keys and `x`, the upper one aggregates per key. One distinct argument per query level.
+- **A `WHERE` term that reads no column** is worked out while planning: true is dropped, and false or NULL replaces the tables with an empty `Values` node, so nothing is read. `SELECT` with no `FROM` plans a `Values` node with one row.
 
 Every planner the database makes (`Database::MakePlanner`) plans with **parallel planning** on and the columnar scan prices below. The planner still has its older path (parallel planning off, the old scan prices), used only by the test reference.
 
@@ -310,7 +321,7 @@ The model is simple on purpose: one price for hits and misses, and positions ass
 
 ### What the planner reports
 
-`JoinOrderInfo` records the last join decision: the tables, the links between them, the order, who chose it (`JoinOrderSource`: `SINGLE_TABLE`, `CLASSICAL`, `LEARNED`, `LEARNED_REJECTED`, `FORCED` or `WRITTEN`, the last for a query with a `LEFT` join), and the row estimates per table and per join. `Database::ExplainJoinOrder` plans a query without running it and returns this. `QueryOptions::forced_join_order` makes the planner use a given order (it throws if that order would need a cross product, or, with a `LEFT` join, if it isn't the written order).
+`JoinOrderInfo` records the last join decision: the tables, the links between them, the order, who chose it (`JoinOrderSource`: `SINGLE_TABLE`, `CLASSICAL`, `LEARNED`, `LEARNED_REJECTED`, `FORCED` or `WRITTEN`, the last for a query with a `LEFT` join), and the row estimates per table and per join. `Database::ExplainJoinOrder` plans a query without running it and returns this. `QueryOptions::forced_join_order` makes the planner use a given order (it throws if that order would need a cross product, or, with a `LEFT` join, if it isn't the written order). A query with no `FROM`, or whose `WHERE` folds to false, plans no join: its report is `SINGLE_TABLE` with no order, and the learned model isn't asked.
 
 ## Parallel Executor (`src/executor/parallel/`)
 
@@ -343,11 +354,13 @@ Rows move in **batches** of up to 2,048 (`kBatchSize`). A batch holds one typed 
 |---|---|---|
 | Columnar scan (`ScanSource`) | Source | One row group per morsel: skips row groups the zone maps rule out, runs the fused filters, decodes only the columns the plan reads |
 | Index scan (`MakeIndexScanSource`) | Source | Walks a B+tree key range (cut into pieces walked on the worker pool), sorts the positions into row-group morsels; rows come out in position order |
-| Filter, Projection, Limit | Operator | Narrow the selection, compute output columns, stop after N rows |
+| Filter, Projection, Limit | Operator | Narrow the selection, compute output columns, skip the offset's rows and stop after N rows |
+| DistinctOn | Operator | Right above a sort's output: keeps a row only when its keys differ from the row before, carrying the last keys across batches |
+| Values | Source | The rows of a `Values` node: one row with no columns for `SELECT 1`, none for a `WHERE` folded to false |
 | Hash join | Sink (build), then operator (probe) | Builds a hash table from the input with the smaller row estimate, probes with the other; output is left columns then right. A `LEFT` join pads each left row nothing matched with NULLs: building the right side, per probe batch; building the left side, from a matched flag per build row, in an unmatched phase after the probe (and after any spilled partitions) |
 | Nested-loop join | Sink (right side), then operator | Keeps the right side in memory and checks every pair; a `LEFT` join pads each left row nothing matched, also when the right side is empty |
-| Hash aggregate | Sink, then source | Groups and accumulates COUNT, SUM, AVG, MIN, MAX |
-| Sort, top-n | Sink, then source | Sorts every row, or keeps only the first n with a heap |
+| Hash aggregate | Sink, then source | Groups and accumulates COUNT, SUM, AVG, MIN, MAX; also runs `DISTINCT` (groups with no aggregates) |
+| Sort, top-n | Sink, then source | Sorts every row, or keeps only the first n (the limit plus the offset) with a heap; each key sorts its NULLs first or last; the source drops the offset's rows |
 | Result sink (`ResultSink`) | Sink | Turns batches into the result's `Tuple`s |
 
 ### Memory limit and spilling
@@ -420,7 +433,7 @@ The main gaps today (all from the code):
 
 - **Only `LEFT` outer joins.** `LEFT [OUTER] JOIN` works with either build side, spilled or not, but a query with one runs its joins in written order (a query mixing inner and `LEFT` joins can get a slower plan). `RIGHT` and `FULL JOIN` are parse errors. NULLs themselves follow the SQL standard: queries read them, three-valued logic, aggregates that skip them (NULL over no rows, `COUNT` 0), one NULL group, NULLs last when sorting ascending, and indexes over the non-NULL keys.
 - **No NULL statistics.** `IS NULL` and `IS NOT NULL` are priced at flat rates, zone maps don't skip on them, and `IS NULL` scans the table.
-- **No functions** (`extract`, `substring`, casts), no `DISTINCT`, subqueries, `WITH`, set operations or window functions. A few shapes the parser accepts are refused with SQLSTATE 0A000, such as `GROUP BY` on an expression, `HAVING` with an aggregate and `ORDER BY` a column position.
+- **No functions** (`extract`, `substring`, casts), subqueries, `WITH`, set operations or window functions. A few shapes are refused with SQLSTATE 0A000, such as two `DISTINCT` aggregates over different arguments in one query level, a plain `AVG` beside a `DISTINCT` aggregate, and `FETCH ... WITH TIES`.
 - **Joins written in `WHERE`** are priced as joins, but the learned path's check counts only `ON` links, so such a query always gets the classical order.
 - **Read-only SQL.** No `CREATE`, `INSERT`, `UPDATE` or `DELETE`; tables are bulk-loaded.
 - **One query at a time,** and the buffer pool's single latch limits scaling past about 6-8 threads.
