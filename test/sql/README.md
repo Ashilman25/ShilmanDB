@@ -47,7 +47,7 @@ differs 12a answers: NUMERIC division by zero gives infinity
 SELECT m / 0 FROM t
 ```
 
-- **`query o`** compares rows in order (the SQL needs an `ORDER BY`); **`query u`** compares them as a multiset.
+- **`query o`** compares rows in order (the SQL needs an `ORDER BY` at its outermost level, not only inside brackets); **`query u`** compares them as a multiset.
 - **`error <SQLSTATE>`** means Postgres refuses the query with that code, so ShilmanDB must fail with it too. The message isn't compared.
 - **A label** after the flags names the case in messages.
 - **A block ends** at a blank line or the end of the file. Its SQL can take several lines.

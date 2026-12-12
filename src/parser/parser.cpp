@@ -74,26 +74,258 @@ static bool IsNumber(TokenType type) {
     return type == TokenType::INTEGER_LITERAL || type == TokenType::FLOAT_LITERAL;
 }
 
-// A name token spelling this word in any case, for words that aren't keywords yet
-static bool IsWord(const Token& token, const std::string& upper) {
-    if (token.type != TokenType::IDENTIFIER || token.value.size() != upper.size()) return false;
-    const auto same = [](char u, char c) { return u == std::toupper(static_cast<unsigned char>(c)); };
-    return std::equal(upper.begin(), upper.end(), token.value.begin(), same);
+// UNION, INTERSECT or EXCEPT
+static bool IsSetOperation(TokenType type) {
+    return type == TokenType::UNION || type == TokenType::INTERSECT || type == TokenType::EXCEPT;
+}
+
+// The operator's keyword, for refusals
+static const char* SetOpName(SetOpKind kind) {
+    switch (kind) {
+        case SetOpKind::UNION:
+            return "UNION";
+        case SetOpKind::INTERSECT:
+            return "INTERSECT";
+        case SetOpKind::EXCEPT:
+            return "EXCEPT";
+    }
+    return "?";
+}
+
+// A query in brackets where an expression goes, which isn't built yet
+[[noreturn]] static void RefuseSubquery(const Token& open) {
+    throw ParseException(sqlstate::kFeatureNotSupported, "a subquery in an expression isn't supported yet", open.line, open.column);
+}
+
+// True at a query's first word: SELECT, WITH, or VALUES before its first row
+bool Parser::AtQueryStart() {
+    const TokenType type = current_token_.type;
+    return type == TokenType::SELECT || type == TokenType::WITH || (type == TokenType::VALUES && lexer_.PeekToken().type == TokenType::LPAREN);
 }
 
 
+// WITH first, then the body's kind
+std::unique_ptr<SelectStatement> SingleSelect(std::unique_ptr<QueryStatement> query) {
+    const auto refuse = [](const std::string& shape) {
+        throw DatabaseException(sqlstate::kFeatureNotSupported, shape + " isn't supported yet");
+    };
+    if (!query->with.empty()) refuse("WITH");
+
+    // A set operation is named by its outermost operator
+    QueryBody& body = *query->body;
+    if (body.kind == QueryBody::Kind::SET_OP) refuse(SetOpName(body.set_op.kind));
+    if (body.kind == QueryBody::Kind::VALUES) refuse("VALUES");
+    return std::move(body.select);
+}
+
 std::unique_ptr<SelectStatement> Parser::Parse() {
-    Advance();  
-    auto stmt = ParseSelect();
+    return SingleSelect(ParseQuery());
+}
+
+std::unique_ptr<QueryStatement> Parser::ParseQuery() {
+    Advance();
+    auto query = ParseQueryExpr();
 
     if (current_token_.type != TokenType::END_OF_INPUT) {
         Expect(TokenType::SEMICOLON);
     }
-    return stmt;
+    return query;
+}
+
+// [WITH ...] then set operations over SELECTs, VALUES lists and bracketed
+// queries, then ORDER BY and paging over the whole
+std::unique_ptr<QueryStatement> Parser::ParseQueryExpr() {
+    const Token with_at = current_token_;
+    std::vector<CommonTableExpr> with;
+    if (current_token_.type == TokenType::WITH) with = ParseWith();
+
+    auto query = ParseSetOperations();
+    QueryTail tail = ParseTail();
+
+    // A branch with its own ORDER BY or paging needs brackets
+    if (IsSetOperation(current_token_.type)) FailAtCurrent();
+
+    AttachTail(*query, std::move(tail), std::move(with), with_at);
+    return query;
+}
+
+// WITH name [(columns)] AS [[NOT] MATERIALIZED] (query), ...
+std::vector<CommonTableExpr> Parser::ParseWith() {
+    const Token with = current_token_;
+    Expect(TokenType::WITH);
+
+    // RECURSIVE is a keyword here unless it names the first query,
+    // as in WITH recursive AS (...)
+    if (current_token_.type == TokenType::RECURSIVE) {
+        const TokenType next = lexer_.PeekToken().type;
+        if (next != TokenType::AS && next != TokenType::LPAREN) {
+            throw ParseException(sqlstate::kFeatureNotSupported, "WITH RECURSIVE isn't supported yet", with.line, with.column);
+        }
+    }
+
+    std::vector<CommonTableExpr> ctes;
+    do {
+        CommonTableExpr cte;
+        cte.name = ExpectName();
+        if (Match(TokenType::LPAREN)) {
+            do {
+                cte.columns.push_back(ExpectName());
+            } while (Match(TokenType::COMMA));
+            Expect(TokenType::RPAREN);
+        }
+
+        Expect(TokenType::AS);
+        if (Match(TokenType::MATERIALIZED)) {
+            cte.materialized = true;
+        } else if (Match(TokenType::NOT)) {
+            Expect(TokenType::MATERIALIZED);
+            cte.materialized = false;
+        }
+
+        Expect(TokenType::LPAREN);
+        cte.query = ParseQueryExpr();
+        Expect(TokenType::RPAREN);
+        ctes.push_back(std::move(cte));
+    } while (Match(TokenType::COMMA));
+
+    return ctes;
+}
+
+// One set operation of two queries; ALL keeps duplicates, DISTINCT is the default
+static std::unique_ptr<QueryStatement> MakeSetOp(SetOpKind kind, bool all, std::unique_ptr<QueryStatement> left, std::unique_ptr<QueryStatement> right) {
+    auto query = std::make_unique<QueryStatement>();
+    query->body = std::make_unique<QueryBody>();
+    query->body->kind = QueryBody::Kind::SET_OP;
+    query->body->set_op.kind = kind;
+    query->body->set_op.all = all;
+    query->body->set_op.left = std::move(left);
+    query->body->set_op.right = std::move(right);
+    return query;
+}
+
+// ALL or DISTINCT after a set operation; true for ALL, which keeps duplicates
+bool Parser::MatchSetQuantifier() {
+    if (Match(TokenType::ALL)) return true;
+    (void)Match(TokenType::DISTINCT);
+    return false;
+}
+
+// UNION and EXCEPT, left to right, over INTERSECT's tighter groups
+std::unique_ptr<QueryStatement> Parser::ParseSetOperations() {
+    auto left = ParseIntersections();
+
+    while (current_token_.type == TokenType::UNION || current_token_.type == TokenType::EXCEPT) {
+        const SetOpKind kind = current_token_.type == TokenType::UNION ? SetOpKind::UNION : SetOpKind::EXCEPT;
+        Advance();
+        const bool all = MatchSetQuantifier();
+        auto right = ParseIntersections();
+        left = MakeSetOp(kind, all, std::move(left), std::move(right));
+    }
+
+    return left;
+}
+
+// INTERSECT binds tighter than UNION and EXCEPT; it runs left to right too
+std::unique_ptr<QueryStatement> Parser::ParseIntersections() {
+    auto left = ParseQueryTerm();
+
+    while (Match(TokenType::INTERSECT)) {
+        const bool all = MatchSetQuantifier();
+        auto right = ParseQueryTerm();
+        left = MakeSetOp(SetOpKind::INTERSECT, all, std::move(left), std::move(right));
+    }
+
+    return left;
+}
+
+// A SELECT up to HAVING, a VALUES list, or a whole query in brackets
+std::unique_ptr<QueryStatement> Parser::ParseQueryTerm() {
+    if (Match(TokenType::LPAREN)) {
+        auto query = ParseQueryExpr();
+        Expect(TokenType::RPAREN);
+        return query;
+    }
+
+    auto query = std::make_unique<QueryStatement>();
+    query->body = std::make_unique<QueryBody>();
+    if (current_token_.type == TokenType::VALUES) {
+        query->body->kind = QueryBody::Kind::VALUES;
+        query->body->values = ParseValues();
+    } else {
+        query->body->select = ParseSelectCore();
+    }
+    return query;
+}
+
+// VALUES (expr, ...), ... with one list per row. Rows of different lengths
+// parse; whoever plans them checks, as Postgres does after reading each row
+std::vector<std::vector<std::unique_ptr<Expression>>> Parser::ParseValues() {
+    Expect(TokenType::VALUES);
+
+    std::vector<std::vector<std::unique_ptr<Expression>>> rows;
+    do {
+        Expect(TokenType::LPAREN);
+        std::vector<std::unique_ptr<Expression>> row;
+        do {
+            row.push_back(ParseExpression());
+        } while (Match(TokenType::COMMA));
+        Expect(TokenType::RPAREN);
+        rows.push_back(std::move(row));
+    } while (Match(TokenType::COMMA));
+
+    return rows;
+}
+
+// ORDER BY, then LIMIT, OFFSET and FETCH in any order
+Parser::QueryTail Parser::ParseTail() {
+    QueryTail tail;
+    if (current_token_.type == TokenType::ORDER) {
+        tail.order_at = current_token_;
+        tail.order_by = ParseOrderBy();
+    }
+    ParsePaging(tail);
+    return tail;
+}
+
+// Puts ORDER BY, paging and WITH on a query; one SELECT takes the first two.
+// A second clause of one kind is a syntax error, as in Postgres
+void Parser::AttachTail(QueryStatement& query, QueryTail tail, std::vector<CommonTableExpr> with, const Token& with_at) {
+    const auto twice = [](const std::string& clause, const Token& at) {
+        throw ParseException(sqlstate::kSyntaxError, "multiple " + clause + " clauses not allowed", at.line, at.column);
+    };
+
+    // Postgres's order: ORDER BY, OFFSET, LIMIT, then WITH
+    const auto attach = [&](auto& holder) {
+        if (!tail.order_by.empty()) {
+            if (!holder.order_by.empty()) twice("ORDER BY", tail.order_at);
+            holder.order_by = std::move(tail.order_by);
+        }
+        if (tail.offset) {
+            if (holder.offset) twice("OFFSET", tail.offset_at);
+            holder.offset = std::move(tail.offset);
+        }
+        if (tail.limit) {
+            if (holder.limit) twice("LIMIT", tail.limit_at);
+            holder.limit = std::move(tail.limit);
+            holder.fetch = tail.fetch;
+        }
+    };
+    if (query.body->kind == QueryBody::Kind::SELECT) {
+        attach(*query.body->select);
+    } else {
+        attach(query);
+    }
+
+    if (!with.empty()) {
+        if (!query.with.empty()) twice("WITH", with_at);
+        query.with = std::move(with);
+    }
 }
 
 
-std::unique_ptr<SelectStatement> Parser::ParseSelect() {
+// SELECT [DISTINCT ...] list [FROM ...] [WHERE] [GROUP BY] [HAVING];
+// ORDER BY and paging belong to the query around it
+std::unique_ptr<SelectStatement> Parser::ParseSelectCore() {
     Expect(TokenType::SELECT);
 
     auto stmt = std::make_unique<SelectStatement>();
@@ -127,10 +359,6 @@ std::unique_ptr<SelectStatement> Parser::ParseSelect() {
     if (current_token_.type == TokenType::HAVING) {
         stmt->having = ParseHaving();
     }
-    if (current_token_.type == TokenType::ORDER) {
-        stmt->order_by = ParseOrderBy();
-    }
-    ParsePaging(*stmt);
 
     return stmt;
 }
@@ -166,19 +394,43 @@ std::vector<TableRef> Parser::ParseFromClause() {
     std::vector<TableRef> tables;
 
     do {
-        TableRef ref;
-        ref.table_name = ExpectName();
-
-        if (Match(TokenType::AS)) {
-            ref.alias = TakeAlias();
-        } else if (AtName()) {
-            ref.alias = ExpectName();
-        }
-
-        tables.push_back(std::move(ref));
+        tables.push_back(ParseTableRef());
     } while (Match(TokenType::COMMA));
 
     return tables;
+}
+
+// A bracketed VALUES list with no WITH, ORDER BY or paging of its own
+static bool IsValuesList(const QueryStatement& query) {
+    return query.with.empty() && query.body->kind == QueryBody::Kind::VALUES && query.order_by.empty() && !query.limit && !query.offset;
+}
+
+// A table, or a bracketed query or VALUES list, then an alias.
+// Only a bracketed one takes column names after its alias: AS x (a, b)
+TableRef Parser::ParseTableRef() {
+    TableRef ref;
+    const bool bracketed = Match(TokenType::LPAREN);
+    if (bracketed) {
+        ref.query = ParseQueryExpr();
+        Expect(TokenType::RPAREN);
+        ref.kind = IsValuesList(*ref.query) ? TableRefKind::VALUES : TableRefKind::DERIVED;
+    } else {
+        ref.table_name = ExpectName();
+    }
+
+    if (Match(TokenType::AS)) {
+        ref.alias = TakeAlias();
+    } else if (AtName()) {
+        ref.alias = ExpectName();
+    }
+
+    if (bracketed && ref.alias && Match(TokenType::LPAREN)) {
+        do {
+            ref.column_aliases.push_back(ExpectName());
+        } while (Match(TokenType::COMMA));
+        Expect(TokenType::RPAREN);
+    }
+    return ref;
 }
 
 
@@ -213,13 +465,7 @@ std::vector<JoinClause> Parser::ParseJoins() {
 
         JoinClause join;
         join.join_type = join_type;
-        join.right_table.table_name = ExpectName();
-
-        if (Match(TokenType::AS)) {
-            join.right_table.alias = TakeAlias();
-        } else if (AtName()) {
-            join.right_table.alias = ExpectName();
-        }
+        join.right_table = ParseTableRef();
 
         Expect(TokenType::ON);
         join.on_condition = ParseExpression();
@@ -532,7 +778,9 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
 
     // stuff in paranthetsis
     if (current_token_.type == TokenType::LPAREN) {
+        const Token open = current_token_;
         Advance();
+        if (AtQueryStart()) RefuseSubquery(open);
         auto expr = ParseExpression();
         Expect(TokenType::RPAREN);
         return expr;
@@ -680,18 +928,20 @@ std::vector<OrderByItem> Parser::ParseOrderBy() {
 }
 
 // LIMIT, OFFSET and FETCH: at most one limit and one offset, in either order
-void Parser::ParsePaging(SelectStatement& stmt) {
+void Parser::ParsePaging(QueryTail& tail) {
     while (true) {
         switch (current_token_.type) {
             case TokenType::LIMIT:
             case TokenType::FETCH:
-                if (stmt.limit) FailAtCurrent();
-                stmt.fetch = current_token_.type == TokenType::FETCH;
-                stmt.limit = stmt.fetch ? ParseFetch() : ParseLimit();
+                if (tail.limit) FailAtCurrent();
+                tail.limit_at = current_token_;
+                tail.fetch = current_token_.type == TokenType::FETCH;
+                tail.limit = tail.fetch ? ParseFetch() : ParseLimit();
                 break;
             case TokenType::OFFSET:
-                if (stmt.offset) FailAtCurrent();
-                stmt.offset = ParseOffset();
+                if (tail.offset) FailAtCurrent();
+                tail.offset_at = current_token_;
+                tail.offset = ParseOffset();
                 break;
             default:
                 return;
@@ -742,8 +992,7 @@ std::unique_ptr<Expression> Parser::ParseFetch() {
     }
     if (!MatchRowOrRows()) FailAtCurrent();
 
-    // WITH isn't a keyword yet, so it comes as a name
-    if (IsWord(current_token_, "WITH")) {
+    if (current_token_.type == TokenType::WITH) {
         const Token with = current_token_;
         Advance();
         Expect(TokenType::TIES);
@@ -825,7 +1074,9 @@ std::unique_ptr<Expression> Parser::ParseBetweenTail(std::unique_ptr<Expression>
 }
 
 std::unique_ptr<Expression> Parser::ParseInTail(std::unique_ptr<Expression> lhs, bool negated) {
+    const Token open = current_token_;
     Expect(TokenType::LPAREN);
+    if (AtQueryStart()) RefuseSubquery(open);
 
     std::vector<std::unique_ptr<Expression>> values;
     values.push_back(ParseAddSub());

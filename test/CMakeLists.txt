@@ -103,6 +103,7 @@ shilmandb_add_test(between_in_test parser/between_in_test.cpp)
 shilmandb_add_test(case_test parser/case_test.cpp)
 shilmandb_add_test(between_in_case_test parser/between_in_case_test.cpp)
 shilmandb_add_test(like_test parser/like_test.cpp)
+shilmandb_add_test(query_parser_test parser/query_parser_test.cpp)
 
 # Planner tests
 shilmandb_add_test(join_order_optimizer_test planner/join_order_optimizer_test.cpp)

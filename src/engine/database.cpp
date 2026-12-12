@@ -100,6 +100,12 @@ void FillAnalyzeProfile(const Planner& planner, const PlanNode* root, const Oper
     CollectOperators(root, 0, op_stats, profile.operators);
 }
 
+// The one SELECT a query is. WITH, set operations and VALUES aren't planned yet
+[[nodiscard]] std::unique_ptr<SelectStatement> ParseSelect(const std::string& sql) {
+    Parser parser(sql);
+    return SingleSelect(parser.ParseQuery());
+}
+
 }  // namespace
 
 Database::Database(const std::string& db_file, size_t buffer_pool_size) : Database(db_file, buffer_pool_size, EvictionPolicyKind::LRU) {}
@@ -147,8 +153,7 @@ QueryResult Database::ExecuteSQL(const std::string& sql, ExecutionMode mode) {
 }
 
 QueryResult Database::ExecuteSQL(const std::string& sql, const QueryOptions& options) {
-    Parser parser(sql);
-    auto stmt = parser.Parse();
+    auto stmt = ParseSelect(sql);
 
     auto planner = MakePlanner(options);
     auto plan = planner.Plan(std::move(*stmt));
@@ -192,8 +197,7 @@ QueryResult Database::ExecuteSQL(const std::string& sql, const QueryOptions& opt
 }
 
 JoinOrderInfo Database::ExplainJoinOrder(const std::string& sql, const QueryOptions& options) {
-    Parser parser(sql);
-    auto stmt = parser.Parse();
+    auto stmt = ParseSelect(sql);
 
     auto planner = MakePlanner(options);
     (void)planner.Plan(std::move(*stmt));

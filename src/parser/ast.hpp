@@ -160,9 +160,41 @@ struct SelectItem {
     std::optional<std::string> alias;
 };
 
+struct QueryStatement;
+
+// Owns a T and copies it deeply with T::Clone(), so what holds one stays copyable
+template <typename T>
+class ClonePtr {
+public:
+    ClonePtr() = default;
+    ClonePtr(std::unique_ptr<T> ptr) : ptr_(std::move(ptr)) {}  // implicit, like unique_ptr to shared_ptr
+    ClonePtr(const ClonePtr& other) : ptr_(other.ptr_ ? other.ptr_->Clone() : nullptr) {}
+    ClonePtr(ClonePtr&&) noexcept = default;
+
+    ClonePtr& operator=(const ClonePtr& other) {
+        if (this != &other) ptr_ = other.ptr_ ? other.ptr_->Clone() : nullptr;
+        return *this;
+    }
+    ClonePtr& operator=(ClonePtr&&) noexcept = default;
+
+    [[nodiscard]] T* get() const { return ptr_.get(); }
+    T& operator*() const { return *ptr_; }
+    T* operator->() const { return ptr_.get(); }
+    explicit operator bool() const { return ptr_ != nullptr; }
+
+private:
+    std::unique_ptr<T> ptr_;
+};
+
+// A FROM item: a table, a bracketed query, or a bracketed VALUES list
+enum class TableRefKind { BASE, DERIVED, VALUES };
+
 struct TableRef {
-    std::string table_name;
+    std::string table_name;                   // a table's name; empty for a query or VALUES list
     std::optional<std::string> alias;
+    TableRefKind kind{TableRefKind::BASE};
+    ClonePtr<QueryStatement> query{};           // a query's or VALUES list's statement
+    std::vector<std::string> column_aliases{};  // AS x (a, b): new names for its first columns
 };
 
 enum class JoinType { INNER, LEFT };
@@ -196,6 +228,54 @@ struct SelectStatement {
     std::unique_ptr<Expression> limit;   // null for none; LIMIT ALL is a NULL literal
     bool fetch{false};                   // the limit was written FETCH FIRST n ROWS ONLY
     std::unique_ptr<Expression> offset;  // null for none
+
+    // A deep copy, name resolution's marks included
+    [[nodiscard]] std::unique_ptr<SelectStatement> Clone() const;
+};
+
+
+// WITH name [(columns)] AS [[NOT] MATERIALIZED] (query)
+struct CommonTableExpr {
+    std::string name;
+    std::vector<std::string> columns;      // empty when no column list is written
+    std::optional<bool> materialized;      // MATERIALIZED, NOT MATERIALIZED, or neither
+    std::unique_ptr<QueryStatement> query;
+};
+
+enum class SetOpKind { UNION, INTERSECT, EXCEPT };
+
+// left UNION / INTERSECT / EXCEPT [ALL] right
+struct SetOp {
+    SetOpKind kind{SetOpKind::UNION};
+    bool all{false};  // ALL keeps duplicates; DISTINCT, or nothing, removes them
+    std::unique_ptr<QueryStatement> left;
+    std::unique_ptr<QueryStatement> right;
+};
+
+// What a query computes: one SELECT, a VALUES list or a set operation
+struct QueryBody {
+    enum class Kind { SELECT, VALUES, SET_OP };
+    Kind kind{Kind::SELECT};
+
+    std::unique_ptr<SelectStatement> select;                       // SELECT
+    std::vector<std::vector<std::unique_ptr<Expression>>> values;  // VALUES: one list per row
+    SetOp set_op;                                                  // SET_OP
+
+    [[nodiscard]] std::unique_ptr<QueryBody> Clone() const;
+};
+
+// A whole query: WITH, its body, then ORDER BY and paging over the whole.
+// A SELECT body holds its own ORDER BY and paging; then these stay empty.
+struct QueryStatement {
+    std::vector<CommonTableExpr> with;
+    std::unique_ptr<QueryBody> body;
+    std::vector<OrderByItem> order_by;
+    std::unique_ptr<Expression> limit;   // null for none; LIMIT ALL is a NULL literal
+    bool fetch{false};                   // the limit was written FETCH FIRST n ROWS ONLY
+    std::unique_ptr<Expression> offset;  // null for none
+
+    // A deep copy: every query it holds, at any depth, is copied too
+    [[nodiscard]] std::unique_ptr<QueryStatement> Clone() const;
 };
 
 

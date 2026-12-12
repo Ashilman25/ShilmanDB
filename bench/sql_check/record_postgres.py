@@ -20,6 +20,7 @@ FIXTURES = SQL_DIR / "fixtures"
 ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
 PAGING = re.compile(r"\b(LIMIT|OFFSET|FETCH)\b", re.IGNORECASE)
 DISTINCT_ON = re.compile(r"\bDISTINCT\s+ON\b", re.IGNORECASE)
+STRING = re.compile(r"'(?:[^']|'')*'")
 # Hash aggregates off in the reversed database, so a tie behind GROUP BY can move.
 NO_HASH_AGGREGATES = "SELECT set_config('enable_hashagg', 'off', false)"
 
@@ -85,6 +86,33 @@ def reversed_fixtures(tables: Sequence) -> List:
     return [replace(t, rows=list(reversed(t.rows))) for t in tables]
 
 
+# The index of the bracket that closes the one at text[start].
+def _closing(text: str, start: int) -> int:
+    depth = 0
+    for i in range(start, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[i], 0)
+        if depth == 0:
+            return i
+    return -1
+
+
+# The query's outermost level: strings blanked, brackets around the whole query
+# taken off, and everything inside other brackets blanked.
+def outermost(sql: str) -> str:
+    text = STRING.sub(" ", sql).strip().rstrip(";").strip()
+    while text.startswith("(") and _closing(text, 0) == len(text) - 1:
+        text = text[1:-1].strip()
+
+    out, depth = [], 0
+    for c in text:
+        if c == "(":
+            depth += 1
+        out.append(c if depth == 0 else " ")
+        if c == ")" and depth > 0:
+            depth -= 1
+    return "".join(out)
+
+
 # True when a block's rows could depend on the order rows are stored in.
 def order_sensitive(case) -> bool:
     return case.kind == "query" and (case.ordered or bool(PAGING.search(case.sql)) or bool(DISTINCT_ON.search(case.sql)))
@@ -118,7 +146,7 @@ def record_items(run: Run, items: Sequence, name: str, reversed_run: Optional[Ru
             continue
         
         where = _where(name, item)
-        if item.kind == "query" and item.ordered and not ORDER_BY.search(item.sql):
+        if item.kind == "query" and item.ordered and not ORDER_BY.search(outermost(item.sql)):
             raise Stop(f"{where}: a 'query o' block needs an ORDER BY, or Postgres's row order is arbitrary")
         try:
             oids, raw = run(item.sql)

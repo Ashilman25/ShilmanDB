@@ -343,6 +343,17 @@ std::optional<int64_t> LimitCount(const Expression* limit) {
     return count >= 0 ? std::optional<int64_t>(count) : std::nullopt;
 }
 
+// Refuses a subquery or VALUES list in FROM, which aren't planned yet.
+// It runs before any table lookup, so their empty names never reach the catalog
+void RefuseFromItemsNotBuilt(const SelectStatement& stmt) {
+    const auto refuse = [](const TableRef& ref) {
+        if (ref.kind == TableRefKind::DERIVED) throw DatabaseException(sqlstate::kFeatureNotSupported, "a subquery in FROM isn't supported yet");
+        if (ref.kind == TableRefKind::VALUES) throw DatabaseException(sqlstate::kFeatureNotSupported, "VALUES isn't supported yet");
+    };
+    for (const auto& ref : stmt.from_clause) refuse(ref);
+    for (const auto& join : stmt.joins) refuse(join.right_table);
+}
+
 // Refuses the query shapes that parse but aren't built. Without parallel planning
 // the planner builds only what the frozen test reference runs.
 void RefuseShapesNotBuilt(const SelectStatement& stmt, bool parallel) {
@@ -929,6 +940,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     join_info_ = JoinOrderInfo{};
     step_nodes_.clear();
     scan_nodes_.clear();
+    RefuseFromItemsNotBuilt(stmt);
 
     // Only parallel planning places outer joins; without it I refuse them before any planning.
     const bool has_left_join = std::any_of(stmt.joins.begin(), stmt.joins.end(), [](const JoinClause& join) { return join.join_type == JoinType::LEFT; });

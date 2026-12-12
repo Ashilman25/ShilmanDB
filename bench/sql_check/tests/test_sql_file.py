@@ -236,6 +236,34 @@ def test_recorder_wants_order_by_for_ordered_blocks():
         rec.record_items(_fake_run({"SELECT id FROM t": ([INT4], [["1"]])}), items, "o.test")
 
 
+@pytest.mark.parametrize("sql", [
+    "SELECT a FROM (SELECT a FROM t ORDER BY a LIMIT 2) x",
+    "WITH c AS (SELECT a FROM t ORDER BY a) SELECT a FROM c",
+    "(SELECT k FROM v ORDER BY k LIMIT 2) UNION ALL (SELECT k FROM w ORDER BY k)",
+    "SELECT name FROM t WHERE name <> 'x ORDER BY y'",
+    "SELECT name FROM t WHERE name = 'it''s (ORDER BY name'",
+])
+def test_recorder_wants_an_outermost_order_by_for_ordered_blocks(sql):
+    # An ORDER BY inside brackets or a string orders nothing the block compares.
+    items = sf.parse(f"query o\n{sql}\n", "n.test")
+    with pytest.raises(rec.Stop, match="ORDER BY"):
+        rec.record_items(_fake_run({sql: ([INT4], [["1"]])}), items, "n.test")
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT a FROM (SELECT a FROM t ORDER BY a LIMIT 2) x ORDER BY a",
+    "WITH c AS (SELECT a FROM t) SELECT a FROM c order\nby a",
+    "(SELECT k FROM v) UNION ALL (SELECT k FROM w) ORDER BY 1",
+    "SELECT name FROM t WHERE name <> ')' ORDER BY name",
+    "((SELECT a FROM t ORDER BY a));",
+    "(SELECT a FROM t WHERE a IN (1, 2)) ORDER BY a",
+])
+def test_recorder_takes_an_order_by_on_the_whole_query(sql):
+    items = sf.parse(f"query o\n{sql}\n", "n.test")
+    out = rec.record_items(_fake_run({sql: ([INT4], [["1"]])}), items, "n.test")
+    assert sf.cases_of(out)[0].rows == [["1"]]
+
+
 def test_check_lists_each_changed_block(tmp_path):
     a = tmp_path / "a.test"
     a.write_text("query u one\nSELECT id FROM t\n---- 1\n1\n\nquery u two\nSELECT k FROM t\n---- 1\n5\n\nerror 42703\nSELECT zz FROM t\n")
