@@ -193,7 +193,7 @@ def diff_dirs(want: Path, got: Path) -> List[str]:
 
 # Postgres
 
-PG_TYPES = {"INTEGER": "integer", "BIGINT": "bigint", "DOUBLE": "double precision", "DATE": "date"}
+PG_TYPES = {"INTEGER": "integer", "BIGINT": "bigint", "DOUBLE": "double precision", "DATE": "date", "VARCHAR": "varchar"}
 
 
 # The Postgres type for a schemas.txt type.

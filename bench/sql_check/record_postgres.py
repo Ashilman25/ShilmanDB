@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SQL_DIR = REPO / "test" / "sql"
 FIXTURES = SQL_DIR / "fixtures"
+TPCH_DIR = REPO / "bench" / "tpch_data" / "sf0.01"  # for files whose tables line names tpch_sf0.01
 ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
 PAGING = re.compile(r"\b(LIMIT|OFFSET|FETCH)\b", re.IGNORECASE)
 DISTINCT_ON = re.compile(r"\bDISTINCT\s+ON\b", re.IGNORECASE)
@@ -42,6 +43,12 @@ def _load(key: str, path: Path):
 
 sql_file = _load("sc_sql_file", HERE / "sql_file.py")
 nc = _load("nc_record_postgres", REPO / "bench" / "null_check" / "record_postgres.py")
+tpch_common = _load("baseline_common", REPO / "bench" / "tpch" / "baseline_common.py")
+
+# The Postgres baseline's TPC-H types, as schemas.txt spells them.
+TPCH_TYPES = {"INTEGER": "INTEGER", "DECIMAL(15,2)": "NUMERIC(15,2)", "DATE": "DATE", "VARCHAR": "VARCHAR"}
+# Each table set's scratch database names start sql_check_<pid> and end with this.
+DATABASE_SUFFIX = {"fixtures": "", "tpch_sf0.01": "_tpch"}
 
 
 class Stop(Exception):
@@ -79,6 +86,33 @@ def read_fixtures(directory: Path = FIXTURES) -> List:
             rows.append(tuple(None if f == nc.NULL_TEXT else f for f in fields[:-1]))
         out.append(nc.cases.Table(name, "fixture", columns, rows))
     return out
+
+
+# TPC-H's tables in directory as null_check tables: the Postgres baseline's
+# types, NOT NULL as the engine's schemas are, and every .tbl row as text.
+def read_tpch_tables(directory: Path) -> List:
+    out = []
+    for name in tpch_common.TABLE_LOAD_ORDER:
+        path = Path(directory) / f"{name}.tbl"
+        if not path.exists():
+            raise Stop(f"{shown(path)} isn't there; make TPC-H's SF=0.01 data with: bash bench/tpch/generate_tpch_data.sh")
+
+        columns = [nc.cases.Column(column, TPCH_TYPES[kind], False) for column, kind in tpch_common.typed_schema(name)]
+        rows = []
+        for number, line in enumerate(tpch_common.stripped_lines(path), 1):
+            fields = tuple(line.split("|"))
+            if len(fields) != len(columns):
+                raise Stop(f"{shown(path)}: row {number} has {len(fields)} fields, the table {len(columns)} columns")
+            if any("\\" in field for field in fields):
+                raise Stop(f"{shown(path)}: row {number} holds a backslash, which COPY would read as an escape")
+            rows.append(fields)
+        out.append(nc.cases.Table(name, "tpch", columns, rows))
+    return out
+
+
+# The tables a set names, as null_check tables.
+def read_tables(name: str) -> List:
+    return read_tpch_tables(TPCH_DIR) if name == "tpch_sf0.01" else read_fixtures()
 
 
 # The fixtures with every table's rows in reverse order.
@@ -173,11 +207,6 @@ def record_items(run: Run, items: Sequence, name: str, reversed_run: Optional[Ru
     return out
 
 
-# Each file with its recorded items, in the order given.
-def record_files(run: Run, files: Sequence[Path], reversed_run: Optional[Run] = None) -> List[Tuple[Path, List]]:
-    return [(Path(f), record_items(run, sql_file.read(f), shown(f), reversed_run)) for f in files]
-
-
 # Writes every file, rendering them all first, so a refusal writes nothing.
 def write_files(recorded: Sequence[Tuple[Path, List]]) -> None:
     texts = [(path, sql_file.render(items)) for path, items in recorded]
@@ -207,14 +236,21 @@ def default_files() -> List[Path]:
     return sorted(SQL_DIR.rglob("*.test"))
 
 
-# Loads the fixtures into a scratch database, and in reverse row order into a second one,
-# and records every file.
+# Records every file over the tables it names: each set loaded into a scratch database,
+# and in reverse row order into a second one.
 def record(port: int, files: Sequence[Path]) -> List[Tuple[Path, List]]:
-    tables = read_fixtures()
-    with nc.scratch_runner(port, f"sql_check_{os.getpid()}", tables) as run, \
-            nc.scratch_runner(port, f"sql_check_{os.getpid()}_reversed", reversed_fixtures(tables)) as reversed_run:
-        reversed_run(NO_HASH_AGGREGATES)
-        return record_files(run, files, reversed_run)
+    read = [(Path(f), sql_file.read(f)) for f in files]
+    recorded = {}
+    for name in dict.fromkeys(sql_file.tables_of(items) for _, items in read):
+        tables = read_tables(name)
+        database = f"sql_check_{os.getpid()}{DATABASE_SUFFIX[name]}"
+        with nc.scratch_runner(port, database, tables) as run, \
+                nc.scratch_runner(port, f"{database}_reversed", reversed_fixtures(tables)) as reversed_run:
+            reversed_run(NO_HASH_AGGREGATES)
+            for i, (path, items) in enumerate(read):
+                if sql_file.tables_of(items) == name:
+                    recorded[i] = record_items(run, items, shown(path), reversed_run)
+    return [(path, recorded[i]) for i, (path, _) in enumerate(read)]
 
 
 def _summary(recorded: Sequence[Tuple[Path, List]]) -> str:

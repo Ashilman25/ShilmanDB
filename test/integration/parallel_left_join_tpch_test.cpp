@@ -14,13 +14,36 @@
 #include <string>
 #include <vector>
 
-// TPC-H Q13's inner query, a LEFT join, against SQLite's committed answer at SF=0.01.
+// TPC-H Q13 and its inner query, a LEFT join, against SQLite's committed answers at SF=0.01.
 namespace shilmandb {
 namespace {
 
 const std::string kQ13Inner =
     "SELECT c_custkey, COUNT(o_orderkey) FROM customer LEFT JOIN orders ON c_custkey = o_custkey "
     "AND o_comment NOT LIKE '%special%requests%' GROUP BY c_custkey";
+
+// Q13 in its own text, with TPC-H's qualification parameters (DuckDB's copy).
+// SQLite takes no column list on a derived table, so Q13.csv was recorded from
+// the same query with the inner count named c_count in its select list.
+const std::string kQ13 = R"(SELECT
+    c_count,
+    count(*) AS custdist
+FROM (
+    SELECT
+        c_custkey,
+        count(o_orderkey)
+    FROM
+        customer
+    LEFT OUTER JOIN orders ON c_custkey = o_custkey
+    AND o_comment NOT LIKE '%special%requests%'
+GROUP BY
+    c_custkey) AS c_orders (c_custkey,
+        c_count)
+GROUP BY
+    c_count
+ORDER BY
+    custdist DESC,
+    c_count DESC;)";
 
 // Forces the side every hash join builds while alive; by estimate again afterwards.
 class BuildSideScope {
@@ -120,6 +143,49 @@ TEST_F(ParallelLeftJoinTpchTest, Q13InnerMatchesSqlite) {
                 const std::string where = "side " + std::to_string(side) + ", " + std::to_string(threads) + " threads" + (spill ? ", spilled" : "");
                 EXPECT_EQ(test::ColumnTypeDifference(got, columns->types), "") << where;
                 EXPECT_EQ(test::AnswerDifference(got, want, columns->doubles, false), "") << where;
+                if (spill) EXPECT_GT(db_->LastParallelStats().spill_files, 0u) << where;
+            }
+        }
+    }
+}
+
+TEST_F(ParallelLeftJoinTpchTest, Q13MatchesSqlite) {
+    test::CsvTable want;
+    ASSERT_EQ(test::ReadSqliteAnswer("Q13", &want), "");
+    const auto columns = test::FindTpchColumns("Q13");
+    ASSERT_TRUE(columns.has_value());
+
+    // One row per order count, so the ORDER BY is total; each customer counts once.
+    size_t customers = 0;
+    bool padded = false;
+    for (const auto& row : want.rows) {
+        customers += std::stoull(row[1]);
+        padded = padded || row[0] == "0";
+    }
+    ASSERT_TRUE(padded) << "customers with no order passing the ON form the c_count = 0 group";
+
+    // The seam moves the inner join's build: the customers, or the orders passing the ON.
+    for (const int side : {0, 1}) {
+        const BuildSideScope scope(side);
+        const auto info = JoinInfo(kQ13);
+        ASSERT_TRUE(info.has_value()) << "side " << side;
+        EXPECT_EQ(info->build_left, side == 1);
+        if (side == 1) EXPECT_EQ(info->build_rows, customers);
+        if (side == 0) EXPECT_GT(info->build_rows, customers);
+    }
+
+    // -1 builds the side the estimate picks.
+    for (const int side : {-1, 0, 1}) {
+        const BuildSideScope scope(side);
+        for (const unsigned threads : {1u, 18u}) {
+            for (const bool spill : {false, true}) {
+                QueryOptions options;
+                options.threads = threads;
+                options.spill_everything = spill;
+                const QueryResult got = db_->ExecuteSQL(kQ13, options);
+                const std::string where = "side " + std::to_string(side) + ", " + std::to_string(threads) + " threads" + (spill ? ", spilled" : "");
+                EXPECT_EQ(test::ColumnTypeDifference(got, columns->types), "") << where;
+                EXPECT_EQ(test::AnswerDifference(got, want, columns->doubles, true), "") << where;
                 if (spill) EXPECT_GT(db_->LastParallelStats().spill_files, 0u) << where;
             }
         }

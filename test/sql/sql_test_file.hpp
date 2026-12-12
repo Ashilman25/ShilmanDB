@@ -1,8 +1,8 @@
 #pragma once
 // The SQL harness: .test files of queries with Postgres 17's recorded rows or error codes,
-// over the small tables in test/sql/fixtures/. bench/sql_check/record_postgres.py records
-// them, and test/sql/README.md describes the format. Rows compare under the NULL oracle's
-// rule (test/integration/null_oracle.hpp); errors compare by SQLSTATE.
+// over the small tables in test/sql/fixtures/ or, when a file says so, SF=0.01's TPC-H tables.
+// bench/sql_check/record_postgres.py records them, and test/sql/README.md describes the format.
+// Rows compare under the NULL oracle's rule (test/integration/null_oracle.hpp); errors compare by SQLSTATE.
 
 #include "common/exception.hpp"
 #include "engine/database.hpp"
@@ -20,6 +20,10 @@
 #include <vector>
 
 namespace shilmandb::test {
+
+// The tables a file's cases run over, as its "tables <name>" line names them.
+inline const std::string kFixtureTables = "fixtures";  // test/sql/fixtures/, when a file names none
+inline const std::string kTpchTables = "tpch_sf0.01";  // TPC-H's tables from bench/tpch_data/sf0.01/
 
 // One block of a .test file. A query case has rows; an error case has
 // the code Postgres refused it with. A differs case pins what ShilmanDB does instead.
@@ -186,16 +190,30 @@ inline const std::string kEmptyRow = "\\E";  // a row of one empty string
 }  // namespace sql_file_detail
 
 // Every case in a .test file, in order; throws on what the recorder never writes.
-[[nodiscard]] inline std::vector<SqlCase> ReadSqlTestFile(const std::string& path) {
+// tables, when given, gets the tables the file names (the fixtures when it names none).
+[[nodiscard]] inline std::vector<SqlCase> ReadSqlTestFile(const std::string& path, std::string* tables = nullptr) {
     const std::vector<std::string> lines = ReadOracleLines(path);
     if (!lines.empty() && lines.back().empty()) throw std::runtime_error(path + ": the file ends with a blank line");
     for (size_t i = 0; i < lines.size(); ++i) {
         if (lines[i].find('\r') != std::string::npos) throw std::runtime_error(path + ":" + std::to_string(i + 1) + ": a carriage return");
     }
     std::vector<SqlCase> cases;
+    std::optional<std::string> named;
     for (size_t i = 0; i < lines.size();) {
         const std::string& line = lines[i];
         if (line.empty() || line == "#" || sql_file_detail::StartsWith(line, "# ")) {
+            ++i;
+            continue;
+        }
+        if (sql_file_detail::StartsWith(line, "tables")) {
+            const std::string where = path + ":" + std::to_string(i + 1);
+            const std::string name = line.substr(std::min(line.size(), std::string("tables ").size()));
+            if (!sql_file_detail::StartsWith(line, "tables ") || (name != kFixtureTables && name != kTpchTables)) {
+                throw std::runtime_error(where + ": a tables line reads 'tables " + kFixtureTables + "' or 'tables " + kTpchTables + "'");
+            }
+            if (named) throw std::runtime_error(where + ": a file has at most one tables line");
+            if (!cases.empty()) throw std::runtime_error(where + ": the tables line goes before the first block");
+            named = name;
             ++i;
             continue;
         }
@@ -204,6 +222,7 @@ inline const std::string kEmptyRow = "\\E";  // a row of one empty string
         cases.push_back(sql_file_detail::ReadBlock(path, lines, i, end));
         i = end + 1;
     }
+    if (tables != nullptr) *tables = named.value_or(kFixtureTables);
     return cases;
 }
 

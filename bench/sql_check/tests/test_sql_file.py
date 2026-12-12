@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -135,6 +136,12 @@ def test_files_round_trip_on_disk(tmp_path):
     ("query u\nSELECT a FROM t\n----x\n1\n", "column count"),
     ("query u\nSELECT a, b FROM t\n---- 2\n1|\\E\n", "backslash"),
     ("SELECT 1 FROM t\n", "a block starts"),
+    ("tables nope\n\nquery u\nSELECT 1 FROM t\n", "a tables line reads"),
+    ("tables\n\nquery u\nSELECT 1 FROM t\n", "a tables line reads"),
+    ("tables  tpch_sf0.01\n\nquery u\nSELECT 1 FROM t\n", "a tables line reads"),
+    ("tables tpch_sf0.01 \n\nquery u\nSELECT 1 FROM t\n", "a tables line reads"),
+    ("tables tpch_sf0.01\ntables fixtures\n\nquery u\nSELECT 1 FROM t\n", "one tables line"),
+    ("query u\nSELECT 1 FROM t\n\ntables tpch_sf0.01\n", "before the first block"),
 ])
 def test_reader_refuses_what_the_writer_never_writes(text, why):
     with pytest.raises(sf.FormatError, match=why):
@@ -162,6 +169,7 @@ def _query(sql="SELECT a FROM t", **kw):
     (["not a comment", _query()], "a block starts"),
     ([_query(), ""], "ends with a blank line"),
     ([sf.Case("error", "SELECT a FROM t", state="42703", ordered=True)], "read back"),
+    ([_query(), "tables tpch_sf0.01"], "before the first block"),
 ])
 def test_writer_refuses_what_the_reader_cant_read_back(items, why):
     with pytest.raises(sf.FormatError, match=why):
@@ -264,22 +272,36 @@ def test_recorder_takes_an_order_by_on_the_whole_query(sql):
     assert sf.cases_of(out)[0].rows == [["1"]]
 
 
-def test_check_lists_each_changed_block(tmp_path):
+# A stand-in for nc.scratch_runner: every database answers through _fake_run.
+def _fake_scratch(answers, refusals=None):
+    from contextlib import contextmanager
+
+    run = _fake_run({rec.NO_HASH_AGGREGATES: ([], []), **answers}, refusals)
+
+    @contextmanager
+    def scratch(port, name, tables):
+        yield run
+
+    return scratch
+
+
+def test_check_lists_each_changed_block(tmp_path, monkeypatch):
     a = tmp_path / "a.test"
     a.write_text("query u one\nSELECT id FROM t\n---- 1\n1\n\nquery u two\nSELECT k FROM t\n---- 1\n5\n\nerror 42703\nSELECT zz FROM t\n")
     b = tmp_path / "sub" / "b.test"
     b.parent.mkdir()
     b.write_text("query u\nSELECT id FROM u\n---- 1\n7\n\nquery u no rows\nSELECT k FROM e\n---- 0\n")
-    run = _fake_run({"SELECT id FROM t": ([INT4], [["1"]]), "SELECT k FROM t": ([INT4], [["6"]]),
-                     "SELECT id FROM u": ([INT4], [["7"]]), "SELECT k FROM e": ([INT4], [])}, {"SELECT zz FROM t": "42703"})
-    recorded = rec.record_files(run, [a, b])
+    monkeypatch.setattr(rec.nc, "scratch_runner", _fake_scratch(
+        {"SELECT id FROM t": ([INT4], [["1"]]), "SELECT k FROM t": ([INT4], [["6"]]),
+         "SELECT id FROM u": ([INT4], [["7"]]), "SELECT k FROM e": ([INT4], [])}, {"SELECT zz FROM t": "42703"}))
+    recorded = rec.record(5434, [a, b])
     # A changed row, and a changed column count with no rows on either side.
     assert rec.differences(recorded) == [f"differs: {a}:6 (two)", f"differs: {b}:6 (no rows)"]
 
     # Recording writes the new rows; then nothing differs.
     for path, items in recorded:
         sf.write(path, items)
-    assert rec.differences(rec.record_files(run, [a, b])) == []
+    assert rec.differences(rec.record(5434, [a, b])) == []
 
 
 def test_fixtures_follow_the_rules():
@@ -473,3 +495,112 @@ def test_record_loads_a_second_database_in_reverse_row_order(monkeypatch, tmp_pa
     # so a tie behind GROUP BY can move.
     assert asked[flipped][0] == "SELECT set_config('enable_hashagg', 'off', false)"
     assert not any("enable_hashagg" in sql for sql in asked[plain])
+
+
+TPCH_TABLES = ["region", "nation", "part", "supplier", "customer", "orders", "lineitem"]
+
+
+def test_a_tables_line_names_the_tables_a_file_runs_over():
+    text = "# Over TPC-H.\ntables tpch_sf0.01\n\nquery u\nSELECT 1 FROM customer\n---- 1\n1\n"
+    items = sf.parse(text, "q.test")
+    assert sf.render(items) == text
+    assert sf.tables_of(items) == "tpch_sf0.01"
+    assert sf.cases_of(items)[0].line == 4
+    # Right before the first block works too, and with none it's the fixtures.
+    assert sf.tables_of(sf.parse("tables tpch_sf0.01\nquery u\nSELECT 1 FROM customer\n")) == "tpch_sf0.01"
+    assert sf.tables_of(sf.parse("tables fixtures\n\nquery u\nSELECT 1 FROM t\n")) == "fixtures"
+    assert sf.tables_of(sf.parse(SAMPLE)) == "fixtures"
+    assert sf.TABLE_SETS == ("fixtures", "tpch_sf0.01")
+
+
+# Two rows per TPC-H table: integers, money, dates and text where the baseline puts them.
+def _tiny_tpch(directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for table in TPCH_TABLES:
+        lines = []
+        for n in (1, 2):
+            values = {"INTEGER": str(n), "DECIMAL(15,2)": f"{n}.50", "DATE": f"199{n}-01-02"}
+            fields = [values.get(kind, f"{name} {n}") for name, kind in rec.tpch_common.typed_schema(table)]
+            lines.append("|".join(fields) + "|\n")
+        (directory / f"{table}.tbl").write_text("".join(lines))
+
+
+def test_tpch_tables_take_the_postgres_baselines_types(tmp_path):
+    _tiny_tpch(tmp_path)
+    tables = rec.read_tpch_tables(tmp_path)
+    assert [t.name for t in tables] == TPCH_TABLES
+    types = {c.name: c.type for t in tables for c in t.columns}
+    assert types["c_custkey"] == types["o_custkey"] == types["l_linenumber"] == "INTEGER"
+    assert types["o_totalprice"] == types["l_quantity"] == types["c_acctbal"] == "NUMERIC(15,2)"
+    assert types["o_orderdate"] == types["l_shipdate"] == types["l_receiptdate"] == "DATE"
+    assert types["o_comment"] == types["c_name"] == types["l_returnflag"] == "VARCHAR"
+    assert {rec.nc.pg_type(t) for t in types.values()} == {"integer", "numeric(15,2)", "date", "varchar"}
+    # NOT NULL everywhere, as the engine's TPC-H schemas are.
+    assert not any(c.nullable for t in tables for c in t.columns)
+    # Rows stay text, and what COPY gets back is the .tbl file, byte for byte.
+    orders = tables[TPCH_TABLES.index("orders")]
+    assert orders.rows[0][:5] == ("1", "1", "o_orderstatus 1", "1.50", "1991-01-02")
+    for table in tables:
+        assert rec.nc.cases.tbl_text(table) == (tmp_path / f"{table.name}.tbl").read_text(), table.name
+
+
+def test_tpch_tables_stop_without_the_data(tmp_path):
+    with pytest.raises(rec.Stop, match=r"region\.tbl.*bash bench/tpch/generate_tpch_data\.sh"):
+        rec.read_tpch_tables(tmp_path)
+
+
+@pytest.mark.parametrize("row, why", [
+    ("1|ASIA|", "2 fields"),
+    ("1|AS\\IA|a comment|", "backslash"),
+])
+def test_tpch_tables_refuse_rows_copy_would_misread(tmp_path, row, why):
+    _tiny_tpch(tmp_path)
+    (tmp_path / "region.tbl").write_text(row + "\n")
+    with pytest.raises(rec.Stop, match=why):
+        rec.read_tpch_tables(tmp_path)
+
+
+def test_record_runs_each_file_over_its_own_tables(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    loaded = {}
+    asked = {}
+
+    @contextmanager
+    def scratch(port, name, tables):
+        loaded[name] = tables
+        asked[name] = []
+
+        def run(sql):
+            asked[name].append(sql)
+            return [INT4], [[str(len(tables))]]
+
+        yield run
+
+    monkeypatch.setattr(rec.nc, "scratch_runner", scratch)
+    _tiny_tpch(tmp_path / "tpch")
+    monkeypatch.setattr(rec, "TPCH_DIR", tmp_path / "tpch")
+    fixtures_file, tpch_file = tmp_path / "a.test", tmp_path / "q13.test"
+    fixtures_file.write_text("query o\nSELECT k FROM t ORDER BY k\n")
+    tpch_file.write_text("tables tpch_sf0.01\n\nquery o\nSELECT c_custkey FROM customer ORDER BY 1\n")
+
+    recorded = rec.record(5434, [tpch_file, fixtures_file])
+    # In the order given, each over its own tables: 7 TPC-H tables, 6 fixtures.
+    assert [path for path, _ in recorded] == [tpch_file, fixtures_file]
+    assert [sf.cases_of(items)[0].rows for _, items in recorded] == [[["7"]], [["6"]]]
+    pid = os.getpid()
+    plain, flipped, tpch, tpch_flipped = (f"sql_check_{pid}", f"sql_check_{pid}_reversed", f"sql_check_{pid}_tpch", f"sql_check_{pid}_tpch_reversed")
+    assert set(loaded) == {plain, flipped, tpch, tpch_flipped}
+    assert [t.name for t in loaded[tpch]] == TPCH_TABLES
+    assert [t.name for t in loaded[plain]] == [t.name for t in rec.read_fixtures(FIXTURES)]
+    # The reversed check reverses the TPC-H tables' rows too, with hash aggregates off.
+    assert [t.rows for t in loaded[tpch_flipped]] == [list(reversed(t.rows)) for t in loaded[tpch]]
+    assert asked[tpch] == ["SELECT c_custkey FROM customer ORDER BY 1"]
+    assert asked[tpch_flipped] == [rec.NO_HASH_AGGREGATES, "SELECT c_custkey FROM customer ORDER BY 1"]
+    assert asked[plain] == ["SELECT k FROM t ORDER BY k"]
+
+    # Files over the fixtures alone load no TPC-H table, and need no TPC-H data.
+    loaded.clear()
+    monkeypatch.setattr(rec, "TPCH_DIR", tmp_path / "none")
+    rec.record(5434, [fixtures_file])
+    assert set(loaded) == {plain, flipped}

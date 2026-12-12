@@ -3,12 +3,14 @@
 
 #include "engine/database.hpp"
 #include "sql/sql_test_file.hpp"
+#include "tpch/tpch_workload.hpp"
 
 #include <cctype>
 #include <filesystem>
 #include <memory>
 #include <ostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef SQL_TEST_DIR
@@ -17,16 +19,20 @@
 #ifndef SQL_TEST_FILES
 #error "SQL_TEST_FILES must list the .test files under test/sql; test/CMakeLists.txt sets it"
 #endif
+#ifndef SQL_TPCH_DIR
+#error "SQL_TPCH_DIR must name bench/tpch_data/sf0.01; test/CMakeLists.txt sets it"
+#endif
 
 // Every .test file under test/sql against Postgres 17's recorded answers and error codes.
 namespace shilmandb::test {
 namespace {
 
 const std::string kSqlDir = SQL_TEST_DIR;
+const std::string kTpchDir = SQL_TPCH_DIR;
 constexpr int kShownFailures = 25;
 
-// How a file's cases run. The fixtures are one row group each, so a scan
-// runs on one worker at any thread count; spilling reaches the merges.
+// How a file's cases run. The fixtures and SF=0.01's TPC-H tables are one row group
+// each, so a scan runs on one worker at any thread count; spilling reaches the merges.
 enum class Config { kOneThread, kEighteenThreads, kSpilled };
 
 // One file run one way.
@@ -76,10 +82,11 @@ std::vector<SqlRun> SqlRuns() {
     return runs;
 }
 
-// The fixture tables, loaded once for the suite.
+// The fixture tables, loaded once for the suite; TPC-H's, once a file asks for them.
 class ParallelSqlFileTest : public ::testing::TestWithParam<SqlRun> {
 protected:
     static std::unique_ptr<Database> db_;
+    static std::unique_ptr<Database> tpch_db_;
     static std::string file_;
 
     static void SetUpTestSuite() {
@@ -90,16 +97,33 @@ protected:
         LoadSqlFixtures(*db_, kSqlDir + "/fixtures");
     }
 
-    // Also runs when the setup threw part way, so db_ may be empty.
+    // Also runs when the setup threw part way, so either database may be empty.
     static void TearDownTestSuite() {
-        const std::string temp_dir = db_ ? db_->GetTempDirectory() : file_ + "_spill";
         db_.reset();
-        std::filesystem::remove(file_);
-        std::filesystem::remove_all(temp_dir);
+        tpch_db_.reset();
+        for (const std::string& name : {file_, file_ + "_tpch"}) {
+            std::filesystem::remove(name);
+            std::filesystem::remove_all(name + "_spill");
+        }
+    }
+
+    // SF=0.01's TPC-H tables through the database's own loader, built on first use.
+    // Kept only once every table loaded, so a failed load isn't reused.
+    static Database& TpchDatabase() {
+        if (!tpch_db_) {
+            const std::string name = file_ + "_tpch";
+            std::filesystem::remove(name);
+            auto db = std::make_unique<Database>(name, 4096);
+            db->SetTempDirectory(name + "_spill");
+            for (const auto& td : tpch::TableDescs()) db->LoadTable(td.name, td.schema, kTpchDir + "/" + td.tbl_file, LoadOptions{});
+            tpch_db_ = std::move(db);
+        }
+        return *tpch_db_;
     }
 };
 
 std::unique_ptr<Database> ParallelSqlFileTest::db_;
+std::unique_ptr<Database> ParallelSqlFileTest::tpch_db_;
 std::string ParallelSqlFileTest::file_;
 
 TEST_P(ParallelSqlFileTest, MatchesPostgres) {
@@ -108,11 +132,17 @@ TEST_P(ParallelSqlFileTest, MatchesPostgres) {
     options.threads = config == Config::kOneThread ? 1 : 18;
     options.spill_everything = config == Config::kSpilled;
 
-    const std::vector<SqlCase> cases = ReadSqlTestFile(kSqlDir + "/" + file);
+    std::string tables;
+    const std::vector<SqlCase> cases = ReadSqlTestFile(kSqlDir + "/" + file, &tables);
     ASSERT_FALSE(cases.empty()) << file << " has no cases";
+    Database* db = db_.get();
+    if (tables == kTpchTables) {
+        if (!std::filesystem::exists(kTpchDir + "/lineitem.tbl")) GTEST_SKIP() << "TPC-H SF=0.01 data not found. Run bench/tpch/generate_tpch_data.sh first.";
+        db = &TpchDatabase();
+    }
     int failures = 0;
     for (const SqlCase& c : cases) {
-        const std::string why = CheckSqlCase(*db_, c, options);
+        const std::string why = CheckSqlCase(*db, c, options);
         if (why.empty()) continue;
         if (++failures <= kShownFailures) ADD_FAILURE() << why;
     }
