@@ -43,6 +43,7 @@ OpResult RepeatOperator::Execute(Batch& in, Batch& out, LocalState* local) const
         l.next = 0;
         l.left = -1;
     }
+    
     const int64_t* counts = l.counts.I64();
     const uint8_t* nulls = l.counts.Nulls();
     uint32_t n = 0;

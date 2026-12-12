@@ -472,10 +472,12 @@ private:
         if (!values.rows.empty() && !needed.empty()) {
             std::vector<TypeId> results;
             for (uint32_t c : needed) results.push_back(values.output_schema.GetColumn(c).type);
+
             std::vector<std::vector<const Expression*>> cells(values.rows.size());
             for (size_t r = 0; r < values.rows.size(); ++r) {
                 for (uint32_t c : needed) cells[r].push_back(values.rows[r].at(c).get());
             }
+
             std::vector<ValuesColumn> columns = EvaluateValues(cells, results);
             for (size_t k = 0; k < needed.size(); ++k) {
                 layout.slot_of_column[needed[k]] = static_cast<int>(k);
@@ -798,6 +800,7 @@ private:
         const auto found = std::find_if(buffers_.rbegin(), buffers_.rend(), [&](const Buffer& b) {
             return b.name == scan.name && (scan.buffer_id == 0 || b.id == scan.buffer_id);
         });
+
         if (found == buffers_.rend()) throw DatabaseException(sqlstate::kInternalError, "the parallel executor found no buffer named " + scan.name);
         const uint32_t width = scan.output_schema.GetColumnCount();
         if (width != found->layout.slot_types.size()) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's CTE scan " + scan.name + " has other columns than its buffer");
@@ -825,6 +828,7 @@ private:
             spec.out_types.push_back(spec.keys.back()->Type());
             spec.key_nullable.push_back(in.slot_nullable[c]);
         }
+
         for (uint32_t t = 0; tagged && t < 2; ++t) {
             spec.funcs.push_back(Aggregate::Func::SUM_COUNTS);
             spec.args.push_back(CompiledExpr::Compile(BoundColumn(t == 0 ? "left" : "right", width + t), in));
@@ -855,8 +859,7 @@ private:
         const auto right = [&] { return BoundRef("right", width + 1); };
         if (!node.all) {
             // INTERSECT keeps a row both sides hold; EXCEPT one only the left holds.
-            auto kept = Binary(BinaryOp::Op::AND, Binary(BinaryOp::Op::GT, left(), IntegerLiteral(0)),
-                               Binary(node.kind == SetOpKind::INTERSECT ? BinaryOp::Op::GT : BinaryOp::Op::EQ, right(), IntegerLiteral(0)));
+            auto kept = Binary(BinaryOp::Op::AND, Binary(BinaryOp::Op::GT, left(), IntegerLiteral(0)), Binary(node.kind == SetOpKind::INTERSECT ? BinaryOp::Op::GT : BinaryOp::Op::EQ, right(), IntegerLiteral(0)));
             AddOperator(std::make_unique<FilterOperator>(CompiledExpr::Compile(*kept, counted)), &node);
             return out;
         }
@@ -871,6 +874,7 @@ private:
         } else {
             count = Binary(BinaryOp::Op::SUB, left(), right());
         }
+
         out.slot_types.resize(width);
         out.slot_precision.resize(width);
         out.slot_nullable.resize(width);
@@ -907,6 +911,7 @@ private:
         std::vector<bool> ready(branches.size(), !tagged);
         InputLayout out;
         out.slot_of_column.assign(width + (tagged ? 2 : 0), -1);
+
         for (size_t k = 0; k < columns.size(); ++k) {
             const Column& column = node.output_schema.GetColumn(columns[k]);
             CommonColumn common = CompileCommonColumn(columns[k], each, column.type);
@@ -922,6 +927,7 @@ private:
             out.slot_precision.push_back(common.precision);
             out.slot_nullable.push_back(nullable);
         }
+
         for (uint32_t t = 0; tagged && t < 2; ++t) {
             out.slot_of_column[width + t] = static_cast<int>(out.slot_types.size());
             for (size_t b = 0; b < branches.size(); ++b) {
@@ -973,12 +979,14 @@ private:
         MaterializeSpec spec;
         buffer.layout.slot_of_column.resize(columns.size());
         std::iota(buffer.layout.slot_of_column.begin(), buffer.layout.slot_of_column.end(), 0);
+
         for (size_t k = 0; k < columns.size(); ++k) {
             const uint32_t slot = SlotOf(in, columns[k]);
             spec.columns.push_back(slot);
             spec.types.push_back(in.slot_types[slot]);
             AddSlot(buffer.layout, static_cast<uint32_t>(k), in, slot);
         }
+
         auto sink = std::make_unique<MaterializeSink>(std::move(spec));
         CheckLimitsAboveExpanding();
         for (const LimitOperator* limit : current_.limits) sink->WatchLimit(&limit->Counter());
@@ -1012,9 +1020,7 @@ private:
     // Children are built first, so operators land in the order rows pass through them.
     // Feeders share the operator, so only filters, projections and limits may.
     void AddOperator(std::unique_ptr<Operator> op, const PlanNode* node) {
-        assert((current_.feeders.empty() || dynamic_cast<const FilterOperator*>(op.get()) != nullptr ||
-                dynamic_cast<const ProjectionOperator*>(op.get()) != nullptr || dynamic_cast<const LimitOperator*>(op.get()) != nullptr) &&
-               "only a filter, a projection or a limit is shared by a UNION ALL's pipelines");
+        assert((current_.feeders.empty() || dynamic_cast<const FilterOperator*>(op.get()) != nullptr || dynamic_cast<const ProjectionOperator*>(op.get()) != nullptr || dynamic_cast<const LimitOperator*>(op.get()) != nullptr) && "only a filter, a projection or a limit is shared by a UNION ALL's pipelines");
         for (Building& feeder : current_.feeders) {
             feeder.pipeline.operators.push_back(op.get());
             feeder.pipeline.operator_nodes.push_back(node);

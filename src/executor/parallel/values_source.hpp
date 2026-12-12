@@ -21,9 +21,7 @@ struct ValuesColumn {
     std::vector<uint8_t> nulls;  // 1 = NULL, one per row; empty when no row is
 };
 
-// Rows of constants: cells[r][k] is row r's value for column k, which leaves as results[k].
-// Each cell is evaluated once, here, over no input, then widened to its column's form.
-// Throws what a cell raises.
+// Rows of constants: cells[r][k] is row r's value for column k, which leaves as results[k]
 [[nodiscard]] std::vector<ValuesColumn> EvaluateValues(const std::vector<std::vector<const Expression*>>& cells, const std::vector<TypeId>& results);
 
 // Rows that read no table: one morsel of `rows` rows, one slot per type.

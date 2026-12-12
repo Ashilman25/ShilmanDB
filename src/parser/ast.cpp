@@ -42,15 +42,19 @@ std::unique_ptr<SelectStatement> SelectStatement::Clone() const {
     c->distinct = distinct;
     c->distinct_on = CloneAll(distinct_on);
     c->distinct_on_output = distinct_on_output;
+
     for (const auto& item : select_list) c->select_list.push_back({CloneOf(item.expr), item.alias});
     c->from_clause = from_clause;  // a TableRef copies its query deeply
     for (const auto& join : joins) c->joins.push_back({join.join_type, join.right_table, CloneOf(join.on_condition)});
+
     c->where_clause = CloneOf(where_clause);
     c->group_by = CloneAll(group_by);
     c->group_by_output = group_by_output;
+
     c->having = CloneOf(having);
     c->order_by = CloneOrderBy(order_by);
     c->limit = CloneOf(limit);
+
     c->fetch = fetch;
     c->offset = CloneOf(offset);
     c->order_by_outputs_only = order_by_outputs_only;
@@ -60,10 +64,13 @@ std::unique_ptr<SelectStatement> SelectStatement::Clone() const {
 std::unique_ptr<QueryBody> QueryBody::Clone() const {
     auto c = std::make_unique<QueryBody>();
     c->kind = kind;
+
     if (select) c->select = select->Clone();
     for (const auto& row : values) c->values.push_back(CloneAll(row));
+
     c->set_op.kind = set_op.kind;
     c->set_op.all = set_op.all;
+
     if (set_op.left) c->set_op.left = set_op.left->Clone();
     if (set_op.right) c->set_op.right = set_op.right->Clone();
     return c;
@@ -74,6 +81,7 @@ std::unique_ptr<QueryStatement> QueryStatement::Clone() const {
     for (const auto& cte : with) {
         c->with.push_back({cte.name, cte.columns, cte.materialized, cte.query ? cte.query->Clone() : nullptr});
     }
+    
     if (body) c->body = body->Clone();
     c->order_by = CloneOrderBy(order_by);
     c->limit = CloneOf(limit);

@@ -152,8 +152,7 @@ struct ReaderLocal : LocalState {
 // Hands out a buffer's blocks, one batch a morsel; several readers may share a buffer.
 class BufferReader final : public Source {
 public:
-    BufferReader(std::shared_ptr<const BufferedRows> rows, std::vector<uint32_t> columns, std::vector<VType> types, std::vector<ValueArray> arrays)
-        : rows_(std::move(rows)), columns_(std::move(columns)), types_(std::move(types)), arrays_(std::move(arrays)) {}
+    BufferReader(std::shared_ptr<const BufferedRows> rows, std::vector<uint32_t> columns, std::vector<VType> types, std::vector<ValueArray> arrays) : rows_(std::move(rows)), columns_(std::move(columns)), types_(std::move(types)), arrays_(std::move(arrays)) {}
 
     // The sink's Finalize, in an earlier pipeline, made every block.
     void Prepare(QueryContext&) override {}
@@ -242,6 +241,7 @@ std::unique_ptr<Source> MaterializeSink::MakeReader(std::vector<uint32_t> column
     std::shared_ptr<const BufferedRows> rows = out_.Reader();
     if (rows == nullptr) throw DatabaseException(sqlstate::kInternalError, "the parallel executor made a buffer's reader after its rows were finished");
     std::vector<VType> types;
+
     for (uint32_t c : columns) {
         if (c >= spec_.types.size()) throw DatabaseException(sqlstate::kInternalError, "the parallel executor read column " + std::to_string(c) + " of a buffer of " + std::to_string(spec_.types.size()));
         types.push_back(spec_.types[c]);
@@ -291,14 +291,14 @@ void MaterializeSink::Combine(std::unique_ptr<LocalState> local) {
 // writing the blocks out. Then the readers get a morsel per block.
 void MaterializeSink::Finalize(QueryContext& ctx) {
     for (const auto& part : parts_) CloseBlock(PartOf(part), arrays_.size());
-    std::optional<MemoryReservation> pooled = PoolParts(ctx.budget, parts_.size(), [this](size_t i) -> BufferPart& { return PartOf(parts_[i]); },
-                                                        [](const BufferPart& p) { return p.reservation.Bytes(); });
+    std::optional<MemoryReservation> pooled = PoolParts(ctx.budget, parts_.size(), [this](size_t i) -> BufferPart& { return PartOf(parts_[i]); }, [](const BufferPart& p) { return p.reservation.Bytes(); });
     if (!pooled && !KeepParts(ctx, parts_)) {
         ForEachTask(ctx, parts_.size(), [this](size_t i) {
             BufferPart& p = PartOf(parts_[i]);
             for (size_t left = p.reservation.LeaveFloor(); left > 0; left = p.reservation.LeaveFloor()) SpillAll(p, arrays_);
         });
     }
+    
     ForEachTask(ctx, parts_.size(), [this](size_t i) {
         BufferPart& p = PartOf(parts_[i]);
         if (p.file) p.file->FinishWriting();

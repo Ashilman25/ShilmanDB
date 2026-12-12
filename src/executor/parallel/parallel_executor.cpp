@@ -63,6 +63,7 @@ std::vector<Tuple> RunPhysicalPlan(PhysicalPlan& plan, QueryContext& ctx) {
             }
         }
     }
+    
     for (size_t i = 0; i < pipelines.size(); ++i) {
         const auto later = std::find_if(pipelines.begin() + static_cast<std::ptrdiff_t>(i) + 1, pipelines.end(), [&](const Pipeline& p) { return p.sink == pipelines[i].sink; });
         if (pipelines[i].finalizes_sink && later != pipelines.end()) {

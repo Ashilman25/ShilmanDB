@@ -575,6 +575,7 @@ BranchColumn BranchColumnOf(PlanNode& root, uint32_t c) {
     out.type = column.type;
     out.type_name = PostgresTypeName(column.type);
     out.nullable = column.nullable;
+
     for (PlanNode* node = &root;;) {
         out.path.push_back(node);
         const uint32_t id = node->output_schema.GetColumn(c).id;
@@ -612,7 +613,6 @@ BranchColumn BranchColumnOf(PlanNode& root, uint32_t c) {
 // Counts FROM items naming one of the first `visible` defs, at any depth,
 // as Postgres counts them. hidden: names an inner WITH has taken over there.
 void CountUses(const QueryStatement& query, std::vector<CteDef>& defs, size_t visible, std::vector<std::string> hidden) {
-    // An inner WITH query hides an outer one of its name from the next on.
     for (const CommonTableExpr& cte : query.with) {
         CountUses(*cte.query, defs, visible, hidden);
         hidden.push_back(cte.name);
@@ -1230,6 +1230,7 @@ auto Planner::PlanBody(QueryStatement query, const CteScope& ctes, const std::ve
         if (!parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, "WITH isn't supported yet");
         return PlanWith(std::move(query), ctes, outer, report);
     }
+
     QueryBody& body = *query.body;
     if (body.kind == QueryBody::Kind::SELECT) return PlanSelect(std::move(*body.select), ctes, outer, report);
     const bool set_op = body.kind == QueryBody::Kind::SET_OP;
@@ -1433,8 +1434,8 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
         TableRef& ref = slot < commas ? stmt.from_clause[slot] : stmt.joins[slot - commas].right_table;
         ScopeItem item;
         std::vector<Column> columns;
-        // A WITH query in scope hides a table of its name.
         CteDef* const cte = ref.kind == TableRefKind::BASE ? ctes.Find(ref.table_name) : nullptr;
+
         if (cte != nullptr) {
             subtrees[slot] = PlanCteReference(*cte);
             columns = subtrees[slot].root->output_schema.GetColumns();
@@ -1443,6 +1444,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
             item.table_name = ref.table_name;
             tables[slot] = TableRef{"", item.range_name};
             slot_names[slot] = item.range_name;
+
         } else if (ref.kind == TableRefKind::BASE) {
             TableInfo* info = catalog_->GetTable(ref.table_name);
             if (!info && ctes.IsFuture(ref.table_name)) throw DatabaseException(sqlstate::kUndefinedTable, "relation \"" + ref.table_name + "\" does not exist");
@@ -1455,6 +1457,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
             tables[slot] = TableRef{ref.table_name, ref.alias};
             slot_names[slot] = ref.table_name;
             renamed[slot] = !ref.column_aliases.empty();
+
         } else {
             // The subquery sees none of this level's items, only knows those before it.
             std::vector<ScopeItem> known = outer;
@@ -1692,7 +1695,6 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     std::vector<std::unique_ptr<PlanNode>> scans;
     scans.reserve(tables.size());
     for (size_t i = 0; i < tables.size() && !from_values; ++i) {
-        // A subtree's own terms filter right above it; nothing is pushed into it.
         if (table_infos[i] == nullptr) {
             std::unique_ptr<PlanNode> subtree = std::move(subtrees[i].root);
             if (!table_predicates[i].empty()) {
@@ -1710,11 +1712,9 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
         for (const auto& pred : table_predicates[i]) skip_hints.push_back(pred->Clone());
 
         std::vector<std::unique_ptr<Expression>> residual;
-        // A scan's columns keep their table's names, and their ids, under any column aliases.
         std::vector<Column> columns = scope[i].columns.GetColumns();
         for (size_t c = 0; c < columns.size(); ++c) columns[c].name = table_infos[i]->schema.GetColumn(static_cast<uint32_t>(c)).name;
         auto scan = IndexSelector::SelectScanStrategy(tables[i].table_name, Schema(std::move(columns)), table_predicates[i], residual, catalog_, scan_costs_, columnar_costs, columnar_costs != nullptr ? &read_columns[i] : nullptr);
-        // Only a table scan skips row groups; the filter built below still checks every row.
         if (scan->type == PlanNodeType::SEQ_SCAN) static_cast<SeqScanPlanNode*>(scan.get())->skip_conjuncts = std::move(skip_hints);
 
         if (!residual.empty()) {

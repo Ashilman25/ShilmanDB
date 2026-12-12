@@ -53,6 +53,7 @@ int64_t ReadWhole(const std::string& text, const char* type_name, int64_t low, i
     if (!AllDigits(t.substr(start))) {
         throw DatabaseException(sqlstate::kInvalidTextRepresentation, std::string("invalid input syntax for type ") + type_name + ": \"" + text + "\"");
     }
+
     errno = 0;
     const long long value = std::strtoll(t.c_str(), nullptr, 10);
     if (errno == ERANGE || value < low || value > high) {
@@ -66,12 +67,14 @@ int64_t ReadWhole(const std::string& text, const char* type_name, int64_t low, i
 std::optional<std::string> NumericText(const std::string& text) {
     std::string t = Trimmed(text);
     if (!t.empty() && t[0] == '+') t.erase(0, 1);
+
     const size_t start = !t.empty() && t[0] == '-' ? 1 : 0;
     const size_t e = t.find_first_of("eE", start);
     const std::string mantissa = t.substr(start, e == std::string::npos ? std::string::npos : e - start);
     const size_t point = mantissa.find('.');
     const std::string whole = mantissa.substr(0, point);
     const std::string fraction = point == std::string::npos ? "" : mantissa.substr(point + 1);
+
     if (whole.empty() && fraction.empty()) return std::nullopt;
     if ((!whole.empty() && !AllDigits(whole)) || (!fraction.empty() && !AllDigits(fraction))) return std::nullopt;
     if (e != std::string::npos) {
@@ -169,6 +172,7 @@ TypeId UnifyColumn(std::vector<ColumnInput>& inputs, const std::string& context)
             throw DatabaseException(sqlstate::kDatatypeMismatch, context + " types " + name + " and " + in.type_name + " cannot be matched");
         }
     }
+    
     if (type == TypeId::INVALID) type = TypeId::VARCHAR;
 
     // A NULL stays NULL; only strings are read.

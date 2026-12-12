@@ -825,9 +825,6 @@ def shapes_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[ShapeQue
 
 
 # The queries topic: derived tables, WITH, set operations and VALUES, alone and nested.
-# A set operation's columns meet only their own kind, never a number of
-# another scale, so equal values print alike. Every ordered block sorts by
-# every output, by position.
 
 KINDS = {"INTEGER": "int", "BIGINT": "int", "NUMERIC": "num", "DOUBLE": "dbl", "VARCHAR": "str", "DATE": "date"}
 SET_OPS = ("UNION", "UNION ALL", "INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL")
@@ -879,9 +876,11 @@ def _values(rng: random.Random, kinds: Sequence[str]) -> str:
     rows = []
     for _ in range(rng.randint(1, 3)):
         rows.append([rng.choice(VALUE_LITERALS[k]) for k in kinds])
+        
     for c, k in enumerate(kinds):
         if all(row[c] == "NULL" for row in rows):
             rows[0][c] = VALUE_LITERALS[k][0]
+            
     return "VALUES " + ", ".join("(" + ", ".join(row) + ")" for row in rows)
 
 
@@ -891,6 +890,7 @@ def _values(rng: random.Random, kinds: Sequence[str]) -> str:
 def _branch(rng: random.Random, schemas: Dict[str, Table], kinds: Sequence[str], names: Sequence[str] = ()) -> str:
     if not names and all(k in VALUE_LITERALS for k in kinds) and rng.random() < 0.15:
         return _values(rng, kinds)
+    
     # The empty table comes up a quarter as often as the others.
     table = rng.choice([t for t in _tables_with(schemas, kinds) for _ in range(4 if t.row_count else 1)])
     columns = [rng.choice([c for c in table.columns if _kind(c) == k]) for k in kinds]
@@ -899,6 +899,7 @@ def _branch(rng: random.Random, schemas: Dict[str, Table], kinds: Sequence[str],
     if rng.random() < 0.4:
         column = rng.choice(table.columns)
         sql += f" WHERE {column.name} {rng.choice(OPS)} {_literal(rng, table, column)}"
+        
     if rng.random() < 0.12:
         sql = f"({sql}{_positions(rng, len(kinds))} LIMIT {rng.choice((1, 2, 3, 5))})"
     return sql
@@ -910,6 +911,7 @@ def _set_op(rng: random.Random, schemas: Dict[str, Table], kinds: Sequence[str],
     ops = [rng.choice(SET_OPS) for _ in branches[1:]]
     if len(branches) == 3 and rng.random() < 0.3:
         return f"{branches[0]} {ops[0]} ({branches[1]} {ops[1]} {branches[2]})"
+    
     sql = branches[0]
     for op, branch in zip(ops, branches[1:]):
         sql += f" {op} {branch}"
@@ -935,6 +937,7 @@ def _named(rng: random.Random, schemas: Dict[str, Table], kinds: Sequence[str]) 
         return _set_op(rng, schemas, kinds, names), False
     if roll < 0.8 or not all(k in VALUE_LITERALS for k in kinds):
         return _branch(rng, schemas, kinds, names).strip("()"), False
+    
     return _values(rng, kinds), True
 
 
@@ -955,16 +958,19 @@ def _outer(rng: random.Random, schemas: Dict[str, Table], kinds: Sequence[str], 
         return QueriesQuery(f"SELECT {cols[0]}, count(*) FROM {source} GROUP BY {cols[0]}{_positions(rng, 2)}", True, 2)
     if roll < 0.4:
         return QueriesQuery(f"SELECT DISTINCT {', '.join(cols)} FROM {source}{_positions(rng, len(cols))}{_paging(rng)}", True, len(cols))
+    
     joined = _join_column(rng, schemas, kinds[0]) if kinds[0] in JOINABLE and roll < 0.55 else None
     if joined:
         table, column = joined
         how = rng.choice(("JOIN", "JOIN", "LEFT JOIN"))
         return QueriesQuery(f"SELECT {cols[0]}, {table.name}.{column.name} FROM {source} {how} {table.name} ON {cols[0]} = {table.name}.{column.name}{_positions(rng, 2)}", True, 2)
+    
     where = ""
     if rng.random() < 0.4:
         values = VALUE_LITERALS.get(kinds[0])
         if values:
             where = f" WHERE {cols[0]} {rng.choice(OPS)} {rng.choice(values[:-1])}"
+            
     return QueriesQuery(f"SELECT {', '.join(cols)} FROM {source}{where}{_positions(rng, len(cols))}{_paging(rng)}", True, len(cols))
 
 
@@ -985,6 +991,7 @@ def _with_case(rng: random.Random, schemas: Dict[str, Table]) -> QueriesQuery:
     names = ", ".join(f"c{i}" for i in range(1, len(kinds) + 1))
     head = f"WITH c{' (' + names + ')' if aliased else ''} AS {rng.choice(('', '', 'MATERIALIZED ', 'NOT MATERIALIZED '))}({inner})"
     roll = rng.random()
+    
     if roll < 0.25:
         op = rng.choice(SET_OPS)
         q = f"{head} SELECT c1 FROM c {op} SELECT c1 FROM c"
@@ -992,6 +999,7 @@ def _with_case(rng: random.Random, schemas: Dict[str, Table]) -> QueriesQuery:
         if values and rng.random() < 0.6:
             q += f" WHERE c1 {rng.choice(OPS)} {rng.choice(values[:-1])}"
         return QueriesQuery(q + _positions(rng, 1), True, 1)
+    
     if roll < 0.4 and kinds[0] in JOINABLE:
         how = rng.choice(("JOIN", "LEFT JOIN"))
         return QueriesQuery(f"{head} SELECT a.c1, b.c1 FROM (SELECT DISTINCT c1 FROM c) a {how} (SELECT DISTINCT c1 FROM c) b ON a.c1 = b.c1{_positions(rng, 2)}", True, 2)
@@ -1012,10 +1020,12 @@ def _values_case(rng: random.Random, schemas: Dict[str, Table]) -> QueriesQuery:
         if rng.random() < 0.5:
             return QueriesQuery(sql, False, len(kinds))
         return QueriesQuery(sql + _positions(rng, len(kinds)) + _paging(rng), True, len(kinds))
+    
     if roll < 0.65:
         names = ", ".join(f"a{i}" for i in range(1, len(kinds) + 1))
         values = VALUE_LITERALS[kinds[0]]
         return QueriesQuery(f"SELECT * FROM ({_values(rng, kinds)}) v ({names}) WHERE a1 {rng.choice(OPS)} {rng.choice(values[:-1])}{_positions(rng, len(kinds))}", True, len(kinds))
+    
     sql = f"{_values(rng, kinds)} {rng.choice(SET_OPS)} {_branch(rng, schemas, kinds)}"
     return QueriesQuery(sql + _positions(rng, len(kinds)), True, len(kinds))
 

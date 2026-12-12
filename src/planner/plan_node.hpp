@@ -111,8 +111,6 @@ struct ValuesPlanNode : PlanNode {
 // its second child's rows. CteScan leaves in the second child read the buffer.
 struct MaterializePlanNode : PlanNode {
     std::string name;  // what its readers name; an inner Materialize of the same name hides it
-    // Readers in its second child with its name read it: those with this id,
-    // and those with id 0 when it's the nearest buffer of that name.
     uint32_t buffer_id{0};
     MaterializePlanNode(Schema schema, std::string n) : PlanNode(PlanNodeType::MATERIALIZE, std::move(schema)), name(std::move(n)) {}
 };
@@ -125,9 +123,7 @@ struct CteScanPlanNode : PlanNode {
     CteScanPlanNode(Schema schema, std::string n) : PlanNode(PlanNodeType::CTE_SCAN, std::move(schema)), name(std::move(n)) {}
 };
 
-// left UNION / INTERSECT / EXCEPT [ALL] right, over its two children's rows.
-// Its columns are the first child's names with the unified types; each child's
-// column c feeds column c.
+// left UNION / INTERSECT / EXCEPT [ALL] right, over its two children's rows
 struct SetOpPlanNode : PlanNode {
     SetOpKind kind;
     bool all;  // ALL keeps duplicates

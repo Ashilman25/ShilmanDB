@@ -35,6 +35,7 @@ Cell Evaluate(const Expression& expr) {
     cell.type = out.Type();
     cell.null = out.IsNullAt(0);
     if (cell.null) return cell;
+
     switch (cell.type.kind) {
         case Kind::INTEGER:
         case Kind::DATE:
@@ -80,10 +81,12 @@ VType FormOf(const std::vector<Cell>& cells, TypeId result) {
         t.kind = Kind::DOUBLE;
         return t;
     }
+
     t.kind = Kind::DECIMAL;
     for (const Cell& c : cells) {
         if (!c.null && c.type.kind == Kind::DECIMAL) t.scale = std::max(t.scale, c.type.scale);
     }
+
     for (const Cell& c : cells) {
         if (c.null) continue;
         const __int128 v = Rescale(c.whole, c.type.kind == Kind::DECIMAL ? c.type.scale : 0, t.scale);
@@ -113,6 +116,7 @@ void Append(ValuesColumn& column, const Cell& cell, size_t row) {
     if (!cell.null && !Widens(cell.type.kind, t.kind)) {
         throw DatabaseException(sqlstate::kInternalError, "the parallel executor can't widen a VALUES cell to its column's type");
     }
+
     const uint8_t scale = cell.type.kind == Kind::DECIMAL ? cell.type.scale : 0;
     switch (t.kind) {
         case Kind::INTEGER:
@@ -210,7 +214,6 @@ private:
 }  // namespace
 
 std::vector<ValuesColumn> EvaluateValues(const std::vector<std::vector<const Expression*>>& cells, const std::vector<TypeId>& results) {
-    // Every cell first, row by row, so the first error is the first row's.
     std::vector<std::vector<Cell>> by_column(results.size());
     for (const auto& row : cells) {
         if (row.size() != results.size()) throw DatabaseException(sqlstate::kInternalError, "a VALUES row has the wrong number of cells");

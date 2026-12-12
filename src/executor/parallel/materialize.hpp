@@ -19,11 +19,6 @@ struct MaterializeSpec {
 };
 
 // Keeps every row the pipelines feeding it hand over, for readers that run later.
-// Each worker copies rows into its own blocks of up to kBatchSize rows,
-// counted in its budget; refused room, it writes them to a temp file.
-// Finalize, after the last feeding pipeline, keeps the blocks in memory
-// when the budget allows, else writes them out too.
-// The rows go once the last reader's pipeline is done.
 class MaterializeSink final : public Sink {
 public:
     explicit MaterializeSink(MaterializeSpec spec);
