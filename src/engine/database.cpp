@@ -100,10 +100,10 @@ void FillAnalyzeProfile(const Planner& planner, const PlanNode* root, const Oper
     CollectOperators(root, 0, op_stats, profile.operators);
 }
 
-// The one SELECT a query is. WITH, set operations and VALUES aren't planned yet
-[[nodiscard]] std::unique_ptr<SelectStatement> ParseSelect(const std::string& sql) {
+// The whole query; the planner refuses what it can't plan yet.
+[[nodiscard]] std::unique_ptr<QueryStatement> ParseWhole(const std::string& sql) {
     Parser parser(sql);
-    return SingleSelect(parser.ParseQuery());
+    return parser.ParseQuery();
 }
 
 }  // namespace
@@ -153,10 +153,10 @@ QueryResult Database::ExecuteSQL(const std::string& sql, ExecutionMode mode) {
 }
 
 QueryResult Database::ExecuteSQL(const std::string& sql, const QueryOptions& options) {
-    auto stmt = ParseSelect(sql);
+    auto query = ParseWhole(sql);
 
     auto planner = MakePlanner(options);
-    auto plan = planner.Plan(std::move(*stmt));
+    auto plan = planner.PlanQuery(std::move(*query), CteScope{});
 
     const unsigned threads = parallel::ResolveThreads(options.threads);
     parallel::MemoryBudget budget(options.memory_limit.value_or(default_memory_limit_), threads);
@@ -197,10 +197,10 @@ QueryResult Database::ExecuteSQL(const std::string& sql, const QueryOptions& opt
 }
 
 JoinOrderInfo Database::ExplainJoinOrder(const std::string& sql, const QueryOptions& options) {
-    auto stmt = ParseSelect(sql);
+    auto query = ParseWhole(sql);
 
     auto planner = MakePlanner(options);
-    (void)planner.Plan(std::move(*stmt));
+    (void)planner.PlanQuery(std::move(*query), CteScope{});
     return planner.GetJoinOrderInfo();
 }
 

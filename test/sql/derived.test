@@ -1,0 +1,391 @@
+# Derived tables: a query in FROM is its slot's subtree, with an optional alias
+# and column aliases that rename from the left. Base tables take column aliases too.
+
+# Shapes
+
+query o a derived table grouped inside
+SELECT x.k, x.n FROM (SELECT k, count(*) AS n FROM t GROUP BY k) AS x ORDER BY 1
+---- 2
+1|2
+2|3
+3|2
+4|2
+5|1
+\N|2
+
+query u no alias
+SELECT n FROM (SELECT count(*) AS n FROM t)
+---- 1
+12
+
+query o column aliases rename every column
+SELECT q, r FROM (SELECT id, k FROM t) AS x (q, r) ORDER BY 1
+---- 2
+1|1
+2|1
+3|2
+4|2
+5|3
+6|\N
+7|3
+8|4
+9|\N
+10|5
+11|2
+12|4
+
+query o fewer column aliases than columns
+SELECT q, k FROM (SELECT id, k FROM t) AS x (q) ORDER BY 1
+---- 2
+1|1
+2|1
+3|2
+4|2
+5|3
+6|\N
+7|3
+8|4
+9|\N
+10|5
+11|2
+12|4
+
+query o unnamed outputs read through a star
+SELECT * FROM (SELECT k + 1, count(*) FROM t GROUP BY k) x ORDER BY 1
+---- 2
+2|2
+3|3
+4|2
+5|2
+6|1
+\N|2
+
+query u duplicate output names through a star
+SELECT * FROM (SELECT id, id FROM t WHERE id < 4) x
+---- 2
+1|1
+2|2
+3|3
+
+query o a name the subquery gives shadows its input's
+SELECT x.id FROM (SELECT k AS id FROM t) x ORDER BY 1 NULLS FIRST
+---- 1
+\N
+\N
+1
+1
+2
+2
+2
+3
+3
+4
+4
+5
+
+query u nested derived tables
+SELECT n FROM (SELECT count(*) AS n FROM (SELECT DISTINCT k FROM t) y) z
+---- 1
+6
+
+query u two subqueries with no alias
+SELECT * FROM (SELECT 1 AS a), (SELECT 2 AS b)
+---- 2
+1|2
+
+query u a star over an alias
+SELECT x.* FROM (SELECT id, name FROM t WHERE id < 3) x
+---- 2
+1|apple
+2|banana
+
+query u an aggregate over a derived table
+SELECT max(x.n) FROM (SELECT k, count(*) AS n FROM v GROUP BY k) x
+---- 1
+3
+
+query u DISTINCT inside, renamed
+SELECT q FROM (SELECT DISTINCT k FROM v) x (q)
+---- 1
+1
+2
+3
+4
+\N
+
+query o DISTINCT ON inside
+SELECT * FROM (SELECT DISTINCT ON (k) k, id FROM t ORDER BY k, id) x ORDER BY 1 NULLS FIRST
+---- 2
+\N|6
+1|1
+2|3
+3|5
+4|8
+5|10
+
+query u a subquery with no FROM
+SELECT * FROM (SELECT 1 AS a, 2 AS b) x WHERE a = 1
+---- 2
+1|2
+
+query u a WHERE that folds to false inside
+SELECT x.id FROM (SELECT id FROM t WHERE false) x
+---- 1
+
+query u a WHERE that folds to false outside
+SELECT x.id FROM (SELECT id FROM t) x WHERE false
+---- 1
+
+query o TPC-H Q13's shape: a LEFT JOIN grouped inside, renamed, grouped again
+SELECT c_count, count(*) AS custdist FROM (SELECT u.id, count(t.k) FROM u LEFT JOIN t ON u.id = t.id GROUP BY u.id) AS co (cid, c_count) GROUP BY c_count ORDER BY custdist DESC, c_count DESC
+---- 2
+1|8
+0|2
+
+error 42703 a name Postgres never gives an output
+differs 12-later answers: derived output names (expr, count_star) aren't Postgres's (?column?, count)
+SELECT expr FROM (SELECT 1 + 1) x
+
+# Filters and joins
+
+query u a term on a derived table filters above it
+SELECT x.k FROM (SELECT k FROM v) x WHERE x.k > 1
+---- 1
+2
+2
+2
+3
+4
+
+query o a derived table joined to a table
+SELECT u.name, x.n FROM u JOIN (SELECT k, count(*) AS n FROM t GROUP BY k) x ON u.k = x.k ORDER BY 1, 2
+---- 2
+apple|2
+banana|2
+cherry|3
+fig|2
+grape|2
+kiwi|3
+lime|2
+mango|1
+
+query o two derived tables joined
+SELECT x.k, y.s FROM (SELECT k FROM v WHERE k IS NOT NULL) x JOIN (SELECT k, s FROM w) y ON x.k = y.k ORDER BY 1, 2
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+2|x
+2|x
+2|x
+4|\N
+
+query u derived tables joined by WHERE
+SELECT * FROM (SELECT id FROM t) x, (SELECT id FROM u) y WHERE x.id = y.id AND x.id < 4
+---- 2
+1|1
+2|2
+3|3
+
+query u a derived table on the right of a LEFT JOIN
+SELECT t.id, x.n FROM t LEFT JOIN (SELECT k, count(*) AS n FROM v GROUP BY k) x ON t.k = x.k WHERE t.id < 6
+---- 2
+1|2
+2|2
+3|3
+4|3
+5|1
+
+query u a derived table on the left of a LEFT JOIN
+SELECT x.k, w.s FROM (SELECT DISTINCT k FROM v) x LEFT JOIN w ON x.k = w.k
+---- 2
+1|a
+2|b
+2|x
+3|\N
+4|\N
+\N|\N
+
+query u a table joined to a subquery over itself
+SELECT t.id, t.name FROM t JOIN (SELECT id FROM t WHERE k = 2) x ON t.id = x.id
+---- 2
+11|apple
+3|cherry
+4|\N
+
+# ORDER BY and LIMIT inside
+
+query o ORDER BY and LIMIT inside a slot that isn't joined
+SELECT * FROM (SELECT id, name FROM t ORDER BY id DESC LIMIT 3) x ORDER BY id
+---- 2
+10|
+11|apple
+12|Apple
+
+query u a LIMIT inside a slot that isn't joined
+SELECT count(*) FROM (SELECT id FROM t LIMIT 3) x
+---- 1
+3
+
+query o ORDER BY and LIMIT inside a joined slot
+SELECT u.id FROM u JOIN (SELECT id FROM t ORDER BY id LIMIT 3) x ON u.id = x.id ORDER BY 1
+---- 1
+1
+2
+3
+
+query u a LIMIT inside a slot the join streams through
+differs 12c 0A000: a LIMIT below a join that isn't a top n is refused until the materialize buffer
+SELECT w.k, w.s FROM (SELECT 1 FROM v LIMIT 2) x, w
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|x
+2|x
+4|\N
+4|\N
+5|e
+5|e
+\N|\N
+\N|\N
+
+# Names
+
+error 42P10 more column aliases than columns
+SELECT 1 FROM (SELECT id FROM t) AS x (q, r)
+
+error 42702 a duplicate output name referenced
+SELECT id FROM (SELECT id, id FROM t) x
+
+error 42702 a duplicate output name referenced through the alias
+SELECT x.id FROM (SELECT id, id FROM t) x
+
+error 42702 a column alias two subqueries share
+SELECT * FROM (SELECT 1) x (q), (SELECT 2) y (q) WHERE q = 1
+
+error 42703 a column renamed away
+SELECT id FROM (SELECT id FROM t) x (q)
+
+error 42P01 a subquery reading an earlier FROM item
+SELECT * FROM t, (SELECT t.id) x
+
+error 42P01 a subquery reading a later FROM item
+SELECT * FROM (SELECT t.id) x, t
+
+error 42P01 a subquery reading an earlier item through a JOIN
+SELECT * FROM t JOIN (SELECT t.id) y ON true
+
+error 42P01 a subquery two levels down reading an earlier item
+SELECT * FROM t, (SELECT * FROM (SELECT t.id) z) y
+
+error 42703 a subquery reading an earlier item's column bare
+SELECT * FROM t, (SELECT id) x
+
+error 42712 a subquery's alias equal to a table's
+SELECT 1 FROM t x, (SELECT 1) x
+
+error 42712 two subqueries with one alias
+SELECT * FROM (SELECT id FROM t) x JOIN (SELECT id FROM t) x ON true
+
+error 42803 an ungrouped column of a subquery with no alias
+SELECT id, count(*) FROM (SELECT id, k FROM t) GROUP BY k
+
+error 42803 an ungrouped column of an aliased subquery
+SELECT id, count(*) FROM (SELECT id, k FROM t) z GROUP BY k
+
+error 42P01 the name a subquery with no alias has
+SELECT unnamed_subquery.id FROM (SELECT id FROM t)
+
+error 42703 an ON naming an unknown column beside a subquery
+SELECT 1 FROM t JOIN (SELECT 1 AS a) x ON x.a = zz
+
+# Errors in FROM order, as Postgres reaches each item
+
+error 42712 a duplicate before an unknown table
+SELECT 1 FROM t, t, nope
+
+error 42P01 an unknown table before a duplicate
+SELECT 1 FROM nope, t, t
+
+error 42712 a duplicate in a JOIN chain before an unknown table
+SELECT 1 FROM t JOIN t ON true JOIN nope ON true
+
+error 42703 an ON's bad name before a later unknown table
+SELECT 1 FROM t JOIN u ON zz = 1 JOIN nope ON true
+
+error 42P01 an unknown table before a later duplicate
+SELECT 1 FROM t, nope JOIN t ON true
+
+error 42712 a comma item clashing with a JOIN's table
+SELECT 1 FROM t, u JOIN t ON true
+
+error 42703 a subquery's bad name before a later unknown table
+SELECT 1 FROM (SELECT zz FROM t) x, nope
+
+error 42P01 an unknown table before a later subquery's bad name
+SELECT 1 FROM nope, (SELECT zz FROM t) x
+
+error 42703 a subquery's bad name before its duplicate alias
+SELECT 1 FROM (SELECT 1) x, (SELECT zz) x
+
+error 42P10 too many column aliases before a later unknown table
+SELECT * FROM (SELECT 1) x (q, r), nope
+
+# Column aliases on a table
+
+query o a table's column renamed
+SELECT x.q FROM t x (q) ORDER BY 1
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query u a table's renamed column in WHERE
+SELECT k FROM t x (q) WHERE q = 1
+---- 1
+1
+
+query u two columns swapping names, filtered
+SELECT x.k, x.id FROM t AS x (k, id) WHERE x.k = 3
+---- 2
+3|2
+
+query u two columns swapping names, joined and filtered
+SELECT x.k, u.name FROM t AS x (k, id) JOIN u ON x.k = u.id WHERE x.id = 2
+---- 2
+3|cherry
+4|lime
+
+query u a renamed table's star
+SELECT * FROM t AS x (a, b) WHERE a < 3
+---- 7
+1|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15
+2|1|banana|-7|2.25|-0.50000000000000000|2024-02-29
+
+error 42703 a table's column renamed away
+SELECT id FROM t x (q)
+
+error 42703 a table's column renamed away, qualified
+SELECT x.id FROM t x (q)
+
+error 42P10 more column aliases than the table has
+SELECT * FROM t x (a, b, c, d, e, f, g, h)
+
+error 42P10 a table's alias count before a later unknown table
+SELECT * FROM t x (a, b, c, d, e, f, g, h), nope
+
+error 42702 a column alias two tables share
+SELECT * FROM t AS x (a), u AS y (a) WHERE a = 1

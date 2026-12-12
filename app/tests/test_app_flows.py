@@ -320,6 +320,24 @@ def test_sql_runner_runs_self_joins(wide_ds):
     assert check_views.trap_reason(own) == "The SQL joins nation twice, and the analyst isn't tested on a table joined to itself yet."
 
 
+# Typed SQL with a derived table or VALUES runs through the real bridge,
+# and 6d's frozen checks read each reply without an error.
+@pytest.mark.skipif(not analyst_check.bc.BRIDGE.exists(), reason="analyst_bridge not built")
+def test_sql_runner_checks_derived_and_values_replies(ds):
+    queries = (
+        "SELECT x.n_regionkey, x.c FROM (SELECT n_regionkey, COUNT(*) AS c FROM nation GROUP BY n_regionkey) x "
+        "JOIN region ON x.n_regionkey = r_regionkey",
+        "SELECT r_name, v.label FROM region JOIN (VALUES (0, 'zero'), (1, 'one')) AS v (k, label) ON r_regionkey = v.k",
+        "VALUES (1, 'a'), (2, 'b')",
+    )
+    with analyst_check.bc.Bridge(ds.tables_tsv) as bridge:
+        for sql in queries:
+            events = list(sql_events(sql, ds, bridge))
+            assert [e.stage for e in events] == ["ran"], sql
+            assert events[0].record["result"]["ok"] is True, sql
+            assert [c.name for c in events[0].checks] == ENGINE_ONLY, sql
+
+
 # The analyst refuses every outer join as untested, never saying the engine can't run it.
 def test_analyst_refuses_outer_join_untested(ds):
     right = SQL.replace(" JOIN ", " RIGHT JOIN ")

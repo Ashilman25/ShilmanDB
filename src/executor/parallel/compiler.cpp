@@ -285,7 +285,7 @@ public:
 private:
     // Done() stops a pipeline mid-batch. A watched limit below an operator still
     // expanding its batch would cut that batch short, so every limit must come after.
-    // The planner puts LIMIT at the root, so this holds today; every build checks it.
+    // An unordered LIMIT in a subquery the join streams can break this, so it's refused.
     void CheckLimitsAboveExpanding() const {
         const auto& ops = current_.pipeline.operators;
         const auto position = [&](const Operator* op) { return std::find(ops.begin(), ops.end(), op) - ops.begin(); };
@@ -393,11 +393,29 @@ private:
         return layout;
     }
 
-    // Rows of constants in one morsel; no page is read. Slot k holds needed[k],
-    // typed as a scan types that column, so what reads it compiles the same.
+    // Rows of constants in one morsel; no page is read. Slot k holds needed[k].
+    // Rows with columns evaluate only the needed cells, once, here. A FROM folded away
+    // has no rows, its slots typed as a scan's, so readers compile the same.
     InputLayout Values(const ValuesPlanNode& values, const std::vector<uint32_t>& needed) {
         InputLayout layout;
         layout.slot_of_column.assign(values.output_schema.GetColumnCount(), -1);
+        if (!values.rows.empty() && !needed.empty()) {
+            std::vector<TypeId> results;
+            for (uint32_t c : needed) results.push_back(values.output_schema.GetColumn(c).type);
+            std::vector<std::vector<const Expression*>> cells(values.rows.size());
+            for (size_t r = 0; r < values.rows.size(); ++r) {
+                for (uint32_t c : needed) cells[r].push_back(values.rows[r].at(c).get());
+            }
+            std::vector<ValuesColumn> columns = EvaluateValues(cells, results);
+            for (size_t k = 0; k < needed.size(); ++k) {
+                layout.slot_of_column[needed[k]] = static_cast<int>(k);
+                layout.slot_types.push_back(columns[k].type);
+                layout.slot_precision.push_back(0);
+                layout.slot_nullable.push_back(values.output_schema.GetColumn(needed[k]).nullable || !columns[k].nulls.empty() ? 1 : 0);
+            }
+            SetSource(MakeValuesSource(values.rows.size(), std::move(columns)), &values);
+            return layout;
+        }
         for (size_t k = 0; k < needed.size(); ++k) {
             const Column& column = values.output_schema.GetColumn(needed[k]);
             layout.slot_of_column[needed[k]] = static_cast<int>(k);

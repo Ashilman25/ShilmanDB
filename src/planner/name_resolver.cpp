@@ -2,6 +2,7 @@
 #include "common/exception.hpp"
 #include "planner/or_factoring.hpp"
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -26,6 +27,7 @@ constexpr const char* kAggregateInGroupBy = "aggregate functions are not allowed
 constexpr const char* kAggregateInJoin = "aggregate functions are not allowed in JOIN conditions";
 constexpr const char* kAggregateInLimit = "aggregate functions are not allowed in LIMIT";
 constexpr const char* kAggregateInOffset = "aggregate functions are not allowed in OFFSET";
+constexpr const char* kAggregateInValues = "aggregate functions are not allowed in VALUES";
 
 // A LIMIT or OFFSET argument's type as Postgres sees it: UNKNOWN for a NULL
 // or string literal, which becomes a bigint; TEXT for a CASE of only those.
@@ -102,7 +104,8 @@ ListConstant ReadListConstant(const Expression* expr) {
 
 class Resolver {
 public:
-    explicit Resolver(const std::vector<ScopeItem>& scope) : scope_(scope) {}
+    // outer: enclosing queries' items, which a name can find but never reach.
+    Resolver(const std::vector<ScopeItem>& scope, const std::vector<ScopeItem>& outer) : scope_(scope), outer_(outer) {}
 
     // Resolves every name in expr. An aggregate where no_aggregate is set is refused with it.
     void Expr(Expression* expr, const Reach& reach, const char* no_aggregate = nullptr) const {
@@ -298,27 +301,30 @@ private:
         if (matches > 1) throw DatabaseException(sqlstate::kAmbiguousColumn, "column reference \"" + name + "\" is ambiguous");
     }
 
-    // The visible item named q. One the FROM list reached under that name or table,
-    // but out of reach, is an invalid reference; otherwise q is missing.
+    // The visible item named q. One reached under that name or table but out
+    // of reach, an enclosing query's too, is an invalid reference; else q is missing.
     [[nodiscard]] size_t VisibleNamed(const std::string& q, const Reach& reach) const {
         for (size_t i : reach.visible) {
-            if (scope_[i].range_name == q) return i;
+            if (!scope_[i].unnamed && scope_[i].range_name == q) return i;
         }
-        for (size_t i = 0; i < reach.known; ++i) {
-            if (scope_[i].range_name == q || scope_[i].table_name == q) {
-                throw DatabaseException(sqlstate::kUndefinedTable, "invalid reference to FROM-clause entry for table \"" + q + "\"");
-            }
+        const auto known = [&](const ScopeItem& item) { return item.range_name == q || item.table_name == q; };
+        const auto reached = scope_.begin() + static_cast<std::ptrdiff_t>(reach.known);
+        if (std::any_of(scope_.begin(), reached, known) || std::any_of(outer_.begin(), outer_.end(), known)) {
+            throw DatabaseException(sqlstate::kUndefinedTable, "invalid reference to FROM-clause entry for table \"" + q + "\"");
         }
         throw DatabaseException(sqlstate::kUndefinedTable, "missing FROM-clause entry for table \"" + q + "\"");
     }
 
     const std::vector<ScopeItem>& scope_;
+    const std::vector<ScopeItem>& outer_;
 };
 
 // Throws when item `added` has the range name of one in `existing`.
+// A subquery with no alias has no name to clash.
 void CheckNewName(const std::vector<ScopeItem>& scope, const std::vector<size_t>& existing, size_t added) {
+    if (scope[added].unnamed) return;
     for (size_t i : existing) {
-        if (scope[i].range_name == scope[added].range_name) {
+        if (!scope[i].unnamed && scope[i].range_name == scope[added].range_name) {
             throw DatabaseException(sqlstate::kDuplicateAlias, "table name \"" + scope[added].range_name + "\" specified more than once");
         }
     }
@@ -552,24 +558,35 @@ std::string DeriveColumnName(const Expression* expr) {
 }
 
 void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
-    const size_t commas = stmt.from_clause.size();
-    if (scope.size() != commas + stmt.joins.size()) {
+    if (scope.size() != stmt.from_clause.size() + stmt.joins.size()) {
         throw DatabaseException(sqlstate::kInternalError, "name resolution needs one scope item per FROM item");
     }
-    const Resolver resolver(scope);
+    (void)ResolveNames(stmt, [&](size_t slot, const std::vector<ScopeItem>&) { return scope[slot]; });
+}
 
-    // Comma items, each against the ones before it. The joins hang off the last one.
+std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, const std::vector<ScopeItem>& outer) {
+    const size_t commas = stmt.from_clause.size();
+    std::vector<ScopeItem> scope;
+    scope.reserve(commas + stmt.joins.size());
+    const Resolver resolver(scope, outer);
+    const auto add = [&](size_t slot) { scope.push_back(make(slot, scope)); };
+
+    // Comma items, each made then checked against those before it.
+    // The joins hang off the last one.
     std::vector<size_t> before;
     for (size_t i = 0; i + 1 < commas; ++i) {
+        add(i);
         CheckNewName(scope, before, i);
         before.push_back(i);
     }
 
     // An ON sees its own join so far: the last comma item and tables joined.
     if (commas > 0) {
+        add(commas - 1);
         std::vector<size_t> joined = {commas - 1};
         for (size_t j = 0; j < stmt.joins.size(); ++j) {
             const size_t right = commas + j;
+            add(right);
             CheckNewName(scope, joined, right);
             joined.push_back(right);
             resolver.Expr(stmt.joins[j].on_condition.get(), Reach{joined, right + 1}, kAggregateInJoin);
@@ -661,6 +678,16 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
     // OFFSET, then LIMIT, each wholly, as Postgres checks them.
     resolver.RowCount(stmt.offset.get(), all, "OFFSET", kAggregateInOffset);
     resolver.RowCount(stmt.limit.get(), all, "LIMIT", kAggregateInLimit);
+    return scope;
+}
+
+void ResolveValues(std::vector<std::vector<std::unique_ptr<Expression>>>& rows, const std::vector<ScopeItem>& outer) {
+    const std::vector<ScopeItem> none;
+    const Resolver resolver(none, outer);
+    for (auto& row : rows) {
+        for (auto& cell : row) resolver.Expr(cell.get(), Reach{}, kAggregateInValues);
+        if (row.size() != rows.front().size()) throw DatabaseException(sqlstate::kSyntaxError, "VALUES lists must all be the same length");
+    }
 }
 
 bool IsDistinctOnKey(const SelectStatement& stmt, const Expression* expr, const std::optional<size_t>& output) {

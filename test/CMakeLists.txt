@@ -133,6 +133,8 @@ shilmandb_add_test(name_resolver_test planner/name_resolver_test.cpp)
 shilmandb_add_test(order_group_test planner/order_group_test.cpp)
 shilmandb_add_test(distinct_aggregate_plan_test planner/distinct_aggregate_plan_test.cpp)
 shilmandb_add_test(constant_folder_test planner/constant_folder_test.cpp)
+shilmandb_add_test(derived_table_test planner/derived_table_test.cpp)
+target_compile_definitions(derived_table_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt")
 
 # Parallel executor tests
 shilmandb_add_test(parallel_vector_test executor/parallel/vector_test.cpp)

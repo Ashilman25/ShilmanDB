@@ -405,8 +405,8 @@ static bool IsValuesList(const QueryStatement& query) {
     return query.with.empty() && query.body->kind == QueryBody::Kind::VALUES && query.order_by.empty() && !query.limit && !query.offset;
 }
 
-// A table, or a bracketed query or VALUES list, then an alias.
-// Only a bracketed one takes column names after its alias: AS x (a, b)
+// A table, or a bracketed query or VALUES list, then an alias,
+// and after the alias maybe column names: AS x (a, b)
 TableRef Parser::ParseTableRef() {
     TableRef ref;
     const bool bracketed = Match(TokenType::LPAREN);
@@ -424,7 +424,7 @@ TableRef Parser::ParseTableRef() {
         ref.alias = ExpectName();
     }
 
-    if (bracketed && ref.alias && Match(TokenType::LPAREN)) {
+    if (ref.alias && Match(TokenType::LPAREN)) {
         do {
             ref.column_aliases.push_back(ExpectName());
         } while (Match(TokenType::COMMA));
