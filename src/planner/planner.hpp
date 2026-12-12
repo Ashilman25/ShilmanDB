@@ -3,10 +3,13 @@
 #include "parser/ast.hpp"
 #include "planner/cost_model.hpp"
 #include "planner/join_graph.hpp"
+#include "planner/name_resolver.hpp"
 #include "planner/plan_node.hpp"
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace shilmandb {
@@ -43,6 +46,22 @@ struct JoinOrderInfo {
     double est_cost{0.0};               // est_step_rows added up
 };
 
+struct CteDef;
+
+// The WITH queries a query level can see: the first `visible` of its own
+// WITH list, then its enclosing levels'. Empty for a query with none.
+struct CteScope {
+    const CteScope* parent{nullptr};
+    std::vector<CteDef>* defs{nullptr};
+    size_t visible{0};
+
+    // The visible WITH query of this name, the innermost first; null for none.
+    [[nodiscard]] CteDef* Find(const std::string& name) const;
+
+    // True when a WITH query of this name is declared but not visible yet.
+    [[nodiscard]] bool IsFuture(const std::string& name) const;
+};
+
 class Planner {
 public:
     explicit Planner(Catalog* catalog);
@@ -51,7 +70,13 @@ public:
     Planner(Catalog* catalog, LearnedJoinOptimizer* learned_optimizer);
 #endif
 
+    // Plans one SELECT: PlanQuery over a query whose body it is.
     [[nodiscard]] auto Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode>;
+
+    // Plans a whole query and binds it. A FROM item may be a query or
+    // a VALUES list, planned as its slot's subtree. Only the outermost query
+    // fills the join report.
+    [[nodiscard]] auto PlanQuery(QueryStatement query, const CteScope& ctes) -> std::unique_ptr<PlanNode>;
 
     // Join tables in exactly this order instead of picking one. Plan() throws if the order
     // doesn't list every table once or would need a cross product.
@@ -74,10 +99,42 @@ public:
     // Raw pointers into the last plan, so they're only valid while that plan lives.
     // Step k is the node whose output is the join result after k + 1 tables.
     [[nodiscard]] auto GetStepNodes() const -> const std::vector<const PlanNode*>& { return step_nodes_; }
-    // One per table slot: the table's scan, or the filter sitting on top of it.
+    // One per FROM slot: its scan or subtree root, or the filter on top of it.
     [[nodiscard]] auto GetScanNodes() const -> const std::vector<const PlanNode*>& { return scan_nodes_; }
 
 private:
+    // A query level's plan, not yet bound, and the rows it should hand up.
+    struct Planned {
+        std::unique_ptr<PlanNode> root;
+        double rows{0.0};
+    };
+
+    // A query level's body, with ORDER BY and paging over VALUES or set operations.
+    // outer: enclosing levels' items, known to names but out of reach.
+    // report: this level fills the join report.
+    [[nodiscard]] auto PlanBody(QueryStatement query, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned;
+
+    // One SELECT; each FROM slot is a table's scan or a planned subtree.
+    [[nodiscard]] auto PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned;
+
+    // left UNION / INTERSECT / EXCEPT [ALL] right: each branch its own query level,
+    // each column unified to one type, named as the left branch names it.
+    [[nodiscard]] auto PlanSetOp(SetOp set_op, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned;
+
+    // A VALUES list: rows of constants, one type per column.
+    [[nodiscard]] auto PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const std::vector<ScopeItem>& outer) -> Planned;
+
+    // A query with a WITH list: each WITH query resolved in order, then the body,
+    // under one Materialize per WITH query computed once.
+    [[nodiscard]] auto PlanWith(QueryStatement query, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned;
+
+    // A FROM item naming a WITH query: its buffer's reader, or its query in place.
+    [[nodiscard]] auto PlanCteReference(CteDef& def) -> Planned;
+
+    // A WITH query's own query, planned in its own scope. With resolve_only,
+    // values it would compute at plan time raise nothing.
+    [[nodiscard]] auto PlanCteQuery(const CteDef& def, bool resolve_only) -> Planned;
+
     // Lists on every scan the columns its plan reads (read_columns).
     void AssignReadColumns(PlanNode* root) const;
 
@@ -94,6 +151,10 @@ private:
     JoinOrderInfo join_info_;
     std::vector<const PlanNode*> step_nodes_;
     std::vector<const PlanNode*> scan_nodes_;
+    uint32_t next_id_{1};  // the next Column::id; one counter for every level of a plan
+    int resolving_{0};     // above 0 while planning a WITH query only to check its names
+    // Type names, by column id, that buffer readers and folded FROMs take from their sources.
+    std::unordered_map<uint32_t, std::string> source_type_names_;
 };
 
 }  // namespace shilmandb

@@ -125,6 +125,9 @@ void BindPlan(PlanNode* node) {
         case PlanNodeType::INDEX_SCAN:
         case PlanNodeType::LIMIT:
         case PlanNodeType::VALUES:
+        case PlanNodeType::MATERIALIZE:
+        case PlanNodeType::CTE_SCAN:
+        case PlanNodeType::SET_OP:
             break;
     }
 

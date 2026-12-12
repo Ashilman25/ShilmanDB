@@ -13,6 +13,10 @@ QUERY_HEADER = re.compile(r"query ([ou])(?: (\S(?:.*\S)?))?")
 ERROR_HEADER = re.compile(r"error ([0-9A-Z]{5})(?: (\S(?:.*\S)?))?")
 DIFFERS_LINE = re.compile(r"differs ([0-9A-Za-z.-]+ ([0-9A-Z]{5}|answers): \S(?:.*\S)?)")  # step, outcome, reason
 SEPARATOR_LINE = re.compile(r"---- (0|[1-9][0-9]*)")
+TABLES_LINE = re.compile(r"tables (\S+)")
+# The tables a file's blocks run over: test/sql/fixtures/ (when a file names none),
+# or SF=0.01's TPC-H tables.
+TABLE_SETS = ("fixtures", "tpch_sf0.01")
 
 Row = List[Optional[str]]
 
@@ -173,6 +177,17 @@ def _block(lines: List[str], first: int, name: str) -> Case:
     return case
 
 
+# Refuses a tables line that's malformed, a second one, or one after a block.
+def _check_tables_line(line: str, where: str, items: Sequence[Item]) -> None:
+    m = TABLES_LINE.fullmatch(line)
+    if not m or m.group(1) not in TABLE_SETS:
+        raise FormatError(f"{where}: a tables line reads " + " or ".join(f"'tables {t}'" for t in TABLE_SETS) + f", not {line!r}")
+    if any(isinstance(i, str) and TABLES_LINE.fullmatch(i) for i in items):
+        raise FormatError(f"{where}: a file has at most one tables line")
+    if any(isinstance(i, Case) for i in items):
+        raise FormatError(f"{where}: the tables line goes before the first block")
+
+
 # A file's items from its text; name prefixes error messages.
 def parse(text: str, name: str = "<text>") -> List[Item]:
     if "\r" in text:
@@ -190,6 +205,11 @@ def parse(text: str, name: str = "<text>") -> List[Item]:
         line = lines[i]
         if line == "" or line == "#" or line.startswith("# "):
             items.append(line)
+            i += 1
+            continue
+        if line.startswith("tables"):
+            _check_tables_line(line, f"{name}:{i + 1}", items)
+            items.append(line)  # kept as written, like a comment
             i += 1
             continue
         end = i
@@ -219,3 +239,12 @@ def differs_outcome(case: Case) -> Optional[str]:
 # Only the blocks of a file's items.
 def cases_of(items: Sequence[Item]) -> List[Case]:
     return [item for item in items if isinstance(item, Case)]
+
+
+# The tables a file's blocks run over, as its tables line names them.
+def tables_of(items: Sequence[Item]) -> str:
+    for item in items:
+        m = TABLES_LINE.fullmatch(item) if isinstance(item, str) else None
+        if m:
+            return m.group(1)
+    return TABLE_SETS[0]

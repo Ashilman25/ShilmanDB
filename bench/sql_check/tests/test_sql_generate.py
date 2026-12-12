@@ -32,7 +32,9 @@ sf = _load("sc_sql_file", "sql_file.py")
 gen = _load("sc_generate", "generate.py")
 
 # Shapes no generator may write yet: each arrives with the work that builds it.
-NOT_YET = re.compile(r"\b(UNION|INTERSECT|EXCEPT|WITH|VALUES|RIGHT|FULL)\b|\(\s*SELECT\b", re.IGNORECASE)
+NOT_YET = re.compile(r"\b(RIGHT|FULL)\b", re.IGNORECASE)
+# The query shapes the names and shapes topics leave to the queries topic.
+QUERY_SHAPES = re.compile(r"\b(UNION|INTERSECT|EXCEPT|WITH|VALUES)\b|\(\s*SELECT\b", re.IGNORECASE)
 
 
 @pytest.mark.parametrize("topic", sorted(gen.TOPICS))
@@ -52,20 +54,61 @@ def test_generator_stays_inside_the_shapes_built_so_far(topic):
     assert len({c.sql for c in cases}) == 400  # no repeats
     for case in cases:
         assert not NOT_YET.search(case.sql), case.sql
+        if topic != "queries":
+            assert not QUERY_SHAPES.search(case.sql), case.sql
         assert case.rows is None and case.differs is None  # the recorder fills rows
         if case.kind == "query" and case.ordered:
             assert " ORDER BY " in case.sql
 
 
 def test_not_yet_refuses_only_what_isnt_built():
-    for sql in ("SELECT k FROM v UNION SELECT k FROM w", "WITH x AS (SELECT 1) SELECT * FROM x", "VALUES (1)",
-                "SELECT * FROM (SELECT 1) s", "SELECT * FROM t RIGHT JOIN u ON t.id = u.id", "SELECT * FROM t FULL JOIN u ON t.id = u.id",
-                "SELECT k FROM v EXCEPT SELECT k FROM w", "SELECT k FROM v INTERSECT SELECT k FROM w"):
+    for sql in ("SELECT * FROM t RIGHT JOIN u ON t.id = u.id", "SELECT * FROM t FULL JOIN u ON t.id = u.id"):
         assert NOT_YET.search(sql), sql
     for sql in ("SELECT DISTINCT k FROM v ORDER BY 1 OFFSET 1", "SELECT DISTINCT ON (k) k, s FROM v ORDER BY k, s",
                 "SELECT k, count(*) FROM v GROUP BY k HAVING count(*) > 1 ORDER BY 1 FETCH FIRST 2 ROWS ONLY",
-                "SELECT count(DISTINCT k) FROM v", "SELECT 1 WHERE false", "SELECT t.id FROM t LEFT JOIN u ON false ORDER BY 1"):
+                "SELECT count(DISTINCT k) FROM v", "SELECT 1 WHERE false", "SELECT t.id FROM t LEFT JOIN u ON false ORDER BY 1",
+                "SELECT k FROM v UNION SELECT k FROM w", "WITH x AS (SELECT 1) SELECT * FROM x", "VALUES (1)",
+                "SELECT * FROM (SELECT 1) s", "SELECT k FROM v EXCEPT SELECT k FROM w", "SELECT k FROM v INTERSECT SELECT k FROM w"):
         assert not NOT_YET.search(sql), sql
+    for sql in ("SELECT k FROM v UNION SELECT k FROM w", "WITH x AS (SELECT 1) SELECT * FROM x", "VALUES (1)", "SELECT * FROM (SELECT 1) s"):
+        assert QUERY_SHAPES.search(sql), sql
+    assert not QUERY_SHAPES.search("SELECT DISTINCT k FROM v ORDER BY 1 OFFSET 1")
+
+
+# Every shape the queries topic writes, and every refusal it predicts.
+def test_every_query_shape_appears():
+    cases = sf.cases_of(gen.generate("queries", seed=1, count=300))
+    sqls = [c.sql for c in cases]
+
+    def some(pattern: str) -> bool:
+        return any(re.search(pattern, sql) for sql in sqls)
+
+    assert {c.state for c in cases if c.kind == "error"} == {"42601", "42804", "22P02", "0A000", "42703"}
+    assert sum(c.kind == "query" for c in cases) >= 240
+    assert sum(c.kind == "query" and c.ordered for c in cases) >= 150
+    for op in ("UNION", "UNION ALL", "INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL"):
+        assert some(rf" {op} (SELECT|VALUES|\()"), op
+    assert some(r" FROM \(SELECT .* x ") and some(r" FROM \(VALUES .*\) x \(c1")  # derived tables, VALUES with column aliases
+    assert some(r"^WITH c AS \(") and some(r"^WITH c AS MATERIALIZED") and some(r"^WITH c AS NOT MATERIALIZED")
+    assert some(r"^WITH .* FROM c \w+ .* FROM c") and some(r"\), d AS \(SELECT c1 FROM c")  # read twice, and by a second query
+    assert some(r"^VALUES ") and some(r"^SELECT \* FROM \(VALUES ")
+    assert some(r"\(SELECT .* ORDER BY .* LIMIT \d\) (UNION|INTERSECT|EXCEPT)|(UNION|INTERSECT|EXCEPT)( ALL)? \(SELECT .* LIMIT \d\)")  # a branch's own LIMIT
+    assert some(r" (UNION|INTERSECT|EXCEPT)( ALL)? \(SELECT [^()]* (UNION|INTERSECT|EXCEPT)")  # a bracketed chain
+    assert some(r" GROUP BY x\.c1") and some(r" JOIN \w ON x\.c1 = ") and some(r"^SELECT DISTINCT x\.")
+    assert some(r" (LIMIT|OFFSET|FETCH) ")
+
+
+# Every ordered queries block sorts by each output position, so its order is total.
+def test_ordered_queries_sort_by_every_position():
+    rng = random.Random(5)
+    for _ in range(400):
+        q, case = gen.queries_case(rng, SCHEMAS)
+        if case.kind != "query" or not case.ordered:
+            continue
+        assert q.outputs >= 1, q
+        tail = re.split(r" (?:LIMIT|OFFSET|FETCH) ", case.sql.rsplit(" ORDER BY ", 1)[1], maxsplit=1)[0]
+        keys = [re.sub(r"( (ASC|DESC))?( NULLS (FIRST|LAST))?$", "", key.strip()) for key in tail.split(",")]
+        assert sorted(int(k) for k in keys) == list(range(1, q.outputs + 1)), case.sql
 
 
 # Every shape the shapes topic writes, and every refusal it predicts.

@@ -285,3 +285,50 @@ SELECT SUM(*) FROM t
 
 error 42883 MAX over a star
 SELECT k, MAX(*) FROM t GROUP BY k
+
+# One bracketed SELECT takes the ORDER BY and paging written after it
+
+query o ORDER BY and LIMIT after a bracketed SELECT
+(SELECT id, name FROM t WHERE id < 7) ORDER BY id DESC LIMIT 3
+---- 2
+6|elder
+5|date
+4|\N
+
+query u nested brackets around ORDER BY, paging after them
+((SELECT id FROM t WHERE k = 2 ORDER BY id DESC)) LIMIT 2 OFFSET 1
+---- 1
+3
+4
+
+error 42601 ORDER BY inside and after brackets
+(SELECT id FROM t ORDER BY id) ORDER BY id
+
+error 42601 LIMIT inside and after brackets
+(SELECT id FROM t LIMIT 1) LIMIT 2
+
+error 42601 OFFSET inside and after brackets
+(SELECT id FROM t OFFSET 1) OFFSET 2
+
+error 42601 FETCH inside, LIMIT after brackets
+(SELECT id FROM t FETCH FIRST 1 ROW ONLY) LIMIT 2
+
+error 42601 WITH inside and before brackets
+WITH a AS (SELECT 1) (WITH b AS (SELECT 2) SELECT 1)
+
+# A branch of a set operation needs brackets for its own ORDER BY or paging
+
+error 42601 ORDER BY on a bare branch before UNION
+SELECT k FROM v ORDER BY k UNION SELECT k FROM w
+
+error 42601 LIMIT on a bare branch before INTERSECT
+SELECT k FROM v LIMIT 1 INTERSECT SELECT k FROM w
+
+error 42601 a set operation with no right side
+SELECT k FROM v EXCEPT
+
+error 42601 WITH with no query after it
+WITH c AS (SELECT 1)
+
+error 42601 VALUES with an empty row
+VALUES ()

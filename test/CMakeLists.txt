@@ -103,6 +103,7 @@ shilmandb_add_test(between_in_test parser/between_in_test.cpp)
 shilmandb_add_test(case_test parser/case_test.cpp)
 shilmandb_add_test(between_in_case_test parser/between_in_case_test.cpp)
 shilmandb_add_test(like_test parser/like_test.cpp)
+shilmandb_add_test(query_parser_test parser/query_parser_test.cpp)
 
 # Planner tests
 shilmandb_add_test(join_order_optimizer_test planner/join_order_optimizer_test.cpp)
@@ -132,6 +133,10 @@ shilmandb_add_test(name_resolver_test planner/name_resolver_test.cpp)
 shilmandb_add_test(order_group_test planner/order_group_test.cpp)
 shilmandb_add_test(distinct_aggregate_plan_test planner/distinct_aggregate_plan_test.cpp)
 shilmandb_add_test(constant_folder_test planner/constant_folder_test.cpp)
+shilmandb_add_test(derived_table_test planner/derived_table_test.cpp)
+target_compile_definitions(derived_table_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt")
+shilmandb_add_test(cte_plan_test planner/cte_plan_test.cpp)
+target_compile_definitions(cte_plan_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt" SQL_TEST_DIR="${SQL_TEST_DIR}")
 
 # Parallel executor tests
 shilmandb_add_test(parallel_vector_test executor/parallel/vector_test.cpp)
@@ -160,6 +165,8 @@ shilmandb_add_test(parallel_distinct_test executor/parallel/parallel_distinct_te
 shilmandb_add_test(parallel_paging_test executor/parallel/parallel_paging_test.cpp)
 shilmandb_add_test(parallel_distinct_aggregate_test executor/parallel/parallel_distinct_aggregate_test.cpp)
 shilmandb_add_test(parallel_constant_where_test executor/parallel/parallel_constant_where_test.cpp)
+shilmandb_add_test(parallel_materialize_test executor/parallel/parallel_materialize_test.cpp)
+shilmandb_add_test(parallel_set_op_test executor/parallel/parallel_set_op_test.cpp)
 
 # Integration tests
 shilmandb_add_test(end_to_end_test integration/end_to_end_test.cpp)
@@ -209,7 +216,9 @@ string(JOIN "," SQL_TEST_FILES ${SQL_TEST_PATHS})
 shilmandb_add_test(sql_test_file_reader_test sql/sql_test_file_reader_test.cpp)
 target_compile_definitions(sql_test_file_reader_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}")
 shilmandb_add_test(parallel_sql_file_test sql/parallel_sql_file_test.cpp)
-target_compile_definitions(parallel_sql_file_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}" SQL_TEST_FILES="${SQL_TEST_FILES}")
+target_include_directories(parallel_sql_file_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(parallel_sql_file_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}" SQL_TEST_FILES="${SQL_TEST_FILES}"
+                           SQL_TPCH_DIR="${CMAKE_SOURCE_DIR}/bench/tpch_data/sf0.01")
 shilmandb_add_test(parallel_left_join_tpch_test integration/parallel_left_join_tpch_test.cpp)
 target_include_directories(parallel_left_join_tpch_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 target_compile_definitions(parallel_left_join_tpch_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")

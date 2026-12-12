@@ -9,6 +9,7 @@
 #include "planner/name_resolver.hpp"
 #include "planner/row_counts.hpp"
 #include "planner/constant_folder.hpp"
+#include "planner/type_unify.hpp"
 #include "common/exception.hpp"
 #include "types/value.hpp"
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -30,6 +32,39 @@
 #endif
 
 namespace shilmandb {
+
+// One WITH query while the queries in its scope are planned.
+struct CteDef {
+    const CommonTableExpr* cte{nullptr};  // its name, column list and query, never planned itself
+    const CteScope* scope{nullptr};       // what its own query sees
+    std::vector<ScopeItem> outer;         // enclosing levels' items, known but out of reach
+    size_t uses{0};                       // FROM items naming it, counted as Postgres counts them
+    bool materialized{false};             // computed once into a buffer
+    Schema columns;                       // its columns, renamed by its column list
+    double rows{0.0};                     // its row estimate
+    uint32_t buffer_id{0};                // ties its readers to its Materialize
+    std::unique_ptr<PlanNode> plan;       // its definition, planned at its first reference
+    std::vector<std::string> type_names;  // its columns' names in a set operation's messages, when buffered
+};
+
+CteDef* CteScope::Find(const std::string& name) const {
+    for (const CteScope* level = this; level != nullptr; level = level->parent) {
+        if (level->defs == nullptr) continue;
+        for (size_t i = 0; i < level->visible; ++i) {
+            if ((*level->defs)[i].cte->name == name) return &(*level->defs)[i];
+        }
+    }
+    return nullptr;
+}
+
+bool CteScope::IsFuture(const std::string& name) const {
+    for (const CteScope* level = this; level != nullptr; level = level->parent) {
+        if (level->defs == nullptr) continue;
+        const auto& defs = *level->defs;
+        if (std::any_of(defs.begin() + static_cast<std::ptrdiff_t>(level->visible), defs.end(), [&](const CteDef& d) { return d.cte->name == name; })) return true;
+    }
+    return false;
+}
 
 namespace {
 
@@ -54,8 +89,18 @@ auto SplitConjuncts(std::unique_ptr<Expression> expr) -> std::vector<std::unique
 
 // Where each FROM item's column ids point: their slot and their column in its table.
 struct ScanColumns {
-    std::vector<int> slot{-1};       // by id; -1 for id 0 and for columns the planner made
-    std::vector<uint32_t> column{0};  // by id: the column's index in its table
+    std::vector<int> slot{-1};       // by id; -1 for id 0, other levels' columns and ones the planner made
+    std::vector<uint32_t> column{0};  // by id: the column's index in its slot
+
+    // Notes that column id is column c of slot s.
+    void Add(uint32_t id, int s, uint32_t c) {
+        if (id >= slot.size()) {
+            slot.resize(id + 1, -1);
+            column.resize(id + 1, 0);
+        }
+        slot[id] = s;
+        column[id] = c;
+    }
 
     // The slot a resolved column reads from, or -1.
     [[nodiscard]] int SlotOf(const ColumnRef& col) const {
@@ -105,8 +150,8 @@ void CollectTableIndices(const Expression* expr, const ScanColumns& ids, std::un
 // Per table slot, the columns the statement reads, by id; a star reads every column.
 class StatementReads {
 public:
-    StatementReads(const ScanColumns& ids, const std::vector<TableInfo*>& table_infos) : ids_(ids), read_(table_infos.size()) {
-        for (size_t i = 0; i < table_infos.size(); ++i) read_[i].assign(table_infos[i]->schema.GetColumnCount(), false);
+    StatementReads(const ScanColumns& ids, const std::vector<ScopeItem>& scope) : ids_(ids), read_(scope.size()) {
+        for (size_t i = 0; i < scope.size(); ++i) read_[i].assign(scope[i].columns.GetColumnCount(), false);
     }
 
     void Add(const Expression* expr) {
@@ -343,6 +388,18 @@ std::optional<int64_t> LimitCount(const Expression* limit) {
     return count >= 0 ? std::optional<int64_t>(count) : std::nullopt;
 }
 
+// Without parallel planning a subquery, a VALUES list or a table's column aliases
+// are refused, before any table lookup, so empty names never reach the catalog.
+void RefuseFromItemsNotBuilt(const SelectStatement& stmt) {
+    const auto refuse = [](const TableRef& ref) {
+        if (ref.kind == TableRefKind::DERIVED) throw DatabaseException(sqlstate::kFeatureNotSupported, "a subquery in FROM isn't supported yet");
+        if (ref.kind == TableRefKind::VALUES) throw DatabaseException(sqlstate::kFeatureNotSupported, "VALUES isn't supported yet");
+        if (!ref.column_aliases.empty()) throw DatabaseException(sqlstate::kFeatureNotSupported, "column aliases on a table isn't supported yet");
+    };
+    for (const auto& ref : stmt.from_clause) refuse(ref);
+    for (const auto& join : stmt.joins) refuse(join.right_table);
+}
+
 // Refuses the query shapes that parse but aren't built. Without parallel planning
 // the planner builds only what the frozen test reference runs.
 void RefuseShapesNotBuilt(const SelectStatement& stmt, bool parallel) {
@@ -385,6 +442,269 @@ void RefuseShapesNotBuilt(const SelectStatement& stmt, bool parallel) {
         if (!plain) refuse("GROUP BY an expression");
     }
     if (HasAggregate(stmt.having.get())) refuse("HAVING with an aggregate");
+}
+
+// Column aliases rename a FROM item's columns from the left; too many is 42P10.
+void RenameColumns(std::vector<Column>& columns, const std::vector<std::string>& aliases, const std::string& range_name) {
+    if (aliases.size() > columns.size()) {
+        throw DatabaseException(sqlstate::kInvalidColumnReference, "table \"" + range_name + "\" has " + std::to_string(columns.size()) + " columns available but " + std::to_string(aliases.size()) + " columns specified");
+    }
+    for (size_t i = 0; i < aliases.size(); ++i) columns[i].name = aliases[i];
+}
+
+// Names slot's columns in expr as its table does, for code matching columns by name:
+// indexes, statistics and row-group skips. Binding stays by id.
+void UseTableNames(Expression* expr, const ScanColumns& ids, int slot, const Schema& table) {
+    if (expr == nullptr) return;
+    switch (expr->type) {
+        case ExprType::COLUMN_REF: {
+            auto* col = static_cast<ColumnRef*>(expr);
+            if (ids.SlotOf(*col) == slot) col->column_name = table.GetColumn(ids.column[col->column_id]).name;
+            return;
+        }
+        case ExprType::BINARY_OP: {
+            auto* bin = static_cast<BinaryOp*>(expr);
+            UseTableNames(bin->left.get(), ids, slot, table);
+            UseTableNames(bin->right.get(), ids, slot, table);
+            return;
+        }
+        case ExprType::UNARY_OP:
+            UseTableNames(static_cast<UnaryOp*>(expr)->operand.get(), ids, slot, table);
+            return;
+        case ExprType::IS_NULL:
+            UseTableNames(static_cast<NullTest*>(expr)->operand.get(), ids, slot, table);
+            return;
+        case ExprType::AGGREGATE:
+            UseTableNames(static_cast<Aggregate*>(expr)->arg.get(), ids, slot, table);
+            return;
+        case ExprType::CASE: {
+            auto* ce = static_cast<CaseExpression*>(expr);
+            for (auto& [cond, result] : ce->when_clauses) {
+                UseTableNames(cond.get(), ids, slot, table);
+                UseTableNames(result.get(), ids, slot, table);
+            }
+            UseTableNames(ce->else_clause.get(), ids, slot, table);
+            return;
+        }
+        case ExprType::LITERAL:
+        case ExprType::STAR:
+            return;
+    }
+}
+
+// A subtree slot's statistics: its row estimate, no ranges, no distinct counts, no pages.
+TableStats SubtreeStats(double rows) {
+    TableStats stats;
+    stats.row_count = static_cast<uint64_t>(std::llround(std::max(0.0, rows)));
+    return stats;
+}
+
+// True when expr is a reference to the plan column with this id.
+bool ReadsColumnId(const Expression* expr, uint32_t id) {
+    const auto* ref = dynamic_cast<const ColumnRef*>(expr);
+    return ref != nullptr && id != 0 && ref->column_id == id;
+}
+
+// The position of the column with this id in schema; none for id 0.
+std::optional<uint32_t> PositionOfId(const Schema& schema, uint32_t id) {
+    const auto& columns = schema.GetColumns();
+    const auto found = std::find_if(columns.begin(), columns.end(), [id](const Column& c) { return id != 0 && c.id == id; });
+    if (found == columns.end()) return std::nullopt;
+    return static_cast<uint32_t>(found - columns.begin());
+}
+
+// Names, by column id, for columns whose source isn't below them in the plan.
+using SourceTypeNames = std::unordered_map<uint32_t, std::string>;
+
+// Postgres's name for a table's own column: its varchar or double, else its type's.
+std::string TableTypeName(const Column& column) {
+    if (column.storage_type.id == ColumnTypeId::DOUBLE) return "double precision";
+    if (column.storage_type.id == ColumnTypeId::VARCHAR) return "character varying";
+    return PostgresTypeName(column.type);
+}
+
+std::string SetOpColumnName(PlanNode& node, uint32_t c, const SourceTypeNames& sources);
+
+// Postgres's name for node's column c in a set operation's messages: a table's own
+// column, followed down through copies, keeps its name; any other goes by type.
+std::string SetOpTypeName(PlanNode& node, uint32_t c, const SourceTypeNames& sources) {
+    const Column& column = node.output_schema.GetColumn(c);
+    const auto reference = [](const Expression& expr) {
+        const auto* ref = dynamic_cast<const ColumnRef*>(&expr);
+        return ref != nullptr ? ref->column_id : 0u;
+    };
+    // The input column this one copies, by id; 0 when it's computed.
+    uint32_t copied = column.id;
+    switch (node.type) {
+        case PlanNodeType::SEQ_SCAN:
+        case PlanNodeType::INDEX_SCAN:
+            return TableTypeName(column);
+        case PlanNodeType::VALUES:
+        case PlanNodeType::CTE_SCAN: {
+            // A buffer's reader or a FROM folded away was named from its source.
+            const auto found = sources.find(column.id);
+            return found != sources.end() ? found->second : PostgresTypeName(column.type);
+        }
+        case PlanNodeType::SET_OP:
+            return SetOpColumnName(node, c, sources);
+        case PlanNodeType::PROJECTION:
+            copied = reference(*static_cast<const ProjectionPlanNode&>(node).expressions[c]);
+            break;
+        case PlanNodeType::AGGREGATE: {
+            const auto& aggregate = static_cast<const AggregatePlanNode&>(node);
+            const size_t keys = aggregate.group_by_exprs.size();
+            if (c < keys) {
+                copied = reference(*aggregate.group_by_exprs[c]);
+                break;
+            }
+            // SUM, AVG, MIN and MAX of a double give a double; others go by type.
+            const size_t a = c - keys;
+            const Aggregate::Func func = aggregate.aggregate_funcs[a];
+            const bool counts = func == Aggregate::Func::COUNT || func == Aggregate::Func::SUM_COUNTS;
+            const uint32_t arg = counts || aggregate.aggregate_exprs[a] == nullptr ? 0 : reference(*aggregate.aggregate_exprs[a]);
+            for (auto& child : node.children) {
+                const auto position = PositionOfId(child->output_schema, arg);
+                if (position && SetOpTypeName(*child, *position, sources) == "double precision") return "double precision";
+            }
+            return PostgresTypeName(column.type);
+        }
+        default:
+            break;  // filters, limits, sorts, joins and buffers hand up their input's columns
+    }
+    for (auto& child : node.children) {
+        if (const auto position = PositionOfId(child->output_schema, copied)) return SetOpTypeName(*child, *position, sources);
+    }
+    return PostgresTypeName(column.type);
+}
+
+// One branch output column as type unification sees it: a string or NULL literal
+// its query left untyped, or a type with Postgres's name for it.
+struct BranchColumn {
+    Expression* literal{nullptr};  // the untyped literal; null when the column has a type
+    TypeId type{TypeId::INVALID};
+    std::string type_name;
+    bool nullable{false};
+    std::vector<PlanNode*> path;  // from the branch's root down to the literal's projection
+
+    // What UnifyColumn reads; a typed column stands in as a reference.
+    [[nodiscard]] ColumnInput Input() {
+        return ColumnInput{literal != nullptr ? literal : &typed_, type, type_name};
+    }
+
+    // A string read as a type gives its column that type up the path.
+    void Retype(uint32_t c, TypeId type_now) {
+        const auto* lit = static_cast<const Literal*>(literal);
+        if (lit == nullptr || lit->value.IsNull() || type_now == TypeId::VARCHAR) return;
+        for (PlanNode* node : path) {
+            std::vector<Column> columns = node->output_schema.GetColumns();
+            Column retyped(columns[c].name, type_now, columns[c].nullable);
+            retyped.id = columns[c].id;
+            columns[c] = retyped;
+            node->output_schema = Schema(std::move(columns));
+        }
+    }
+
+private:
+    ColumnRef typed_;
+};
+
+BranchColumn BranchColumnOf(PlanNode& root, uint32_t c, const SourceTypeNames& sources);
+
+// A set operation's column c, named as Postgres would: a double when a branch is;
+// text when a branch is text or every branch an untyped literal.
+std::string SetOpColumnName(PlanNode& node, uint32_t c, const SourceTypeNames& sources) {
+    const TypeId type = node.output_schema.GetColumn(c).type;
+    bool text = false;
+    bool literals = true;
+    bool real = false;
+    for (auto& child : node.children) {
+        const BranchColumn branch = BranchColumnOf(*child, c, sources);
+        text = text || branch.type_name == "text";
+        literals = literals && branch.literal != nullptr;
+        real = real || branch.type_name == "double precision";
+    }
+    if (type == TypeId::VARCHAR) return text || literals ? "text" : "character varying";
+    if (type == TypeId::DECIMAL && real) return "double precision";
+    return PostgresTypeName(type);
+}
+
+// Finds branch column c's literal through paging and sorts above its projection.
+// Postgres types a sorted literal as text, and one under any other node.
+BranchColumn BranchColumnOf(PlanNode& root, uint32_t c, const SourceTypeNames& sources) {
+    BranchColumn out;
+    const Column& column = root.output_schema.GetColumn(c);
+    out.type = column.type;
+    out.type_name = SetOpTypeName(root, c, sources);
+    out.nullable = column.nullable;
+
+    for (PlanNode* node = &root;;) {
+        out.path.push_back(node);
+        const uint32_t id = node->output_schema.GetColumn(c).id;
+        switch (node->type) {
+            case PlanNodeType::LIMIT:
+                node = node->children[0].get();
+                continue;
+            case PlanNodeType::SORT: {
+                const auto& keys = static_cast<const SortPlanNode*>(node)->order_by;
+                if (std::any_of(keys.begin(), keys.end(), [&](const OrderByItem& item) { return ReadsColumnId(item.expr.get(), id); })) return out;
+                node = node->children[0].get();
+                continue;
+            }
+            case PlanNodeType::PROJECTION: {
+                Expression* expr = static_cast<ProjectionPlanNode&>(*node).expressions[c].get();
+                if (IsUnknownLiteral(*expr)) {
+                    out.literal = expr;
+                    out.type = TypeId::INVALID;
+                    out.type_name.clear();
+                }
+                return out;
+            }
+            default:
+                return out;
+        }
+    }
+}
+
+// Counts FROM items naming one of the first `visible` defs, at any depth,
+// as Postgres counts them. hidden: names an inner WITH has taken over there.
+void CountUses(const QueryStatement& query, std::vector<CteDef>& defs, size_t visible, std::vector<std::string> hidden) {
+    for (const CommonTableExpr& cte : query.with) {
+        CountUses(*cte.query, defs, visible, hidden);
+        hidden.push_back(cte.name);
+    }
+    const QueryBody& body = *query.body;
+    if (body.kind == QueryBody::Kind::SET_OP) {
+        CountUses(*body.set_op.left, defs, visible, hidden);
+        CountUses(*body.set_op.right, defs, visible, hidden);
+        return;
+    }
+    if (body.kind != QueryBody::Kind::SELECT) return;
+
+    const auto count = [&](const TableRef& ref) {
+        if (ref.kind != TableRefKind::BASE) {
+            CountUses(*ref.query, defs, visible, hidden);
+            return;
+        }
+        if (std::find(hidden.begin(), hidden.end(), ref.table_name) != hidden.end()) return;
+        const auto end = defs.begin() + static_cast<std::ptrdiff_t>(visible);
+        const auto def = std::find_if(defs.begin(), end, [&](const CteDef& d) { return d.cte->name == ref.table_name; });
+        if (def != end) ++def->uses;
+    };
+    for (const TableRef& ref : body.select->from_clause) count(ref);
+    for (const JoinClause& join : body.select->joins) count(join.right_table);
+}
+
+// True when a CteScan of buffer `id` sits anywhere under node.
+bool ReadsBuffer(const PlanNode& node, uint32_t id) {
+    if (node.type == PlanNodeType::CTE_SCAN && static_cast<const CteScanPlanNode&>(node).buffer_id == id) return true;
+    return std::any_of(node.children.begin(), node.children.end(), [&](const auto& child) { return ReadsBuffer(*child, id); });
+}
+
+// A value error Postgres meets only once it computes the value (class 22),
+// not a string that doesn't read as its type, met as it parses.
+bool IsComputedValueError(const DatabaseException& e) {
+    const std::string_view code = e.State().Code();
+    return code.substr(0, 2) == "22" && code != "22P02";
 }
 
 // Fills ORDER BY with what DISTINCT ON sorts by: its own items, then missing keys.
@@ -908,7 +1228,19 @@ void CollectPlanReads(PlanNode* node, ReadSet& reads, std::vector<PlanNode*>& sc
                 for (const auto& e : row) CollectReads(e.get(), reads);
             }
             break;
+        case PlanNodeType::MATERIALIZE:
+            // The buffer keeps every column of its definition.
+            for (const Column& c : node->children[0]->output_schema.GetColumns()) {
+                if (c.id != 0) {
+                    reads.ids.insert(c.id);
+                } else {
+                    reads.names.insert(c.name);
+                }
+            }
+            break;
         case PlanNodeType::LIMIT:
+        case PlanNodeType::CTE_SCAN:
+        case PlanNodeType::SET_OP:
             break;
         default:
             reads.all = true;
@@ -926,52 +1258,291 @@ Planner::Planner(Catalog* catalog, LearnedJoinOptimizer* learned_optimizer) : ca
 #endif
 
 auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
+    QueryStatement query;
+    query.body = std::make_unique<QueryBody>();
+    query.body->select = std::make_unique<SelectStatement>(std::move(stmt));
+    return PlanQuery(std::move(query), CteScope{});
+}
+
+auto Planner::PlanQuery(QueryStatement query, const CteScope& ctes) -> std::unique_ptr<PlanNode> {
     join_info_ = JoinOrderInfo{};
     step_nodes_.clear();
     scan_nodes_.clear();
+    next_id_ = 1;
+    source_type_names_.clear();
+
+    std::unique_ptr<PlanNode> root = PlanBody(std::move(query), ctes, {}, true).root;
+    BindPlan(root.get());
+    AssignReadColumns(root.get());
+#ifndef NDEBUG
+    // A columnar scan hands up placeholders for unlisted columns, so none may be read.
+    assert(FindUnlistedReads(*root).empty() && "an operator reads a column its scan doesn't list");
+#endif
+    return root;
+}
+
+auto Planner::PlanBody(QueryStatement query, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned {
+    if (!query.with.empty()) {
+        if (!parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, "WITH isn't supported yet");
+        return PlanWith(std::move(query), ctes, outer, report);
+    }
+
+    QueryBody& body = *query.body;
+    if (body.kind == QueryBody::Kind::SELECT) return PlanSelect(std::move(*body.select), ctes, outer, report);
+    const bool set_op = body.kind == QueryBody::Kind::SET_OP;
+    if (!parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, std::string(set_op ? SetOpName(body.set_op.kind) : "VALUES") + " isn't supported yet");
+    if (query.order_by.empty() && !query.limit && !query.offset) {
+        return set_op ? PlanSetOp(std::move(body.set_op), ctes, outer) : PlanValues(std::move(body.values), outer);
+    }
+
+    // ORDER BY and paging read the rows as SELECT * over them would.
+    // Over a set operation ORDER BY names outputs only. No join to report.
+    auto rows = std::make_unique<QueryStatement>();
+    rows->body = std::move(query.body);
+    TableRef item;
+    item.kind = set_op ? TableRefKind::DERIVED : TableRefKind::VALUES;
+    if (!set_op) item.alias = "*VALUES*";
+    item.query = std::move(rows);
+
+    SelectStatement stmt;
+    stmt.select_list.emplace_back();
+    stmt.select_list.back().expr = std::make_unique<StarExpr>();
+    stmt.from_clause.push_back(std::move(item));
+    stmt.order_by = std::move(query.order_by);
+    stmt.limit = std::move(query.limit);
+    stmt.fetch = query.fetch;
+    stmt.offset = std::move(query.offset);
+    stmt.order_by_outputs_only = set_op;
+    return PlanSelect(std::move(stmt), ctes, outer, false);
+}
+
+auto Planner::PlanSetOp(SetOp set_op, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned {
+    // Each branch is a query level of its own, the left one first.
+    Planned left = PlanBody(std::move(*set_op.left), ctes, outer, false);
+    Planned right = PlanBody(std::move(*set_op.right), ctes, outer, false);
+    const std::string op = SetOpName(set_op.kind);
+    const uint32_t width = left.root->output_schema.GetColumnCount();
+    if (right.root->output_schema.GetColumnCount() != width) {
+        throw DatabaseException(sqlstate::kSyntaxError, "each " + op + " query must have the same number of columns");
+    }
+
+    // Column by column, as Postgres types them: a type, then each untyped string
+    // read as it. Names come from the left branch.
+    std::vector<Column> columns;
+    for (uint32_t c = 0; c < width; ++c) {
+        BranchColumn l = BranchColumnOf(*left.root, c, source_type_names_);
+        BranchColumn r = BranchColumnOf(*right.root, c, source_type_names_);
+        std::vector<ColumnInput> inputs{l.Input(), r.Input()};
+        const TypeId type = UnifyColumn(inputs, op);
+        l.Retype(c, type);
+        r.Retype(c, type);
+        bool nullable = l.nullable || r.nullable;
+        if (set_op.kind == SetOpKind::INTERSECT) nullable = l.nullable && r.nullable;
+        if (set_op.kind == SetOpKind::EXCEPT) nullable = l.nullable;
+        columns.emplace_back(left.root->output_schema.GetColumn(c).name, type, nullable);
+        columns.back().id = next_id_++;
+    }
+
+    // UNION's rows are the sum, INTERSECT's the smaller side, EXCEPT's the left.
+    double rows = left.rows + right.rows;
+    if (set_op.kind == SetOpKind::INTERSECT) rows = std::min(left.rows, right.rows);
+    if (set_op.kind == SetOpKind::EXCEPT) rows = left.rows;
+
+    auto node = std::make_unique<SetOpPlanNode>(Schema(std::move(columns)), set_op.kind, set_op.all);
+    node->children.push_back(std::move(left.root));
+    node->children.push_back(std::move(right.root));
+    return Planned{std::move(node), rows};
+}
+
+auto Planner::PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const std::vector<ScopeItem>& outer) -> Planned {
+    ResolveValues(rows, outer);
+
+    // Column by column, as Postgres types them: a type, then strings read as it.
+    const Schema none;
+    const size_t width = rows.empty() ? 0 : rows.front().size();
+    std::vector<Column> columns;
+    for (size_t c = 0; c < width; ++c) {
+        std::vector<ColumnInput> cells;
+        bool nullable = false;
+        for (auto& row : rows) {
+            const TypeId type = ResolveTypeOrUnknown(row[c].get(), none, TypeId::BIGINT);
+            const auto* lit = dynamic_cast<const Literal*>(row[c].get());
+            cells.push_back(ColumnInput{row[c].get(), type, lit != nullptr && lit->IsTrueOrFalse() ? "boolean" : PostgresTypeName(type)});
+            nullable = nullable || MayBeNull(*row[c], none);
+        }
+        columns.emplace_back("column" + std::to_string(c + 1), UnifyColumn(cells, "VALUES"), nullable);
+        columns.back().id = next_id_++;
+    }
+
+    auto values = std::make_unique<ValuesPlanNode>(Schema(std::move(columns)));
+    const auto count = static_cast<double>(rows.size());
+    values->rows = std::move(rows);
+    return Planned{std::move(values), count};
+}
+
+auto Planner::PlanWith(QueryStatement query, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned {
+    const std::vector<CommonTableExpr> with = std::move(query.with);
+    query.with.clear();
+    // Postgres checks the names before it reads any query.
+    for (size_t i = 0; i < with.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (with[j].name == with[i].name) throw DatabaseException(sqlstate::kDuplicateAlias, "WITH query name \"" + with[i].name + "\" specified more than once");
+        }
+    }
+
+    // Query i sees the i before it; the body sees them all.
+    const size_t n = with.size();
+    std::vector<CteDef> defs(n);
+    std::vector<CteScope> scopes(n + 1);
+    for (size_t i = 0; i <= n; ++i) scopes[i] = CteScope{&ctes, &defs, i};
+    for (size_t i = 0; i < n; ++i) {
+        defs[i].cte = &with[i];
+        defs[i].scope = &scopes[i];
+        defs[i].outer = outer;
+    }
+    for (size_t i = 0; i < n; ++i) CountUses(*with[i].query, defs, i, {});
+    CountUses(query, defs, n, {});
+
+    // Each query's names resolve in order, as Postgres reads them, before the body's.
+    // Used once (or NOT MATERIALIZED) it is planned in place at each reference;
+    // used twice or MATERIALIZED, once into a buffer; unused, never.
+    for (CteDef& def : defs) {
+        const CommonTableExpr& cte = *def.cte;
+        def.materialized = def.uses > 0 && cte.materialized.value_or(def.uses > 1);
+        const Planned checked = PlanCteQuery(def, true);
+        std::vector<Column> columns = checked.root->output_schema.GetColumns();
+        if (cte.columns.size() > columns.size()) {
+            throw DatabaseException(sqlstate::kInvalidColumnReference, "WITH query \"" + cte.name + "\" has " + std::to_string(columns.size()) + " columns available but " + std::to_string(cte.columns.size()) + " columns specified");
+        }
+        for (size_t c = 0; c < cte.columns.size(); ++c) columns[c].name = cte.columns[c];
+        def.columns = Schema(std::move(columns));
+        def.rows = checked.rows;
+        if (def.materialized) {
+            def.buffer_id = next_id_++;
+            for (uint32_t c = 0; c < def.columns.GetColumnCount(); ++c) def.type_names.push_back(SetOpTypeName(*checked.root, c, source_type_names_));
+        }
+    }
+
+    Planned body = PlanBody(std::move(query), scopes[n], outer, report);
+
+    // Each buffer a reference planned wraps the body, the first outermost,
+    // so a later query's definition can read an earlier one's buffer.
+    // One with no reader left (all folded away, or read only by a dropped
+    // definition) is dropped, never run; walking from the last catches chains.
+    for (size_t i = n; i-- > 0;) {
+        if (!defs[i].plan || !ReadsBuffer(*body.root, defs[i].buffer_id)) continue;
+        auto node = std::make_unique<MaterializePlanNode>(body.root->output_schema, with[i].name);
+        node->buffer_id = defs[i].buffer_id;
+        node->children.push_back(std::move(defs[i].plan));
+        node->children.push_back(std::move(body.root));
+        body.root = std::move(node);
+    }
+    return body;
+}
+
+auto Planner::PlanCteQuery(const CteDef& def, bool resolve_only) -> Planned {
+    // Lets go of resolving_ however planning ends.
+    struct Resolving {
+        int& depth;
+        bool on;
+        ~Resolving() {
+            if (on) --depth;
+        }
+    } resolving{resolving_, resolve_only};
+    if (resolve_only) ++resolving_;
+    return PlanBody(std::move(*def.cte->query->Clone()), *def.scope, def.outer, false);
+}
+
+auto Planner::PlanCteReference(CteDef& def) -> Planned {
+    if (!def.materialized) return PlanCteQuery(def, false);
+
+    // The first reference planned for real plans the definition, once.
+    if (!def.plan && resolving_ == 0) def.plan = PlanCteQuery(def, false).root;
+    std::vector<Column> columns = def.columns.GetColumns();
+    for (size_t c = 0; c < columns.size(); ++c) {
+        columns[c].id = next_id_++;
+        source_type_names_[columns[c].id] = def.type_names[c];
+    }
+    auto scan = std::make_unique<CteScanPlanNode>(Schema(std::move(columns)), def.cte->name);
+    scan->buffer_id = def.buffer_id;
+    return Planned{std::move(scan), def.rows};
+}
+
+auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned {
+    if (!parallel_planning_) RefuseFromItemsNotBuilt(stmt);
 
     // Only parallel planning places outer joins; without it I refuse them before any planning.
     const bool has_left_join = std::any_of(stmt.joins.begin(), stmt.joins.end(), [](const JoinClause& join) { return join.join_type == JoinType::LEFT; });
     if (has_left_join && !parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, "LEFT JOIN isn't supported yet");
 
-    std::vector<TableRef> tables;
-    std::vector<TableInfo*> table_infos;
-
-    for (const auto& tref : stmt.from_clause) {
-        tables.push_back({tref.table_name, tref.alias});
-    }
-    for (const auto& join : stmt.joins) {
-        tables.push_back({join.right_table.table_name, join.right_table.alias});
-    }
-
-    for (const auto& tref : tables) {
-        auto* info = catalog_->GetTable(tref.table_name);
-        if (!info) {
-            throw DatabaseException(sqlstate::kUndefinedTable, "Table not found: " + tref.table_name);
-        }
-        table_infos.push_back(info);
-    }
-
     if (stmt.select_list.empty()) {
         throw DatabaseException(sqlstate::kFeatureNotSupported, "Empty select list");
     }
 
+    // FROM slots: the comma items, then each JOIN's table. Each is a table's
+    // scan or a planned subtree (a subquery or VALUES list), made as Postgres reaches it.
+    const size_t commas = stmt.from_clause.size();
+    const size_t slot_count = commas + stmt.joins.size();
+    std::vector<TableRef> tables(slot_count);                // per slot, the name and alias the join search reads
+    std::vector<TableInfo*> table_infos(slot_count, nullptr);  // a table's catalog entry; null for a subtree
+    std::vector<Planned> subtrees(slot_count);
+    std::vector<std::string> slot_names(slot_count);        // per slot, the name the join report gives it
+    std::vector<bool> renamed(slot_count, false);           // a table whose columns have aliases
+
     // Every FROM item's columns get ids, and every name resolves to one of them.
-    // The ids stay on the scans' schemas, so binding finds the right table's column.
-    uint32_t next_id = 1;
-    ScanColumns ids;
-    std::vector<ScopeItem> scope;
-    scope.reserve(tables.size());
-    for (size_t i = 0; i < tables.size(); ++i) {
-        std::vector<Column> columns = table_infos[i]->schema.GetColumns();
-        for (uint32_t c = 0; c < columns.size(); ++c) {
-            columns[c].id = next_id++;
-            ids.slot.push_back(static_cast<int>(i));
-            ids.column.push_back(c);
+    // The ids stay on scans' and subtrees' schemas, so binding finds the right column.
+    uint32_t& next_id = next_id_;
+    const MakeScopeItem make = [&](size_t slot, const std::vector<ScopeItem>& made) {
+        TableRef& ref = slot < commas ? stmt.from_clause[slot] : stmt.joins[slot - commas].right_table;
+        ScopeItem item;
+        std::vector<Column> columns;
+        CteDef* const cte = ref.kind == TableRefKind::BASE ? ctes.Find(ref.table_name) : nullptr;
+
+        if (cte != nullptr) {
+            subtrees[slot] = PlanCteReference(*cte);
+            columns = subtrees[slot].root->output_schema.GetColumns();
+            for (size_t c = 0; c < cte->cte->columns.size(); ++c) columns[c].name = cte->cte->columns[c];
+            item.range_name = ref.alias.value_or(ref.table_name);
+            item.table_name = ref.table_name;
+            tables[slot] = TableRef{"", item.range_name};
+            slot_names[slot] = item.range_name;
+
+        } else if (ref.kind == TableRefKind::BASE) {
+            TableInfo* info = catalog_->GetTable(ref.table_name);
+            if (!info && ctes.IsFuture(ref.table_name)) throw DatabaseException(sqlstate::kUndefinedTable, "relation \"" + ref.table_name + "\" does not exist");
+            if (!info) throw DatabaseException(sqlstate::kUndefinedTable, "Table not found: " + ref.table_name);
+            table_infos[slot] = info;
+            columns = info->schema.GetColumns();
+            for (Column& column : columns) column.id = next_id++;
+            item.range_name = ref.alias.value_or(ref.table_name);
+            item.table_name = ref.table_name;
+            tables[slot] = TableRef{ref.table_name, ref.alias};
+            slot_names[slot] = ref.table_name;
+            renamed[slot] = !ref.column_aliases.empty();
+
+        } else {
+            // The subquery sees none of this level's items, only knows those before it.
+            std::vector<ScopeItem> known = outer;
+            known.insert(known.end(), made.begin(), made.end());
+            subtrees[slot] = PlanBody(std::move(*ref.query), ctes, known, false);
+            columns = subtrees[slot].root->output_schema.GetColumns();
+            item.unnamed = !ref.alias;
+            item.range_name = ref.alias.value_or("unnamed_subquery");
+            // The join search maps terms to slots by name; no written name has a space.
+            tables[slot] = TableRef{"", ref.alias ? *ref.alias : " subquery " + std::to_string(slot)};
+            slot_names[slot] = ref.alias.value_or("subquery");
         }
-        scope.push_back(ScopeItem{tables[i].alias.value_or(tables[i].table_name), tables[i].table_name, Schema(std::move(columns))});
+        RenameColumns(columns, ref.column_aliases, item.range_name);
+        item.columns = Schema(std::move(columns));
+        return item;
+    };
+    const std::vector<ScopeItem> scope = ResolveNames(stmt, make, outer);
+
+    ScanColumns ids;
+    for (size_t i = 0; i < scope.size(); ++i) {
+        const auto& columns = scope[i].columns.GetColumns();
+        for (uint32_t c = 0; c < columns.size(); ++c) ids.Add(columns[c].id, static_cast<int>(i), c);
     }
-    ResolveNames(stmt, scope);
     RefuseShapesNotBuilt(stmt, parallel_planning_);
     // A GROUP BY position or alias groups by a copy of the output it names.
     for (size_t i = 0; i < stmt.group_by_output.size(); ++i) {
@@ -983,10 +1554,16 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     const std::vector<std::string> visible_names = OutputNames(stmt.select_list);
 #endif
 
-    auto& info = join_info_;
-    for (const auto& tref : tables) {
-        info.tables.push_back(tref.table_name);
-    }
+    // Only the reported level fills the join report, takes the forced order
+    // and keeps its step and scan nodes; a subquery's level keeps its own.
+    JoinOrderInfo level_info;
+    std::vector<const PlanNode*> level_steps;
+    std::vector<const PlanNode*> level_scans;
+    auto& info = report ? join_info_ : level_info;
+    auto& steps = report ? step_nodes_ : level_steps;
+    auto& slot_nodes = report ? scan_nodes_ : level_scans;
+    const std::vector<int>* forced = report && forced_order_ ? &*forced_order_ : nullptr;
+    info.tables = slot_names;
 
     // Nothing filters a LEFT join's right table below that join: it may come out NULL.
     std::vector<bool> nullable_slot(tables.size(), false);
@@ -1048,7 +1625,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         for (const auto& join : stmt.joins) {
             JoinClause copy;
             copy.join_type = join.join_type;
-            copy.right_table = join.right_table;
+            copy.right_table = TableRef{join.right_table.table_name, join.right_table.alias};  // never its query
             copy.on_condition = join.on_condition ? join.on_condition->Clone() : nullptr;
             cost_joins.push_back(std::move(copy));
         }
@@ -1058,7 +1635,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     const ColumnarScanCosts* columnar_costs = columnar_scan_costs_ ? &*columnar_scan_costs_ : nullptr;
     std::vector<std::vector<uint32_t>> read_columns;
     if (columnar_costs != nullptr) {
-        StatementReads reads(ids, table_infos);
+        StatementReads reads(ids, scope);
         for (const auto& item : stmt.select_list) reads.Add(item.expr.get());
         reads.Add(stmt.where_clause.get());
         for (const auto& join : stmt.joins) reads.Add(join.on_condition.get());
@@ -1140,22 +1717,38 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     std::vector<int> written(tables.size());
     std::iota(written.begin(), written.end(), 0);
 
-    if (forced_order_) {
+    if (forced != nullptr) {
         if (has_left_join) {
-            if (*forced_order_ != written) throw DatabaseException(sqlstate::kInvalidParameterValue, "a query with LEFT JOIN keeps its written join order");
+            if (*forced != written) throw DatabaseException(sqlstate::kInvalidParameterValue, "a query with LEFT JOIN keeps its written join order");
         } else {
-            ValidateForcedOrder(*forced_order_, tables.size(), info.edges);
+            ValidateForcedOrder(*forced, tables.size(), info.edges);
         }
     }
 
-    // Rows each table keeps after its own filters. Worked out now, before the scans use up the predicates.
+    // A table's own statistics; a subtree's from its estimate.
+    std::vector<TableStats> slot_stats;
+    slot_stats.reserve(tables.size());
+    for (size_t i = 0; i < tables.size(); ++i) {
+        slot_stats.push_back(table_infos[i] != nullptr ? table_infos[i]->stats : SubtreeStats(subtrees[i].rows));
+    }
+
+    // A table read under column aliases: its scan's terms and the join search's copies
+    // name its columns as the table does, since indexes and statistics go by name.
+    for (size_t i = 0; i < tables.size(); ++i) {
+        if (!renamed[i]) continue;
+        const auto slot = static_cast<int>(i);
+        for (auto& pred : table_predicates[i]) UseTableNames(pred.get(), ids, slot, table_infos[i]->schema);
+        for (auto& join : cost_joins) UseTableNames(join.on_condition.get(), ids, slot, table_infos[i]->schema);
+    }
+
+    // Rows each slot keeps after its own filters, before the scans use up the predicates.
     for (size_t i = 0; i < tables.size(); ++i) {
         std::vector<const Expression*> filters;
         filters.reserve(table_predicates[i].size());
         for (const auto& pred : table_predicates[i]) {
             filters.push_back(pred.get());
         }
-        info.est_scan_rows.push_back(std::round(CostModel::EstimateFilteredRows(filters, table_infos[i]->stats)));
+        info.est_scan_rows.push_back(std::round(CostModel::EstimateFilteredRows(filters, slot_stats[i])));
     }
 
     // No FROM, or a term folded to false or NULL: rows of constants, no scan.
@@ -1164,14 +1757,26 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     std::vector<std::unique_ptr<PlanNode>> scans;
     scans.reserve(tables.size());
     for (size_t i = 0; i < tables.size() && !from_values; ++i) {
+        if (table_infos[i] == nullptr) {
+            std::unique_ptr<PlanNode> subtree = std::move(subtrees[i].root);
+            if (!table_predicates[i].empty()) {
+                auto filter = std::make_unique<FilterPlanNode>(subtree->output_schema, CombinePredicates(table_predicates[i]));
+                filter->children.push_back(std::move(subtree));
+                subtree = std::move(filter);
+            }
+            scans.push_back(std::move(subtree));
+            continue;
+        }
+
         // Copies of the table's predicates, taken before the scan choice uses them up.
         std::vector<std::unique_ptr<Expression>> skip_hints;
         skip_hints.reserve(table_predicates[i].size());
         for (const auto& pred : table_predicates[i]) skip_hints.push_back(pred->Clone());
 
         std::vector<std::unique_ptr<Expression>> residual;
-        auto scan = IndexSelector::SelectScanStrategy(tables[i].table_name, scope[i].columns, table_predicates[i], residual, catalog_, scan_costs_, columnar_costs, columnar_costs != nullptr ? &read_columns[i] : nullptr);
-        // Only a table scan skips row groups; the filter built below still checks every row.
+        std::vector<Column> columns = scope[i].columns.GetColumns();
+        for (size_t c = 0; c < columns.size(); ++c) columns[c].name = table_infos[i]->schema.GetColumn(static_cast<uint32_t>(c)).name;
+        auto scan = IndexSelector::SelectScanStrategy(tables[i].table_name, Schema(std::move(columns)), table_predicates[i], residual, catalog_, scan_costs_, columnar_costs, columnar_costs != nullptr ? &read_columns[i] : nullptr);
         if (scan->type == PlanNodeType::SEQ_SCAN) static_cast<SeqScanPlanNode*>(scan.get())->skip_conjuncts = std::move(skip_hints);
 
         if (!residual.empty()) {
@@ -1184,7 +1789,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     }
 
     for (const auto& scan : scans) {
-        scan_nodes_.push_back(scan.get());
+        slot_nodes.push_back(scan.get());
     }
 
     //join tree
@@ -1193,10 +1798,15 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     if (from_values) {
         // No FROM is one row with no columns. A FROM folded away is no rows,
         // with its columns; every term still reading them filters above.
+        // Each column keeps its table's or subquery's type name for 42804 texts.
         std::vector<Column> columns;
         for (size_t i = 0; i < tables.size(); ++i) {
-            for (Column column : scope[i].columns.GetColumns()) {
+            const auto& slot_columns = scope[i].columns.GetColumns();
+            for (uint32_t c = 0; c < slot_columns.size(); ++c) {
+                Column column = slot_columns[c];
                 column.nullable = column.nullable || nullable_slot[i];
+                std::string name = table_infos[i] != nullptr ? TableTypeName(column) : SetOpTypeName(*subtrees[i].root, c, source_type_names_);
+                source_type_names_[column.id] = std::move(name);
                 columns.push_back(std::move(column));
             }
         }
@@ -1231,18 +1841,14 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         info.est_cost = 0.0;
     } else if (tables.size() <= 1) {
         info.order = {0};
-        info.source = forced_order_ ? JoinOrderSource::FORCED : JoinOrderSource::SINGLE_TABLE;
+        info.source = forced != nullptr ? JoinOrderSource::FORCED : JoinOrderSource::SINGLE_TABLE;
         info.est_step_rows = {info.est_scan_rows[0]};
         info.est_cost = info.est_step_rows[0];
 
         current = std::move(scans[0]);
-        step_nodes_.push_back(current.get());
+        steps.push_back(current.get());
     } else {
-        std::vector<TableStats> whole_table_stats;
-        whole_table_stats.reserve(table_infos.size());
-        for (const auto* table_info : table_infos) {
-            whole_table_stats.push_back(table_info->stats);
-        }
+        const std::vector<TableStats>& whole_table_stats = slot_stats;
 
         // The join formula sees each table's filtered row count; distinct counts stay as they are.
         auto stats = whole_table_stats;
@@ -1256,11 +1862,13 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
             // A LEFT join's answer depends on what comes before it: no search, no model.
             order = written;
             info.source = JoinOrderSource::WRITTEN;
-        } else if (forced_order_) {
-            order = *forced_order_;
+        } else if (forced != nullptr) {
+            order = *forced;
             info.source = JoinOrderSource::FORCED;
 #ifdef SHILMANDB_HAS_LIBTORCH
-        } else if (learned_optimizer_ != nullptr) {
+        } else if (learned_optimizer_ != nullptr && resolving_ == 0 && std::none_of(table_infos.begin(), table_infos.end(), [](const TableInfo* t) { return t == nullptr; })) {
+            // The model only ever saw tables, so a subtree slot means it isn't asked;
+            // nor is it for a plan made only to resolve names.
             // Every fallback below counts as rejected; only using the model's order changes that.
             info.source = JoinOrderSource::LEARNED_REJECTED;
             try {
@@ -1299,7 +1907,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         assert(info.est_step_rows.size() == order.size() && "one row estimate per join step");
 
         current = std::move(scans[order[0]]);
-        step_nodes_.push_back(current.get());
+        steps.push_back(current.get());
 
         std::unordered_set<int> joined_set;
         joined_set.insert(order[0]);
@@ -1390,7 +1998,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
                     filter->children.push_back(std::move(current));
                     current = std::move(filter);
                 }
-                step_nodes_.push_back(current.get());
+                steps.push_back(current.get());
                 continue;
             }
 
@@ -1457,8 +2065,17 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
                 join_node->children.push_back(std::move(scans[new_idx]));
                 current = std::move(join_node);
             }
-            step_nodes_.push_back(current.get());
+            steps.push_back(current.get());
         }
+    }
+
+    // The rows this level hands up: the joins' estimate, then 1 for a global
+    // aggregate, at most n under LIMIT n; GROUP BY and DISTINCT keep it.
+    double est_rows = 0.0;
+    if (!from_values) {
+        est_rows = info.est_step_rows.back();
+    } else if (!constants.ReadsNothing()) {
+        est_rows = 1.0;
     }
 
     // The terms no scan or join step took filter the whole result here: terms reading
@@ -1490,6 +2107,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     if (!stmt.group_by.empty() || has_aggregate_in_select() || has_aggregate_in_order_by() || (parallel_planning_ && stmt.having)) {
         // With no GROUP BY, empty input gives one row of NULL SUM, AVG, MIN, MAX.
         const bool global = stmt.group_by.empty();
+        if (global) est_rows = 1.0;
         AggregateOutputs aggs;
 
         // In-place rewrite: aggregates inside SELECT, ORDER BY and HAVING are
@@ -1575,7 +2193,8 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     }
 
     // A constant term's value error comes after Postgres's grouping errors.
-    constants.RaiseError();
+    // A WITH query only resolved is never computed, so it raises none.
+    if (resolving_ == 0) constants.RaiseError();
 
     if (stmt.having) {
         auto having_filter = std::make_unique<FilterPlanNode>(current->output_schema, std::move(stmt.having));
@@ -1678,11 +2297,17 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
     if (stmt.limit || stmt.offset) {
         RowCounts counts;
         if (parallel_planning_) {
-            counts = FoldRowCounts(stmt.limit.get(), stmt.offset.get());
+            try {
+                counts = FoldRowCounts(stmt.limit.get(), stmt.offset.get());
+            } catch (const DatabaseException& e) {
+                // Only resolved, LIMIT and OFFSET are never computed.
+                if (resolving_ == 0 || !IsComputedValueError(e)) throw;
+            }
         } else {
             counts.limit = LimitCount(stmt.limit.get());
             if (!counts.limit) throw DatabaseException(sqlstate::kInternalError, "the planner can't build a LIMIT other than a non-negative integer");
         }
+        if (counts.limit) est_rows = std::min(est_rows, static_cast<double>(*counts.limit));
         if (counts.limit || counts.offset > 0) {
             auto limit_node = std::make_unique<LimitPlanNode>(current->output_schema, counts.limit.value_or(std::numeric_limits<int64_t>::max()));
             limit_node->offset = counts.offset;
@@ -1707,13 +2332,7 @@ auto Planner::Plan(SelectStatement stmt) -> std::unique_ptr<PlanNode> {
         current = std::move(drop);
     }
 
-    BindPlan(current.get());
-    AssignReadColumns(current.get());
-#ifndef NDEBUG
-    // A columnar scan hands up placeholders for unlisted columns, so none may be read.
-    assert(FindUnlistedReads(*current).empty() && "an operator reads a column its scan doesn't list");
-#endif
-    return current;
+    return Planned{std::move(current), est_rows};
 }
 
 // A scan lists each column the plan reads, by id; a reference with no id

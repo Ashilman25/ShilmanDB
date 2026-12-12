@@ -16,7 +16,7 @@ A query takes this path through the engine:
       v
   +-------------------+
   |  Lexer + Parser   |  Hand-written lexer and recursive descent parser
-  |   (src/parser/)   |  -> SelectStatement (AST)
+  |   (src/parser/)   |  -> QueryStatement (AST)
   +-------------------+
       |
       v
@@ -218,6 +218,8 @@ As in Postgres, some keywords are reserved and can never be a name (`DISTINCT`, 
 
 Expressions are `ColumnRef`, `Literal`, `BinaryOp` (comparisons, `AND`/`OR`, arithmetic, `LIKE`), `UnaryOp` (`NOT`, negation), `NullTest` (`IS [NOT] NULL`), `Aggregate` (COUNT, SUM, AVG, MIN, MAX, each also over `DISTINCT x`), `StarExpr` and `CaseExpression`; the `NULL` literal is a `Literal` holding a NULL value, and `TRUE` / `FALSE` are the integers 1 and 0 (until a real boolean type). `NOT` binds below comparisons and `IS NULL`, as in Postgres, so `NOT a = 1` means `NOT (a = 1)`. `BETWEEN`, `IN` and `LIKE` bind tighter than comparisons, also as in Postgres, so `x BETWEEN 1 AND 2 = y` means `(x BETWEEN 1 AND 2) = y`. `BETWEEN` is rewritten to `>= AND <=` and `IN (...)` to a chain of `=` joined by `OR`. The negated forms work too: `NOT BETWEEN` and `NOT LIKE` wrap the same expression in `NOT`, and `NOT IN (...)` becomes a chain of `<>` joined by `AND`. `DATE 'YYYY-MM-DD'` becomes a date literal. Every node has `Clone()`. A syntax error is a `ParseException`, which names the line and column and carries SQLSTATE 42601 (see Engine, below).
 
+`Parser::ParseQuery()` reads a whole query, a `QueryStatement`: an optional `WITH` list (`WITH c AS [[NOT] MATERIALIZED] (...)`), a body, and an outer `ORDER BY` / `LIMIT` / `OFFSET` / `FETCH`. The body is a `SELECT`, a `VALUES` list or a set operation (`UNION`, `INTERSECT` or `EXCEPT`, each with `ALL` or not; `INTERSECT` binds tighter than the other two, which run left to right). A branch in brackets may carry its own `ORDER BY` and `LIMIT`; a bare one can't. A `FROM` item is a table, a query in brackets (a derived table) or a `VALUES` list, each with an optional alias and column aliases (`(SELECT ...) AS x (a, b)`). `WITH`, `UNION`, `INTERSECT` and `EXCEPT` are reserved; `RECURSIVE`, `MATERIALIZED` and `VALUES` still work as names. A `TableRef` holding a query copies it deeply (`ClonePtr`), and every query node has a deep `Clone()`. `Parser::Parse()` still returns a `SelectStatement` for a single `SELECT` and refuses the rest with SQLSTATE 0A000. `WITH RECURSIVE` and a subquery where a value goes (`(SELECT ...)`, `x IN (SELECT ...)`) are refused with 0A000.
+
 SQL is read-only: tables come in through `Database::LoadTable`, not `CREATE` or `INSERT`.
 
 ## Planner (`src/planner/`)
@@ -238,6 +240,13 @@ The one-query shapes fit around that spine:
 - **`LIMIT` and `OFFSET`** are folded to numbers while planning, with Postgres's errors for bad values (a negative `LIMIT` is 2201W); the `Limit` node carries both.
 - **`COUNT(DISTINCT x)`** and the other distinct aggregates are two stacked aggregates: the lower one groups by the keys and `x`, the upper one aggregates per key. One distinct argument per query level.
 - **A `WHERE` term that reads no column** is worked out while planning: true is dropped, and false or NULL replaces the tables with an empty `Values` node, so nothing is read. `SELECT` with no `FROM` plans a `Values` node with one row.
+
+Queries made of queries plan one query level at a time. `Planner::PlanQuery` plans the `WITH` list, then the body, then the outer `ORDER BY` / `LIMIT`; `PlanBody` plans each level. One column-id counter serves every level, so columns never mix across levels, and only the outermost level fills the join report.
+
+- **A derived table or a `VALUES` item** is a slot of the outer query's join search, like a table: its plan sits where a scan would, its own filters sit right above it, and the search sees only its row estimate (no min / max, no distinct counts). Nothing is pushed into it.
+- **`WITH`:** a query used once (and not marked `MATERIALIZED`) is planned in place at its reference, like a derived table. One used twice or more, or marked `MATERIALIZED`, is planned once: the level's root becomes a `Materialize` node with two children (the definition, then the query that reads it), and each reference is a `CteScan` leaf reading its buffer. A query nobody uses has its names checked but is never planned or run.
+- **A set operation** is a `SetOp` node over its two branches, each its own query level. The branches must have the same number of columns (42601), and each column gets one type by Postgres's rules (`src/planner/type_unify.*`: integers widen, a string literal is read as the other side's type, a `NULL` takes it, and a mix of kinds is 42804, naming each side's type as Postgres does). An `ORDER BY` over it may name only its outputs.
+- **A `VALUES` list** gets columns `column1`, `column2`, ... typed the same way.
 
 Every planner the database makes (`Database::MakePlanner`) plans with **parallel planning** on and the columnar scan prices below. The planner still has its older path (parallel planning off, the old scan prices), used only by the test reference.
 
@@ -321,7 +330,7 @@ The model is simple on purpose: one price for hits and misses, and positions ass
 
 ### What the planner reports
 
-`JoinOrderInfo` records the last join decision: the tables, the links between them, the order, who chose it (`JoinOrderSource`: `SINGLE_TABLE`, `CLASSICAL`, `LEARNED`, `LEARNED_REJECTED`, `FORCED` or `WRITTEN`, the last for a query with a `LEFT` join), and the row estimates per table and per join. `Database::ExplainJoinOrder` plans a query without running it and returns this. `QueryOptions::forced_join_order` makes the planner use a given order (it throws if that order would need a cross product, or, with a `LEFT` join, if it isn't the written order). A query with no `FROM`, or whose `WHERE` folds to false, plans no join: its report is `SINGLE_TABLE` with no order, and the learned model isn't asked.
+`JoinOrderInfo` records the last join decision: the tables, the links between them, the order, who chose it (`JoinOrderSource`: `SINGLE_TABLE`, `CLASSICAL`, `LEARNED`, `LEARNED_REJECTED`, `FORCED` or `WRITTEN`, the last for a query with a `LEFT` join), and the row estimates per table and per join. `Database::ExplainJoinOrder` plans a query without running it and returns this. `QueryOptions::forced_join_order` makes the planner use a given order (it throws if that order would need a cross product, or, with a `LEFT` join, if it isn't the written order). A query with no `FROM`, or whose `WHERE` folds to false, plans no join: its report is `SINGLE_TABLE` with no order, and the learned model isn't asked. A set operation or a `VALUES` statement reports the same way. A `FROM` holding a derived table, a `WITH` reference or a `VALUES` list is ordered by the classical search (`CLASSICAL`); the model is asked only when every slot is a table.
 
 ## Parallel Executor (`src/executor/parallel/`)
 
@@ -330,6 +339,8 @@ The only executor. It is push-based: a source pushes batches of rows up through 
 ### Pipelines and breakers
 
 `CompilePlan` cuts the plan at its **breakers**, the operators that must see all their input before they give anything back: a hash join's build side, a nested-loop join's right side, an aggregate and a sort. Each piece is a **pipeline**: one `Source`, any number of streaming `Operator`s and one `Sink`. A breaker is the sink of one pipeline, and its finished state is the source of the next. A filter right above a scan is fused into the scan. Pipelines run in dependency order.
+
+A sink can be fed by several pipelines: each feeding pipeline hands its workers' parts to the same sink, and only the last one finalizes it. A `UNION ALL` works this way, its branches feeding whatever sink their parent has (the result, a sort, an aggregate, a join's build side). The **materialize buffer** ends a pipeline whose rows are read later, or must stop early: a `WITH` query used twice (read by every `CteScan`), a `LIMIT` on a join's streaming side, or a set-operation branch's own `LIMIT`. Each worker copies its rows into blocks counted against the memory limit, written to a temp file when the limit says no, and the buffer is freed after its last reader's pipeline.
 
 The query at the top of this page becomes two pipelines: (1) scan `lineitem`, reading only `l_returnflag` and `l_extendedprice`, into the aggregate's sink; (2) the aggregate's groups, through the projection, into the result sink. A join adds a pipeline that scans the build side into a hash table; the probe side's pipeline then probes it as an operator.
 
@@ -361,6 +372,8 @@ Rows move in **batches** of up to 2,048 (`kBatchSize`). A batch holds one typed 
 | Nested-loop join | Sink (right side), then operator | Keeps the right side in memory and checks every pair; a `LEFT` join pads each left row nothing matched, also when the right side is empty |
 | Hash aggregate | Sink, then source | Groups and accumulates COUNT, SUM, AVG, MIN, MAX; also runs `DISTINCT` (groups with no aggregates) |
 | Sort, top-n | Sink, then source | Sorts every row, or keeps only the first n (the limit plus the offset) with a heap; each key sorts its NULLs first or last; the source drops the offset's rows |
+| Materialize buffer (`MaterializeSink`) | Sink, then source | Keeps a pipeline's rows in per-worker blocks (spilled to a temp file under the memory limit) and hands them to each reader, one block per morsel |
+| Set operations | Aggregate, filter, `RepeatOperator` | `UNION` is a hash aggregate over every column; `INTERSECT` and `EXCEPT` count each side's copies of a row in the aggregate, then keep rows by the counts, and their `ALL` forms emit each row as many times as its counts say (`RepeatOperator`) |
 | Result sink (`ResultSink`) | Sink | Turns batches into the result's `Tuple`s |
 
 ### Memory limit and spilling
@@ -416,7 +429,7 @@ Planner::Plan, with a model loaded
   -> model throws?             use the classical order
 ```
 
-The classical search always runs too, as the safety check, so a bad prediction can cost at most 1.5× the classical plan's estimated cost. The `Database` owns the model and gives the planner a non-owning pointer per query. A query with a `LEFT` join never reaches the model: it keeps its written order.
+The classical search always runs too, as the safety check, so a bad prediction can cost at most 1.5× the classical plan's estimated cost. The `Database` owns the model and gives the planner a non-owning pointer per query. A query with a `LEFT` join never reaches the model: it keeps its written order. Nor does a `FROM` holding a derived table, a `WITH` reference or a `VALUES` list: the classical search orders it.
 
 ### Learned eviction
 
@@ -433,8 +446,9 @@ The main gaps today (all from the code):
 
 - **Only `LEFT` outer joins.** `LEFT [OUTER] JOIN` works with either build side, spilled or not, but a query with one runs its joins in written order (a query mixing inner and `LEFT` joins can get a slower plan). `RIGHT` and `FULL JOIN` are parse errors. NULLs themselves follow the SQL standard: queries read them, three-valued logic, aggregates that skip them (NULL over no rows, `COUNT` 0), one NULL group, NULLs last when sorting ascending, and indexes over the non-NULL keys.
 - **No NULL statistics.** `IS NULL` and `IS NOT NULL` are priced at flat rates, zone maps don't skip on them, and `IS NULL` scans the table.
-- **No functions** (`extract`, `substring`, casts), subqueries, `WITH`, set operations or window functions. A few shapes are refused with SQLSTATE 0A000, such as two `DISTINCT` aggregates over different arguments in one query level, a plain `AVG` beside a `DISTINCT` aggregate, and `FETCH ... WITH TIES`.
+- **No functions** (`extract`, `substring`, casts), no subqueries inside expressions (`EXISTS`, `IN (SELECT ...)`, a subquery as a value), no `WITH RECURSIVE` and no window functions. Subqueries in `FROM`, `WITH`, `UNION` / `INTERSECT` / `EXCEPT` (with `ALL`) and `VALUES` work; a derived table or inlined `WITH` query gets no filter pushdown and a simple row estimate. A few shapes are refused with SQLSTATE 0A000, such as two `DISTINCT` aggregates over different arguments in one query level, a plain `AVG` beside a `DISTINCT` aggregate, and `FETCH ... WITH TIES`.
 - **Joins written in `WHERE`** are priced as joins, but the learned path's check counts only `ON` links, so such a query always gets the classical order.
+- **A `JOIN ... ON` equality with bare column names** (`ON s_suppkey = l_suppkey`) gives the cost formula no link between its tables, since `ExtractEquiJoinPairs` reads only written qualifiers, so such a query can get a slow join order. Qualified columns (`s.s_suppkey`) or the equality in `WHERE` avoid it.
 - **Read-only SQL.** No `CREATE`, `INSERT`, `UPDATE` or `DELETE`; tables are bulk-loaded.
 - **One query at a time,** and the buffer pool's single latch limits scaling past about 6-8 threads.
 - **No write-ahead log.** Loads and index builds commit atomically, but there is no log for small writes, no file lock (a second process opening the file during a load cuts that load off), and the pages of a replaced table are never reused.

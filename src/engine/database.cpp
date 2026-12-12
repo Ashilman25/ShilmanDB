@@ -31,6 +31,7 @@ namespace {
     switch (node->type) {
         case PlanNodeType::SEQ_SCAN: return static_cast<const SeqScanPlanNode*>(node)->table_name;
         case PlanNodeType::INDEX_SCAN: return static_cast<const IndexScanPlanNode*>(node)->table_name;
+        case PlanNodeType::CTE_SCAN: return static_cast<const CteScanPlanNode*>(node)->name;
         default: return "";
     }
 }
@@ -56,6 +57,12 @@ namespace {
         case PlanNodeType::LIMIT: return "Limit";
         case PlanNodeType::DISTINCT_ON: return "DistinctOn";
         case PlanNodeType::VALUES: return "Values";
+        case PlanNodeType::MATERIALIZE: return "Materialize " + static_cast<const MaterializePlanNode*>(node)->name;
+        case PlanNodeType::CTE_SCAN: return "CteScan " + ScanTable(node);
+        case PlanNodeType::SET_OP: {
+            const auto* op = static_cast<const SetOpPlanNode*>(node);
+            return std::string("SetOp ") + SetOpName(op->kind) + (op->all ? " ALL" : "");
+        }
     }
     return "Unknown";
 }
@@ -98,6 +105,12 @@ void FillAnalyzeProfile(const Planner& planner, const PlanNode* root, const Oper
     }
 
     CollectOperators(root, 0, op_stats, profile.operators);
+}
+
+// The whole query; the planner refuses what it can't plan yet.
+[[nodiscard]] std::unique_ptr<QueryStatement> ParseWhole(const std::string& sql) {
+    Parser parser(sql);
+    return parser.ParseQuery();
 }
 
 }  // namespace
@@ -147,11 +160,10 @@ QueryResult Database::ExecuteSQL(const std::string& sql, ExecutionMode mode) {
 }
 
 QueryResult Database::ExecuteSQL(const std::string& sql, const QueryOptions& options) {
-    Parser parser(sql);
-    auto stmt = parser.Parse();
+    auto query = ParseWhole(sql);
 
     auto planner = MakePlanner(options);
-    auto plan = planner.Plan(std::move(*stmt));
+    auto plan = planner.PlanQuery(std::move(*query), CteScope{});
 
     const unsigned threads = parallel::ResolveThreads(options.threads);
     parallel::MemoryBudget budget(options.memory_limit.value_or(default_memory_limit_), threads);
@@ -192,11 +204,10 @@ QueryResult Database::ExecuteSQL(const std::string& sql, const QueryOptions& opt
 }
 
 JoinOrderInfo Database::ExplainJoinOrder(const std::string& sql, const QueryOptions& options) {
-    Parser parser(sql);
-    auto stmt = parser.Parse();
+    auto query = ParseWhole(sql);
 
     auto planner = MakePlanner(options);
-    (void)planner.Plan(std::move(*stmt));
+    (void)planner.PlanQuery(std::move(*query), CteScope{});
     return planner.GetJoinOrderInfo();
 }
 

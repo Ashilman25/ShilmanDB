@@ -31,7 +31,8 @@ enum class TokenType {
     // Later keywords, kept last so parse errors keep their token numbers
     NULL_LITERAL, IS, OUTER, RIGHT, FULL,
     DISTINCT, OFFSET, FETCH, FIRST, NEXT, ROW, ROWS, ONLY, ALL, TIES, NULLS, LAST,
-    TRUE_LITERAL, FALSE_LITERAL
+    TRUE_LITERAL, FALSE_LITERAL,
+    WITH, RECURSIVE, MATERIALIZED, UNION, INTERSECT, EXCEPT, VALUES
 };
 
 // Keywords that still work as names: columns, tables and aliases
@@ -45,6 +46,9 @@ constexpr bool IsNonReservedKeyword(TokenType type) {
         case TokenType::ONLY:
         case TokenType::TIES:
         case TokenType::NULLS:
+        case TokenType::RECURSIVE:
+        case TokenType::MATERIALIZED:
+        case TokenType::VALUES:
             return true;
         default:
             return false;

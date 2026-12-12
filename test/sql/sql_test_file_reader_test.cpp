@@ -178,6 +178,46 @@ TEST(SqlTestFileReaderTest, RefusesWhatTheRecorderNeverWrites) {
     EXPECT_THROW((void)ReadSqlTestFile("/nonexistent/shilmandb_sql_reader.test"), std::runtime_error);
 }
 
+TEST(SqlTestFileReaderTest, ReadsTheTablesLine) {
+    const std::string block = "query u\nSELECT 1 FROM t\n---- 1\n1\n";
+
+    // No tables line: the fixtures.
+    std::string tables = "unset";
+    {
+        const TempTestFile file("# comment\n\n" + block);
+        EXPECT_EQ(ReadSqlTestFile(file.Path(), &tables).size(), 1U);
+        EXPECT_EQ(tables, kFixtureTables);
+    }
+
+    // Named before the first block, after comments and blank lines.
+    for (const std::string& name : {kFixtureTables, kTpchTables}) {
+        const TempTestFile file("# TPC-H\ntables " + name + "\n\n" + block);
+        const std::vector<SqlCase> cases = ReadSqlTestFile(file.Path(), &tables);
+        ASSERT_EQ(cases.size(), 1U);
+        EXPECT_EQ(cases[0].line, 4);
+        EXPECT_EQ(tables, name);
+    }
+    EXPECT_EQ(kTpchTables, "tpch_sf0.01");
+
+    // Callers that don't ask still read the cases.
+    const TempTestFile named("tables tpch_sf0.01\n\n" + block);
+    EXPECT_EQ(ReadSqlTestFile(named.Path()).size(), 1U);
+
+    const std::vector<std::string> bad = {
+        "tables nope\n\n" + block,                                 // no such tables
+        "tables\n\n" + block,                                      // no name
+        "tables  tpch_sf0.01\n\n" + block,                         // two spaces
+        "tables tpch_sf0.01 \n\n" + block,                         // a space after the name
+        "tables tpch_sf0.01\ntables fixtures\n\n" + block,         // named twice
+        "tables tpch_sf0.01\n\ntables tpch_sf0.01\n\n" + block,    // twice, apart
+        block + "\ntables tpch_sf0.01\n",                          // after a block
+    };
+    for (const std::string& text : bad) {
+        const TempTestFile file(text);
+        EXPECT_THROW((void)ReadSqlTestFile(file.Path(), &tables), std::runtime_error) << text;
+    }
+}
+
 TEST(SqlTestFileReaderTest, ComparesNullOnlyToNull) {
     const SqlCase text_case = QueryCase(true, {{std::nullopt}, {""}});
     EXPECT_EQ(CompareSqlOutcome(text_case, Answer({{kNull}, {Value(std::string())}})), "");

@@ -4,16 +4,35 @@
 #include "parser/token.hpp"
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace shilmandb {
+
+// The one SELECT a query is, when it has no WITH. WITH, set operations
+// and VALUES are refused (0A000), since one SELECT can't hold them
+[[nodiscard]] std::unique_ptr<SelectStatement> SingleSelect(std::unique_ptr<QueryStatement> query);
 
 class Parser {
 public:
     explicit Parser(const std::string& sql);
 
+    // One SELECT, bracketed or not; other queries are refused as SingleSelect refuses them
     [[nodiscard]] std::unique_ptr<SelectStatement> Parse();
+    // Any query: WITH, set operations, VALUES, and subqueries in FROM
+    [[nodiscard]] std::unique_ptr<QueryStatement> ParseQuery();
 
 private:
+    // ORDER BY and paging written after a query, with each clause's keyword for errors
+    struct QueryTail {
+        std::vector<OrderByItem> order_by;
+        std::unique_ptr<Expression> limit;
+        bool fetch{false};
+        std::unique_ptr<Expression> offset;
+        Token order_at{};
+        Token limit_at{};
+        Token offset_at{};
+    };
+
     Lexer lexer_;
     Token current_token_;
     // The operand just parsed ends in a NOT, which took the rest of its comparison
@@ -27,10 +46,22 @@ private:
     [[nodiscard]] std::string ExpectLabel();
     [[nodiscard]] std::string TakeAlias();
     [[noreturn]] void FailAtCurrent() const;
+    [[nodiscard]] bool AtQueryStart();
 
-    [[nodiscard]] std::unique_ptr<SelectStatement> ParseSelect();
+    [[nodiscard]] std::unique_ptr<QueryStatement> ParseQueryExpr();
+    [[nodiscard]] std::vector<CommonTableExpr> ParseWith();
+    [[nodiscard]] std::unique_ptr<QueryStatement> ParseSetOperations();
+    [[nodiscard]] std::unique_ptr<QueryStatement> ParseIntersections();
+    [[nodiscard]] bool MatchSetQuantifier();
+    [[nodiscard]] std::unique_ptr<QueryStatement> ParseQueryTerm();
+    [[nodiscard]] std::vector<std::vector<std::unique_ptr<Expression>>> ParseValues();
+    [[nodiscard]] QueryTail ParseTail();
+    static void AttachTail(QueryStatement& query, QueryTail tail, std::vector<CommonTableExpr> with, const Token& with_at);
+
+    [[nodiscard]] std::unique_ptr<SelectStatement> ParseSelectCore();
     [[nodiscard]] std::vector<SelectItem> ParseSelectList();
     [[nodiscard]] std::vector<TableRef> ParseFromClause();
+    [[nodiscard]] TableRef ParseTableRef();
     [[nodiscard]] std::vector<JoinClause> ParseJoins();
 
     [[nodiscard]] std::unique_ptr<Expression> ParseWhereClause();
@@ -54,7 +85,7 @@ private:
     [[nodiscard]] std::vector<std::unique_ptr<Expression>> ParseGroupBy();
     [[nodiscard]] std::unique_ptr<Expression> ParseHaving();
     [[nodiscard]] std::vector<OrderByItem> ParseOrderBy();
-    void ParsePaging(SelectStatement& stmt);
+    void ParsePaging(QueryTail& tail);
     [[nodiscard]] std::unique_ptr<Expression> ParseLimit();
     [[nodiscard]] std::unique_ptr<Expression> ParseOffset();
     [[nodiscard]] std::unique_ptr<Expression> ParseFetch();

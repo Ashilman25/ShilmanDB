@@ -13,7 +13,8 @@ namespace shilmandb {
 
 enum class PlanNodeType {
     SEQ_SCAN, INDEX_SCAN, FILTER, HASH_JOIN, NESTED_LOOP_JOIN,
-    SORT, AGGREGATE, PROJECTION, LIMIT, DISTINCT_ON, VALUES
+    SORT, AGGREGATE, PROJECTION, LIMIT, DISTINCT_ON, VALUES,
+    MATERIALIZE, CTE_SCAN, SET_OP
 };
 
 struct PlanNode {
@@ -104,6 +105,29 @@ struct DistinctOnPlanNode : PlanNode {
 struct ValuesPlanNode : PlanNode {
     std::vector<std::vector<std::unique_ptr<Expression>>> rows;
     explicit ValuesPlanNode(Schema schema) : PlanNode(PlanNodeType::VALUES, std::move(schema)) {}
+};
+
+// Runs its first child, the definition, once into a buffer, then hands up
+// its second child's rows. CteScan leaves in the second child read the buffer.
+struct MaterializePlanNode : PlanNode {
+    std::string name;  // what its readers name; an inner Materialize of the same name hides it
+    uint32_t buffer_id{0};
+    MaterializePlanNode(Schema schema, std::string n) : PlanNode(PlanNodeType::MATERIALIZE, std::move(schema)), name(std::move(n)) {}
+};
+
+// Reads the nearest Materialize above with its name, and its buffer id if set.
+// Its columns are that Materialize's definition's, in order.
+struct CteScanPlanNode : PlanNode {
+    std::string name;
+    uint32_t buffer_id{0};  // 0 reads the nearest Materialize of its name
+    CteScanPlanNode(Schema schema, std::string n) : PlanNode(PlanNodeType::CTE_SCAN, std::move(schema)), name(std::move(n)) {}
+};
+
+// left UNION / INTERSECT / EXCEPT [ALL] right, over its two children's rows
+struct SetOpPlanNode : PlanNode {
+    SetOpKind kind;
+    bool all;  // ALL keeps duplicates
+    SetOpPlanNode(Schema schema, SetOpKind k, bool keep_all) : PlanNode(PlanNodeType::SET_OP, std::move(schema)), kind(k), all(keep_all) {}
 };
 
 } //namespace shilmandb

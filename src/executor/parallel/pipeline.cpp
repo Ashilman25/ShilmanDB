@@ -400,6 +400,7 @@ void RunPipeline(Pipeline& p, QueryContext& ctx) {
     locals.clear();
     p.source->PipelineDone();
     for (Operator* op : p.operators) op->PipelineDone();
+    if (!p.finalizes_sink) return;  // a later pipeline feeds the same sink
 
     // Pool tasks inside Finalize add their thread time beyond the caller's wall time.
     ctx.task_extra = nanoseconds{0};

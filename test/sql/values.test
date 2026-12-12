@@ -1,0 +1,338 @@
+# VALUES: rows of constants, as a statement or a FROM item. Columns are column1,
+# column2, ... unless aliased, and each is typed across its rows as Postgres types them.
+
+# As a statement
+
+query u two rows
+VALUES (1, 'a'), (2, 'b')
+---- 2
+1|a
+2|b
+
+query o ORDER BY and LIMIT
+VALUES (3), (1), (2) ORDER BY 1 LIMIT 2
+---- 1
+1
+2
+
+query o ORDER BY, LIMIT and OFFSET
+VALUES (2), (1) ORDER BY 1 DESC LIMIT 1 OFFSET 0
+---- 1
+2
+
+query o ORDER BY a column's name
+VALUES (1) ORDER BY column1
+---- 1
+1
+
+query o ORDER BY the second column's name
+VALUES (3, 'c'), (1, 'a') ORDER BY column2 DESC
+---- 2
+3|c
+1|a
+
+query o ORDER BY an expression
+VALUES (2), (1) ORDER BY column1 + 1
+---- 1
+1
+2
+
+query o OFFSET alone
+VALUES (3), (1), (2) ORDER BY 1 OFFSET 1
+---- 1
+2
+3
+
+query o NULLS FIRST
+VALUES ('b'), ('a'), (NULL) ORDER BY 1 NULLS FIRST
+---- 1
+\N
+a
+b
+
+query o ORDER BY position over two columns
+VALUES (1, 2), (3, 4) ORDER BY 2 DESC
+---- 2
+3|4
+1|2
+
+error 42703 ORDER BY an unknown name
+VALUES (1) ORDER BY nope
+
+error 42P10 ORDER BY a position past the columns
+VALUES (1) ORDER BY 2
+
+# Types
+
+query u an integer and a decimal
+VALUES (1), (2.5)
+---- 1
+1
+2.5
+
+query u NULL alone is text
+VALUES (NULL)
+---- 1
+\N
+
+query u NULL beside an integer
+VALUES (NULL), (1)
+---- 1
+1
+\N
+
+query u a decimal and a string read as one
+VALUES (1.5), ('2.5')
+---- 1
+1.5
+2.5
+
+query u strings
+VALUES ('a'), ('b')
+---- 1
+a
+b
+
+query u a string beside an integer, after a NULL
+VALUES (1), (NULL), ('7')
+---- 1
+1
+7
+\N
+
+query u a string first, then an integer
+VALUES ('7'), (NULL), (1)
+---- 1
+1
+7
+\N
+
+query u a string with spaces read as an integer
+VALUES (1), ('  7 ')
+---- 1
+1
+7
+
+query u a string read as a date
+VALUES ('2024-01-01'), (DATE '2024-02-01')
+---- 1
+2024-01-01
+2024-02-01
+
+query u comparisons give integers here and booleans in Postgres
+VALUES (1 = 1), (2 > 3)
+---- 1
+0
+1
+
+query u an expression and a CASE
+VALUES (-1, CASE WHEN 1 > 0 THEN 'y' ELSE 'n' END), (2, 'z')
+---- 2
+-1|y
+2|z
+
+query u a decimal division
+VALUES (1), (1.5 / 3)
+---- 1
+0.50000000000000000000
+1
+
+error 42804 TRUE beside an integer
+differs 12a answers: TRUE and FALSE are integers until there's a boolean type
+VALUES (true), (1)
+
+error 22P02 a string that isn't an integer
+VALUES (1), ('a')
+
+error 22P02 a string first that isn't an integer
+VALUES ('a'), (1)
+
+error 22P02 a string that isn't a numeric
+VALUES (1.5), ('x')
+
+error 22P02 a decimal string beside an integer
+VALUES (1), ('2.5')
+
+error 22003 a string past an integer's range
+VALUES (1), ('99999999999')
+
+error 42804 an integer and a date
+VALUES (1), (DATE '2024-01-01')
+
+error 42804 a date and an integer
+VALUES (DATE '2024-01-01'), (1)
+
+error 42804 an integer and text
+VALUES (1), (CASE WHEN 1 = 1 THEN 'a' END)
+
+error 22007 a string that isn't a date
+VALUES ('x'), (DATE '2024-01-01')
+
+error 22008 a day past its month
+VALUES (DATE '2024-01-01'), ('2024-02-30')
+
+error 22008 a month past twelve
+VALUES (DATE '2024-01-01'), ('2024-13-01')
+
+error 22P02 the first column's string before the second column's types
+VALUES (1, 'a', DATE '2024-01-01'), (2, 1, 3)
+
+error 22P02 a second column's string
+VALUES (1, 'a'), (2, 1)
+
+# Rows and names
+
+error 42601 rows of different lengths
+VALUES (1, 2), (3)
+
+error 42703 a row's bad name before its length
+VALUES (1, 2), (nope)
+
+error 42703 a bad name in a longer row
+VALUES (1), (1, nope)
+
+error 42601 a row's length before a later row's name
+VALUES (1), (2, 3), (nope)
+
+error 42703 a bare name
+VALUES (id)
+
+error 42P01 a qualified name
+VALUES (zz.id)
+
+error 42803 an aggregate
+VALUES (count(*))
+
+error 42803 an aggregate in a later row
+VALUES (1), (sum(2))
+
+error 42P01 a VALUES item reading an earlier FROM item
+SELECT * FROM t, (VALUES (t.id)) v
+
+error 42703 a VALUES item reading an earlier item's column bare
+SELECT * FROM t, (VALUES (id)) v
+
+error 42P01 a VALUES item reading an earlier item through a JOIN
+SELECT * FROM t JOIN (VALUES (t.id)) v (x) ON true
+
+error 42P01 a VALUES item reading a later FROM item
+SELECT * FROM (VALUES (t.id)) v (x), t
+
+# In FROM
+
+query o column aliases
+SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS v (id, name) ORDER BY id DESC
+---- 2
+2|b
+1|a
+
+query u no column aliases
+SELECT * FROM (VALUES (1, 'a')) AS v
+---- 2
+1|a
+
+query o types unified, then sorted
+SELECT * FROM (VALUES (1), (2.5), (NULL)) AS v (x) ORDER BY 1
+---- 1
+1
+2.5
+\N
+
+query o joined to a table
+SELECT t.id, v.name FROM t JOIN (VALUES (1, 'one'), (3, 'three')) AS v (vid, name) ON t.id = v.vid ORDER BY 1, 2
+---- 2
+1|one
+3|three
+
+query u a string compared with a string
+SELECT * FROM (VALUES ('2024-01-01')) AS v (d) WHERE d = '2024-01-01'
+---- 1
+2024-01-01
+
+query u a cell no one reads is never evaluated
+SELECT 1 FROM (VALUES (1 / 0)) v (x)
+---- 1
+1
+
+error 22012 a cell that's read is evaluated
+SELECT x FROM (VALUES (1 / 0)) v (x)
+
+query u COUNT(*) reads no cell
+SELECT count(*) FROM (VALUES (1 / 0)) v (x)
+---- 1
+1
+
+query u a WHERE that folds to false
+SELECT 1 FROM (VALUES (1), (2)) v (x) WHERE false
+---- 1
+
+query u a filter on a VALUES item
+SELECT a FROM (VALUES (1), (2)) AS v (a) WHERE a = 2
+---- 1
+2
+
+query o NULLs and strings
+SELECT * FROM (VALUES (1, NULL), (NULL, 'a')) v ORDER BY 1
+---- 2
+1|\N
+\N|a
+
+query u aggregates over a VALUES column
+SELECT sum(x), avg(x), min(x), max(x), count(x) FROM (VALUES (1), (2.5), (NULL)) v (x)
+---- 5
+3.5|1.7500000000000000|1|2.5|2
+
+query o dates and a NULL
+SELECT * FROM (VALUES (DATE '2024-01-01', 1), ('2024-02-01', NULL)) v (d, n) ORDER BY d
+---- 2
+2024-01-01|1
+2024-02-01|\N
+
+query o a VALUES item on the left of a LEFT JOIN
+SELECT v.a, t.name FROM (VALUES (1), (3)) AS v (a) LEFT JOIN t ON t.id = v.a ORDER BY 1
+---- 2
+1|apple
+3|cherry
+
+query o a VALUES item on the right of a LEFT JOIN
+SELECT t.id, v.b FROM t LEFT JOIN (VALUES (1, 'x'), (3, 'y')) AS v (a, b) ON t.id = v.a WHERE t.id < 5 ORDER BY 1
+---- 2
+1|x
+2|\N
+3|y
+4|\N
+
+query o arithmetic on a decimal column
+SELECT x * 2 FROM (VALUES (1.25), (2)) v (x) ORDER BY 1
+---- 1
+2.50
+4
+
+query o ORDER BY and LIMIT over a VALUES item
+SELECT * FROM (VALUES (1), (2)) v (x) ORDER BY x DESC LIMIT 1
+---- 1
+2
+
+query o strings joined to a table's
+SELECT v.s, w.k FROM (VALUES ('a'), ('b'), (NULL)) v (s) JOIN w ON w.s = v.s ORDER BY 1, 2
+---- 2
+a|1
+b|2
+
+query u two VALUES items, one column name each
+SELECT * FROM (VALUES (1), (2)) v (x), (VALUES ('a')) w (x)
+---- 2
+1|a
+2|a
+
+error 42702 a column name two VALUES items share
+SELECT x FROM (VALUES (1), (2)) v (x), (VALUES ('a')) w (x)
+
+error 42P10 more column aliases than columns
+SELECT * FROM (VALUES (1, 'a')) v (x, y, z)
+
+error 42703 a column renamed away
+SELECT column1 FROM (VALUES (1)) v (x)
+
+error 22P02 a string beside an integer in FROM
+SELECT * FROM (VALUES (1), ('a')) v
