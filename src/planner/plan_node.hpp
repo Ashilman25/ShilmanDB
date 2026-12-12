@@ -111,13 +111,17 @@ struct ValuesPlanNode : PlanNode {
 // its second child's rows. CteScan leaves in the second child read the buffer.
 struct MaterializePlanNode : PlanNode {
     std::string name;  // what its readers name; an inner Materialize of the same name hides it
+    // Readers in its second child with its name read it: those with this id,
+    // and those with id 0 when it's the nearest buffer of that name.
+    uint32_t buffer_id{0};
     MaterializePlanNode(Schema schema, std::string n) : PlanNode(PlanNodeType::MATERIALIZE, std::move(schema)), name(std::move(n)) {}
 };
 
-// The rows of the nearest Materialize above it with this name.
+// Reads the nearest Materialize above with its name, and its buffer id if set.
 // Its columns are that Materialize's definition's, in order.
 struct CteScanPlanNode : PlanNode {
     std::string name;
+    uint32_t buffer_id{0};  // 0 reads the nearest Materialize of its name
     CteScanPlanNode(Schema schema, std::string n) : PlanNode(PlanNodeType::CTE_SCAN, std::move(schema)), name(std::move(n)) {}
 };
 

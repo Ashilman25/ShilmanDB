@@ -22,6 +22,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -31,6 +32,38 @@
 #endif
 
 namespace shilmandb {
+
+// One WITH query while the queries in its scope are planned.
+struct CteDef {
+    const CommonTableExpr* cte{nullptr};  // its name, column list and query, never planned itself
+    const CteScope* scope{nullptr};       // what its own query sees
+    std::vector<ScopeItem> outer;         // enclosing levels' items, known but out of reach
+    size_t uses{0};                       // FROM items naming it, counted as Postgres counts them
+    bool materialized{false};             // computed once into a buffer
+    Schema columns;                       // its columns, renamed by its column list
+    double rows{0.0};                     // its row estimate
+    uint32_t buffer_id{0};                // ties its readers to its Materialize
+    std::unique_ptr<PlanNode> plan;       // its definition, planned at its first reference
+};
+
+CteDef* CteScope::Find(const std::string& name) const {
+    for (const CteScope* level = this; level != nullptr; level = level->parent) {
+        if (level->defs == nullptr) continue;
+        for (size_t i = 0; i < level->visible; ++i) {
+            if ((*level->defs)[i].cte->name == name) return &(*level->defs)[i];
+        }
+    }
+    return nullptr;
+}
+
+bool CteScope::IsFuture(const std::string& name) const {
+    for (const CteScope* level = this; level != nullptr; level = level->parent) {
+        if (level->defs == nullptr) continue;
+        const auto& defs = *level->defs;
+        if (std::any_of(defs.begin() + static_cast<std::ptrdiff_t>(level->visible), defs.end(), [&](const CteDef& d) { return d.cte->name == name; })) return true;
+    }
+    return false;
+}
 
 namespace {
 
@@ -473,6 +506,49 @@ const char* SetOpName(SetOpKind kind) {
         case SetOpKind::EXCEPT: return "EXCEPT";
     }
     return "UNION";
+}
+
+// Counts FROM items naming one of the first `visible` defs, at any depth,
+// as Postgres counts them. hidden: names an inner WITH has taken over there.
+void CountUses(const QueryStatement& query, std::vector<CteDef>& defs, size_t visible, std::vector<std::string> hidden) {
+    // An inner WITH query hides an outer one of its name from the next on.
+    for (const CommonTableExpr& cte : query.with) {
+        CountUses(*cte.query, defs, visible, hidden);
+        hidden.push_back(cte.name);
+    }
+    const QueryBody& body = *query.body;
+    if (body.kind == QueryBody::Kind::SET_OP) {
+        CountUses(*body.set_op.left, defs, visible, hidden);
+        CountUses(*body.set_op.right, defs, visible, hidden);
+        return;
+    }
+    if (body.kind != QueryBody::Kind::SELECT) return;
+
+    const auto count = [&](const TableRef& ref) {
+        if (ref.kind != TableRefKind::BASE) {
+            CountUses(*ref.query, defs, visible, hidden);
+            return;
+        }
+        if (std::find(hidden.begin(), hidden.end(), ref.table_name) != hidden.end()) return;
+        const auto end = defs.begin() + static_cast<std::ptrdiff_t>(visible);
+        const auto def = std::find_if(defs.begin(), end, [&](const CteDef& d) { return d.cte->name == ref.table_name; });
+        if (def != end) ++def->uses;
+    };
+    for (const TableRef& ref : body.select->from_clause) count(ref);
+    for (const JoinClause& join : body.select->joins) count(join.right_table);
+}
+
+// True when a CteScan of buffer `id` sits anywhere under node.
+bool ReadsBuffer(const PlanNode& node, uint32_t id) {
+    if (node.type == PlanNodeType::CTE_SCAN && static_cast<const CteScanPlanNode&>(node).buffer_id == id) return true;
+    return std::any_of(node.children.begin(), node.children.end(), [&](const auto& child) { return ReadsBuffer(*child, id); });
+}
+
+// A value error Postgres meets only once it computes the value (class 22),
+// not a string that doesn't read as its type, met as it parses.
+bool IsComputedValueError(const DatabaseException& e) {
+    const std::string_view code = e.State().Code();
+    return code.substr(0, 2) == "22" && code != "22P02";
 }
 
 // Fills ORDER BY with what DISTINCT ON sorts by: its own items, then missing keys.
@@ -1048,7 +1124,10 @@ auto Planner::PlanQuery(QueryStatement query, const CteScope& ctes) -> std::uniq
 }
 
 auto Planner::PlanBody(QueryStatement query, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned {
-    if (!query.with.empty()) throw DatabaseException(sqlstate::kFeatureNotSupported, "WITH isn't supported yet");
+    if (!query.with.empty()) {
+        if (!parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, "WITH isn't supported yet");
+        return PlanWith(std::move(query), ctes, outer, report);
+    }
     QueryBody& body = *query.body;
     switch (body.kind) {
         case QueryBody::Kind::SELECT:
@@ -1109,6 +1188,88 @@ auto Planner::PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> r
     return Planned{std::move(values), count};
 }
 
+auto Planner::PlanWith(QueryStatement query, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned {
+    const std::vector<CommonTableExpr> with = std::move(query.with);
+    query.with.clear();
+    // Postgres checks the names before it reads any query.
+    for (size_t i = 0; i < with.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (with[j].name == with[i].name) throw DatabaseException(sqlstate::kDuplicateAlias, "WITH query name \"" + with[i].name + "\" specified more than once");
+        }
+    }
+
+    // Query i sees the i before it; the body sees them all.
+    const size_t n = with.size();
+    std::vector<CteDef> defs(n);
+    std::vector<CteScope> scopes(n + 1);
+    for (size_t i = 0; i <= n; ++i) scopes[i] = CteScope{&ctes, &defs, i};
+    for (size_t i = 0; i < n; ++i) {
+        defs[i].cte = &with[i];
+        defs[i].scope = &scopes[i];
+        defs[i].outer = outer;
+    }
+    for (size_t i = 0; i < n; ++i) CountUses(*with[i].query, defs, i, {});
+    CountUses(query, defs, n, {});
+
+    // Each query's names resolve in order, as Postgres reads them, before the body's.
+    // Used once (or NOT MATERIALIZED) it is planned in place at each reference;
+    // used twice or MATERIALIZED, once into a buffer; unused, never.
+    for (CteDef& def : defs) {
+        const CommonTableExpr& cte = *def.cte;
+        def.materialized = def.uses > 0 && cte.materialized.value_or(def.uses > 1);
+        const Planned checked = PlanCteQuery(def, true);
+        std::vector<Column> columns = checked.root->output_schema.GetColumns();
+        if (cte.columns.size() > columns.size()) {
+            throw DatabaseException(sqlstate::kInvalidColumnReference, "WITH query \"" + cte.name + "\" has " + std::to_string(columns.size()) + " columns available but " + std::to_string(cte.columns.size()) + " columns specified");
+        }
+        for (size_t c = 0; c < cte.columns.size(); ++c) columns[c].name = cte.columns[c];
+        def.columns = Schema(std::move(columns));
+        def.rows = checked.rows;
+        if (def.materialized) def.buffer_id = next_id_++;
+    }
+
+    Planned body = PlanBody(std::move(query), scopes[n], outer, report);
+
+    // Each buffer a reference planned wraps the body, the first outermost,
+    // so a later query's definition can read an earlier one's buffer.
+    // One with no reader left (all folded away, or read only by a dropped
+    // definition) is dropped, never run; walking from the last catches chains.
+    for (size_t i = n; i-- > 0;) {
+        if (!defs[i].plan || !ReadsBuffer(*body.root, defs[i].buffer_id)) continue;
+        auto node = std::make_unique<MaterializePlanNode>(body.root->output_schema, with[i].name);
+        node->buffer_id = defs[i].buffer_id;
+        node->children.push_back(std::move(defs[i].plan));
+        node->children.push_back(std::move(body.root));
+        body.root = std::move(node);
+    }
+    return body;
+}
+
+auto Planner::PlanCteQuery(const CteDef& def, bool resolve_only) -> Planned {
+    // Lets go of resolving_ however planning ends.
+    struct Resolving {
+        int& depth;
+        bool on;
+        ~Resolving() {
+            if (on) --depth;
+        }
+    } resolving{resolving_, resolve_only};
+    if (resolve_only) ++resolving_;
+    return PlanBody(std::move(*def.cte->query->Clone()), *def.scope, def.outer, false);
+}
+
+auto Planner::PlanCteReference(CteDef& def) -> Planned {
+    if (!def.materialized) return PlanCteQuery(def, false);
+
+    // The first reference planned for real plans the definition, once.
+    if (!def.plan && resolving_ == 0) def.plan = PlanCteQuery(def, false).root;
+    std::vector<Column> columns = def.columns.GetColumns();
+    for (Column& column : columns) column.id = next_id_++;
+    auto scan = std::make_unique<CteScanPlanNode>(Schema(std::move(columns)), def.cte->name);
+    scan->buffer_id = def.buffer_id;
+    return Planned{std::move(scan), def.rows};
+}
+
 auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned {
     if (!parallel_planning_) RefuseFromItemsNotBuilt(stmt);
 
@@ -1137,8 +1298,19 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
         TableRef& ref = slot < commas ? stmt.from_clause[slot] : stmt.joins[slot - commas].right_table;
         ScopeItem item;
         std::vector<Column> columns;
-        if (ref.kind == TableRefKind::BASE) {
+        // A WITH query in scope hides a table of its name.
+        CteDef* const cte = ref.kind == TableRefKind::BASE ? ctes.Find(ref.table_name) : nullptr;
+        if (cte != nullptr) {
+            subtrees[slot] = PlanCteReference(*cte);
+            columns = subtrees[slot].root->output_schema.GetColumns();
+            for (size_t c = 0; c < cte->cte->columns.size(); ++c) columns[c].name = cte->cte->columns[c];
+            item.range_name = ref.alias.value_or(ref.table_name);
+            item.table_name = ref.table_name;
+            tables[slot] = TableRef{"", item.range_name};
+            slot_names[slot] = item.range_name;
+        } else if (ref.kind == TableRefKind::BASE) {
             TableInfo* info = catalog_->GetTable(ref.table_name);
+            if (!info && ctes.IsFuture(ref.table_name)) throw DatabaseException(sqlstate::kUndefinedTable, "relation \"" + ref.table_name + "\" does not exist");
             if (!info) throw DatabaseException(sqlstate::kUndefinedTable, "Table not found: " + ref.table_name);
             table_infos[slot] = info;
             columns = info->schema.GetColumns();
@@ -1492,8 +1664,9 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
             order = *forced;
             info.source = JoinOrderSource::FORCED;
 #ifdef SHILMANDB_HAS_LIBTORCH
-        } else if (learned_optimizer_ != nullptr && std::none_of(table_infos.begin(), table_infos.end(), [](const TableInfo* t) { return t == nullptr; })) {
-            // The model only ever saw tables, so a subtree slot means it isn't asked.
+        } else if (learned_optimizer_ != nullptr && resolving_ == 0 && std::none_of(table_infos.begin(), table_infos.end(), [](const TableInfo* t) { return t == nullptr; })) {
+            // The model only ever saw tables, so a subtree slot means it isn't asked;
+            // nor is it for a plan made only to resolve names.
             // Every fallback below counts as rejected; only using the model's order changes that.
             info.source = JoinOrderSource::LEARNED_REJECTED;
             try {
@@ -1818,7 +1991,8 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     }
 
     // A constant term's value error comes after Postgres's grouping errors.
-    constants.RaiseError();
+    // A WITH query only resolved is never computed, so it raises none.
+    if (resolving_ == 0) constants.RaiseError();
 
     if (stmt.having) {
         auto having_filter = std::make_unique<FilterPlanNode>(current->output_schema, std::move(stmt.having));
@@ -1921,7 +2095,12 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     if (stmt.limit || stmt.offset) {
         RowCounts counts;
         if (parallel_planning_) {
-            counts = FoldRowCounts(stmt.limit.get(), stmt.offset.get());
+            try {
+                counts = FoldRowCounts(stmt.limit.get(), stmt.offset.get());
+            } catch (const DatabaseException& e) {
+                // Only resolved, LIMIT and OFFSET are never computed.
+                if (resolving_ == 0 || !IsComputedValueError(e)) throw;
+            }
         } else {
             counts.limit = LimitCount(stmt.limit.get());
             if (!counts.limit) throw DatabaseException(sqlstate::kInternalError, "the planner can't build a LIMIT other than a non-negative integer");

@@ -268,6 +268,7 @@ struct Building {
 // buffer column k is slot k of layout.
 struct Buffer {
     std::string name;  // what CteScan leaves name; empty for a pipeline cut short
+    uint32_t id{0};    // a CteScan with this id reads it; 0 for none
     MaterializeSink* sink{nullptr};
     size_t pipeline{0};
     InputLayout layout;
@@ -729,16 +730,19 @@ private:
         Buffer buffer = EndInBuffer(Build(definition, all), all, &node);
         current_ = std::move(outer);
         buffer.name = node.name;
+        buffer.id = node.buffer_id;
         buffers_.push_back(std::move(buffer));
         const InputLayout out = Build(*node.children[1], needed);
         buffers_.pop_back();
         return out;
     }
 
-    // Reads the nearest enclosing buffer of this name; its pipeline must run first.
-    // Column c is the definition's column c.
+    // Reads the nearest enclosing buffer of this name, and of its buffer id when it
+    // has one; its pipeline must run first. Column c is the definition's column c.
     InputLayout CteScan(const CteScanPlanNode& scan, const std::vector<uint32_t>& needed) {
-        const auto found = std::find_if(buffers_.rbegin(), buffers_.rend(), [&](const Buffer& b) { return b.name == scan.name; });
+        const auto found = std::find_if(buffers_.rbegin(), buffers_.rend(), [&](const Buffer& b) {
+            return b.name == scan.name && (scan.buffer_id == 0 || b.id == scan.buffer_id);
+        });
         if (found == buffers_.rend()) throw DatabaseException(sqlstate::kInternalError, "the parallel executor found no buffer named " + scan.name);
         const uint32_t width = scan.output_schema.GetColumnCount();
         if (width != found->layout.slot_types.size()) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's CTE scan " + scan.name + " has other columns than its buffer");

@@ -45,8 +45,21 @@ struct JoinOrderInfo {
     double est_cost{0.0};               // est_step_rows added up
 };
 
-// The WITH queries a query level can see. Empty until WITH is planned.
-struct CteScope {};
+struct CteDef;
+
+// The WITH queries a query level can see: the first `visible` of its own
+// WITH list, then its enclosing levels'. Empty for a query with none.
+struct CteScope {
+    const CteScope* parent{nullptr};
+    std::vector<CteDef>* defs{nullptr};
+    size_t visible{0};
+
+    // The visible WITH query of this name, the innermost first; null for none.
+    [[nodiscard]] CteDef* Find(const std::string& name) const;
+
+    // True when a WITH query of this name is declared but not visible yet.
+    [[nodiscard]] bool IsFuture(const std::string& name) const;
+};
 
 class Planner {
 public:
@@ -106,6 +119,17 @@ private:
     // A VALUES list: rows of constants, one type per column.
     [[nodiscard]] auto PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const std::vector<ScopeItem>& outer) -> Planned;
 
+    // A query with a WITH list: each WITH query resolved in order, then the body,
+    // under one Materialize per WITH query computed once.
+    [[nodiscard]] auto PlanWith(QueryStatement query, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned;
+
+    // A FROM item naming a WITH query: its buffer's reader, or its query in place.
+    [[nodiscard]] auto PlanCteReference(CteDef& def) -> Planned;
+
+    // A WITH query's own query, planned in its own scope. With resolve_only,
+    // values it would compute at plan time raise nothing.
+    [[nodiscard]] auto PlanCteQuery(const CteDef& def, bool resolve_only) -> Planned;
+
     // Lists on every scan the columns its plan reads (read_columns).
     void AssignReadColumns(PlanNode* root) const;
 
@@ -123,6 +147,7 @@ private:
     std::vector<const PlanNode*> step_nodes_;
     std::vector<const PlanNode*> scan_nodes_;
     uint32_t next_id_{1};  // the next Column::id; one counter for every level of a plan
+    int resolving_{0};     // above 0 while planning a WITH query only to check its names
 };
 
 }  // namespace shilmandb

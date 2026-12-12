@@ -1,0 +1,538 @@
+# WITH: each query in a WITH list is visible to the queries after it, to the body
+# and to anything nested in them. Used once it is planned in place like a derived
+# table; used twice or more, or MATERIALIZED, it is computed once and read back.
+# Unused, its names are still resolved but it never runs.
+
+# Shapes
+
+query o used once
+WITH c AS (SELECT id, k FROM t WHERE k > 2) SELECT id FROM c ORDER BY id
+---- 1
+5
+7
+8
+10
+12
+
+query o used twice, joined to itself
+WITH c AS (SELECT k, count(*) AS n FROM t GROUP BY k) SELECT x.k, y.n FROM c x JOIN c y ON x.k = y.k ORDER BY 1
+---- 2
+1|2
+2|3
+3|2
+4|2
+5|1
+
+query o a column list renames from the left
+WITH c (p, q) AS (SELECT id, k FROM t) SELECT p FROM c WHERE q = 2 ORDER BY 1
+---- 1
+3
+4
+11
+
+query u a chain: one query reads the one before it
+WITH c AS (SELECT id FROM t), d AS (SELECT id FROM c WHERE id > 4) SELECT count(*) FROM d
+---- 1
+8
+
+error 42P01 a forward reference
+WITH d AS (SELECT id FROM c), c AS (SELECT id FROM t) SELECT * FROM d
+
+query u an unused query never runs
+WITH c AS (SELECT 1 / 0 AS z) SELECT 1
+---- 1
+1
+
+query u a WITH query hides a table of its name
+WITH t AS (SELECT 99 AS id) SELECT id FROM t
+---- 1
+99
+
+error 42712 a duplicate name
+WITH c AS (SELECT 1), c AS (SELECT 2) SELECT 1
+
+query u MATERIALIZED
+WITH c AS MATERIALIZED (SELECT id FROM t) SELECT count(*) FROM c
+---- 1
+12
+
+query o read twice in a UNION
+differs 12c 0A000: UNION isn't built yet
+WITH c AS (SELECT k FROM v) SELECT k FROM c UNION SELECT k FROM c ORDER BY 1
+---- 1
+1
+2
+3
+4
+\N
+
+query o WITH RECURSIVE
+differs 12-later 0A000: WITH RECURSIVE isn't built
+WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r ORDER BY 1
+---- 1
+1
+2
+3
+
+query o TPC-H Q15's shape: a WITH query read again in a scalar subquery
+differs 12d 0A000: a subquery in an expression isn't built
+WITH rev AS (SELECT grp, sum(amt) AS total FROM p GROUP BY grp) SELECT grp, total FROM rev WHERE total = (SELECT max(total) FROM rev) ORDER BY 1
+---- 2
+4|71.25
+
+# Scope
+
+error 42712 a duplicate name comes before any name inside
+WITH c AS (SELECT nope), c AS (SELECT 2) SELECT 1
+
+error 42P01 a query can't read itself
+WITH c AS (SELECT * FROM c) SELECT * FROM c
+
+query u a query of a table's name reads the table inside itself
+WITH t AS (SELECT * FROM t WHERE id < 3) SELECT count(*) FROM t
+---- 1
+2
+
+query u a forward reference to a table's name reads the table
+WITH d AS (SELECT count(*) FROM t), t AS (SELECT 99 AS id) SELECT * FROM d
+---- 1
+12
+
+error 42P01 a forward reference inside a derived table of an unused query
+WITH a AS (SELECT * FROM (SELECT * FROM b) x), b AS (SELECT 1 AS y) SELECT 1
+
+query u an inner WITH query reads the outer one of its name
+WITH c AS (SELECT 1 AS x) SELECT * FROM (WITH c AS (SELECT x + 1 AS x FROM c) SELECT x FROM c) s
+---- 1
+2
+
+query u a WITH inside a WITH query
+WITH c AS (WITH d AS (SELECT 5 AS x) SELECT x FROM d) SELECT x FROM c
+---- 1
+5
+
+query u an inner WITH reads an outer query
+WITH a AS (SELECT 1 AS x) SELECT * FROM (WITH b AS (SELECT x FROM a) SELECT x FROM b) s
+---- 1
+1
+
+query u a query and an outer one of the same name, both read inside
+WITH x AS (SELECT 1 AS v) SELECT * FROM (WITH y AS (SELECT v FROM x) SELECT * FROM y, x) s
+---- 2
+1|1
+
+query u a query planned in place under an inner WITH still reads the outer name
+WITH a AS (SELECT 1 AS v), c AS (SELECT v FROM a) SELECT * FROM (WITH a AS (SELECT 2 AS v) SELECT c.v AS cv, a.v AS av FROM c, a) s
+---- 2
+1|2
+
+query u computed once under an inner WITH of the same name
+WITH x AS MATERIALIZED (SELECT 1 AS v) SELECT * FROM (WITH c AS (SELECT v FROM x), x AS MATERIALIZED (SELECT 2 AS v) SELECT c.v AS cv, x.v AS xv FROM c, x) s
+---- 2
+1|2
+
+query o a WITH inside a derived table
+SELECT * FROM (WITH c AS (SELECT id FROM t WHERE id < 3) SELECT id FROM c) x ORDER BY 1
+---- 1
+1
+2
+
+query u a WITH query hides a table inside a derived table
+WITH t AS (SELECT 99 AS id) SELECT * FROM (SELECT id FROM t) x
+---- 1
+99
+
+error 42P01 the query's name under an alias
+WITH c AS (SELECT 1 AS a) SELECT c.a FROM c x
+
+error 42P01 a table read inside a WITH query isn't in the body
+WITH c AS (SELECT k FROM t) SELECT t.id FROM c
+
+error 42712 read twice with no alias
+WITH c AS (SELECT 1 AS a) SELECT * FROM c, c
+
+error 42712 joined to itself with no alias
+WITH c AS (SELECT 1 AS a) SELECT * FROM c JOIN c ON true
+
+query u read twice, once under an alias
+WITH c AS (SELECT id FROM t) SELECT count(*) FROM c JOIN c AS c2 ON c.id = c2.id
+---- 1
+12
+
+query u read twice, both aliased
+WITH c AS (SELECT 1 AS a) SELECT x.a FROM c AS x, c AS y
+---- 1
+1
+
+query u a derived table named like the query it reads
+WITH c AS (SELECT 1 AS a) SELECT * FROM (SELECT * FROM c) c
+---- 1
+1
+
+error 42702 a name the query gives twice
+WITH c AS (SELECT id, id FROM t) SELECT id FROM c
+
+error 42702 a name the query and a table share
+WITH c AS (SELECT id FROM t) SELECT id FROM c, u
+
+# Column lists
+
+query o fewer names than columns
+WITH c (p) AS (SELECT id, k FROM t WHERE id < 3) SELECT p, k FROM c ORDER BY 1
+---- 2
+1|1
+2|1
+
+error 42P10 more names than columns
+WITH c (p, q) AS (SELECT 1) SELECT * FROM c
+
+error 42P10 more names than columns in an unused query
+WITH c (p, q, r) AS (SELECT id, k FROM t) SELECT 1
+
+query o aliases on a reference rename again
+WITH c AS (SELECT id, k FROM t WHERE id < 3) SELECT x.q FROM c x (q) ORDER BY 1
+---- 1
+1
+2
+
+error 42P10 more aliases on a reference than columns
+WITH c AS (SELECT id FROM t) SELECT * FROM c x (a, b)
+
+query o VALUES as a WITH query
+WITH c (a, b) AS (VALUES (1, 'x'), (2, 'y')) SELECT * FROM c ORDER BY 1
+---- 2
+1|x
+2|y
+
+query u a WITH over a VALUES body
+WITH c AS (SELECT 1) VALUES (2)
+---- 1
+2
+
+# An unused query: its names and types are checked, its values never computed
+
+error 42703 an unknown column
+WITH c AS (SELECT nope) SELECT 1
+
+error 42P01 an unknown table
+WITH c AS (SELECT * FROM nope) SELECT 1
+
+error 42803 an ungrouped column
+WITH c AS (SELECT id, count(*) FROM t) SELECT 1
+
+error 42803 an aggregate in WHERE
+WITH c AS (SELECT id FROM t WHERE count(*) > 1) SELECT 1
+
+error 22P02 a LIMIT that isn't a number
+WITH c AS (SELECT 1 FROM t LIMIT 'x') SELECT 1
+
+query u a constant WHERE term that divides by zero
+WITH c AS (SELECT 1 FROM t WHERE 1 / 0 = 1) SELECT 1
+---- 1
+1
+
+query u a constant WHERE term that overflows
+WITH c AS (SELECT 1 FROM t WHERE 2147483647 + 1 > 0) SELECT 1
+---- 1
+1
+
+query u a negative LIMIT
+WITH c AS (SELECT 1 FROM t LIMIT -1) SELECT 1
+---- 1
+1
+
+query u a LIMIT that divides by zero
+WITH c AS (SELECT 1 FROM t LIMIT 1 / 0) SELECT 1
+---- 1
+1
+
+query u a negative OFFSET
+WITH c AS (SELECT 1 FROM t OFFSET -1) SELECT 1
+---- 1
+1
+
+query u an unused query reading a used one
+WITH c AS (SELECT id FROM t), c2 AS (SELECT 1 / 0 AS z FROM c) SELECT count(*) FROM c
+---- 1
+12
+
+query u an unused UNION
+differs 12c 0A000: UNION isn't built yet
+WITH c AS (SELECT 1 UNION SELECT 2) SELECT 1
+---- 1
+1
+
+error 42703 WITH queries are checked before the body's FROM
+WITH c AS (SELECT zz) SELECT * FROM nope
+
+error 42P01 an unknown table in the first query before one in the body
+WITH d AS (SELECT id FROM nope2), c AS (SELECT 1) SELECT * FROM nope3
+
+error 42P01 the body's FROM items in order
+WITH c AS (SELECT 1 AS a) SELECT * FROM nope, c
+
+# A used query's values
+
+error 2201W a negative LIMIT
+WITH c AS (SELECT id FROM t LIMIT -1) SELECT count(*) FROM c
+
+error 22012 a division by zero
+WITH c AS (SELECT 1 / 0 AS z) SELECT * FROM c
+
+query u used under WHERE false: never computed
+WITH c AS (SELECT 1 / 0 AS z) SELECT 1 FROM c WHERE false
+---- 1
+
+query u read twice under WHERE false: never computed
+WITH c AS (SELECT 1 / (k - k) AS z FROM t) SELECT 1 FROM c x, c y WHERE false
+---- 1
+
+query u MATERIALIZED under WHERE false: never computed
+WITH c AS MATERIALIZED (SELECT 1 / (k - k) AS z FROM t) SELECT 1 FROM c WHERE false
+---- 1
+
+query u a buffer read only by another whose readers fold away
+WITH a AS (SELECT 1 / (k - k) AS z FROM t), b AS (SELECT x.z FROM a x, a y) SELECT 1 FROM b p, b q WHERE false
+---- 1
+
+# Read twice: computed once
+
+query o one reader builds the join, the other probes it
+WITH c AS (SELECT k, s FROM v WHERE k IS NOT NULL) SELECT x.k, x.s, y.s FROM c x JOIN c y ON x.k = y.k ORDER BY 1, 2, 3
+---- 3
+1|a|a
+1|a|a
+1|a|a
+1|a|a
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+3|c|c
+4|\N|\N
+
+query o grouped over the self-join
+WITH c AS (SELECT k, s FROM v WHERE k IS NOT NULL) SELECT x.k, count(*) FROM c x JOIN c y ON x.k = y.k GROUP BY x.k ORDER BY 1
+---- 2
+1|4
+2|9
+3|1
+4|1
+
+query o a LIMIT inside, read twice
+WITH c AS (SELECT id FROM t ORDER BY id DESC LIMIT 3) SELECT x.id, y.id FROM c x, c y ORDER BY 1, 2
+---- 2
+10|10
+10|11
+10|12
+11|10
+11|11
+11|12
+12|10
+12|11
+12|12
+
+query o an OFFSET inside, read twice
+WITH c AS (SELECT id FROM t ORDER BY id OFFSET 9) SELECT x.id, y.id FROM c x JOIN c y ON x.id = y.id ORDER BY 1, 2
+---- 2
+10|10
+11|11
+12|12
+
+query o NOT MATERIALIZED, planned at each reference
+WITH c AS NOT MATERIALIZED (SELECT id FROM t WHERE id < 4) SELECT x.id, y.id FROM c x, c y WHERE x.id < y.id ORDER BY 1, 2
+---- 2
+1|2
+1|3
+2|3
+
+query o LEFT JOIN to itself
+WITH c AS (SELECT k, s FROM v) SELECT x.k, y.s FROM c x LEFT JOIN c y ON x.k = y.k + 1 ORDER BY 1, 2
+---- 2
+1|\N
+1|\N
+2|a
+2|a
+2|a
+2|a
+2|a
+2|a
+3|b
+3|b
+3|b
+4|c
+\N|\N
+\N|\N
+\N|\N
+
+query o both nullable sides of two LEFT joins
+WITH c AS (SELECT k, s FROM w) SELECT v.k, x.s, y.s FROM v LEFT JOIN c x ON v.k = x.k LEFT JOIN c y ON v.k = y.k ORDER BY 1, 2, 3
+---- 3
+1|a|a
+1|a|a
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+2|x|b
+2|x|b
+2|x|b
+2|x|x
+2|x|x
+2|x|x
+3|\N|\N
+4|\N|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+
+query u read twice, no rows
+WITH c AS (SELECT id FROM t WHERE false) SELECT count(*) FROM c x, c y
+---- 1
+0
+
+query u read twice in a cross join
+WITH c AS (SELECT id FROM t WHERE id < 3) SELECT count(*) FROM c x, c y
+---- 1
+4
+
+query u one reader inside a derived table
+WITH c AS (SELECT id FROM t) SELECT count(*) FROM (SELECT id FROM c WHERE id < 5) x JOIN c ON x.id = c.id
+---- 1
+4
+
+query u read by a later query and by the body
+WITH c AS (SELECT id FROM t), d AS (SELECT id FROM c) SELECT count(*) FROM d x JOIN c y ON x.id = y.id
+---- 1
+12
+
+query u read by a later query and the body, both aliased
+WITH a AS (SELECT 1 AS x), a2 AS (SELECT x FROM a) SELECT * FROM a2, a
+---- 2
+1|1
+
+query u read by one used query and one unused
+WITH a AS (SELECT k FROM v), b AS (SELECT k FROM a), c AS (SELECT k FROM a) SELECT count(*) FROM b
+---- 1
+10
+
+query o grouped inside, filtered outside
+WITH c AS (SELECT grp, sum(amt) AS total FROM p GROUP BY grp) SELECT grp, total FROM c WHERE total > 40 ORDER BY 1
+---- 2
+2|41.25
+3|56.25
+4|71.25
+5|70.00
+
+query o joined to a table
+WITH c AS (SELECT id, name FROM t) SELECT c.id, c.name, u.name FROM c JOIN u ON c.id = u.id ORDER BY 1
+---- 3
+1|apple|apple
+2|banana|kiwi
+3|cherry|cherry
+4|\N|lime
+5|date|mango
+6|elder|nut
+7|fig|banana
+8|grape|fig
+9|\N|olive
+10||grape
+
+query o read twice in a UNION ALL
+differs 12c 0A000: UNION isn't built yet
+WITH c AS (SELECT id FROM t WHERE id > 10) SELECT id FROM c UNION ALL SELECT id FROM c ORDER BY 1
+---- 1
+11
+11
+12
+12
+
+query o every column type through the buffer, read twice
+WITH c AS (SELECT * FROM t) SELECT x.*, y.b, y.m, y.f, y.d FROM c x JOIN c y ON x.id = y.id ORDER BY 1
+---- 11
+1|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15|3000000000|1.50|1.5000000000000000|2024-01-15
+2|1|banana|-7|2.25|-0.50000000000000000|2024-02-29|-7|2.25|-0.50000000000000000|2024-02-29
+3|2|cherry|\N|3.00|2.2500000000000000|2024-03-01|\N|3.00|2.2500000000000000|2024-03-01
+4|2|\N|42|\N|0.0000000000000000|2024-03-01|42|\N|0.0000000000000000|2024-03-01
+5|3|date|5000000000|-1.25|\N|\N|5000000000|-1.25|\N|\N
+6|\N|elder|0|4.75|1024.5000000000000|2023-12-31|0|4.75|1024.5000000000000|2023-12-31
+7|3|fig|12|0.00|-2.2500000000000000|2024-07-04|12|0.00|-2.2500000000000000|2024-07-04
+8|4|grape|-2500000000|9.99|0.12500000000000000|2024-12-25|-2500000000|9.99|0.12500000000000000|2024-12-25
+9|\N|\N|\N|\N|\N|\N|\N|\N|\N|\N
+10|5||100|1.50|1.5000000000000000|2025-01-01|100|1.50|1.5000000000000000|2025-01-01
+11|2|apple|7|3.00|3.7500000000000000|2024-03-01|7|3.00|3.7500000000000000|2024-03-01
+12|4|Apple|\N|-0.50|\N|2024-06-30|\N|-0.50|\N|2024-06-30
+
+query o a filter on one reader
+WITH c AS (SELECT id, k FROM t) SELECT x.id FROM c x JOIN c y ON x.id = y.k WHERE y.id > 5 ORDER BY 1
+---- 1
+2
+3
+4
+4
+5
+
+query o VALUES read twice
+WITH c (a) AS (VALUES (1), (2), (NULL)) SELECT x.a, y.a FROM c x JOIN c y ON x.a <= y.a ORDER BY 1, 2
+---- 2
+1|1
+1|2
+2|2
+
+query o DISTINCT inside, read twice
+WITH c AS (SELECT DISTINCT k FROM v) SELECT x.k FROM c x JOIN c y ON x.k = y.k ORDER BY 1
+---- 1
+1
+2
+3
+4
+
+query o a LEFT JOIN inside, read twice
+WITH c AS (SELECT t.id, u.name FROM t LEFT JOIN u ON t.id = u.qty) SELECT x.id, y.name FROM c x JOIN c y ON x.id = y.id ORDER BY 1
+---- 2
+1|lime
+2|olive
+3|kiwi
+4|banana
+5|apple
+6|grape
+7|\N
+8|cherry
+9|fig
+10|\N
+11|\N
+12|mango
+
+query o grouped with HAVING inside, read twice
+WITH g AS (SELECT grp, count(*) AS n, sum(amt) AS s FROM p GROUP BY grp HAVING count(*) > 1) SELECT a.grp, b.n, b.s FROM g a JOIN g b ON a.grp = b.grp ORDER BY 1
+---- 3
+1|6|26.25
+2|7|41.25
+3|7|56.25
+4|7|71.25
+5|7|70.00
+6|6|32.50
+
+query u read three times
+WITH c AS (SELECT id FROM t WHERE id < 4) SELECT count(*) FROM c x, c y, c z
+---- 1
+27
+
+query o a buffer read inside a query planned in place
+WITH a AS (SELECT id FROM t WHERE id < 6), b AS (SELECT id FROM a WHERE id > 2) SELECT b.id, a.id FROM b JOIN a ON b.id = a.id ORDER BY 1
+---- 2
+3|3
+4|4
+5|5
+
+query u an empty table read twice
+WITH c AS (SELECT * FROM e) SELECT count(*) FROM c x, c y
+---- 1
+0

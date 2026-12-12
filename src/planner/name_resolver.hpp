@@ -11,7 +11,7 @@ namespace shilmandb {
 // One FROM item as names see it.
 struct ScopeItem {
     std::string range_name;                 // its alias, else its table name, else unnamed_subquery
-    std::optional<std::string> table_name;  // the catalog table behind it, if any
+    std::optional<std::string> table_name;  // the table or WITH query it names, if any
     Schema columns;                         // each column carries its plan id
     bool unnamed{false};                    // a subquery with no alias: no qualifier reaches it
 };

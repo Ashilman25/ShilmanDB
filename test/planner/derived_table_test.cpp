@@ -433,8 +433,8 @@ TEST_F(ParallelDerivedTablePlanTest, BarePlannerStillRefuses) {
               }),
               "0A000 VALUES isn't supported yet");
 
-    // WITH and set operations wait for their own planning, in derived tables too.
-    EXPECT_EQ(StateOf([] { (void)Run("SELECT * FROM (WITH c AS (SELECT 1) SELECT * FROM c) x"); }), "0A000 WITH isn't supported yet");
+    // Set operations wait for their own planning, in derived tables too; WITH plans there.
+    EXPECT_EQ(SortedRows(Run("SELECT * FROM (WITH c AS (SELECT 1 AS a) SELECT * FROM c) x")), (std::vector<std::string>{"1"}));
     EXPECT_EQ(StateOf([] { (void)Run("SELECT * FROM (SELECT 1 UNION SELECT 2) x"); }), "0A000 UNION isn't supported yet");
     EXPECT_EQ(StateOf([] { (void)db_->ExplainJoinOrder("SELECT 1 INTERSECT SELECT 2"); }), "0A000 INTERSECT isn't supported yet");
 
