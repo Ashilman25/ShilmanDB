@@ -362,8 +362,10 @@ TEST_F(ParallelCtePlanTest, MaterializedKeywordForcesIt) {
         std::optional<KeptCapScope> cap;
         if (config.squeezed) cap.emplace(0);
         const uint64_t freed = parallel::MaterializeBuffersFreedForTest();
+        const uint64_t spilled = parallel::MaterializeBlocksSpilledForTest();
         EXPECT_EQ(TextRows(db_->ExecuteSQL(sql, OptionsFor(config))), want) << config.name;
         EXPECT_EQ(parallel::MaterializeBuffersFreedForTest() - freed, 1u) << config.name;
+        if (config.squeezed) EXPECT_GT(parallel::MaterializeBlocksSpilledForTest() - spilled, 0u);
     }
 
     // analyze names the buffer and its reader; the slot's scan_rows are what it hands up.

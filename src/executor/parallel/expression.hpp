@@ -66,7 +66,7 @@ public:
 struct CommonColumn {
     std::vector<std::unique_ptr<CompiledExpr>> reads;  // one per layout, each giving `type`
     VType type;
-    uint8_t precision{0};  // a DECIMAL's digits, else 0
+    uint8_t precision{0};  // an integer type's or exact DECIMAL's digits, else 0
 };
 
 // Column `column` of each layout, converted to one form of `result`:

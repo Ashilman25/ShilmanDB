@@ -27,6 +27,7 @@
 #include "executor/parallel/pipeline.hpp"
 #include "executor/parallel/temp_file.hpp"
 #include "executor/parallel/worker_pool.hpp"
+#include "integration/columnar_rows.hpp"
 #include "parser/parser.hpp"
 #include "planner/plan_dump.hpp"
 #include "planner/planner.hpp"
@@ -648,6 +649,7 @@ TEST_F(ParallelSetOpTest, BranchLimitUnderSinksThatWatchLimits) {
             QueryOptions options = config.options;
             options.analyze = true;
             const QueryResult result = db_->ExecuteSQL(sql, options);
+            if (config.squeezed) EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u) << "the squeezed run should spill its buffer";
             EXPECT_EQ(result.tuples.size(), 100 + kRightRows);
             size_t from_right = 0;
             for (const Tuple& t : result.tuples) from_right += !t.IsNull(0) && t.GetValue(result.schema, 0).integer_ >= 30000 ? 1 : 0;
@@ -691,6 +693,7 @@ TEST_F(ParallelSetOpTest, TypesUnifyExactly) {
         std::optional<KeptCapScope> cap;
         if (config.squeezed) cap.emplace(0);
         const QueryResult result = db_->ExecuteSQL("SELECT l_m FROM l INTERSECT SELECT r_m FROM rt", config.options);
+        if (config.squeezed) EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u) << "the squeezed run should spill";
         ASSERT_EQ(result.schema.GetColumn(0).type, TypeId::DECIMAL);
         std::vector<double> got;
         size_t nulls = 0;  // both sides have NULLs, which are one row
@@ -711,7 +714,10 @@ TEST_F(ParallelSetOpTest, TypesUnifyExactly) {
     ExpectEverywhere("SELECT l_k FROM l WHERE l_id < 3 UNION ALL SELECT NULL", {"1", "2", "NULL", "NULL"}, false, false);
     for (const RunConfig& config : Configs()) {
         SCOPED_TRACE(config.name);
+        std::optional<KeptCapScope> cap;
+        if (config.squeezed) cap.emplace(0);
         const QueryResult decimals = db_->ExecuteSQL("SELECT NULL UNION SELECT r_m FROM rt WHERE r_id < 3", config.options);
+        if (config.squeezed) EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u) << "the squeezed run should spill";
         ASSERT_EQ(decimals.schema.GetColumn(0).type, TypeId::DECIMAL);
         std::vector<double> values;
         size_t nulls = 0;
@@ -728,6 +734,71 @@ TEST_F(ParallelSetOpTest, TypesUnifyExactly) {
         EXPECT_NEAR(values[0], 0.0075, 1e-12);
         EXPECT_NEAR(values[1], 0.015, 1e-12);
     }
+}
+
+// A 42804 names each side's type as Postgres 17 does: a table's own varchar
+// or double column, read straight through, keeps that name; others go by type.
+TEST_F(ParallelSetOpTest, MismatchTextNamesEachSidesType) {
+    test::LoadColumnarRows(*db_, "fp", Schema({Column("fp_f", ColumnType::Double(), true)}), {{Value(1.5)}});
+    const auto text = [](const std::string& sql) {
+        try {
+            (void)db_->ExplainJoinOrder(sql);
+        } catch (const DatabaseException& e) {
+            return std::string(e.State().Code()) + " " + e.what();
+        }
+        return std::string("no error");
+    };
+    const std::pair<const char*, const char*> cases[] = {
+        // Derived, computed and VALUES columns are named by type.
+        {"SELECT x FROM (SELECT l_m AS x FROM l) d UNION SELECT r_s FROM rt", "UNION types numeric and character varying"},
+        {"SELECT x FROM (SELECT sum(l_m) AS x FROM l) d UNION SELECT r_s FROM rt", "UNION types numeric and character varying"},
+        {"SELECT x FROM (SELECT l_s AS x FROM l) d UNION SELECT 1", "UNION types character varying and integer"},
+        {"SELECT x FROM (SELECT l_m * 2 AS x FROM l) d UNION SELECT r_s FROM rt", "UNION types numeric and character varying"},
+        {"SELECT x FROM (VALUES (1.5)) v(x) UNION SELECT r_s FROM rt", "UNION types numeric and character varying"},
+        {"WITH c AS MATERIALIZED (SELECT l_m AS x FROM l) SELECT x FROM c UNION SELECT r_s FROM rt", "UNION types numeric and character varying"},
+        {"SELECT r_s FROM rt UNION SELECT x FROM (SELECT l_m AS x FROM l) d", "UNION types character varying and numeric"},
+        {"SELECT 1 UNION SELECT x FROM (SELECT l_s AS x FROM l) d", "UNION types integer and character varying"},
+        {"SELECT x FROM (SELECT l_m AS x FROM l) d EXCEPT SELECT r_s FROM rt", "EXCEPT types numeric and character varying"},
+        // A table's own columns keep their names, read straight through.
+        {"SELECT fp_f FROM fp UNION SELECT r_s FROM rt", "UNION types double precision and character varying"},
+        {"SELECT l_s FROM l INTERSECT SELECT 1", "INTERSECT types character varying and integer"},
+        {"SELECT x FROM (SELECT fp_f AS x FROM fp ORDER BY 1 LIMIT 1) d UNION SELECT r_s FROM rt", "UNION types double precision and character varying"},
+        {"SELECT l_s FROM l WHERE false UNION SELECT 1", "UNION types character varying and integer"},
+        {"SELECT x FROM (SELECT l_s AS x FROM l) d WHERE false UNION SELECT 1", "UNION types character varying and integer"},
+        {"SELECT x FROM (SELECT l_m AS x FROM l) d WHERE false UNION SELECT r_s FROM rt", "UNION types numeric and character varying"},
+        {"WITH c AS MATERIALIZED (SELECT fp_f FROM fp) SELECT fp_f FROM c UNION SELECT r_s FROM rt", "UNION types double precision and character varying"},
+        {"WITH c AS MATERIALIZED (SELECT l_s FROM l) SELECT l_s FROM c UNION SELECT 1", "UNION types character varying and integer"},
+        {"SELECT rt.r_s FROM l LEFT JOIN rt ON l.l_k = rt.r_k UNION SELECT 1", "UNION types character varying and integer"},
+        {"WITH c AS (SELECT l_s FROM l) SELECT l_s FROM c UNION SELECT 1", "UNION types character varying and integer"},
+        {"SELECT x FROM (SELECT l_s AS x FROM l GROUP BY l_s) d UNION SELECT 1", "UNION types character varying and integer"},
+        {"SELECT l_s, count(DISTINCT l_k) FROM l GROUP BY l_s UNION SELECT 1, 2", "UNION types character varying and integer"},
+        {"(SELECT l_s FROM l ORDER BY l_k LIMIT 1) UNION SELECT 1", "UNION types character varying and integer"},
+        {"(SELECT l_s FROM l ORDER BY l_s LIMIT 1) UNION SELECT 1", "UNION types character varying and integer"},
+        {"SELECT DISTINCT l_s FROM l UNION SELECT 1", "UNION types character varying and integer"},
+        {"(SELECT DISTINCT ON (l_k) l_s, l_k FROM l ORDER BY l_k) UNION SELECT 1, 2", "UNION types character varying and integer"},
+        // SUM, AVG, MIN and MAX of a double give a double; others go by type.
+        {"SELECT min(fp_f) FROM fp UNION SELECT r_s FROM rt", "UNION types double precision and character varying"},
+        {"SELECT sum(fp_f) FROM fp UNION SELECT r_s FROM rt", "UNION types double precision and character varying"},
+        {"SELECT avg(fp_f) FROM fp UNION SELECT r_s FROM rt", "UNION types double precision and character varying"},
+        {"SELECT x FROM (SELECT max(fp_f) AS x FROM fp) d UNION SELECT r_s FROM rt", "UNION types double precision and character varying"},
+        {"SELECT x FROM (SELECT min(fp_f) AS x FROM fp GROUP BY fp_f) d UNION SELECT r_s FROM rt", "UNION types double precision and character varying"},
+        {"SELECT sum(DISTINCT fp_f) FROM fp UNION SELECT r_s FROM rt", "UNION types double precision and character varying"},
+        {"SELECT count(fp_f) FROM fp UNION SELECT r_s FROM rt", "UNION types bigint and character varying"},
+        {"SELECT max(l_s) FROM l UNION SELECT 1", "UNION types text and integer"},
+        // An inner set operation's column is double precision when a branch is,
+        // text when a branch is text or all are untyped literals, else varchar.
+        {"SELECT x FROM (SELECT fp_f AS x FROM fp UNION SELECT fp_f FROM fp) d UNION SELECT r_s FROM rt", "UNION types double precision and character varying"},
+        {"SELECT x FROM (SELECT l_s AS x FROM l UNION SELECT r_s FROM rt) d UNION SELECT 1", "UNION types character varying and integer"},
+        {"(SELECT l_s FROM l UNION SELECT 'a') UNION SELECT 1", "UNION types character varying and integer"},
+        {"(SELECT 'a' UNION SELECT l_s FROM l) UNION SELECT 1", "UNION types character varying and integer"},
+        {"(SELECT NULL UNION SELECT l_s FROM l) UNION SELECT 1", "UNION types character varying and integer"},
+        {"(SELECT l_s FROM l UNION SELECT NULL) UNION SELECT 1", "UNION types character varying and integer"},
+        {"SELECT x FROM (SELECT l_s AS x FROM l UNION ALL SELECT 'b') d UNION SELECT 1", "UNION types character varying and integer"},
+        {"SELECT x FROM (SELECT 'a' AS x UNION SELECT l_s FROM l) d UNION SELECT 1", "UNION types character varying and integer"},
+        {"(SELECT 'a' UNION SELECT 'b') UNION SELECT 1", "UNION types text and integer"},
+        {"(SELECT 'a' UNION ALL SELECT 'b' UNION ALL SELECT l_s FROM l) UNION SELECT 1", "UNION types text and integer"},
+    };
+    for (const auto& [sql, types] : cases) EXPECT_EQ(text(sql), "42804 " + std::string(types) + " cannot be matched") << sql;
 }
 
 // Longer chains: three UNION ALL branches, a UNION over a UNION ALL,

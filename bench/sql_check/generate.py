@@ -846,6 +846,7 @@ class QueriesQuery:
     state: Optional[str] = None  # Postgres's code, when it refuses
 
 
+# A column's kind: int, num, dbl, str or date.
 def _kind(column: Column) -> str:
     return KINDS[column.base]
 

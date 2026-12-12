@@ -44,6 +44,7 @@ struct CteDef {
     double rows{0.0};                     // its row estimate
     uint32_t buffer_id{0};                // ties its readers to its Materialize
     std::unique_ptr<PlanNode> plan;       // its definition, planned at its first reference
+    std::vector<std::string> type_names;  // its columns' names in a set operation's messages, when buffered
 };
 
 CteDef* CteScope::Find(const std::string& name) const {
@@ -504,18 +505,76 @@ bool ReadsColumnId(const Expression* expr, uint32_t id) {
     return ref != nullptr && id != 0 && ref->column_id == id;
 }
 
-// Postgres's name for an expression's type in a set operation's messages:
-// a table column's own varchar or double, else its TypeId's name.
-std::string SetOpTypeName(const Expression* expr, const Schema& input, TypeId type) {
-    if (const auto* ref = dynamic_cast<const ColumnRef*>(expr)) {
-        for (const Column& column : input.GetColumns()) {
-            if (ref->column_id == 0 || column.id != ref->column_id) continue;
-            if (column.storage_type.id == ColumnTypeId::DOUBLE) return "double precision";
-            if (column.storage_type.id == ColumnTypeId::VARCHAR) return "character varying";
-            break;
+// The position of the column with this id in schema; none for id 0.
+std::optional<uint32_t> PositionOfId(const Schema& schema, uint32_t id) {
+    const auto& columns = schema.GetColumns();
+    const auto found = std::find_if(columns.begin(), columns.end(), [id](const Column& c) { return id != 0 && c.id == id; });
+    if (found == columns.end()) return std::nullopt;
+    return static_cast<uint32_t>(found - columns.begin());
+}
+
+// Names, by column id, for columns whose source isn't below them in the plan.
+using SourceTypeNames = std::unordered_map<uint32_t, std::string>;
+
+// Postgres's name for a table's own column: its varchar or double, else its type's.
+std::string TableTypeName(const Column& column) {
+    if (column.storage_type.id == ColumnTypeId::DOUBLE) return "double precision";
+    if (column.storage_type.id == ColumnTypeId::VARCHAR) return "character varying";
+    return PostgresTypeName(column.type);
+}
+
+std::string SetOpColumnName(PlanNode& node, uint32_t c, const SourceTypeNames& sources);
+
+// Postgres's name for node's column c in a set operation's messages: a table's own
+// column, followed down through copies, keeps its name; any other goes by type.
+std::string SetOpTypeName(PlanNode& node, uint32_t c, const SourceTypeNames& sources) {
+    const Column& column = node.output_schema.GetColumn(c);
+    const auto reference = [](const Expression& expr) {
+        const auto* ref = dynamic_cast<const ColumnRef*>(&expr);
+        return ref != nullptr ? ref->column_id : 0u;
+    };
+    // The input column this one copies, by id; 0 when it's computed.
+    uint32_t copied = column.id;
+    switch (node.type) {
+        case PlanNodeType::SEQ_SCAN:
+        case PlanNodeType::INDEX_SCAN:
+            return TableTypeName(column);
+        case PlanNodeType::VALUES:
+        case PlanNodeType::CTE_SCAN: {
+            // A buffer's reader or a FROM folded away was named from its source.
+            const auto found = sources.find(column.id);
+            return found != sources.end() ? found->second : PostgresTypeName(column.type);
         }
+        case PlanNodeType::SET_OP:
+            return SetOpColumnName(node, c, sources);
+        case PlanNodeType::PROJECTION:
+            copied = reference(*static_cast<const ProjectionPlanNode&>(node).expressions[c]);
+            break;
+        case PlanNodeType::AGGREGATE: {
+            const auto& aggregate = static_cast<const AggregatePlanNode&>(node);
+            const size_t keys = aggregate.group_by_exprs.size();
+            if (c < keys) {
+                copied = reference(*aggregate.group_by_exprs[c]);
+                break;
+            }
+            // SUM, AVG, MIN and MAX of a double give a double; others go by type.
+            const size_t a = c - keys;
+            const Aggregate::Func func = aggregate.aggregate_funcs[a];
+            const bool counts = func == Aggregate::Func::COUNT || func == Aggregate::Func::SUM_COUNTS;
+            const uint32_t arg = counts || aggregate.aggregate_exprs[a] == nullptr ? 0 : reference(*aggregate.aggregate_exprs[a]);
+            for (auto& child : node.children) {
+                const auto position = PositionOfId(child->output_schema, arg);
+                if (position && SetOpTypeName(*child, *position, sources) == "double precision") return "double precision";
+            }
+            return PostgresTypeName(column.type);
+        }
+        default:
+            break;  // filters, limits, sorts, joins and buffers hand up their input's columns
     }
-    return PostgresTypeName(type);
+    for (auto& child : node.children) {
+        if (const auto position = PositionOfId(child->output_schema, copied)) return SetOpTypeName(*child, *position, sources);
+    }
+    return PostgresTypeName(column.type);
 }
 
 // One branch output column as type unification sees it: a string or NULL literal
@@ -549,31 +608,33 @@ private:
     ColumnRef typed_;
 };
 
-BranchColumn BranchColumnOf(PlanNode& root, uint32_t c);
+BranchColumn BranchColumnOf(PlanNode& root, uint32_t c, const SourceTypeNames& sources);
 
-// A set operation's column c, named as Postgres would: text or a double
-// when a branch is.
-std::string SetOpColumnName(PlanNode& node, uint32_t c) {
+// A set operation's column c, named as Postgres would: a double when a branch is;
+// text when a branch is text or every branch an untyped literal.
+std::string SetOpColumnName(PlanNode& node, uint32_t c, const SourceTypeNames& sources) {
     const TypeId type = node.output_schema.GetColumn(c).type;
     bool text = false;
+    bool literals = true;
     bool real = false;
     for (auto& child : node.children) {
-        const BranchColumn branch = BranchColumnOf(*child, c);
-        text = text || branch.literal != nullptr || branch.type_name == "text";
+        const BranchColumn branch = BranchColumnOf(*child, c, sources);
+        text = text || branch.type_name == "text";
+        literals = literals && branch.literal != nullptr;
         real = real || branch.type_name == "double precision";
     }
-    if (type == TypeId::VARCHAR) return text ? "text" : "character varying";
+    if (type == TypeId::VARCHAR) return text || literals ? "text" : "character varying";
     if (type == TypeId::DECIMAL && real) return "double precision";
     return PostgresTypeName(type);
 }
 
 // Finds branch column c's literal through paging and sorts above its projection.
 // Postgres types a sorted literal as text, and one under any other node.
-BranchColumn BranchColumnOf(PlanNode& root, uint32_t c) {
+BranchColumn BranchColumnOf(PlanNode& root, uint32_t c, const SourceTypeNames& sources) {
     BranchColumn out;
     const Column& column = root.output_schema.GetColumn(c);
     out.type = column.type;
-    out.type_name = PostgresTypeName(column.type);
+    out.type_name = SetOpTypeName(root, c, sources);
     out.nullable = column.nullable;
 
     for (PlanNode* node = &root;;) {
@@ -589,19 +650,13 @@ BranchColumn BranchColumnOf(PlanNode& root, uint32_t c) {
                 node = node->children[0].get();
                 continue;
             }
-            case PlanNodeType::SET_OP:
-                out.type_name = SetOpColumnName(*node, c);
-                return out;
             case PlanNodeType::PROJECTION: {
-                auto& projection = static_cast<ProjectionPlanNode&>(*node);
-                Expression* expr = projection.expressions[c].get();
+                Expression* expr = static_cast<ProjectionPlanNode&>(*node).expressions[c].get();
                 if (IsUnknownLiteral(*expr)) {
                     out.literal = expr;
                     out.type = TypeId::INVALID;
                     out.type_name.clear();
-                    return out;
                 }
-                out.type_name = SetOpTypeName(expr, projection.children[0]->output_schema, out.type);
                 return out;
             }
             default:
@@ -1214,6 +1269,7 @@ auto Planner::PlanQuery(QueryStatement query, const CteScope& ctes) -> std::uniq
     step_nodes_.clear();
     scan_nodes_.clear();
     next_id_ = 1;
+    source_type_names_.clear();
 
     std::unique_ptr<PlanNode> root = PlanBody(std::move(query), ctes, {}, true).root;
     BindPlan(root.get());
@@ -1274,8 +1330,8 @@ auto Planner::PlanSetOp(SetOp set_op, const CteScope& ctes, const std::vector<Sc
     // read as it. Names come from the left branch.
     std::vector<Column> columns;
     for (uint32_t c = 0; c < width; ++c) {
-        BranchColumn l = BranchColumnOf(*left.root, c);
-        BranchColumn r = BranchColumnOf(*right.root, c);
+        BranchColumn l = BranchColumnOf(*left.root, c, source_type_names_);
+        BranchColumn r = BranchColumnOf(*right.root, c, source_type_names_);
         std::vector<ColumnInput> inputs{l.Input(), r.Input()};
         const TypeId type = UnifyColumn(inputs, op);
         l.Retype(c, type);
@@ -1361,7 +1417,10 @@ auto Planner::PlanWith(QueryStatement query, const CteScope& ctes, const std::ve
         for (size_t c = 0; c < cte.columns.size(); ++c) columns[c].name = cte.columns[c];
         def.columns = Schema(std::move(columns));
         def.rows = checked.rows;
-        if (def.materialized) def.buffer_id = next_id_++;
+        if (def.materialized) {
+            def.buffer_id = next_id_++;
+            for (uint32_t c = 0; c < def.columns.GetColumnCount(); ++c) def.type_names.push_back(SetOpTypeName(*checked.root, c, source_type_names_));
+        }
     }
 
     Planned body = PlanBody(std::move(query), scopes[n], outer, report);
@@ -1400,7 +1459,10 @@ auto Planner::PlanCteReference(CteDef& def) -> Planned {
     // The first reference planned for real plans the definition, once.
     if (!def.plan && resolving_ == 0) def.plan = PlanCteQuery(def, false).root;
     std::vector<Column> columns = def.columns.GetColumns();
-    for (Column& column : columns) column.id = next_id_++;
+    for (size_t c = 0; c < columns.size(); ++c) {
+        columns[c].id = next_id_++;
+        source_type_names_[columns[c].id] = def.type_names[c];
+    }
     auto scan = std::make_unique<CteScanPlanNode>(Schema(std::move(columns)), def.cte->name);
     scan->buffer_id = def.buffer_id;
     return Planned{std::move(scan), def.rows};
@@ -1736,10 +1798,15 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     if (from_values) {
         // No FROM is one row with no columns. A FROM folded away is no rows,
         // with its columns; every term still reading them filters above.
+        // Each column keeps its table's or subquery's type name for 42804 texts.
         std::vector<Column> columns;
         for (size_t i = 0; i < tables.size(); ++i) {
-            for (Column column : scope[i].columns.GetColumns()) {
+            const auto& slot_columns = scope[i].columns.GetColumns();
+            for (uint32_t c = 0; c < slot_columns.size(); ++c) {
+                Column column = slot_columns[c];
                 column.nullable = column.nullable || nullable_slot[i];
+                std::string name = table_infos[i] != nullptr ? TableTypeName(column) : SetOpTypeName(*subtrees[i].root, c, source_type_names_);
+                source_type_names_[column.id] = std::move(name);
                 columns.push_back(std::move(column));
             }
         }

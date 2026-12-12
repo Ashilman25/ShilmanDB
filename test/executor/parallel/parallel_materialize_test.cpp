@@ -377,7 +377,11 @@ TEST_F(ParallelMaterializeTest, OneReaderBuildsOneProbes) {
             }
             EXPECT_EQ(readers, 2u);
         }
-        for (const RunConfig& config : Configs()) EXPECT_EQ(RunPlan(*plan, config), want) << "build " << side << " " << config.name;
+        for (const RunConfig& config : Configs()) {
+            const uint64_t spilled = parallel::MaterializeBlocksSpilledForTest();
+            EXPECT_EQ(RunPlan(*plan, config), want) << "build " << side << " " << config.name;
+            if (config.squeezed) EXPECT_GT(parallel::MaterializeBlocksSpilledForTest() - spilled, 0u) << "build " << side;
+        }
     }
 }
 
@@ -444,6 +448,7 @@ TEST_F(ParallelMaterializeTest, GrantsAllReturn) {
             if (config.squeezed) cap.emplace(0);
             const QueryResult result = db_->ExecuteSQL(sql, OptionsFor(config));
             EXPECT_EQ(TextRows(result.tuples, result.schema), (std::vector<std::string>{"500|500"})) << config.name;
+            if (config.squeezed) EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u) << "build " << side;
         }
     }
 }
@@ -740,6 +745,7 @@ TEST_F(ParallelMaterializeTest, LimitInsideAJoinedSlot) {
 
                 const uint64_t freed = parallel::MaterializeBuffersFreedForTest();
                 const QueryResult result = db_->ExecuteSQL(rows, options);
+                if (config.squeezed) EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u) << where;
                 EXPECT_EQ(parallel::MaterializeBuffersFreedForTest() - freed, x_builds ? 0u : 1u) << where;
                 ASSERT_EQ(result.tuples.size(), 500u) << where;
                 std::set<int32_t> ids;
@@ -756,6 +762,7 @@ TEST_F(ParallelMaterializeTest, LimitInsideAJoinedSlot) {
 
                 const QueryResult count = db_->ExecuteSQL(counted, options);
                 EXPECT_EQ(TextRows(count.tuples, count.schema), (std::vector<std::string>{"500"})) << where;
+                if (config.squeezed) EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u) << where;
             }
         }
     }
@@ -772,6 +779,8 @@ TEST_F(ParallelMaterializeTest, LimitInsideAJoinedSlot) {
             const uint64_t freed = parallel::MaterializeBuffersFreedForTest();
             const QueryResult result = db_->ExecuteSQL(crossed, options);
             EXPECT_EQ(parallel::MaterializeBuffersFreedForTest() - freed, order[0] == 0 ? 1u : 0u) << config.name;
+            // In order 0 1 x's buffer spills; a nested loop's right side never does.
+            if (config.squeezed && order[0] == 0) EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u);
             EXPECT_EQ(result.tuples.size(), 35u) << config.name;
             std::map<int32_t, int> per_x;
             for (const Tuple& t : result.tuples) ++per_x[t.GetValue(result.schema, 0).integer_];

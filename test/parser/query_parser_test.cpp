@@ -575,6 +575,7 @@ TEST(QueryParserTest, SelectCloneCopiesEveryField) {
     stmt->group_by_output = {std::nullopt, 1};
     stmt->order_by[0].output = 0;
     static_cast<ColumnRef&>(*stmt->select_list[1].expr).column_id = 7;
+    stmt->order_by_outputs_only = true;
 
     auto clone = stmt->Clone();
     EXPECT_EQ(SelectText(*clone), SelectText(*stmt));
@@ -586,12 +587,14 @@ TEST(QueryParserTest, SelectCloneCopiesEveryField) {
     EXPECT_EQ(clone->group_by_output, stmt->group_by_output);
     EXPECT_EQ(clone->order_by[0].output, std::optional<size_t>(0));
     EXPECT_EQ(static_cast<const ColumnRef&>(*clone->select_list[1].expr).column_id, 7u);
+    EXPECT_TRUE(clone->order_by_outputs_only);
     EXPECT_NE(clone->where_clause.get(), stmt->where_clause.get());
     EXPECT_EQ(clone->joins[0].join_type, JoinType::LEFT);
 
     auto plain = Parser("SELECT DISTINCT a FROM t").Parse()->Clone();
     EXPECT_TRUE(plain->distinct);
     EXPECT_FALSE(plain->fetch);
+    EXPECT_FALSE(plain->order_by_outputs_only);
 }
 
 // -----------------------------------------------------------------------

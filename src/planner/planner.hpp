@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace shilmandb {
@@ -152,6 +153,8 @@ private:
     std::vector<const PlanNode*> scan_nodes_;
     uint32_t next_id_{1};  // the next Column::id; one counter for every level of a plan
     int resolving_{0};     // above 0 while planning a WITH query only to check its names
+    // Type names, by column id, that buffer readers and folded FROMs take from their sources.
+    std::unordered_map<uint32_t, std::string> source_type_names_;
 };
 
 }  // namespace shilmandb
