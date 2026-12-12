@@ -178,6 +178,10 @@ struct Pipeline {
     std::vector<const PlanNode*> source_fused;
     std::vector<const PlanNode*> operator_nodes;  // empty, or one per operator
     const PlanNode* sink_node{nullptr};
+
+    // False while a later pipeline feeds the same sink: its parts are
+    // combined, and only the last pipeline runs the sink's Finalize.
+    bool finalizes_sink{true};
 };
 
 // Gives batch one slot per type, rebuilding the slots only when they differ.
@@ -186,7 +190,7 @@ void ShapeBatch(Batch& batch, const std::vector<VType>& types);
 
 // Runs one pipeline: morsels through the operators into the sink, then per operator in order
 // its spilled partitions and its unmatched tasks, each phase's rows through the operators after it,
-// then Combine, the source's and every operator's PipelineDone, then Finalize.
+// then Combine, the source's and every operator's PipelineDone, then Finalize when it finalizes the sink.
 // Several workers run with a pool, 2+ threads and 2+ morsels or phase tasks; the
 // buffer pool is concurrent only while they run. With ctx.op_stats set, steps charge their nodes.
 void RunPipeline(Pipeline& p, QueryContext& ctx);

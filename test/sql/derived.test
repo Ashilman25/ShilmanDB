@@ -237,7 +237,6 @@ SELECT u.id FROM u JOIN (SELECT id FROM t ORDER BY id LIMIT 3) x ON u.id = x.id 
 3
 
 query u a LIMIT inside a slot the join streams through
-differs 12c 0A000: a LIMIT below a join that isn't a top n is refused until the materialize buffer
 SELECT w.k, w.s FROM (SELECT 1 FROM v LIMIT 2) x, w
 ---- 2
 1|a

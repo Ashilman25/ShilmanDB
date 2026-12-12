@@ -163,6 +163,7 @@ shilmandb_add_test(parallel_distinct_test executor/parallel/parallel_distinct_te
 shilmandb_add_test(parallel_paging_test executor/parallel/parallel_paging_test.cpp)
 shilmandb_add_test(parallel_distinct_aggregate_test executor/parallel/parallel_distinct_aggregate_test.cpp)
 shilmandb_add_test(parallel_constant_where_test executor/parallel/parallel_constant_where_test.cpp)
+shilmandb_add_test(parallel_materialize_test executor/parallel/parallel_materialize_test.cpp)
 
 # Integration tests
 shilmandb_add_test(end_to_end_test integration/end_to_end_test.cpp)

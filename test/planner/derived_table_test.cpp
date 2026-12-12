@@ -260,9 +260,8 @@ TEST_F(ParallelDerivedTablePlanTest, JoinWithDerivedOnEitherSide) {
         }
     }
 
-    // An unordered LIMIT in the joined subquery: counted above the join it answers
-    // on either side. Streaming through the join into the result, it's refused.
-    const std::string refused = "0A000 the parallel executor can't run a LIMIT below a join";
+    // An unordered LIMIT in the joined subquery answers on either side: where the join
+    // streams it, its pipeline ends in a buffer that stops at the limit.
     for (const std::vector<int>& order : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
         for (int side : {0, 1}) {
             for (const Config config : {Config{1, false}, Config{18, false}, Config{18, true}}) {
@@ -278,14 +277,12 @@ TEST_F(ParallelDerivedTablePlanTest, JoinWithDerivedOnEitherSide) {
                     EXPECT_EQ(SortedRows(db_->ExecuteSQL(sql, options)), (std::vector<std::string>{"500"})) << sql << " " << where;
                 }
 
-                // x is the right child in order 0 1, and side 0 builds the right child.
-                const bool x_builds = (order[1] == 1) == (side == 0);
                 const std::string rows = "SELECT x.id FROM big b JOIN (SELECT id FROM big LIMIT 500) x ON b.id = x.id";
                 const std::string outcome = StateOf([&] {
                     const auto result = db_->ExecuteSQL(rows, options);
                     EXPECT_EQ(result.tuples.size(), 500u) << where;
                 });
-                EXPECT_EQ(outcome, x_builds ? "no error" : refused) << where;
+                EXPECT_EQ(outcome, "no error") << where;
             }
         }
     }

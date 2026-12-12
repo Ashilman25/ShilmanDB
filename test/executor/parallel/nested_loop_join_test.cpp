@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <atomic>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,6 +26,7 @@
 #include "executor/parallel/compiler.hpp"
 #include "executor/parallel/memory_budget.hpp"
 #include "executor/parallel/nested_loop_join.hpp"
+#include "executor/parallel/parallel_executor.hpp"
 #include "executor/parallel/pipeline.hpp"
 #include "executor/parallel/worker_pool.hpp"
 #include "parser/ast.hpp"
@@ -393,9 +395,9 @@ TEST_F(ParallelNestedLoopJoinTest, PipelinesInDependencyOrder) {
     EXPECT_EQ(cut.physical.result->TakeTuples().size(), 5u);
 }
 
-TEST_F(ParallelNestedLoopJoinTest, LimitBelowAJoinIsRefused) {
-    // No planner builds this: a LIMIT under the join, in the result's own pipeline.
-    // Its counter would cut the join's output short, so every build refuses it.
+TEST_F(ParallelNestedLoopJoinTest, LimitBelowAJoinEndsInABuffer) {
+    // A LIMIT under the join's streaming side, as a joined derived table gives.
+    // Its counter would cut the join's output short, so its pipeline ends in a buffer.
     const Schema& a = db_->GetCatalog()->GetTable("a")->schema;
     const Schema& b = db_->GetCatalog()->GetTable("b")->schema;
     std::vector<Column> joined = a.GetColumns();
@@ -406,13 +408,21 @@ TEST_F(ParallelNestedLoopJoinTest, LimitBelowAJoinIsRefused) {
     join.children.push_back(std::move(limit));
     join.children.push_back(std::make_unique<SeqScanPlanNode>(b, "b"));
 
+    // b's rows, a's rows into the buffer, then the buffer through the join.
     QueryContext ctx{db_->GetBufferPoolManager(), db_->GetCatalog(), 1};
-    try {
-        (void)CompilePlan(join, ctx);
-        ADD_FAILURE() << "a LIMIT below a join compiled";
-    } catch (const DatabaseException& e) {
-        EXPECT_STREQ(e.what(), "the parallel executor can't run a LIMIT below a join");
-    }
+    PhysicalPlan plan = CompilePlan(join, ctx);
+    ASSERT_EQ(plan.pipelines.size(), 3u);
+    std::vector<size_t> depends = plan.pipelines[2].depends_on;
+    std::sort(depends.begin(), depends.end());
+    EXPECT_EQ(depends, (std::vector<size_t>{0, 1}));
+    const std::vector<Tuple> rows = RunPhysicalPlan(plan, ctx);
+
+    // Five of a's rows, each with every one of b's 200.
+    std::map<int32_t, int> per_a;
+    for (const Tuple& t : rows) ++per_a[t.GetValue(join.output_schema, 0).integer_];
+    EXPECT_EQ(rows.size(), 5u * 200u);
+    EXPECT_EQ(per_a.size(), 5u);
+    for (const auto& [x, n] : per_a) EXPECT_EQ(n, 200) << "a_x " << x;
 }
 
 TEST_F(ParallelNestedLoopJoinTest, CursorLivesInEachWorkersState) {

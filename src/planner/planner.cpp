@@ -996,7 +996,18 @@ void CollectPlanReads(PlanNode* node, ReadSet& reads, std::vector<PlanNode*>& sc
                 for (const auto& e : row) CollectReads(e.get(), reads);
             }
             break;
+        case PlanNodeType::MATERIALIZE:
+            // The buffer keeps every column of its definition.
+            for (const Column& c : node->children[0]->output_schema.GetColumns()) {
+                if (c.id != 0) {
+                    reads.ids.insert(c.id);
+                } else {
+                    reads.names.insert(c.name);
+                }
+            }
+            break;
         case PlanNodeType::LIMIT:
+        case PlanNodeType::CTE_SCAN:
             break;
         default:
             reads.all = true;

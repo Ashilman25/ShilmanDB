@@ -257,6 +257,18 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
             }
             break;
         }
+        case PlanNodeType::MATERIALIZE: {
+            const auto& n = static_cast<const MaterializePlanNode&>(node);
+            line("Materialize " + n.name);
+            detail("schema", SchemaText(n.output_schema));
+            break;
+        }
+        case PlanNodeType::CTE_SCAN: {
+            const auto& n = static_cast<const CteScanPlanNode&>(node);
+            line("CteScan " + n.name);
+            detail("schema", SchemaText(n.output_schema));
+            break;
+        }
         default:
             line("Unknown node type " + std::to_string(static_cast<int>(node.type)));
             break;
@@ -378,6 +390,9 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
         case PlanNodeType::NESTED_LOOP_JOIN:
             counts = below[0];
             counts.insert(counts.end(), below[1].begin(), below[1].end());
+            break;
+        case PlanNodeType::MATERIALIZE:
+            counts = below[1];
             break;
         default:
             break;

@@ -113,10 +113,15 @@ std::vector<uint32_t> ColumnsReadBy(const PlanNode& node) {
         case PlanNodeType::NESTED_LOOP_JOIN:
             CollectColumns(static_cast<const NestedLoopJoinPlanNode&>(node).predicate.get(), node.output_schema, out);
             break;
+        case PlanNodeType::MATERIALIZE:
+            // The buffer keeps every column of its definition.
+            for (uint32_t c = 0; child_schema && c < child_schema->GetColumnCount(); ++c) out.push_back(c);
+            break;
         case PlanNodeType::SEQ_SCAN:
         case PlanNodeType::INDEX_SCAN:
         case PlanNodeType::LIMIT:
         case PlanNodeType::VALUES:
+        case PlanNodeType::CTE_SCAN:
             break;
     }
     return out;
@@ -159,9 +164,14 @@ std::vector<Source> CheckReads(const PlanNode& node, std::vector<UnlistedRead>& 
                 sources.insert(sources.end(), below[1].begin(), below[1].end());
             }
             break;
+        case PlanNodeType::MATERIALIZE:
+            // It hands up its second child's rows; it reads its first child.
+            if (below.size() == 2) sources = below[1];
+            break;
         case PlanNodeType::PROJECTION:
         case PlanNodeType::AGGREGATE:
         case PlanNodeType::VALUES:
+        case PlanNodeType::CTE_SCAN:
             break;
     }
 

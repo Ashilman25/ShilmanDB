@@ -70,6 +70,7 @@ void WriteSide(const std::string& path) {
 std::string ScanTable(const PlanNode* node) {
     if (node->type == PlanNodeType::SEQ_SCAN) return static_cast<const SeqScanPlanNode*>(node)->table_name;
     if (node->type == PlanNodeType::INDEX_SCAN) return static_cast<const IndexScanPlanNode*>(node)->table_name;
+    if (node->type == PlanNodeType::CTE_SCAN) return static_cast<const CteScanPlanNode*>(node)->name;
     return "";
 }
 
@@ -92,6 +93,8 @@ std::string NameOf(const PlanNode* node) {
         case PlanNodeType::LIMIT: return "Limit";
         case PlanNodeType::DISTINCT_ON: return "DistinctOn";
         case PlanNodeType::VALUES: return "Values";
+        case PlanNodeType::MATERIALIZE: return "Materialize " + static_cast<const MaterializePlanNode*>(node)->name;
+        case PlanNodeType::CTE_SCAN: return "CteScan " + ScanTable(node);
     }
     return "Unknown";
 }

@@ -5,6 +5,7 @@
 #include "executor/parallel/temp_file.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <string>
 #include <thread>
 
@@ -48,13 +49,27 @@ std::vector<Tuple> RunParallelQuery(const PlanNode& root, QueryContext& ctx) {
     return tuples;
 }
 
-// Running in turn is enough once every dependency comes earlier in the list.
+// Running in turn is enough once every dependency comes earlier and finalizes its sink,
+// and a sink fed by several pipelines is finalized by its last one alone.
 std::vector<Tuple> RunPhysicalPlan(PhysicalPlan& plan, QueryContext& ctx) {
-    for (size_t i = 0; i < plan.pipelines.size(); ++i) {
-        for (size_t d : plan.pipelines[i].depends_on) {
+    const auto& pipelines = plan.pipelines;
+    for (size_t i = 0; i < pipelines.size(); ++i) {
+        for (size_t d : pipelines[i].depends_on) {
             if (d >= i) {
                 throw DatabaseException(sqlstate::kInternalError, "the parallel executor's pipeline " + std::to_string(i) + " depends on pipeline " + std::to_string(d) + ", which doesn't run before it");
             }
+            if (!pipelines[d].finalizes_sink) {
+                throw DatabaseException(sqlstate::kInternalError, "the parallel executor's pipeline " + std::to_string(i) + " depends on pipeline " + std::to_string(d) + ", which doesn't finalize its sink");
+            }
+        }
+    }
+    for (size_t i = 0; i < pipelines.size(); ++i) {
+        const auto later = std::find_if(pipelines.begin() + static_cast<std::ptrdiff_t>(i) + 1, pipelines.end(), [&](const Pipeline& p) { return p.sink == pipelines[i].sink; });
+        if (pipelines[i].finalizes_sink && later != pipelines.end()) {
+            throw DatabaseException(sqlstate::kInternalError, "the parallel executor's pipeline " + std::to_string(i) + " finalizes a sink that pipeline " + std::to_string(later - pipelines.begin()) + " still feeds");
+        }
+        if (!pipelines[i].finalizes_sink && later == pipelines.end()) {
+            throw DatabaseException(sqlstate::kInternalError, "the parallel executor's pipeline " + std::to_string(i) + " feeds a sink no later pipeline finalizes");
         }
     }
     for (Pipeline& p : plan.pipelines) RunPipeline(p, ctx);

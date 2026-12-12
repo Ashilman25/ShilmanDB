@@ -6,6 +6,7 @@
 #include "executor/parallel/expression.hpp"
 #include "executor/parallel/hash_aggregate.hpp"
 #include "executor/parallel/hash_join.hpp"
+#include "executor/parallel/materialize.hpp"
 #include "executor/parallel/nested_loop_join.hpp"
 #include "executor/parallel/scan_source.hpp"
 #include "executor/parallel/sort.hpp"
@@ -37,6 +38,8 @@ const char* PlanNodeTypeName(PlanNodeType type) {
         case PlanNodeType::LIMIT: return "LIMIT";
         case PlanNodeType::DISTINCT_ON: return "DISTINCT_ON";
         case PlanNodeType::VALUES: return "VALUES";
+        case PlanNodeType::MATERIALIZE: return "MATERIALIZE";
+        case PlanNodeType::CTE_SCAN: return "CTE_SCAN";
     }
     return "UNKNOWN";
 }
@@ -261,6 +264,15 @@ struct Building {
     std::vector<const Operator*> expanding;
 };
 
+// A buffer's sink, the pipeline that fills it, and its columns as slots:
+// buffer column k is slot k of layout.
+struct Buffer {
+    std::string name;  // what CteScan leaves name; empty for a pipeline cut short
+    MaterializeSink* sink{nullptr};
+    size_t pipeline{0};
+    InputLayout layout;
+};
+
 // Builds pipelines from the plan. Streaming nodes join the pipeline being built;
 // a breaker ends it in a sink and starts the next one from its source.
 // Each node asks its child only for the columns read above it.
@@ -285,7 +297,7 @@ public:
 private:
     // Done() stops a pipeline mid-batch. A watched limit below an operator still
     // expanding its batch would cut that batch short, so every limit must come after.
-    // An unordered LIMIT in a subquery the join streams can break this, so it's refused.
+    // A join's streaming side ends its limits in a buffer, so this never fires.
     void CheckLimitsAboveExpanding() const {
         const auto& ops = current_.pipeline.operators;
         const auto position = [&](const Operator* op) { return std::find(ops.begin(), ops.end(), op) - ops.begin(); };
@@ -336,6 +348,10 @@ private:
                 return HashAggregate(static_cast<const AggregatePlanNode&>(node));
             case PlanNodeType::VALUES:
                 return Values(static_cast<const ValuesPlanNode&>(node), needed);
+            case PlanNodeType::MATERIALIZE:
+                return Materialize(static_cast<const MaterializePlanNode&>(node), needed);
+            case PlanNodeType::CTE_SCAN:
+                return CteScan(static_cast<const CteScanPlanNode&>(node), needed);
             default:
                 break;
         }
@@ -620,7 +636,7 @@ private:
         Building outer = std::exchange(current_, Building{});
         const InputLayout right_in = Build(right, sides.right);
         Building right_side = std::exchange(current_, std::move(outer));
-        const InputLayout left_in = Build(left, sides.left);
+        const InputLayout left_in = EndLimits(Build(left, sides.left), sides.left);
 
         JoinOutput out = LayOutJoin(sides, join.output_schema.GetColumnCount(), left_count, left_in, right_in);
         if (left_outer) MarkLeftJoinNullable(out.layout, join.output_schema, sides, left_count);
@@ -674,7 +690,8 @@ private:
         Building outer = std::exchange(current_, Building{});
         const InputLayout build_in = Build(build_left ? left : right, build_left ? left_read : right_read);
         Building build_side = std::exchange(current_, std::move(outer));
-        const InputLayout probe_in = Build(build_left ? right : left, build_left ? right_read : left_read);
+        const std::vector<uint32_t>& probe_read = build_left ? right_read : left_read;
+        const InputLayout probe_in = EndLimits(Build(build_left ? right : left, probe_read), probe_read);
         const InputLayout& left_in = build_left ? build_in : probe_in;
         const InputLayout& right_in = build_left ? probe_in : build_in;
 
@@ -697,6 +714,80 @@ private:
         current_.expanding.push_back(parts.second.get());
         AddOperator(std::move(parts.second), &join);
         return std::move(out.layout);
+    }
+
+    // A breaker: the definition runs once into a buffer, in a pipeline of its own.
+    // Then the second child compiles here, its CteScan leaves reading the buffer.
+    // An inner Materialize of the same name hides this one inside its second child.
+    InputLayout Materialize(const MaterializePlanNode& node, const std::vector<uint32_t>& needed) {
+        if (node.children.size() != 2) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's Materialize needs a definition and a reader");
+        const PlanNode& definition = *node.children[0];
+        std::vector<uint32_t> all(definition.output_schema.GetColumnCount());
+        std::iota(all.begin(), all.end(), 0u);
+
+        Building outer = std::exchange(current_, Building{});
+        Buffer buffer = EndInBuffer(Build(definition, all), all, &node);
+        current_ = std::move(outer);
+        buffer.name = node.name;
+        buffers_.push_back(std::move(buffer));
+        const InputLayout out = Build(*node.children[1], needed);
+        buffers_.pop_back();
+        return out;
+    }
+
+    // Reads the nearest enclosing buffer of this name; its pipeline must run first.
+    // Column c is the definition's column c.
+    InputLayout CteScan(const CteScanPlanNode& scan, const std::vector<uint32_t>& needed) {
+        const auto found = std::find_if(buffers_.rbegin(), buffers_.rend(), [&](const Buffer& b) { return b.name == scan.name; });
+        if (found == buffers_.rend()) throw DatabaseException(sqlstate::kInternalError, "the parallel executor found no buffer named " + scan.name);
+        const uint32_t width = scan.output_schema.GetColumnCount();
+        if (width != found->layout.slot_types.size()) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's CTE scan " + scan.name + " has other columns than its buffer");
+        InputLayout out = ReadBuffer(*found, needed, needed, width, &scan);
+        for (size_t k = 0; k < needed.size(); ++k) out.slot_nullable[k] |= scan.output_schema.GetColumn(needed[k]).nullable ? 1 : 0;
+        return out;
+    }
+
+    // A watched limit below a join would cut the join's batches short, so a streaming
+    // side's limits end its pipeline in a buffer that stops at them.
+    // The join then reads the buffer back.
+    InputLayout EndLimits(InputLayout in, const std::vector<uint32_t>& columns) {
+        if (current_.limits.empty()) return in;
+        const Buffer buffer = EndInBuffer(in, columns, nullptr);
+        std::vector<uint32_t> all(columns.size());
+        std::iota(all.begin(), all.end(), 0u);
+        return ReadBuffer(buffer, columns, all, static_cast<uint32_t>(in.slot_of_column.size()), nullptr);
+    }
+
+    // Ends the pipeline being built in a new buffer of `columns` (each in layout `in`),
+    // charged to node. The buffer watches the pipeline's limits, so it stops early.
+    Buffer EndInBuffer(const InputLayout& in, const std::vector<uint32_t>& columns, const PlanNode* node) {
+        Buffer buffer;
+        MaterializeSpec spec;
+        buffer.layout.slot_of_column.resize(columns.size());
+        std::iota(buffer.layout.slot_of_column.begin(), buffer.layout.slot_of_column.end(), 0);
+        for (size_t k = 0; k < columns.size(); ++k) {
+            const uint32_t slot = SlotOf(in, columns[k]);
+            spec.columns.push_back(slot);
+            spec.types.push_back(in.slot_types[slot]);
+            AddSlot(buffer.layout, static_cast<uint32_t>(k), in, slot);
+        }
+        auto sink = std::make_unique<MaterializeSink>(std::move(spec));
+        CheckLimitsAboveExpanding();
+        for (const LimitOperator* limit : current_.limits) sink->WatchLimit(&limit->Counter());
+        buffer.sink = sink.get();
+        buffer.pipeline = Close(Own(std::move(sink)), node);
+        return buffer;
+    }
+
+    // Starts the pipeline being built from a reader of buffer columns `from`, which
+    // hold the node's columns `columns` (width in all), as slots in that order.
+    InputLayout ReadBuffer(const Buffer& buffer, const std::vector<uint32_t>& columns, const std::vector<uint32_t>& from, uint32_t width, const PlanNode* node) {
+        InputLayout out;
+        out.slot_of_column.assign(width, -1);
+        for (size_t k = 0; k < columns.size(); ++k) AddSlot(out, columns[k], buffer.layout, from[k]);
+        SetSource(buffer.sink->MakeReader(from), node);
+        current_.pipeline.depends_on.push_back(buffer.pipeline);
+        return out;
     }
 
     // The pipeline being built gets its one source, charged to node.
@@ -739,6 +830,7 @@ private:
     PhysicalPlan& plan_;
     QueryContext& ctx_;
     Building current_;
+    std::vector<Buffer> buffers_;  // the Materialize nodes being compiled around here, innermost last
 };
 
 }  // namespace

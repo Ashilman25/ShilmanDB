@@ -31,6 +31,7 @@ namespace {
     switch (node->type) {
         case PlanNodeType::SEQ_SCAN: return static_cast<const SeqScanPlanNode*>(node)->table_name;
         case PlanNodeType::INDEX_SCAN: return static_cast<const IndexScanPlanNode*>(node)->table_name;
+        case PlanNodeType::CTE_SCAN: return static_cast<const CteScanPlanNode*>(node)->name;
         default: return "";
     }
 }
@@ -56,6 +57,8 @@ namespace {
         case PlanNodeType::LIMIT: return "Limit";
         case PlanNodeType::DISTINCT_ON: return "DistinctOn";
         case PlanNodeType::VALUES: return "Values";
+        case PlanNodeType::MATERIALIZE: return "Materialize " + static_cast<const MaterializePlanNode*>(node)->name;
+        case PlanNodeType::CTE_SCAN: return "CteScan " + ScanTable(node);
     }
     return "Unknown";
 }

@@ -13,7 +13,8 @@ namespace shilmandb {
 
 enum class PlanNodeType {
     SEQ_SCAN, INDEX_SCAN, FILTER, HASH_JOIN, NESTED_LOOP_JOIN,
-    SORT, AGGREGATE, PROJECTION, LIMIT, DISTINCT_ON, VALUES
+    SORT, AGGREGATE, PROJECTION, LIMIT, DISTINCT_ON, VALUES,
+    MATERIALIZE, CTE_SCAN
 };
 
 struct PlanNode {
@@ -104,6 +105,20 @@ struct DistinctOnPlanNode : PlanNode {
 struct ValuesPlanNode : PlanNode {
     std::vector<std::vector<std::unique_ptr<Expression>>> rows;
     explicit ValuesPlanNode(Schema schema) : PlanNode(PlanNodeType::VALUES, std::move(schema)) {}
+};
+
+// Runs its first child, the definition, once into a buffer, then hands up
+// its second child's rows. CteScan leaves in the second child read the buffer.
+struct MaterializePlanNode : PlanNode {
+    std::string name;  // what its readers name; an inner Materialize of the same name hides it
+    MaterializePlanNode(Schema schema, std::string n) : PlanNode(PlanNodeType::MATERIALIZE, std::move(schema)), name(std::move(n)) {}
+};
+
+// The rows of the nearest Materialize above it with this name.
+// Its columns are that Materialize's definition's, in order.
+struct CteScanPlanNode : PlanNode {
+    std::string name;
+    CteScanPlanNode(Schema schema, std::string n) : PlanNode(PlanNodeType::CTE_SCAN, std::move(schema)), name(std::move(n)) {}
 };
 
 } //namespace shilmandb
