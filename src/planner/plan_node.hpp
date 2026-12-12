@@ -14,7 +14,7 @@ namespace shilmandb {
 enum class PlanNodeType {
     SEQ_SCAN, INDEX_SCAN, FILTER, HASH_JOIN, NESTED_LOOP_JOIN,
     SORT, AGGREGATE, PROJECTION, LIMIT, DISTINCT_ON, VALUES,
-    MATERIALIZE, CTE_SCAN
+    MATERIALIZE, CTE_SCAN, SET_OP
 };
 
 struct PlanNode {
@@ -123,6 +123,15 @@ struct CteScanPlanNode : PlanNode {
     std::string name;
     uint32_t buffer_id{0};  // 0 reads the nearest Materialize of its name
     CteScanPlanNode(Schema schema, std::string n) : PlanNode(PlanNodeType::CTE_SCAN, std::move(schema)), name(std::move(n)) {}
+};
+
+// left UNION / INTERSECT / EXCEPT [ALL] right, over its two children's rows.
+// Its columns are the first child's names with the unified types; each child's
+// column c feeds column c.
+struct SetOpPlanNode : PlanNode {
+    SetOpKind kind;
+    bool all;  // ALL keeps duplicates
+    SetOpPlanNode(Schema schema, SetOpKind k, bool keep_all) : PlanNode(PlanNodeType::SET_OP, std::move(schema)), kind(k), all(keep_all) {}
 };
 
 } //namespace shilmandb

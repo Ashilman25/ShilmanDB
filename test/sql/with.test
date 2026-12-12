@@ -57,7 +57,6 @@ WITH c AS MATERIALIZED (SELECT id FROM t) SELECT count(*) FROM c
 12
 
 query o read twice in a UNION
-differs 12c 0A000: UNION isn't built yet
 WITH c AS (SELECT k FROM v) SELECT k FROM c UNION SELECT k FROM c ORDER BY 1
 ---- 1
 1
@@ -257,7 +256,6 @@ WITH c AS (SELECT id FROM t), c2 AS (SELECT 1 / 0 AS z FROM c) SELECT count(*) F
 12
 
 query u an unused UNION
-differs 12c 0A000: UNION isn't built yet
 WITH c AS (SELECT 1 UNION SELECT 2) SELECT 1
 ---- 1
 1
@@ -446,7 +444,6 @@ WITH c AS (SELECT id, name FROM t) SELECT c.id, c.name, u.name FROM c JOIN u ON 
 10||grape
 
 query o read twice in a UNION ALL
-differs 12c 0A000: UNION isn't built yet
 WITH c AS (SELECT id FROM t WHERE id > 10) SELECT id FROM c UNION ALL SELECT id FROM c ORDER BY 1
 ---- 1
 11

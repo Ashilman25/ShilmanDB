@@ -338,6 +338,23 @@ def test_sql_runner_checks_derived_and_values_replies(ds):
             assert [c.name for c in events[0].checks] == ENGINE_ONLY, sql
 
 
+# Typed SQL with a set operation runs through the real bridge,
+# and 6d's frozen checks read each reply without an error.
+@pytest.mark.skipif(not analyst_check.bc.BRIDGE.exists(), reason="analyst_bridge not built")
+def test_sql_runner_checks_set_operation_replies(ds):
+    queries = (
+        "SELECT n_regionkey FROM nation UNION SELECT r_regionkey FROM region ORDER BY 1",
+        "SELECT r_regionkey FROM region EXCEPT ALL SELECT n_regionkey FROM nation WHERE n_nationkey < 3",
+        "SELECT x.k, r_name FROM (SELECT n_nationkey AS k FROM nation INTERSECT SELECT r_regionkey FROM region) x JOIN region ON x.k = r_regionkey",
+    )
+    with analyst_check.bc.Bridge(ds.tables_tsv) as bridge:
+        for sql in queries:
+            events = list(sql_events(sql, ds, bridge))
+            assert [e.stage for e in events] == ["ran"], sql
+            assert events[0].record["result"]["ok"] is True, sql
+            assert [c.name for c in events[0].checks] == ENGINE_ONLY, sql
+
+
 # The analyst refuses every outer join as untested, never saying the engine can't run it.
 def test_analyst_refuses_outer_join_untested(ds):
     right = SQL.replace(" JOIN ", " RIGHT JOIN ")

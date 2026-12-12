@@ -269,6 +269,13 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
             detail("schema", SchemaText(n.output_schema));
             break;
         }
+        case PlanNodeType::SET_OP: {
+            const auto& n = static_cast<const SetOpPlanNode&>(node);
+            const char* kind = n.kind == SetOpKind::UNION ? "UNION" : n.kind == SetOpKind::INTERSECT ? "INTERSECT" : "EXCEPT";
+            line(std::string("SetOp ") + kind + (n.all ? " ALL" : ""));
+            detail("schema", SchemaText(n.output_schema));
+            break;
+        }
         default:
             line("Unknown node type " + std::to_string(static_cast<int>(node.type)));
             break;

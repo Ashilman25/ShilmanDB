@@ -147,6 +147,7 @@ void CheckPlanBound(const PlanNode* node, const std::string& where, int* problem
         case PlanNodeType::VALUES:
         case PlanNodeType::MATERIALIZE:
         case PlanNodeType::CTE_SCAN:
+        case PlanNodeType::SET_OP:
             break;
     }
     for (const auto& child : node->children) CheckPlanBound(child.get(), where, problems);

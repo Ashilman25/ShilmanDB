@@ -738,11 +738,8 @@ protected:
 };
 
 TEST_F(QueryShapesRefusedTest, TheDatabaseRefusesShapesItCantPlanYet) {
+    // The parser's own errors.
     const std::pair<std::string, std::string> cases[] = {
-        {"SELECT a FROM t UNION SELECT b FROM t", "0A000 UNION isn't supported yet"},
-        {"SELECT a FROM t INTERSECT SELECT b FROM t", "0A000 INTERSECT isn't supported yet"},
-        {"SELECT a FROM t EXCEPT ALL SELECT b FROM t", "0A000 EXCEPT isn't supported yet"},
-        // The parser's own errors.
         {"WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r", "0A000 Parse error at line 1, column 1: WITH RECURSIVE isn't supported yet"},
         {"SELECT a FROM t WHERE a IN (SELECT a FROM t)", SubqueryError(28)},
         {"(SELECT a FROM t ORDER BY a) ORDER BY a", "42601 Parse error at line 1, column 30: multiple ORDER BY clauses not allowed"},
@@ -752,18 +749,40 @@ TEST_F(QueryShapesRefusedTest, TheDatabaseRefusesShapesItCantPlanYet) {
         EXPECT_EQ(Explain(sql), error) << sql;
         EXPECT_EQ(Bare(sql), error) << sql;
     }
+}
 
-    // Set operations stay refused inside a subquery in FROM; the bare planner
-    // refuses the subquery itself first.
-    const std::pair<std::string, std::string> nested[] = {
-        {"SELECT * FROM t, (SELECT a FROM t UNION SELECT b FROM t) x", "0A000 UNION isn't supported yet"},
-        {"SELECT * FROM (SELECT 1 EXCEPT SELECT 2) x JOIN t ON true", "0A000 EXCEPT isn't supported yet"},
+TEST_F(QueryShapesRefusedTest, OnlyTheBarePlannerRefusesSetOperations) {
+    const std::string unloaded = "55000 table 't' was created but never loaded";
+    struct Case {
+        std::string sql;
+        std::string run;      // ExecuteSQL's outcome
+        std::string explain;  // ExplainJoinOrder's
+        std::string bare;     // a bare planner's, over Parse()
     };
-    for (const auto& [sql, error] : nested) {
-        EXPECT_EQ(Run(sql), error) << sql;
-        EXPECT_EQ(Explain(sql), error) << sql;
-        EXPECT_EQ(Bare(sql), "0A000 a subquery in FROM isn't supported yet") << sql;
+    const Case cases[] = {
+        {"SELECT a FROM t UNION SELECT b FROM t", unloaded, "no error", "0A000 UNION isn't supported yet"},
+        {"SELECT a FROM t INTERSECT SELECT b FROM t", unloaded, "no error", "0A000 INTERSECT isn't supported yet"},
+        {"SELECT a FROM t EXCEPT ALL SELECT b FROM t", unloaded, "no error", "0A000 EXCEPT isn't supported yet"},
+        {"SELECT 1 UNION ALL SELECT 2 ORDER BY 1", "no error", "no error", "0A000 UNION isn't supported yet"},
+        // Inside a subquery in FROM the bare planner refuses the subquery itself first.
+        {"SELECT * FROM t, (SELECT a FROM t UNION SELECT b FROM t) x", unloaded, "no error", "0A000 a subquery in FROM isn't supported yet"},
+        {"SELECT * FROM (SELECT 1 EXCEPT SELECT 2) x JOIN t ON true", unloaded, "no error", "0A000 a subquery in FROM isn't supported yet"},
+    };
+    for (const Case& c : cases) {
+        EXPECT_EQ(Run(c.sql), c.run) << c.sql;
+        EXPECT_EQ(Explain(c.sql), c.explain) << c.sql;
+        EXPECT_EQ(Bare(c.sql), c.bare) << c.sql;
     }
+
+    // A bare planner refuses a set operation at any level of a whole query.
+    const auto bare_query = [&](const std::string& sql) {
+        return ErrorOf([&] {
+            Planner planner(db_->GetCatalog());
+            (void)planner.PlanQuery(std::move(*Parser(sql).ParseQuery()), CteScope{});
+        });
+    };
+    EXPECT_EQ(bare_query("SELECT 1 INTERSECT SELECT 2"), "0A000 INTERSECT isn't supported yet");
+    EXPECT_EQ(bare_query("SELECT 1 EXCEPT SELECT 2 UNION SELECT 3"), "0A000 UNION isn't supported yet");
 }
 
 TEST_F(QueryShapesRefusedTest, OnlyTheBarePlannerRefusesSubqueriesAndValuesInFrom) {
@@ -813,8 +832,8 @@ TEST_F(QueryShapesRefusedTest, OnlyTheBarePlannerRefusesWith) {
         // Unused, it never reads t.
         {"WITH c AS (SELECT a FROM t) SELECT 1", "no error", "no error", with},
         {"SELECT * FROM (WITH c AS (SELECT a FROM t) SELECT a FROM c) x", unloaded, "no error", "0A000 a subquery in FROM isn't supported yet"},
-        // A set operation inside a WITH query is refused with its own text.
-        {"WITH c AS (SELECT a FROM t UNION SELECT b FROM t) SELECT * FROM c", "0A000 UNION isn't supported yet", "0A000 UNION isn't supported yet", with},
+        // A set operation inside a WITH query plans too.
+        {"WITH c AS (SELECT a FROM t UNION SELECT b FROM t) SELECT * FROM c", unloaded, "no error", with},
     };
     for (const Case& c : cases) {
         EXPECT_EQ(Run(c.sql), c.run) << c.sql;

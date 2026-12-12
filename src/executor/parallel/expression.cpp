@@ -2241,6 +2241,79 @@ std::unique_ptr<CompiledExpr> CompiledExpr::CompileAnd(const std::vector<const E
     return tree;
 }
 
+// The form follows CASE's rules; each read is converted only when its form differs.
+CommonColumn CompileCommonColumn(uint32_t column, const std::vector<const InputLayout*>& layouts, TypeId result) {
+    ColumnRef ref;
+    ref.column_name = "column " + std::to_string(column);
+    ref.bound_index = column;
+    std::vector<NodePtr> reads;
+    for (const InputLayout* in : layouts) reads.push_back(Compiler(*in).Build(ref));
+    const auto null_only = [result](const Node& n) { return result != TypeId::VARCHAR && n.Type().kind == Kind::STRING; };
+
+    CommonColumn out;
+    switch (result) {
+        case TypeId::VARCHAR:
+            out.type = MakeType(Kind::STRING, TypeId::VARCHAR);
+            break;
+        case TypeId::DATE:
+            out.type = MakeType(Kind::DATE, TypeId::DATE);
+            break;
+        case TypeId::INTEGER:
+        case TypeId::BIGINT:
+            out.type = MakeType(Kind::INTEGER, result);
+            out.precision = IntegerPrecision(result);
+            break;
+        case TypeId::DECIMAL: {
+            bool doubles = false;
+            int int_digits = 1;
+            int scale = 0;
+            for (const NodePtr& n : reads) {
+                if (null_only(*n)) continue;
+                doubles = doubles || n->Type().kind == Kind::DOUBLE;
+                if (n->Type().kind == Kind::DOUBLE) continue;
+                const DecimalInfo info = InfoOf(*n);
+                int_digits = std::max(int_digits, info.precision - info.scale);
+                scale = std::max(scale, info.scale);
+            }
+            if (doubles) {
+                out.type = kDoubleType;
+                break;
+            }
+            out.precision = CapDigits(int_digits + scale);
+            out.type = MakeType(Kind::DECIMAL, TypeId::DECIMAL, static_cast<uint8_t>(scale), out.precision > 18);
+            break;
+        }
+        case TypeId::INVALID:
+            throw DatabaseException(sqlstate::kInternalError, "the parallel executor can't give a column no type");
+    }
+
+    for (size_t i = 0; i < reads.size(); ++i) {
+        NodePtr& n = reads[i];
+        if (null_only(*n)) {
+            n = MakeNull(out.type, out.precision);
+        } else if (n->Type() != out.type) {
+            switch (out.type.kind) {
+                case Kind::DOUBLE:
+                    n = ToDouble(std::move(n));
+                    break;
+                case Kind::DECIMAL:
+                    n = ToDecimal(std::move(n), out.type.scale, out.type.wide);
+                    break;
+                case Kind::INTEGER: {
+                    // INTEGER and BIGINT share their storage: the slot is read as the wider one.
+                    const auto slot = static_cast<uint32_t>(layouts[i]->slot_of_column[column]);
+                    n = std::make_unique<ColumnNode>(slot, out.type, out.precision, n->MayBeNull());
+                    break;
+                }
+                default:
+                    throw DatabaseException(sqlstate::kInternalError, "the parallel executor can't convert a column to its shared type");
+            }
+        }
+        out.reads.push_back(std::move(n));
+    }
+    return out;
+}
+
 // A bare column's batch vector as is, else expr evaluated into out.
 const Vector& ValuesFor(const CompiledExpr& expr, const Batch& in, Vector& out, EvalScratch& scratch) {
     if (const Vector* v = expr.Direct(in)) {

@@ -117,6 +117,10 @@ std::vector<uint32_t> ColumnsReadBy(const PlanNode& node) {
             // The buffer keeps every column of its definition.
             for (uint32_t c = 0; child_schema && c < child_schema->GetColumnCount(); ++c) out.push_back(c);
             break;
+        case PlanNodeType::SET_OP:
+            // Every column of each branch, by position; the first child is checked.
+            for (uint32_t c = 0; child_schema && c < child_schema->GetColumnCount(); ++c) out.push_back(c);
+            break;
         case PlanNodeType::SEQ_SCAN:
         case PlanNodeType::INDEX_SCAN:
         case PlanNodeType::LIMIT:
@@ -172,6 +176,7 @@ std::vector<Source> CheckReads(const PlanNode& node, std::vector<UnlistedRead>& 
         case PlanNodeType::AGGREGATE:
         case PlanNodeType::VALUES:
         case PlanNodeType::CTE_SCAN:
+        case PlanNodeType::SET_OP:
             break;
     }
 

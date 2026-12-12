@@ -27,6 +27,15 @@ std::vector<OrderByItem> CloneOrderBy(const std::vector<OrderByItem>& items) {
 
 }  // namespace
 
+const char* SetOpName(SetOpKind kind) {
+    switch (kind) {
+        case SetOpKind::UNION: return "UNION";
+        case SetOpKind::INTERSECT: return "INTERSECT";
+        case SetOpKind::EXCEPT: return "EXCEPT";
+    }
+    return "UNION";
+}
+
 // Every field, so a copy plans exactly as the original would
 std::unique_ptr<SelectStatement> SelectStatement::Clone() const {
     auto c = std::make_unique<SelectStatement>();
@@ -44,6 +53,7 @@ std::unique_ptr<SelectStatement> SelectStatement::Clone() const {
     c->limit = CloneOf(limit);
     c->fetch = fetch;
     c->offset = CloneOf(offset);
+    c->order_by_outputs_only = order_by_outputs_only;
     return c;
 }
 

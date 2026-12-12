@@ -95,6 +95,11 @@ std::string NameOf(const PlanNode* node) {
         case PlanNodeType::VALUES: return "Values";
         case PlanNodeType::MATERIALIZE: return "Materialize " + static_cast<const MaterializePlanNode*>(node)->name;
         case PlanNodeType::CTE_SCAN: return "CteScan " + ScanTable(node);
+        case PlanNodeType::SET_OP: {
+            const auto* op = static_cast<const SetOpPlanNode*>(node);
+            const char* kind = op->kind == SetOpKind::UNION ? "UNION" : op->kind == SetOpKind::INTERSECT ? "INTERSECT" : "EXCEPT";
+            return std::string("SetOp ") + kind + (op->all ? " ALL" : "");
+        }
     }
     return "Unknown";
 }

@@ -108,13 +108,17 @@ private:
         double rows{0.0};
     };
 
-    // A query level: its body, with ORDER BY and paging over a VALUES body.
+    // A query level's body, with ORDER BY and paging over VALUES or set operations.
     // outer: enclosing levels' items, known to names but out of reach.
     // report: this level fills the join report.
     [[nodiscard]] auto PlanBody(QueryStatement query, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned;
 
     // One SELECT; each FROM slot is a table's scan or a planned subtree.
     [[nodiscard]] auto PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned;
+
+    // left UNION / INTERSECT / EXCEPT [ALL] right: each branch its own query level,
+    // each column unified to one type, named as the left branch names it.
+    [[nodiscard]] auto PlanSetOp(SetOp set_op, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned;
 
     // A VALUES list: rows of constants, one type per column.
     [[nodiscard]] auto PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const std::vector<ScopeItem>& outer) -> Planned;

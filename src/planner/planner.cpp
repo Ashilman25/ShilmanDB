@@ -498,14 +498,115 @@ TableStats SubtreeStats(double rows) {
     return stats;
 }
 
-// The keyword a set operation is written with.
-const char* SetOpName(SetOpKind kind) {
-    switch (kind) {
-        case SetOpKind::UNION: return "UNION";
-        case SetOpKind::INTERSECT: return "INTERSECT";
-        case SetOpKind::EXCEPT: return "EXCEPT";
+// True when expr is a reference to the plan column with this id.
+bool ReadsColumnId(const Expression* expr, uint32_t id) {
+    const auto* ref = dynamic_cast<const ColumnRef*>(expr);
+    return ref != nullptr && id != 0 && ref->column_id == id;
+}
+
+// Postgres's name for an expression's type in a set operation's messages:
+// a table column's own varchar or double, else its TypeId's name.
+std::string SetOpTypeName(const Expression* expr, const Schema& input, TypeId type) {
+    if (const auto* ref = dynamic_cast<const ColumnRef*>(expr)) {
+        for (const Column& column : input.GetColumns()) {
+            if (ref->column_id == 0 || column.id != ref->column_id) continue;
+            if (column.storage_type.id == ColumnTypeId::DOUBLE) return "double precision";
+            if (column.storage_type.id == ColumnTypeId::VARCHAR) return "character varying";
+            break;
+        }
     }
-    return "UNION";
+    return PostgresTypeName(type);
+}
+
+// One branch output column as type unification sees it: a string or NULL literal
+// its query left untyped, or a type with Postgres's name for it.
+struct BranchColumn {
+    Expression* literal{nullptr};  // the untyped literal; null when the column has a type
+    TypeId type{TypeId::INVALID};
+    std::string type_name;
+    bool nullable{false};
+    std::vector<PlanNode*> path;  // from the branch's root down to the literal's projection
+
+    // What UnifyColumn reads; a typed column stands in as a reference.
+    [[nodiscard]] ColumnInput Input() {
+        return ColumnInput{literal != nullptr ? literal : &typed_, type, type_name};
+    }
+
+    // A string read as a type gives its column that type up the path.
+    void Retype(uint32_t c, TypeId type_now) {
+        const auto* lit = static_cast<const Literal*>(literal);
+        if (lit == nullptr || lit->value.IsNull() || type_now == TypeId::VARCHAR) return;
+        for (PlanNode* node : path) {
+            std::vector<Column> columns = node->output_schema.GetColumns();
+            Column retyped(columns[c].name, type_now, columns[c].nullable);
+            retyped.id = columns[c].id;
+            columns[c] = retyped;
+            node->output_schema = Schema(std::move(columns));
+        }
+    }
+
+private:
+    ColumnRef typed_;
+};
+
+BranchColumn BranchColumnOf(PlanNode& root, uint32_t c);
+
+// A set operation's column c, named as Postgres would: text or a double
+// when a branch is.
+std::string SetOpColumnName(PlanNode& node, uint32_t c) {
+    const TypeId type = node.output_schema.GetColumn(c).type;
+    bool text = false;
+    bool real = false;
+    for (auto& child : node.children) {
+        const BranchColumn branch = BranchColumnOf(*child, c);
+        text = text || branch.literal != nullptr || branch.type_name == "text";
+        real = real || branch.type_name == "double precision";
+    }
+    if (type == TypeId::VARCHAR) return text ? "text" : "character varying";
+    if (type == TypeId::DECIMAL && real) return "double precision";
+    return PostgresTypeName(type);
+}
+
+// Finds branch column c's literal through paging and sorts above its projection.
+// Postgres types a sorted literal as text, and one under any other node.
+BranchColumn BranchColumnOf(PlanNode& root, uint32_t c) {
+    BranchColumn out;
+    const Column& column = root.output_schema.GetColumn(c);
+    out.type = column.type;
+    out.type_name = PostgresTypeName(column.type);
+    out.nullable = column.nullable;
+    for (PlanNode* node = &root;;) {
+        out.path.push_back(node);
+        const uint32_t id = node->output_schema.GetColumn(c).id;
+        switch (node->type) {
+            case PlanNodeType::LIMIT:
+                node = node->children[0].get();
+                continue;
+            case PlanNodeType::SORT: {
+                const auto& keys = static_cast<const SortPlanNode*>(node)->order_by;
+                if (std::any_of(keys.begin(), keys.end(), [&](const OrderByItem& item) { return ReadsColumnId(item.expr.get(), id); })) return out;
+                node = node->children[0].get();
+                continue;
+            }
+            case PlanNodeType::SET_OP:
+                out.type_name = SetOpColumnName(*node, c);
+                return out;
+            case PlanNodeType::PROJECTION: {
+                auto& projection = static_cast<ProjectionPlanNode&>(*node);
+                Expression* expr = projection.expressions[c].get();
+                if (IsUnknownLiteral(*expr)) {
+                    out.literal = expr;
+                    out.type = TypeId::INVALID;
+                    out.type_name.clear();
+                    return out;
+                }
+                out.type_name = SetOpTypeName(expr, projection.children[0]->output_schema, out.type);
+                return out;
+            }
+            default:
+                return out;
+        }
+    }
 }
 
 // Counts FROM items naming one of the first `visible` defs, at any depth,
@@ -1084,6 +1185,7 @@ void CollectPlanReads(PlanNode* node, ReadSet& reads, std::vector<PlanNode*>& sc
             break;
         case PlanNodeType::LIMIT:
         case PlanNodeType::CTE_SCAN:
+        case PlanNodeType::SET_OP:
             break;
         default:
             reads.all = true;
@@ -1129,26 +1231,20 @@ auto Planner::PlanBody(QueryStatement query, const CteScope& ctes, const std::ve
         return PlanWith(std::move(query), ctes, outer, report);
     }
     QueryBody& body = *query.body;
-    switch (body.kind) {
-        case QueryBody::Kind::SELECT:
-            return PlanSelect(std::move(*body.select), ctes, outer, report);
-        case QueryBody::Kind::SET_OP:
-            throw DatabaseException(sqlstate::kFeatureNotSupported, std::string(SetOpName(body.set_op.kind)) + " isn't supported yet");
-        case QueryBody::Kind::VALUES:
-            break;
+    if (body.kind == QueryBody::Kind::SELECT) return PlanSelect(std::move(*body.select), ctes, outer, report);
+    const bool set_op = body.kind == QueryBody::Kind::SET_OP;
+    if (!parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, std::string(set_op ? SetOpName(body.set_op.kind) : "VALUES") + " isn't supported yet");
+    if (query.order_by.empty() && !query.limit && !query.offset) {
+        return set_op ? PlanSetOp(std::move(body.set_op), ctes, outer) : PlanValues(std::move(body.values), outer);
     }
-    if (!parallel_planning_) throw DatabaseException(sqlstate::kFeatureNotSupported, "VALUES isn't supported yet");
-    if (query.order_by.empty() && !query.limit && !query.offset) return PlanValues(std::move(body.values), outer);
 
     // ORDER BY and paging read the rows as SELECT * over them would.
-    // The report stays empty: a VALUES body has no join to describe.
+    // Over a set operation ORDER BY names outputs only. No join to report.
     auto rows = std::make_unique<QueryStatement>();
-    rows->body = std::make_unique<QueryBody>();
-    rows->body->kind = QueryBody::Kind::VALUES;
-    rows->body->values = std::move(body.values);
+    rows->body = std::move(query.body);
     TableRef item;
-    item.alias = "*VALUES*";
-    item.kind = TableRefKind::VALUES;
+    item.kind = set_op ? TableRefKind::DERIVED : TableRefKind::VALUES;
+    if (!set_op) item.alias = "*VALUES*";
     item.query = std::move(rows);
 
     SelectStatement stmt;
@@ -1159,7 +1255,46 @@ auto Planner::PlanBody(QueryStatement query, const CteScope& ctes, const std::ve
     stmt.limit = std::move(query.limit);
     stmt.fetch = query.fetch;
     stmt.offset = std::move(query.offset);
+    stmt.order_by_outputs_only = set_op;
     return PlanSelect(std::move(stmt), ctes, outer, false);
+}
+
+auto Planner::PlanSetOp(SetOp set_op, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned {
+    // Each branch is a query level of its own, the left one first.
+    Planned left = PlanBody(std::move(*set_op.left), ctes, outer, false);
+    Planned right = PlanBody(std::move(*set_op.right), ctes, outer, false);
+    const std::string op = SetOpName(set_op.kind);
+    const uint32_t width = left.root->output_schema.GetColumnCount();
+    if (right.root->output_schema.GetColumnCount() != width) {
+        throw DatabaseException(sqlstate::kSyntaxError, "each " + op + " query must have the same number of columns");
+    }
+
+    // Column by column, as Postgres types them: a type, then each untyped string
+    // read as it. Names come from the left branch.
+    std::vector<Column> columns;
+    for (uint32_t c = 0; c < width; ++c) {
+        BranchColumn l = BranchColumnOf(*left.root, c);
+        BranchColumn r = BranchColumnOf(*right.root, c);
+        std::vector<ColumnInput> inputs{l.Input(), r.Input()};
+        const TypeId type = UnifyColumn(inputs, op);
+        l.Retype(c, type);
+        r.Retype(c, type);
+        bool nullable = l.nullable || r.nullable;
+        if (set_op.kind == SetOpKind::INTERSECT) nullable = l.nullable && r.nullable;
+        if (set_op.kind == SetOpKind::EXCEPT) nullable = l.nullable;
+        columns.emplace_back(left.root->output_schema.GetColumn(c).name, type, nullable);
+        columns.back().id = next_id_++;
+    }
+
+    // UNION's rows are the sum, INTERSECT's the smaller side, EXCEPT's the left.
+    double rows = left.rows + right.rows;
+    if (set_op.kind == SetOpKind::INTERSECT) rows = std::min(left.rows, right.rows);
+    if (set_op.kind == SetOpKind::EXCEPT) rows = left.rows;
+
+    auto node = std::make_unique<SetOpPlanNode>(Schema(std::move(columns)), set_op.kind, set_op.all);
+    node->children.push_back(std::move(left.root));
+    node->children.push_back(std::move(right.root));
+    return Planned{std::move(node), rows};
 }
 
 auto Planner::PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const std::vector<ScopeItem>& outer) -> Planned {

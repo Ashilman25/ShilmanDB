@@ -127,6 +127,7 @@ void BindPlan(PlanNode* node) {
         case PlanNodeType::VALUES:
         case PlanNodeType::MATERIALIZE:
         case PlanNodeType::CTE_SCAN:
+        case PlanNodeType::SET_OP:
             break;
     }
 

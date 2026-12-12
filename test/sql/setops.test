@@ -1,0 +1,1661 @@
+# UNION, INTERSECT and EXCEPT, with and without ALL: each kind, NULL rows,
+# type unification, names, ORDER BY and paging over the whole, chains,
+# and set operations in derived tables, WITH queries and joins.
+
+# Each kind over v and w, which overlap and repeat rows.
+
+query o union
+SELECT k FROM v UNION SELECT k FROM w ORDER BY 1
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o union all
+SELECT k FROM v UNION ALL SELECT k FROM w ORDER BY 1
+---- 1
+1
+1
+1
+2
+2
+2
+2
+2
+3
+4
+4
+5
+\N
+\N
+\N
+\N
+
+query o intersect
+SELECT k, s FROM v INTERSECT SELECT k, s FROM w ORDER BY 1, 2
+---- 2
+1|a
+2|b
+4|\N
+\N|\N
+
+query o intersect all
+SELECT k, s FROM v INTERSECT ALL SELECT k, s FROM w ORDER BY 1, 2
+---- 2
+1|a
+2|b
+4|\N
+\N|\N
+
+query o except
+SELECT k, s FROM v EXCEPT SELECT k, s FROM w ORDER BY 1, 2
+---- 2
+3|c
+\N|d
+
+query o except all
+SELECT k, s FROM v EXCEPT ALL SELECT k, s FROM w ORDER BY 1, 2
+---- 2
+1|a
+2|b
+2|b
+3|c
+\N|d
+\N|\N
+
+query o intersect all with itself keeps every copy
+SELECT k, s FROM v INTERSECT ALL SELECT k, s FROM v ORDER BY 1, 2
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+3|c
+4|\N
+\N|d
+\N|\N
+\N|\N
+
+query o except drops every copy of a matched row
+SELECT k FROM v EXCEPT SELECT 9 ORDER BY 1
+---- 1
+1
+2
+3
+4
+\N
+
+query o union of two-column rows keeps NULL-equal rows once
+SELECT k, s FROM v UNION SELECT k, s FROM w ORDER BY 1, 2
+---- 2
+1|a
+2|b
+2|x
+3|c
+4|\N
+5|e
+\N|d
+\N|\N
+
+query o union all of two-column rows
+SELECT k, s FROM v UNION ALL SELECT k, s FROM w ORDER BY 1, 2
+---- 2
+1|a
+1|a
+1|a
+2|b
+2|b
+2|b
+2|b
+2|x
+3|c
+4|\N
+4|\N
+5|e
+\N|d
+\N|\N
+\N|\N
+\N|\N
+
+# NULL rows are one key: NULL-equal rows count together.
+
+query u nulls equal in union
+SELECT k FROM v WHERE k IS NULL UNION SELECT k FROM w WHERE k IS NULL
+---- 1
+\N
+
+query u union all keeps every NULL
+SELECT k FROM v WHERE k IS NULL UNION ALL SELECT k FROM w WHERE k IS NULL
+---- 1
+\N
+\N
+\N
+\N
+
+query u except all with a NULL three times on the left and once on the right
+SELECT k FROM v WHERE k IS NULL EXCEPT ALL SELECT k FROM w WHERE k IS NULL
+---- 1
+\N
+\N
+
+query u intersect all with NULL rows
+SELECT k FROM v WHERE k IS NULL INTERSECT ALL SELECT k FROM w WHERE k IS NULL
+---- 1
+\N
+
+query u intersect of NULL literals
+SELECT NULL INTERSECT SELECT NULL
+---- 1
+\N
+
+query u except of a NULL beside an integer
+SELECT NULL EXCEPT SELECT 1
+---- 1
+\N
+
+query o a row of NULLs beside two typed columns
+SELECT k, s FROM v UNION SELECT NULL, NULL ORDER BY 1, 2
+---- 2
+1|a
+2|b
+3|c
+4|\N
+\N|d
+\N|\N
+
+# Empty sides.
+
+query o union with an empty table
+SELECT k FROM v UNION SELECT k FROM e ORDER BY 1
+---- 1
+1
+2
+3
+4
+\N
+
+query u union all of two empty tables
+SELECT k FROM e UNION ALL SELECT k FROM e
+---- 1
+
+query u intersect all with an empty side
+SELECT k FROM e INTERSECT ALL SELECT k FROM v
+---- 1
+
+query u except from an empty side
+SELECT k, s FROM e EXCEPT SELECT k, s FROM v
+---- 2
+
+query o except an empty side keeps every distinct row
+SELECT k, s FROM v EXCEPT SELECT k, s FROM e ORDER BY 1, 2
+---- 2
+1|a
+2|b
+3|c
+4|\N
+\N|d
+\N|\N
+
+query u intersect with an empty side
+SELECT k, s FROM v INTERSECT SELECT k, s FROM e
+---- 2
+
+# Column counts.
+
+error 42601 column count mismatch
+SELECT k, s FROM v UNION SELECT k FROM w
+
+error 42601 column count mismatch in INTERSECT
+SELECT k, s FROM v INTERSECT SELECT k FROM w
+
+error 42601 column count mismatch in EXCEPT ALL
+SELECT k, s FROM v EXCEPT ALL SELECT k FROM w
+
+error 42601 column count mismatch inside a chain
+SELECT 1, 2 UNION SELECT 'x' UNION SELECT 3
+
+# Types unify per column.
+
+query o int union numeric
+SELECT 1 UNION SELECT 1.5 ORDER BY 1
+---- 1
+1
+1.5
+
+query o int union bigint
+SELECT id FROM t UNION SELECT b FROM t ORDER BY 1
+---- 1
+-2500000000
+-7
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+42
+100
+3000000000
+5000000000
+\N
+
+query o bigint union all int
+SELECT b FROM t UNION ALL SELECT id FROM t ORDER BY 1
+---- 1
+-2500000000
+-7
+0
+1
+2
+3
+4
+5
+6
+7
+7
+8
+9
+10
+11
+12
+12
+42
+100
+3000000000
+5000000000
+\N
+\N
+\N
+
+query o bigint intersect int
+SELECT b FROM t INTERSECT SELECT id FROM t ORDER BY 1
+---- 1
+7
+12
+
+query o int union double
+SELECT id FROM t UNION SELECT f FROM t ORDER BY 1
+---- 1
+-2.2500000000000000
+-0.50000000000000000
+0.0000000000000000
+0.12500000000000000
+1.0000000000000000
+1.5000000000000000
+2.0000000000000000
+2.2500000000000000
+3.0000000000000000
+3.7500000000000000
+4.0000000000000000
+5.0000000000000000
+6.0000000000000000
+7.0000000000000000
+8.0000000000000000
+9.0000000000000000
+10.000000000000000
+11.000000000000000
+12.000000000000000
+1024.5000000000000
+\N
+
+query o numeric union double
+SELECT m FROM t UNION SELECT f FROM t ORDER BY 1
+---- 1
+-2.2500000000000000
+-1.2500000000000000
+-0.50000000000000000
+0.0000000000000000
+0.12500000000000000
+1.5000000000000000
+2.2500000000000000
+3.0000000000000000
+3.7500000000000000
+4.7500000000000000
+9.9900000000000002
+1024.5000000000000
+\N
+
+query o numeric intersect double
+SELECT m FROM t INTERSECT SELECT f FROM t ORDER BY 1
+---- 1
+-0.50000000000000000
+0.0000000000000000
+1.5000000000000000
+2.2500000000000000
+\N
+
+query u int intersect numeric, which prints the value either side gave
+SELECT id FROM t INTERSECT SELECT m FROM t
+---- 1
+3
+
+query u bigint union numeric, 0 and 0.00 one row
+SELECT b FROM t UNION SELECT m FROM t
+---- 1
+-0.50
+-1.25
+-2500000000
+-7
+0
+1.50
+100
+12
+2.25
+3.00
+3000000000
+4.75
+42
+5000000000
+7
+9.99
+\N
+
+query o numerics of three scales
+SELECT 1 UNION SELECT 2.50 UNION SELECT 3.125 ORDER BY 1
+---- 1
+1
+2.50
+3.125
+
+query u numerics equal at different scales are one row
+SELECT 1.50 UNION SELECT 1.5
+---- 1
+1.50
+
+query o numeric except a literal
+SELECT m FROM t EXCEPT SELECT 1.50 ORDER BY 1
+---- 1
+-1.25
+-0.50
+0.00
+2.25
+3.00
+4.75
+9.99
+\N
+
+query o double except a literal
+SELECT f FROM t EXCEPT SELECT 1.5 ORDER BY 1
+---- 1
+-2.2500000000000000
+-0.50000000000000000
+0.0000000000000000
+0.12500000000000000
+2.2500000000000000
+3.7500000000000000
+1024.5000000000000
+\N
+
+query o an integer column beside a count
+SELECT k FROM v UNION SELECT count(*) FROM w ORDER BY 1
+---- 1
+1
+2
+3
+4
+6
+\N
+
+query o a count beside an integer column
+SELECT count(*) FROM w UNION SELECT k FROM v ORDER BY 1
+---- 1
+1
+2
+3
+4
+6
+\N
+
+query o a sum beside an average
+SELECT sum(m) FROM t UNION SELECT avg(id) FROM t ORDER BY 1
+---- 1
+6.5000000000000000
+24.24
+
+query o dates from two tables
+SELECT max(d) FROM t UNION SELECT min(ship) FROM u ORDER BY 1
+---- 1
+2024-01-20
+2025-01-01
+
+query o varchar widths
+SELECT name FROM t UNION SELECT s FROM v ORDER BY 1
+---- 1
+\E
+Apple
+a
+apple
+b
+banana
+c
+cherry
+d
+date
+elder
+fig
+grape
+\N
+
+query o varchar intersect varchar
+SELECT name FROM t INTERSECT SELECT name FROM u ORDER BY 1
+---- 1
+apple
+banana
+cherry
+fig
+grape
+
+query o varchar except varchar
+SELECT name FROM t EXCEPT SELECT name FROM u ORDER BY 1
+---- 1
+\E
+Apple
+date
+elder
+\N
+
+query o dates intersect dates
+SELECT d FROM t INTERSECT SELECT ship FROM u ORDER BY 1
+---- 1
+2024-07-04
+
+error 42804 int union text column
+SELECT id FROM t UNION SELECT name FROM t
+
+error 42804 text column union int
+SELECT name FROM t UNION SELECT id FROM t
+
+error 42804 int intersect text column
+SELECT id FROM t INTERSECT SELECT name FROM t
+
+error 42804 int except date
+SELECT id FROM t EXCEPT SELECT d FROM t
+
+error 42804 double union text column
+SELECT f FROM t UNION SELECT name FROM t
+
+error 42804 numeric union date
+SELECT m FROM t UNION SELECT d FROM t
+
+error 42804 varchar union an integer literal
+SELECT s FROM v UNION SELECT 1
+
+error 42804 the second column mismatches
+SELECT name, 1 FROM t UNION SELECT 2, 'y'
+
+# A string literal beside a typed column is read as that type.
+
+error 22P02 int union text literal
+SELECT id FROM t UNION SELECT 'x'
+
+error 22P02 a text literal on the left beside an int
+SELECT 'x' UNION SELECT id FROM t
+
+error 22P02 a text literal in UNION ALL
+SELECT k FROM v UNION ALL SELECT 'x'
+
+query o int union numeric-text literal
+SELECT id FROM t UNION SELECT '7' ORDER BY 1
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o int union a literal with spaces
+SELECT id FROM t UNION SELECT ' 7 ' ORDER BY 1
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+error 22P02 int union a decimal literal
+SELECT id FROM t UNION SELECT '1.5'
+
+error 22003 int union a literal past integer
+SELECT id FROM t UNION SELECT '99999999999'
+
+error 22003 bigint union a literal past bigint
+SELECT b FROM t UNION SELECT '99999999999999999999'
+
+error 22P02 numeric union text literal
+SELECT m FROM t UNION SELECT 'x'
+
+error 22P02 double union text literal
+SELECT f FROM t UNION SELECT 'x'
+
+query o numeric union a numeric literal
+SELECT m FROM t UNION SELECT '2.5' ORDER BY 1
+---- 1
+-1.25
+-0.50
+0.00
+1.50
+2.25
+2.5
+3.00
+4.75
+9.99
+\N
+
+query o double union a numeric literal
+SELECT f FROM t UNION SELECT '2.5' ORDER BY 1
+---- 1
+-2.2500000000000000
+-0.50000000000000000
+0.0000000000000000
+0.12500000000000000
+1.5000000000000000
+2.2500000000000000
+2.5000000000000000
+3.7500000000000000
+1024.5000000000000
+\N
+
+query u a literal read for every row of its branch
+SELECT 1 UNION SELECT '7' FROM v
+---- 1
+1
+7
+
+query o date union text literal
+SELECT d FROM t UNION SELECT '2024-02-01' ORDER BY 1
+---- 1
+2023-12-31
+2024-01-15
+2024-02-01
+2024-02-29
+2024-03-01
+2024-06-30
+2024-07-04
+2024-12-25
+2025-01-01
+\N
+
+error 22007 date union a literal that isn't a date
+SELECT d FROM t UNION SELECT 'nope'
+
+error 22008 date union a day past its month
+SELECT d FROM t UNION SELECT '2024-02-30'
+
+error 22008 date union a month past twelve
+SELECT d FROM t UNION SELECT '2024-13-01'
+
+error 22P02 the first column's literal is read before the second column's types
+SELECT 1, 'a' UNION SELECT 'x', 2
+
+query o a text literal beside a varchar, in a derived table
+SELECT x FROM (SELECT 'a' AS x UNION SELECT s FROM v) z ORDER BY 1
+---- 1
+a
+b
+c
+d
+\N
+
+query o three dates and a literal
+SELECT d FROM t UNION SELECT ship FROM u UNION SELECT '2020-01-01' ORDER BY 1
+---- 1
+2020-01-01
+2023-12-31
+2024-01-15
+2024-01-20
+2024-02-10
+2024-02-29
+2024-03-01
+2024-03-05
+2024-05-01
+2024-06-15
+2024-06-30
+2024-07-04
+2024-08-08
+2024-09-09
+2024-10-10
+2024-12-25
+2025-01-01
+\N
+
+query o a date, a NULL and a literal
+SELECT DATE '2024-01-01' UNION SELECT NULL UNION SELECT '2024-01-02' ORDER BY 1
+---- 1
+2024-01-01
+2024-01-02
+\N
+
+# NULL and text literals with no other type are text.
+
+query u null union null
+SELECT NULL UNION SELECT NULL
+---- 1
+\N
+
+query o null union int
+SELECT NULL UNION SELECT 1 ORDER BY 1
+---- 1
+1
+\N
+
+query o int union null
+SELECT 1 UNION SELECT NULL ORDER BY 1
+---- 1
+1
+\N
+
+query o text literals union a varchar column
+SELECT 'a' UNION SELECT s FROM v ORDER BY 1
+---- 1
+a
+b
+c
+d
+\N
+
+error 42804 two text literals, then an integer
+SELECT 'a' UNION SELECT 'b' UNION SELECT 1
+
+error 42804 two NULLs are text, then an integer
+SELECT NULL UNION SELECT NULL UNION SELECT 1
+
+error 22P02 a NULL and an integer, then a text literal
+SELECT NULL UNION SELECT 1 UNION SELECT 'x'
+
+error 42804 a VALUES NULL is text
+VALUES (NULL) UNION SELECT 1
+
+error 42804 a VALUES string is text
+VALUES ('1') UNION SELECT 1
+
+error 42804 a VALUES string on the right is text
+SELECT 1 UNION VALUES ('2')
+
+error 22P02 a literal under a branch LIMIT stays unknown
+(SELECT 'x' LIMIT 1) UNION SELECT 1
+
+error 42804 a sorted literal is text
+(SELECT '7' ORDER BY 1) UNION SELECT 1
+
+error 42804 a DISTINCT literal is text
+SELECT DISTINCT '7' UNION SELECT 1
+
+error 42804 a grouped literal is text
+SELECT '7' GROUP BY 1 UNION SELECT 1
+
+error 42804 a CASE of only NULLs is text
+SELECT CASE WHEN k > 1 THEN NULL END FROM v UNION SELECT 1
+
+error 42804 an inner chain's type meets a varchar
+SELECT 1 UNION SELECT 2 UNION SELECT name FROM t
+
+error 42804 a bracketed chain on the right
+SELECT 1 UNION (SELECT 2 UNION SELECT name FROM t)
+
+error 42804 two varchars, then an integer
+SELECT name FROM t UNION SELECT s FROM v UNION SELECT 1
+
+# Names come from the first branch.
+
+query o names from first
+SELECT k AS first_name FROM v UNION SELECT id AS second FROM t ORDER BY first_name
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+\N
+
+query o an alias on the first branch
+SELECT 1 AS a UNION SELECT 2 ORDER BY a DESC
+---- 1
+2
+1
+
+query o a renamed first column sorts by its alias
+SELECT k AS a, s FROM v UNION SELECT k, s FROM w ORDER BY s, a
+---- 2
+1|a
+2|b
+3|c
+\N|d
+5|e
+2|x
+4|\N
+\N|\N
+
+error 42703 order by second branch name
+SELECT k FROM v UNION SELECT id AS z FROM t ORDER BY z
+
+error 42703 a column the first branch renamed
+SELECT k AS kk FROM v UNION SELECT k FROM w ORDER BY k
+
+error 42703 a column no output has
+SELECT k FROM v UNION SELECT k FROM w ORDER BY s
+
+query o t.* beside *
+SELECT t.* FROM t UNION SELECT * FROM t ORDER BY 1
+---- 7
+1|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15
+2|1|banana|-7|2.25|-0.50000000000000000|2024-02-29
+3|2|cherry|\N|3.00|2.2500000000000000|2024-03-01
+4|2|\N|42|\N|0.0000000000000000|2024-03-01
+5|3|date|5000000000|-1.25|\N|\N
+6|\N|elder|0|4.75|1024.5000000000000|2023-12-31
+7|3|fig|12|0.00|-2.2500000000000000|2024-07-04
+8|4|grape|-2500000000|9.99|0.12500000000000000|2024-12-25
+9|\N|\N|\N|\N|\N|\N
+10|5||100|1.50|1.5000000000000000|2025-01-01
+11|2|apple|7|3.00|3.7500000000000000|2024-03-01
+12|4|Apple|\N|-0.50|\N|2024-06-30
+
+query o columns of two tables
+SELECT u.id, u.name FROM u UNION SELECT t.id, t.name FROM t ORDER BY 1, 2
+---- 2
+1|apple
+2|banana
+2|kiwi
+3|cherry
+4|lime
+4|\N
+5|date
+5|mango
+6|elder
+6|nut
+7|banana
+7|fig
+8|fig
+8|grape
+9|olive
+9|\N
+10|
+10|grape
+11|apple
+12|Apple
+
+# ORDER BY over a set operation: output names and positions only.
+
+query o order by a name
+SELECT k FROM v UNION SELECT k FROM w ORDER BY k
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o order by a name in brackets
+SELECT k FROM v UNION SELECT k FROM w ORDER BY (k)
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o order by position, descending, NULLs last
+SELECT k FROM v UNION SELECT k FROM w ORDER BY 1 DESC NULLS LAST
+---- 1
+5
+4
+3
+2
+1
+\N
+
+query o order by position, NULLs first
+SELECT k FROM v UNION SELECT k FROM w ORDER BY 1 NULLS FIRST
+---- 1
+\N
+1
+2
+3
+4
+5
+
+query o order by name, NULLs first, over UNION ALL
+SELECT k FROM v UNION ALL SELECT k FROM w ORDER BY k NULLS FIRST
+---- 1
+\N
+\N
+\N
+\N
+1
+1
+1
+2
+2
+2
+2
+2
+3
+4
+4
+5
+
+query o one output named twice
+SELECT k FROM v UNION SELECT k FROM w ORDER BY k DESC, 1
+---- 1
+\N
+5
+4
+3
+2
+1
+
+query o order by two columns, the second first
+SELECT id, name FROM t EXCEPT SELECT id, name FROM u ORDER BY name, id
+---- 2
+10|
+12|Apple
+11|apple
+2|banana
+5|date
+6|elder
+7|fig
+8|grape
+4|\N
+9|\N
+
+error 0A000 order by expression on union
+SELECT k FROM v UNION SELECT id FROM t ORDER BY k + 1
+
+error 0A000 order by a negated output
+SELECT k FROM v UNION SELECT k FROM w ORDER BY -k
+
+error 0A000 order by an aggregate
+SELECT k FROM v UNION SELECT k FROM w ORDER BY count(*)
+
+error 0A000 order by an aggregate of an output
+SELECT 1 AS x UNION SELECT 2 ORDER BY sum(x)
+
+error 42703 an unknown name after an expression
+SELECT k FROM v UNION SELECT k FROM w ORDER BY k + 1, nope
+
+error 42703 an unknown name before an expression
+SELECT k FROM v UNION SELECT k FROM w ORDER BY nope, k + 1
+
+error 0A000 the ORDER BY refusal comes before LIMIT's name
+SELECT k FROM v UNION SELECT k FROM w ORDER BY k + 1 LIMIT nope
+
+error 42703 a branch's name comes before the ORDER BY refusal
+SELECT k FROM v UNION SELECT nope FROM w ORDER BY k + 1
+
+error 42P10 order by a position past the outputs
+SELECT k FROM v UNION SELECT k FROM w ORDER BY 2
+
+error 42601 order by a string constant
+SELECT k FROM v UNION SELECT k FROM w ORDER BY 'x'
+
+error 42702 order by an alias two outputs have
+SELECT k AS a, s AS a FROM v UNION SELECT k, s FROM w ORDER BY a
+
+error 42P01 order by a branch's table
+SELECT k FROM v UNION SELECT k FROM w ORDER BY v.k
+
+error 42P01 order by the second branch's table
+SELECT k FROM v UNION SELECT k FROM w ORDER BY w.k
+
+error 42P01 order by an unknown qualifier
+SELECT k FROM v UNION SELECT k FROM w ORDER BY x.k
+
+error 42P01 order by unnamed_subquery
+SELECT k FROM v UNION SELECT k FROM w ORDER BY unnamed_subquery.k
+
+# Paging over the whole.
+
+query o limit on whole union
+SELECT k FROM v UNION ALL SELECT k FROM w ORDER BY 1 LIMIT 3 OFFSET 2
+---- 1
+1
+2
+2
+
+query o limit all with an offset
+SELECT k FROM v UNION ALL SELECT k FROM w ORDER BY 1 LIMIT ALL OFFSET 14
+---- 1
+\N
+\N
+
+query o limit over UNION
+SELECT k FROM v UNION SELECT k FROM w ORDER BY 1 LIMIT 2
+---- 1
+1
+2
+
+query o offset and fetch over INTERSECT
+SELECT k FROM v INTERSECT SELECT k FROM w ORDER BY 1 OFFSET 1 FETCH FIRST 2 ROWS ONLY
+---- 1
+2
+4
+
+query o a three-way UNION ALL, limited
+SELECT k FROM v UNION ALL SELECT k FROM w UNION ALL SELECT k FROM v ORDER BY 1 LIMIT 5
+---- 1
+1
+1
+1
+1
+1
+
+query o an offset past the only row
+SELECT 1 UNION SELECT 1 ORDER BY 1 LIMIT 1 OFFSET 1
+---- 1
+
+error 2201W a negative limit
+SELECT k FROM v UNION SELECT k FROM w ORDER BY k LIMIT -1
+
+error 22012 a limit dividing by zero
+SELECT k FROM v UNION SELECT k FROM w LIMIT 1 / 0
+
+# Bracketed branches with their own ORDER BY and LIMIT.
+
+query u parenthesized branch
+(SELECT k FROM v ORDER BY k LIMIT 2) UNION ALL (SELECT k FROM w ORDER BY k DESC LIMIT 1)
+---- 1
+1
+1
+\N
+
+query o a limited branch beside one that isn't
+(SELECT k FROM v ORDER BY k NULLS FIRST LIMIT 3) UNION ALL SELECT k FROM w ORDER BY 1
+---- 1
+1
+2
+2
+4
+5
+\N
+\N
+\N
+\N
+
+query o an unordered branch limit that picks equal rows
+(SELECT k FROM v WHERE k = 2 LIMIT 2) UNION ALL SELECT k FROM w ORDER BY 1
+---- 1
+1
+2
+2
+2
+2
+4
+5
+\N
+
+query o limited branches under INTERSECT
+(SELECT k FROM v ORDER BY k DESC LIMIT 2) INTERSECT (SELECT k FROM w ORDER BY k DESC LIMIT 3) ORDER BY 1
+---- 1
+\N
+
+error 42601 branch order by without parens
+SELECT k FROM v ORDER BY k UNION SELECT k FROM w
+
+# Precedence and chains.
+
+query o intersect binds tighter
+SELECT k FROM v UNION SELECT k FROM w INTERSECT SELECT k FROM u ORDER BY 1
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o left to right
+SELECT k FROM v EXCEPT SELECT k FROM w UNION SELECT k FROM u ORDER BY 1
+---- 1
+1
+2
+3
+4
+5
+6
+7
+
+query o intersect all chained
+SELECT k, s FROM v INTERSECT ALL SELECT k, s FROM w INTERSECT ALL SELECT k, s FROM v ORDER BY 1, 2
+---- 2
+1|a
+2|b
+4|\N
+\N|\N
+
+query o except all chained
+SELECT k, s FROM v EXCEPT ALL SELECT k, s FROM w EXCEPT ALL SELECT k, s FROM w ORDER BY 1, 2
+---- 2
+2|b
+3|c
+\N|d
+
+query o except all, then union all
+SELECT k FROM v EXCEPT ALL SELECT k FROM w UNION ALL SELECT k FROM w ORDER BY 1
+---- 1
+1
+1
+2
+2
+2
+3
+4
+5
+\N
+\N
+\N
+
+query o union all of a bracketed except
+SELECT k FROM v UNION ALL (SELECT k FROM w EXCEPT SELECT 2) ORDER BY 1
+---- 1
+1
+1
+1
+2
+2
+2
+3
+4
+4
+5
+\N
+\N
+\N
+\N
+
+query o union all, then except
+SELECT k, s FROM v UNION ALL SELECT k, s FROM v EXCEPT SELECT k, s FROM w ORDER BY 1, 2
+---- 2
+3|c
+\N|d
+
+query o union, then intersect all, which binds first
+SELECT k FROM v UNION SELECT k FROM w INTERSECT ALL SELECT k FROM w ORDER BY 1
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o a bracketed union, then intersect all
+(SELECT k FROM v UNION SELECT k FROM w) INTERSECT ALL SELECT k FROM w ORDER BY 1
+---- 1
+1
+2
+4
+5
+\N
+
+query o intersect all with a bracketed union all
+SELECT k FROM v INTERSECT ALL (SELECT k FROM w UNION ALL SELECT k FROM w) ORDER BY 1
+---- 1
+1
+1
+2
+2
+2
+4
+\N
+\N
+
+query o except all of a bracketed union all
+SELECT k FROM v EXCEPT ALL (SELECT k FROM w UNION ALL SELECT 1) ORDER BY 1
+---- 1
+2
+3
+\N
+\N
+
+query u union all, then union
+SELECT 1 UNION ALL SELECT 1 UNION SELECT 1
+---- 1
+1
+
+query u union, then union all
+SELECT 1 UNION SELECT 1 UNION ALL SELECT 1
+---- 1
+1
+1
+
+query u intersect, then union all
+SELECT 1 INTERSECT SELECT 1 UNION ALL SELECT 1
+---- 1
+1
+1
+
+query o constant branches over tables
+SELECT 1 FROM v UNION ALL SELECT 2 FROM w ORDER BY 1
+---- 1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+2
+2
+2
+2
+2
+2
+
+# Branches of every shape.
+
+query o aggregate branch
+SELECT count(*) FROM v UNION ALL SELECT count(*) FROM w ORDER BY 1
+---- 1
+6
+10
+
+query o distinct in branch
+SELECT DISTINCT k FROM v UNION ALL SELECT k FROM w ORDER BY 1
+---- 1
+1
+1
+2
+2
+2
+3
+4
+4
+5
+\N
+\N
+
+query o grouped branches
+SELECT k, count(*) FROM v GROUP BY k UNION ALL SELECT k, count(*) FROM w GROUP BY k ORDER BY 1, 2
+---- 2
+1|1
+1|2
+2|2
+2|3
+3|1
+4|1
+4|1
+5|1
+\N|1
+\N|3
+
+query o grouped branches with HAVING
+SELECT k FROM v GROUP BY k UNION SELECT k FROM w GROUP BY k HAVING count(*) > 1 ORDER BY 1
+---- 1
+1
+2
+3
+4
+\N
+
+query o filtered branches
+SELECT s FROM v WHERE k > 1 UNION SELECT name FROM u WHERE qty > 5 ORDER BY 1
+---- 1
+b
+c
+cherry
+fig
+grape
+mango
+\N
+
+query o a join and a LEFT join
+SELECT t.id, u.qty FROM t JOIN u ON t.id = u.id WHERE u.qty > 4 UNION SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.id ORDER BY 1, 2
+---- 2
+1|5
+2|5
+3|3
+3|8
+4|3
+5|8
+5|12
+6|\N
+7|8
+8|1
+8|9
+9|\N
+10|6
+10|12
+11|3
+12|1
+
+query o VALUES except VALUES
+VALUES (1, 'a'), (2, 'b') EXCEPT VALUES (2, 'b') ORDER BY 1
+---- 2
+1|a
+
+query o VALUES except all VALUES
+VALUES (1), (1), (2) EXCEPT ALL VALUES (1) ORDER BY 1
+---- 1
+1
+2
+
+query o a VALUES item union a table
+SELECT * FROM (VALUES (1), (2)) a (x) UNION SELECT k FROM v ORDER BY 1
+---- 1
+1
+2
+3
+4
+\N
+
+# Set operations in derived tables, WITH queries and joins.
+
+query o a derived union
+SELECT * FROM (SELECT k FROM v UNION SELECT k FROM w) x ORDER BY 1
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o a derived union with column aliases
+SELECT * FROM (SELECT k FROM v UNION SELECT k FROM w) x (z) ORDER BY z
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o a filtered derived union
+SELECT x.k FROM (SELECT k FROM v UNION SELECT k FROM w) x WHERE x.k > 1 ORDER BY 1
+---- 1
+2
+3
+4
+5
+
+query u count over union all
+SELECT count(*) FROM (SELECT k FROM v UNION ALL SELECT k FROM w) x
+---- 1
+16
+
+query o group by over union all
+SELECT k, count(*) FROM (SELECT k FROM v UNION ALL SELECT k FROM w) x GROUP BY k ORDER BY 1
+---- 2
+1|3
+2|5
+3|1
+4|2
+5|1
+\N|4
+
+query o distinct over union all
+SELECT DISTINCT k FROM (SELECT k FROM v UNION ALL SELECT k FROM w) x ORDER BY 1
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o distinct star over union all
+SELECT DISTINCT * FROM (SELECT k FROM v UNION ALL SELECT k FROM w) x ORDER BY 1
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o a filtered constant union all
+SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 2) s WHERE x > 1 ORDER BY 1
+---- 1
+2
+
+query o a join with a derived union all
+SELECT t.id FROM t JOIN (SELECT k FROM v UNION ALL SELECT k FROM w) x ON t.id = x.k ORDER BY 1
+---- 1
+1
+1
+1
+2
+2
+2
+2
+2
+3
+4
+4
+5
+
+query o a derived ordered and limited union all
+SELECT * FROM (SELECT k FROM v UNION ALL SELECT k FROM w ORDER BY 1 LIMIT 3) x ORDER BY 1
+---- 1
+1
+1
+1
+
+query o a derived except joined to a table
+SELECT * FROM (SELECT k, s FROM v EXCEPT SELECT k, s FROM w) x JOIN w ON x.k = w.k ORDER BY 1, 2, 3, 4
+---- 4
+
+query o a LEFT join to a derived intersect
+SELECT * FROM w LEFT JOIN (SELECT k FROM v INTERSECT SELECT k FROM w) x ON x.k = w.k ORDER BY 1, 2, 3
+---- 3
+1|a|1
+2|b|2
+2|x|2
+4|\N|4
+5|e|\N
+\N|\N|\N
+
+query u a WITH union all used once
+WITH c AS (SELECT k FROM v UNION ALL SELECT k FROM w) SELECT count(*), count(k) FROM c
+---- 2
+16|12
+
+query o a WITH union used twice
+WITH c AS (SELECT k FROM v UNION SELECT k FROM w) SELECT x.k, y.k FROM c x JOIN c y ON x.k = y.k + 1 ORDER BY 1
+---- 2
+2|1
+3|2
+4|3
+5|4
+
+query o a WITH intersect
+WITH c AS (SELECT k FROM v INTERSECT SELECT k FROM w) SELECT * FROM c ORDER BY 1
+---- 1
+1
+2
+4
+\N
+
+query o a WITH except all read twice
+WITH c AS (SELECT k, s FROM v EXCEPT ALL SELECT k, s FROM w) SELECT * FROM c UNION ALL SELECT * FROM c ORDER BY 1, 2
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+2|b
+3|c
+3|c
+\N|d
+\N|d
+\N|\N
+\N|\N
+
+query o a WITH query in a branch
+SELECT k FROM v UNION (WITH c AS (SELECT 7 AS k) SELECT k FROM c) ORDER BY 1
+---- 1
+1
+2
+3
+4
+7
+\N
+
+query o branches reading one WITH query
+WITH c AS MATERIALIZED (SELECT k, s FROM v WHERE k > 1) SELECT k FROM c INTERSECT SELECT k FROM c WHERE s IS NOT NULL ORDER BY 1
+---- 1
+2
+3
+
+query o a union all over p, ordered by every column
+SELECT grp, amt FROM p WHERE grp < 3 UNION ALL SELECT grp, amt FROM p WHERE grp > 2 ORDER BY 1, 2
+---- 2
+1|1.25
+1|2.50
+1|3.75
+1|5.00
+1|6.25
+1|7.50
+2|1.25
+2|2.50
+2|3.75
+2|5.00
+2|13.75
+2|15.00
+2|\N
+3|0.00
+3|1.25
+3|2.50
+3|11.25
+3|12.50
+3|13.75
+3|15.00
+4|0.00
+4|8.75
+4|10.00
+4|11.25
+4|12.50
+4|13.75
+4|15.00
+5|6.25
+5|7.50
+5|8.75
+5|10.00
+5|11.25
+5|12.50
+5|13.75
+6|3.75
+6|5.00
+6|6.25
+6|7.50
+6|10.00
+6|\N
+
+query o an intersect of p's tags
+SELECT tag FROM p WHERE grp = 1 INTERSECT SELECT tag FROM p WHERE grp = 2 ORDER BY 1
+---- 1
+gold
+green
+red
+teal
+
+query o an except all of p's dates
+SELECT dt FROM p EXCEPT ALL SELECT dt FROM p WHERE grp = 1 ORDER BY 1
+---- 1
+2024-01-05
+2024-01-13
+2024-02-11
+2024-02-15
+2024-02-19
+2024-02-23
+2024-02-27
+2024-03-23
+2024-03-27
+2024-03-31
+2024-04-04
+2024-04-08
+2024-05-03
+2024-05-11
+2024-05-19
+2024-06-13
+2024-06-17
+2024-06-25
+2024-06-29
+2024-07-24
+2024-07-28
+2024-08-01
+2024-08-05
+2024-09-07
+2024-09-15
+2024-10-14
+2024-10-18
+2024-10-22
+2024-10-26
+2024-11-24
+2024-11-28
+2024-12-02
+2024-12-06
+\N
+
+query o a WITH union all read twice, so both branches fill its buffer
+WITH c AS (SELECT k FROM v UNION ALL SELECT k FROM w) SELECT x.k, y.k FROM c x JOIN c y ON x.k = y.k ORDER BY 1, 2
+---- 2
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+3|3
+4|4
+4|4
+4|4
+4|4
+5|5
+
+query u a join that isn't an equality, with a union on each side
+SELECT count(*) FROM (SELECT k FROM v UNION ALL SELECT k FROM w) x JOIN (SELECT id FROM u WHERE id < 4 UNION SELECT 3) y ON x.k < y.id
+---- 1
+11
+
+query o a LEFT join to a derived union all
+SELECT w.k, x.k FROM w LEFT JOIN (SELECT k FROM v UNION ALL SELECT k FROM w) x ON x.k = w.k ORDER BY 1, 2
+---- 2
+1|1
+1|1
+1|1
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+4|4
+4|4
+5|5
+\N|\N
+
+query o a derived union all LEFT joined to a table
+SELECT x.k, w.s FROM (SELECT k FROM v UNION ALL SELECT k FROM w) x LEFT JOIN w ON x.k = w.k ORDER BY 1, 2
+---- 2
+1|a
+1|a
+1|a
+2|b
+2|b
+2|b
+2|b
+2|b
+2|x
+2|x
+2|x
+2|x
+2|x
+3|\N
+4|\N
+4|\N
+5|e
+\N|\N
+\N|\N
+\N|\N
+\N|\N
+
+query o a union all whose branch is a derived union all
+SELECT * FROM (SELECT k FROM v UNION ALL SELECT k FROM w) x UNION ALL SELECT k FROM v ORDER BY 1
+---- 1
+1
+1
+1
+1
+1
+2
+2
+2
+2
+2
+2
+2
+2
+3
+3
+4
+4
+4
+5
+\N
+\N
+\N
+\N
+\N
+\N
+\N
+
+query o DISTINCT ON over a derived union
+SELECT DISTINCT ON (k) k, s FROM (SELECT k, s FROM v UNION SELECT k, s FROM w) x ORDER BY k, s
+---- 2
+1|a
+2|b
+3|c
+4|\N
+5|e
+\N|d

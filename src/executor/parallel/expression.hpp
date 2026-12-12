@@ -62,6 +62,19 @@ public:
     [[nodiscard]] virtual const Vector* Direct(const Batch&) const { return nullptr; }
 };
 
+// One column of several layouts, read in one form as CASE types results.
+struct CommonColumn {
+    std::vector<std::unique_ptr<CompiledExpr>> reads;  // one per layout, each giving `type`
+    VType type;
+    uint8_t precision{0};  // a DECIMAL's digits, else 0
+};
+
+// Column `column` of each layout, converted to one form of `result`:
+// integers widen, exact decimals take the largest scale and width, and a
+// double makes doubles. A text column under another result holds only
+// NULLs: an untyped NULL its query left.
+[[nodiscard]] CommonColumn CompileCommonColumn(uint32_t column, const std::vector<const InputLayout*>& layouts, TypeId result);
+
 // expr's values for in's active rows: a bare column's own batch vector, read in place
 // (strings may stay coded), else expr evaluated into out.
 [[nodiscard]] const Vector& ValuesFor(const CompiledExpr& expr, const Batch& in, Vector& out, EvalScratch& scratch);

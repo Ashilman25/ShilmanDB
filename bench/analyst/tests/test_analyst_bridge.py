@@ -286,6 +286,27 @@ def test_real_bridge_derived_table_and_values(tmp_path):
 
 
 @needs_bridge
+def test_real_bridge_set_operations(tmp_path):
+    with mod.Bridge(_tiny(tmp_path)) as b:
+        # A set operation has no join to report; its rows come from both branches.
+        union = b.query("SELECT tk FROM t UNION SELECT uk FROM u ORDER BY 1")
+        assert union["ok"] is True and union["rows"] == [[1], [2], [3], [4]]
+        join = union["profile"]["join"]
+        assert join["tables"] == [] and join["order"] == [] and join["source"] == "single_table"
+        assert union["profile"]["step_rows"] == [] and union["profile"]["scan_rows"] == []
+
+        # INTERSECT ALL keeps a row the smaller number of times, EXCEPT ALL the difference.
+        assert b.query("SELECT uk FROM u INTERSECT ALL SELECT tk FROM t ORDER BY 1")["rows"] == [[1], [2]]
+        assert b.query("SELECT uk FROM u EXCEPT ALL SELECT tk FROM t ORDER BY 1")["rows"] == [[2], [4]]
+
+        # A derived UNION ALL is one slot of the join report.
+        derived = b.query("SELECT x.k, t.tk FROM (SELECT uk AS k FROM u UNION ALL SELECT 3) x JOIN t ON x.k = t.tk ORDER BY 1")
+        assert derived["ok"] is True and derived["rows"] == [[1, 1], [2, 2], [2, 2], [3, 3]]
+        assert derived["profile"]["join"]["tables"] == ["x", "t"]
+        assert b.restarts == 0
+
+
+@needs_bridge
 def test_real_bridge_error_kinds(tmp_path):
     with mod.Bridge(_tiny(tmp_path)) as b:
         assert b.query("SELEC 1")["error"]["kind"] == "parse"

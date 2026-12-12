@@ -636,6 +636,12 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
             if (!item.output) resolver.Expr(item.expr.get(), all);
         }
     }
+    // Over a set operation, once every item resolves, one naming no output is refused.
+    if (stmt.order_by_outputs_only) {
+        for (const auto& item : stmt.order_by) {
+            if (!item.output) throw DatabaseException(sqlstate::kFeatureNotSupported, "invalid UNION/INTERSECT/EXCEPT ORDER BY clause");
+        }
+    }
 
     // GROUP BY: a position, else an input column, else an alias, else an expression.
     stmt.group_by_output.assign(stmt.group_by.size(), std::nullopt);

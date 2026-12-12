@@ -9,6 +9,7 @@
 #include "executor/parallel/materialize.hpp"
 #include "executor/parallel/nested_loop_join.hpp"
 #include "executor/parallel/scan_source.hpp"
+#include "executor/parallel/set_ops.hpp"
 #include "executor/parallel/sort.hpp"
 #include "executor/parallel/values_source.hpp"
 #include "planner/nullability.hpp"
@@ -40,6 +41,7 @@ const char* PlanNodeTypeName(PlanNodeType type) {
         case PlanNodeType::VALUES: return "VALUES";
         case PlanNodeType::MATERIALIZE: return "MATERIALIZE";
         case PlanNodeType::CTE_SCAN: return "CTE_SCAN";
+        case PlanNodeType::SET_OP: return "SET_OP";
     }
     return "UNKNOWN";
 }
@@ -257,12 +259,57 @@ std::pair<uint64_t, uint64_t> LimitRows(const LimitPlanNode& limit) {
 }
 
 // A pipeline being built, the limits inside it, and its operators that may
-// answer HAVE_MORE_OUTPUT.
+// answer HAVE_MORE_OUTPUT. Feeders are a UNION ALL's earlier branches: each
+// shares every operator added after it, and ends in the same sink first.
 struct Building {
     Pipeline pipeline{nullptr, {}, nullptr, {}};
     std::vector<const LimitOperator*> limits;
     std::vector<const Operator*> expanding;
+    std::vector<Building> feeders;
 };
+
+// A set operation's branches in order. UNION ALL takes in UNION ALL
+// children, and UNION any UNION, so their rows meet in one sink.
+// side: 0 left, 1 right of the root.
+void CollectBranches(const SetOpPlanNode& node, std::vector<const PlanNode*>& out, std::vector<int>& sides) {
+    for (size_t i = 0; i < node.children.size(); ++i) {
+        const PlanNode& child = *node.children[i];
+        const auto* inner = child.type == PlanNodeType::SET_OP ? static_cast<const SetOpPlanNode*>(&child) : nullptr;
+        const bool flattens = node.kind == SetOpKind::UNION && inner != nullptr && inner->kind == SetOpKind::UNION && (inner->all || !node.all);
+        if (flattens) {
+            const size_t first = sides.size();
+            CollectBranches(*inner, out, sides);
+            std::fill(sides.begin() + static_cast<std::ptrdiff_t>(first), sides.end(), static_cast<int>(i));
+            continue;
+        }
+        out.push_back(&child);
+        sides.push_back(static_cast<int>(i));
+    }
+}
+
+// A reference bound to column c, owned, for building a predicate over counts.
+std::unique_ptr<Expression> BoundRef(const std::string& name, uint32_t c) {
+    auto ref = std::make_unique<ColumnRef>();
+    ref->column_name = name;
+    ref->bound_index = c;
+    return ref;
+}
+
+// left op right, owned.
+std::unique_ptr<Expression> Binary(BinaryOp::Op op, std::unique_ptr<Expression> left, std::unique_ptr<Expression> right) {
+    auto bin = std::make_unique<BinaryOp>();
+    bin->op = op;
+    bin->left = std::move(left);
+    bin->right = std::move(right);
+    return bin;
+}
+
+// An INTEGER literal, owned.
+std::unique_ptr<Expression> IntegerLiteral(int32_t v) {
+    auto lit = std::make_unique<Literal>();
+    lit->value = Value(v);
+    return lit;
+}
 
 // A buffer's sink, the pipeline that fills it, and its columns as slots:
 // buffer column k is slot k of layout.
@@ -300,13 +347,17 @@ private:
     // expanding its batch would cut that batch short, so every limit must come after.
     // A join's streaming side ends its limits in a buffer, so this never fires.
     void CheckLimitsAboveExpanding() const {
-        const auto& ops = current_.pipeline.operators;
-        const auto position = [&](const Operator* op) { return std::find(ops.begin(), ops.end(), op) - ops.begin(); };
-        for (const LimitOperator* limit : current_.limits) {
-            for (const Operator* op : current_.expanding) {
-                if (position(limit) <= position(op)) throw DatabaseException(sqlstate::kFeatureNotSupported, "the parallel executor can't run a LIMIT below a join");
+        const auto check = [](const Building& building) {
+            const auto& ops = building.pipeline.operators;
+            const auto position = [&](const Operator* op) { return std::find(ops.begin(), ops.end(), op) - ops.begin(); };
+            for (const LimitOperator* limit : building.limits) {
+                for (const Operator* op : building.expanding) {
+                    if (position(limit) <= position(op)) throw DatabaseException(sqlstate::kFeatureNotSupported, "the parallel executor can't run a LIMIT below a join");
+                }
             }
-        }
+        };
+        check(current_);
+        for (const Building& feeder : current_.feeders) check(feeder);
     }
 
     // Compiles node's subtree; returns where node's output columns sit in its batches.
@@ -353,6 +404,8 @@ private:
                 return Materialize(static_cast<const MaterializePlanNode&>(node), needed);
             case PlanNodeType::CTE_SCAN:
                 return CteScan(static_cast<const CteScanPlanNode&>(node), needed);
+            case PlanNodeType::SET_OP:
+                return SetOperation(static_cast<const SetOpPlanNode&>(node), needed);
             default:
                 break;
         }
@@ -485,7 +538,9 @@ private:
         const InputLayout layout = Build(*limit.children[0], needed);
         const auto [count, offset] = LimitRows(limit);
         auto op = std::make_unique<LimitOperator>(count, offset);
+        // Above a UNION ALL its branches share the one counter.
         current_.limits.push_back(op.get());
+        for (Building& feeder : current_.feeders) feeder.limits.push_back(op.get());
         AddOperator(std::move(op), &limit);
         return layout;
     }
@@ -751,11 +806,160 @@ private:
         return out;
     }
 
-    // A watched limit below a join would cut the join's batches short, so a streaming
-    // side's limits end its pipeline in a buffer that stops at them.
-    // The join then reads the buffer back.
+    // UNION ALL: each branch's last pipeline feeds whatever sink ends this one.
+    // The other kinds group the branches' rows in a hash aggregate, all keys.
+    // INTERSECT and EXCEPT count each side's copies of a row, then keep it,
+    // or repeat it under ALL, by those counts; the counts ride on unread.
+    InputLayout SetOperation(const SetOpPlanNode& node, const std::vector<uint32_t>& needed) {
+        if (node.kind == SetOpKind::UNION && node.all) return Branches(node, needed, false);
+
+        const uint32_t width = node.output_schema.GetColumnCount();
+        std::vector<uint32_t> all(width);
+        std::iota(all.begin(), all.end(), 0u);
+        const bool tagged = node.kind != SetOpKind::UNION;
+        const InputLayout in = Branches(node, all, tagged);
+
+        AggregateSpec spec;
+        for (uint32_t c = 0; c < width; ++c) {
+            spec.keys.push_back(CompiledExpr::Compile(BoundColumn(node.output_schema.GetColumn(c).name, c), in));
+            spec.out_types.push_back(spec.keys.back()->Type());
+            spec.key_nullable.push_back(in.slot_nullable[c]);
+        }
+        for (uint32_t t = 0; tagged && t < 2; ++t) {
+            spec.funcs.push_back(Aggregate::Func::SUM_COUNTS);
+            spec.args.push_back(CompiledExpr::Compile(BoundColumn(t == 0 ? "left" : "right", width + t), in));
+            spec.arg_nullable.push_back(0);
+            spec.out_types.push_back(AggregateOutputType(Aggregate::Func::SUM_COUNTS, spec.args.back().get()));
+        }
+
+        // Column c is slot c; under INTERSECT and EXCEPT the counts follow.
+        InputLayout out;
+        out.slot_of_column.resize(width);
+        std::iota(out.slot_of_column.begin(), out.slot_of_column.end(), 0);
+        out.slot_types = spec.out_types;
+        out.slot_precision.assign(in.slot_precision.begin(), in.slot_precision.begin() + width);
+        out.slot_nullable = spec.key_nullable;
+        out.slot_precision.resize(out.slot_types.size(), 0);
+        out.slot_nullable.resize(out.slot_types.size(), 0);
+
+        auto parts = MakeHashAggregate(std::move(spec));
+        const size_t grouped = Close(Own(std::move(parts.first)), &node);
+        SetSource(std::move(parts.second), tagged ? nullptr : &node);  // a tagged node's rows are what its last step hands up
+        current_.pipeline.depends_on.push_back(grouped);
+        if (!tagged) return out;
+
+        InputLayout counted = out;
+        counted.slot_of_column.push_back(static_cast<int>(width));
+        counted.slot_of_column.push_back(static_cast<int>(width + 1));
+        const auto left = [&] { return BoundRef("left", width); };
+        const auto right = [&] { return BoundRef("right", width + 1); };
+        if (!node.all) {
+            // INTERSECT keeps a row both sides hold; EXCEPT one only the left holds.
+            auto kept = Binary(BinaryOp::Op::AND, Binary(BinaryOp::Op::GT, left(), IntegerLiteral(0)),
+                               Binary(node.kind == SetOpKind::INTERSECT ? BinaryOp::Op::GT : BinaryOp::Op::EQ, right(), IntegerLiteral(0)));
+            AddOperator(std::make_unique<FilterOperator>(CompiledExpr::Compile(*kept, counted)), &node);
+            return out;
+        }
+
+        // INTERSECT ALL emits a row min(left, right) times, EXCEPT ALL left - right times.
+        std::unique_ptr<Expression> count;
+        if (node.kind == SetOpKind::INTERSECT) {
+            auto smaller = std::make_unique<CaseExpression>();
+            smaller->when_clauses.emplace_back(Binary(BinaryOp::Op::LT, left(), right()), left());
+            smaller->else_clause = right();
+            count = std::move(smaller);
+        } else {
+            count = Binary(BinaryOp::Op::SUB, left(), right());
+        }
+        out.slot_types.resize(width);
+        out.slot_precision.resize(width);
+        out.slot_nullable.resize(width);
+        auto repeat = std::make_unique<RepeatOperator>(CompiledExpr::Compile(*count, counted), out.slot_types);
+        current_.expanding.push_back(repeat.get());
+        AddOperator(std::move(repeat), &node);
+        return out;
+    }
+
+    // Builds each branch with `columns`, then converts each to one layout:
+    // slot k holds columns[k] in the column's shared type (unless already so).
+    // Tagged, each branch also hands two constant counts: 1, 0 left; 0, 1 right.
+    // A branch's own LIMIT ends its pipeline in a buffer, stopping only that branch.
+    // The last branch's pipeline is the one being built; the others feed first.
+    InputLayout Branches(const SetOpPlanNode& node, const std::vector<uint32_t>& columns, bool tagged) {
+        assert(current_.pipeline.source == nullptr && current_.pipeline.depends_on.empty() && current_.feeders.empty() && "a set operation starts its own pipelines");
+        std::vector<const PlanNode*> branches;
+        std::vector<int> sides;
+        CollectBranches(node, branches, sides);
+
+        std::vector<Building> built;
+        std::vector<InputLayout> layouts;
+        for (const PlanNode* branch : branches) {
+            InputLayout in = Build(*branch, columns);
+            if (!current_.limits.empty()) in = EndLimits(std::move(in), columns);
+            layouts.push_back(std::move(in));
+            built.push_back(std::exchange(current_, Building{}));
+        }
+
+        const uint32_t width = node.output_schema.GetColumnCount();
+        std::vector<const InputLayout*> each;
+        for (const InputLayout& in : layouts) each.push_back(&in);
+        std::vector<std::vector<std::unique_ptr<CompiledExpr>>> reads(branches.size());
+        std::vector<bool> ready(branches.size(), !tagged);
+        InputLayout out;
+        out.slot_of_column.assign(width + (tagged ? 2 : 0), -1);
+        for (size_t k = 0; k < columns.size(); ++k) {
+            const Column& column = node.output_schema.GetColumn(columns[k]);
+            CommonColumn common = CompileCommonColumn(columns[k], each, column.type);
+            uint8_t nullable = column.nullable ? 1 : 0;
+            for (size_t b = 0; b < branches.size(); ++b) {
+                const int slot = layouts[b].slot_of_column[columns[k]];
+                ready[b] = ready[b] && slot == static_cast<int>(k) && layouts[b].slot_types[static_cast<size_t>(slot)] == common.type;
+                nullable |= common.reads[b]->MayBeNull() ? 1 : 0;
+                reads[b].push_back(std::move(common.reads[b]));
+            }
+            out.slot_of_column[columns[k]] = static_cast<int>(k);
+            out.slot_types.push_back(common.type);
+            out.slot_precision.push_back(common.precision);
+            out.slot_nullable.push_back(nullable);
+        }
+        for (uint32_t t = 0; tagged && t < 2; ++t) {
+            out.slot_of_column[width + t] = static_cast<int>(out.slot_types.size());
+            for (size_t b = 0; b < branches.size(); ++b) {
+                const auto tag = IntegerLiteral(sides[b] == static_cast<int>(t) ? 1 : 0);
+                reads[b].push_back(CompiledExpr::Compile(*tag, layouts[b]));
+            }
+            out.slot_types.push_back(reads[0].back()->Type());
+            out.slot_precision.push_back(0);
+            out.slot_nullable.push_back(0);
+        }
+
+        // Charged to nothing: a UNION ALL has no step of its own to charge.
+        for (size_t b = 0; b < branches.size(); ++b) {
+            if (ready[b]) continue;
+            current_ = std::move(built[b]);
+            AddOperator(std::make_unique<ProjectionOperator>(std::move(reads[b])), nullptr);
+            built[b] = std::exchange(current_, Building{});
+        }
+
+        current_ = std::move(built.back());
+        built.pop_back();
+        std::vector<Building> feeders;
+        for (Building& branch : built) {
+            for (Building& feeder : branch.feeders) feeders.push_back(std::move(feeder));
+            branch.feeders.clear();
+            feeders.push_back(std::move(branch));
+        }
+        for (Building& feeder : current_.feeders) feeders.push_back(std::move(feeder));
+        current_.feeders = std::move(feeders);
+        return out;
+    }
+
+    // A watched limit below a join would cut the join's batches short,
+    // and a join streams one pipeline. So a streaming side's limits, or a
+    // UNION ALL's branches, end in a buffer that stops at the limits; the
+    // join then reads it back.
     InputLayout EndLimits(InputLayout in, const std::vector<uint32_t>& columns) {
-        if (current_.limits.empty()) return in;
+        if (current_.limits.empty() && current_.feeders.empty()) return in;
         const Buffer buffer = EndInBuffer(in, columns, nullptr);
         std::vector<uint32_t> all(columns.size());
         std::iota(all.begin(), all.end(), 0u);
@@ -806,7 +1010,15 @@ private:
     }
 
     // Children are built first, so operators land in the order rows pass through them.
+    // Feeders share the operator, so only filters, projections and limits may.
     void AddOperator(std::unique_ptr<Operator> op, const PlanNode* node) {
+        assert((current_.feeders.empty() || dynamic_cast<const FilterOperator*>(op.get()) != nullptr ||
+                dynamic_cast<const ProjectionOperator*>(op.get()) != nullptr || dynamic_cast<const LimitOperator*>(op.get()) != nullptr) &&
+               "only a filter, a projection or a limit is shared by a UNION ALL's pipelines");
+        for (Building& feeder : current_.feeders) {
+            feeder.pipeline.operators.push_back(op.get());
+            feeder.pipeline.operator_nodes.push_back(node);
+        }
         current_.pipeline.operators.push_back(op.get());
         current_.pipeline.operator_nodes.push_back(node);
         plan_.operators.push_back(std::move(op));
@@ -819,8 +1031,13 @@ private:
     }
 
     // Ends a pipeline in sink, charged to node; returns its index in the plan.
+    // Its feeders end in the same sink first, leaving Finalize to it.
     // Every pipeline it depends on was added before it, so the list stays in order.
     size_t Close(Building building, Sink* sink, const PlanNode* node) {
+        for (Building& feeder : building.feeders) {
+            feeder.pipeline.finalizes_sink = false;
+            (void)Close(std::move(feeder), sink, node);
+        }
         assert(building.pipeline.source != nullptr && "a pipeline needs a source");
         building.pipeline.sink = sink;
         building.pipeline.sink_node = node;

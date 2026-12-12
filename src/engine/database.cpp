@@ -59,6 +59,10 @@ namespace {
         case PlanNodeType::VALUES: return "Values";
         case PlanNodeType::MATERIALIZE: return "Materialize " + static_cast<const MaterializePlanNode*>(node)->name;
         case PlanNodeType::CTE_SCAN: return "CteScan " + ScanTable(node);
+        case PlanNodeType::SET_OP: {
+            const auto* op = static_cast<const SetOpPlanNode*>(node);
+            return std::string("SetOp ") + SetOpName(op->kind) + (op->all ? " ALL" : "");
+        }
     }
     return "Unknown";
 }

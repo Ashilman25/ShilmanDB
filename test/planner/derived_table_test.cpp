@@ -433,10 +433,10 @@ TEST_F(ParallelDerivedTablePlanTest, BarePlannerStillRefuses) {
               }),
               "0A000 VALUES isn't supported yet");
 
-    // Set operations wait for their own planning, in derived tables too; WITH plans there.
+    // WITH and set operations plan in derived tables too.
     EXPECT_EQ(SortedRows(Run("SELECT * FROM (WITH c AS (SELECT 1 AS a) SELECT * FROM c) x")), (std::vector<std::string>{"1"}));
-    EXPECT_EQ(StateOf([] { (void)Run("SELECT * FROM (SELECT 1 UNION SELECT 2) x"); }), "0A000 UNION isn't supported yet");
-    EXPECT_EQ(StateOf([] { (void)db_->ExplainJoinOrder("SELECT 1 INTERSECT SELECT 2"); }), "0A000 INTERSECT isn't supported yet");
+    EXPECT_EQ(SortedRows(Run("SELECT * FROM (SELECT 1 UNION SELECT 2) x")), (std::vector<std::string>{"1", "2"}));
+    EXPECT_EQ(StateOf([] { (void)db_->ExplainJoinOrder("SELECT 1 INTERSECT SELECT 2"); }), "no error");
 
     // Postgres's order across FROM items: a duplicate before a later unknown table.
     for (const auto& run : {std::function<void(const std::string&)>([](const std::string& sql) { (void)Run(sql); }),

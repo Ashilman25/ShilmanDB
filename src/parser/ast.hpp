@@ -228,6 +228,7 @@ struct SelectStatement {
     std::unique_ptr<Expression> limit;   // null for none; LIMIT ALL is a NULL literal
     bool fetch{false};                   // the limit was written FETCH FIRST n ROWS ONLY
     std::unique_ptr<Expression> offset;  // null for none
+    bool order_by_outputs_only{false};   // the planner's: ORDER BY over a set operation names outputs only
 
     // A deep copy, name resolution's marks included
     [[nodiscard]] std::unique_ptr<SelectStatement> Clone() const;
@@ -243,6 +244,9 @@ struct CommonTableExpr {
 };
 
 enum class SetOpKind { UNION, INTERSECT, EXCEPT };
+
+// The keyword a set operation is written with: UNION, INTERSECT or EXCEPT.
+[[nodiscard]] const char* SetOpName(SetOpKind kind);
 
 // left UNION / INTERSECT / EXCEPT [ALL] right
 struct SetOp {

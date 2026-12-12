@@ -79,19 +79,6 @@ static bool IsSetOperation(TokenType type) {
     return type == TokenType::UNION || type == TokenType::INTERSECT || type == TokenType::EXCEPT;
 }
 
-// The operator's keyword, for refusals
-static const char* SetOpName(SetOpKind kind) {
-    switch (kind) {
-        case SetOpKind::UNION:
-            return "UNION";
-        case SetOpKind::INTERSECT:
-            return "INTERSECT";
-        case SetOpKind::EXCEPT:
-            return "EXCEPT";
-    }
-    return "?";
-}
-
 // A query in brackets where an expression goes, which isn't built yet
 [[noreturn]] static void RefuseSubquery(const Token& open) {
     throw ParseException(sqlstate::kFeatureNotSupported, "a subquery in an expression isn't supported yet", open.line, open.column);
