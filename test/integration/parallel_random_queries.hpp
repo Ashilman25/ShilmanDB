@@ -422,8 +422,8 @@ private:
         return tables_[t1].cols[c1].name + " = " + tables_[t2].cols[c2].name;
     }
 
-    // Sometimes a second, non-equal condition between two tables rides along. In an ON
-    // it makes the join a nested loop, so only small pairs keep it there.
+    // Sometimes a second, non-equal condition rides along: in the ON for small pairs, else WHERE.
+    // The small-pair cap once kept nested loops cheap; it stays so seeds keep their queries.
     std::string ExtraCondition(int t1, int t2, std::vector<std::string>& where, bool in_on) {
         if (!Chance(rng_, 0.2)) return "";
         const std::string extra = ColumnPair(t1, t2);
@@ -930,7 +930,7 @@ private:
     }
 
     // Plain rows: a few values, or SELECT *. Over a join, * lists columns
-    // in the join's order, which parallel planning may choose differently,
+    // in the join's order, which the database's planner may choose differently,
     // so those answers are compared with columns matched by name.
     void Select(GeneratedQuery& q, const std::string& from, const std::vector<std::string>& where) {
         q.shape += "/select";

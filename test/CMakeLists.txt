@@ -15,8 +15,8 @@ set(NULL_ORACLE_DIR "${CMAKE_SOURCE_DIR}/test/integration/data/null_oracle")
 # The SQL harness's .test files and fixture tables
 set(SQL_TEST_DIR "${CMAKE_SOURCE_DIR}/test/sql")
 
-# The parallel executor's reference in tests: a frozen copy of the old tuple executor.
-# Its objects go into each test that links it.
+# The parallel executor's reference in tests: frozen copies of the old tuple executor
+# and the planner it ran with. Its objects go into each test that links it.
 add_library(shilmandb_reference OBJECT
     reference/aggregate_executor.cpp
     reference/aggregate_state.cpp
@@ -28,6 +28,15 @@ add_library(shilmandb_reference OBJECT
     reference/index_scan_executor.cpp
     reference/limit_executor.cpp
     reference/nested_loop_join_executor.cpp
+    reference/planner/column_usage.cpp
+    reference/planner/cost_model.cpp
+    reference/planner/expression_binder.cpp
+    reference/planner/index_selector.cpp
+    reference/planner/join_graph.cpp
+    reference/planner/join_order_optimizer.cpp
+    reference/planner/name_resolver.cpp
+    reference/planner/nullability.cpp
+    reference/planner/planner.cpp
     reference/profiling_executor.cpp
     reference/projection_executor.cpp
     reference/reference.cpp
@@ -137,6 +146,11 @@ shilmandb_add_test(derived_table_test planner/derived_table_test.cpp)
 target_compile_definitions(derived_table_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt")
 shilmandb_add_test(cte_plan_test planner/cte_plan_test.cpp)
 target_compile_definitions(cte_plan_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt" SQL_TEST_DIR="${SQL_TEST_DIR}")
+shilmandb_add_test(join_edge_list_test planner/join_edge_list_test.cpp)
+target_include_directories(join_edge_list_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(join_edge_list_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt")
+shilmandb_add_test(reference_planner_refusals_test planner/reference_planner_refusals_test.cpp)
+target_link_libraries(reference_planner_refusals_test PRIVATE shilmandb_reference)
 
 # Parallel executor tests
 shilmandb_add_test(parallel_vector_test executor/parallel/vector_test.cpp)
@@ -263,6 +277,7 @@ foreach(reference_user
         parallel_sort_test parallel_nested_loop_join_test parallel_hash_aggregate_test
         parallel_hash_join_test parallel_index_scan_source_test parallel_basic_test
         parallel_differential_test parallel_threads_test parallel_analyze_test parallel_spill_test
-        or_factoring_test plan_dump_test join_order_parity_test planner_test columnar_scan_cost_test)
+        or_factoring_test plan_dump_test join_order_parity_test planner_test columnar_scan_cost_test
+        join_predicate_placement_test columnar_database_test)
     target_link_libraries(${reference_user} PRIVATE shilmandb_reference)
 endforeach()

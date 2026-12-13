@@ -596,4 +596,63 @@ TEST(JoinOrderOptimizerTest, FindBestOrderNoConnectedOrderFallsBack) {
     EXPECT_EQ(order, (std::vector<int>{2, 0, 1}));
 }
 
+// ---------------------------------------------------------------------------
+// The edge list: what the planner hands the search, the cost and the model
+// ---------------------------------------------------------------------------
+TEST(JoinOrderOptimizerTest, EdgesFromClausesReadsWrittenQualifiers) {
+    // a, b (as bb) and c; written qualifiers name the slots.
+    const std::vector<TableRef> tables = {MakeTableRef("a"), MakeTableRef("b", "bb"), MakeTableRef("c")};
+    std::vector<JoinClause> joins;
+    joins.push_back(MakeJoinClause("b", MakeAnd(MakeEquiJoinExpr("a", "k", "bb", "k"), MakeEquiJoinExpr("bb", "j", "c", "j"))));
+    // Written high slot first: kept as (bb, c). Unqualified and same-slot pairs add nothing.
+    joins.push_back(MakeJoinClause("c", MakeAnd(MakeEquiJoinExpr("c", "cm", "bb", "bm"), MakeEquiJoinExpr("c", "x", "a", "x"))));
+    auto bare = MakeEquiJoinExpr("", "k", "c", "k");
+    static_cast<ColumnRef*>(static_cast<BinaryOp*>(bare.get())->left.get())->table_name.reset();
+    joins.push_back(MakeJoinClause("c", MakeAnd(std::move(bare), MakeEquiJoinExpr("a", "y", "a", "z"))));
+
+    const JoinEdgeList list = JoinOrderOptimizer::EdgesFromClauses(tables, joins);
+
+    // One edge per slot pair, in the order first written.
+    ASSERT_EQ(list.equi.size(), 3U);
+    EXPECT_EQ(list.equi[0].slot_a, 0);
+    EXPECT_EQ(list.equi[0].slot_b, 1);
+    EXPECT_EQ(list.equi[0].column_pairs, (std::vector<std::pair<std::string, std::string>>{{"k", "k"}}));
+    EXPECT_EQ(list.equi[1].slot_a, 1);
+    EXPECT_EQ(list.equi[1].slot_b, 2);
+    EXPECT_EQ(list.equi[1].column_pairs, (std::vector<std::pair<std::string, std::string>>{{"j", "j"}, {"bm", "cm"}}));
+    EXPECT_EQ(list.equi[2].slot_a, 0);
+    EXPECT_EQ(list.equi[2].slot_b, 2);
+    EXPECT_EQ(list.equi[2].column_pairs, (std::vector<std::pair<std::string, std::string>>{{"x", "x"}}));
+    EXPECT_EQ(list.connections, (std::vector<TableEdge>{{0, 1}, {0, 2}, {1, 2}}));
+}
+
+TEST(JoinOrderOptimizerTest, FindBestOrderSearchesTheListsConnections) {
+    const auto q = MakeChainQuery();
+    JoinEdgeList list = JoinOrderOptimizer::EdgesFromClauses(q.tables, q.joins);
+    ASSERT_EQ(list.connections, (std::vector<TableEdge>{{0, 1}, {1, 2}}));
+
+    // Connected orders only: c x a is never tried.
+    EXPECT_EQ(JoinOrderOptimizer::FindBestOrder(q.stats, list), (std::vector<int>{2, 1, 0}));
+
+    // No connections: every order competes, as with no edges before.
+    list.connections.clear();
+    EXPECT_EQ(JoinOrderOptimizer::FindBestOrder(q.stats, list), (std::vector<int>{2, 0, 1}));
+}
+
+TEST(JoinOrderOptimizerTest, FeatureVectorReadsOnlyEquiEdges) {
+    const std::vector<TableStats> stats = {MakeStats(1000, {{"id", 500}}), MakeStats(100, {{"id", 50}})};
+
+    // A connection with no column equality: the model never saw such a join.
+    JoinEdgeList list;
+    list.connections = {{0, 1}};
+    auto fv = JoinOrderOptimizer::BuildFeatureVector(stats, list);
+    EXPECT_FLOAT_EQ(fv[18], 0.0f);
+    EXPECT_FLOAT_EQ(fv[19], 0.0f);
+
+    list.equi.push_back(EquiEdge{0, 1, {{"id", "id"}}});
+    fv = JoinOrderOptimizer::BuildFeatureVector(stats, list);
+    EXPECT_FLOAT_EQ(fv[18], 1.0f);
+    EXPECT_FLOAT_EQ(fv[19], 0.1f);
+}
+
 }  // namespace shilmandb

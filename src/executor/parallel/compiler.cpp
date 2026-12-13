@@ -243,12 +243,14 @@ void MarkLeftJoinNullable(InputLayout& layout, const Schema& schema, const JoinS
     for (uint32_t c : sides.right) layout.slot_nullable[static_cast<size_t>(layout.slot_of_column[c + left_count])] = 1;
 }
 
-// The smaller known estimate builds; a tie or an unknown builds the right.
-// Tests may pick the side instead.
+// The smaller known estimate builds; an unknown builds the right, and a tie
+// the side the planner marked. Tests may pick the side instead.
 bool BuildsLeft(const HashJoinPlanNode& join) {
     const int side = HashJoinBuildSideForTest();
     if (side >= 0) return side == 1;
-    return join.est_left_rows >= 0 && join.est_right_rows >= 0 && join.est_left_rows < join.est_right_rows;
+    if (join.est_left_rows < 0 || join.est_right_rows < 0) return false;
+    if (join.est_left_rows != join.est_right_rows) return join.est_left_rows < join.est_right_rows;
+    return join.tie_builds_left;
 }
 
 // A LIMIT's row count and offset, never negative; no limit is the largest uint64_t.
@@ -714,7 +716,7 @@ private:
     }
 
     // The build child runs first, into the join's sink; probe batches stream through
-    // the join. The smaller known estimate builds; a tie or an unknown builds the right.
+    // the join. BuildsLeft picks the side to build.
     // A LEFT join pads left rows no pair kept with NULLs: as they probe
     // when the right builds, after the probe when the left does.
     // Output slots: the needed and residual columns, left ones first.

@@ -9,13 +9,6 @@ namespace shilmandb {
 
 namespace {
 
-struct JoinEdge {
-    int table_a;  // index into tables[], always < table_b
-    int table_b;
-    std::vector<std::pair<std::string, std::string>> column_pairs;  // (col_a, col_b)
-};
-
-
 // The slot a qualifier names: the one with that range name (alias, else table name),
 // else the first whose alias or table name it is.
 auto ResolveTableIndex(const std::optional<std::string>& col_table_name, const std::vector<TableRef>& tables) -> int {
@@ -32,16 +25,16 @@ auto ResolveTableIndex(const std::optional<std::string>& col_table_name, const s
     return -1;
 }
 
-
-void ExtractEquiJoinPairs(const Expression* expr, const std::vector<TableRef>& tables, std::vector<std::tuple<int, std::string, int, std::string>>& pairs) {
+// Adds each qualified `column = column` across two tables in expr's AND chain.
+void ExtractEquiJoinPairs(const Expression* expr, const std::vector<TableRef>& tables, JoinEdgeList& list) {
     if (!expr) return;
 
     const auto* bin = dynamic_cast<const BinaryOp*>(expr);
     if (!bin) return;
 
     if (bin->op == BinaryOp::Op::AND) {
-        ExtractEquiJoinPairs(bin->left.get(), tables, pairs);
-        ExtractEquiJoinPairs(bin->right.get(), tables, pairs);
+        ExtractEquiJoinPairs(bin->left.get(), tables, list);
+        ExtractEquiJoinPairs(bin->right.get(), tables, list);
         return;
     }
 
@@ -51,45 +44,12 @@ void ExtractEquiJoinPairs(const Expression* expr, const std::vector<TableRef>& t
     const auto* right_col = dynamic_cast<const ColumnRef*>(bin->right.get());
     if (!left_col || !right_col) return;
 
-    int left_idx = ResolveTableIndex(left_col->table_name, tables);
-    int right_idx = ResolveTableIndex(right_col->table_name, tables);
+    const int left_idx = ResolveTableIndex(left_col->table_name, tables);
+    const int right_idx = ResolveTableIndex(right_col->table_name, tables);
     if (left_idx < 0 || right_idx < 0 || left_idx == right_idx) return;
 
-
-    if (left_idx < right_idx) {
-        pairs.emplace_back(left_idx, left_col->column_name, right_idx, right_col->column_name);
-    } else {
-        pairs.emplace_back(right_idx, right_col->column_name, left_idx, left_col->column_name);
-    }
-}
-
-
-auto ExtractJoinEdges(const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins) -> std::vector<JoinEdge> {
-    std::vector<std::tuple<int, std::string, int, std::string>> raw_pairs;
-
-    for (const auto& join : joins) {
-        ExtractEquiJoinPairs(join.on_condition.get(), tables, raw_pairs);
-    }
-
-    std::vector<JoinEdge> edges;
-    for (const auto& raw : raw_pairs) {
-        int ta = std::get<0>(raw);
-        const std::string& ca = std::get<1>(raw);
-
-        int tb = std::get<2>(raw);
-        const std::string& cb = std::get<3>(raw);
-
-        auto it = std::find_if(edges.begin(), edges.end(), [ta, tb](const JoinEdge& e) {
-            return e.table_a == ta && e.table_b == tb;
-        });
-
-        if (it != edges.end()) {
-            it->column_pairs.emplace_back(ca, cb);
-        } else {
-            edges.push_back({ta, tb, {{ca, cb}}});
-        }
-    }
-    return edges;
+    AddEquiPair(list, left_idx, left_col->column_name, right_idx, right_col->column_name);
+    AddConnection(list, left_idx, right_idx);
 }
 
 
@@ -102,7 +62,7 @@ auto LookupDistinct(const TableStats& stats, const std::string& col_name) -> uin
 // Walks the join order, calling on_step with the estimated rows after each table joins.
 // keeps_left[slot]: joining that slot keeps every row before it (a LEFT join).
 template <typename OnStep>
-void WalkSteps(const std::vector<int>& order, const std::vector<JoinEdge>& edges, const std::vector<TableStats>& stats, const std::vector<bool>& keeps_left, OnStep&& on_step) {
+void WalkSteps(const std::vector<int>& order, const std::vector<EquiEdge>& edges, const std::vector<TableStats>& stats, const std::vector<bool>& keeps_left, OnStep&& on_step) {
     if (order.empty()) return;
 
     double intermediate = static_cast<double>(stats[order[0]].row_count);
@@ -119,17 +79,17 @@ void WalkSteps(const std::vector<int>& order, const std::vector<JoinEdge>& edges
         bool has_join = false;
 
         for (const auto& edge : edges) {
-            bool a_in_joined = joined.find(edge.table_a) != joined.end();
-            bool b_in_joined = joined.find(edge.table_b) != joined.end();
+            bool a_in_joined = joined.find(edge.slot_a) != joined.end();
+            bool b_in_joined = joined.find(edge.slot_b) != joined.end();
 
-            bool a_is_new = (edge.table_a == new_table);
-            bool b_is_new = (edge.table_b == new_table);
+            bool a_is_new = (edge.slot_a == new_table);
+            bool b_is_new = (edge.slot_b == new_table);
 
             if ((a_in_joined && b_is_new) || (b_in_joined && a_is_new)) {
                 has_join = true;
                 for (const auto& [col_a, col_b] : edge.column_pairs) {
-                    auto v_a = LookupDistinct(stats[edge.table_a], col_a);
-                    auto v_b = LookupDistinct(stats[edge.table_b], col_b);
+                    auto v_a = LookupDistinct(stats[edge.slot_a], col_a);
+                    auto v_b = LookupDistinct(stats[edge.slot_b], col_b);
                     auto max_v = std::max(v_a, v_b);
 
                     if (max_v > 0) {
@@ -151,7 +111,7 @@ void WalkSteps(const std::vector<int>& order, const std::vector<JoinEdge>& edges
 
 // Cost is the sum of every step's row count. Runs once per permutation, so it adds up in place
 // instead of building a vector.
-auto EstimateCostInternal(const std::vector<int>& order, const std::vector<JoinEdge>& edges, const std::vector<TableStats>& stats) -> double {
+auto EstimateCostInternal(const std::vector<int>& order, const std::vector<EquiEdge>& edges, const std::vector<TableStats>& stats) -> double {
     double total_cost = 0.0;
     WalkSteps(order, edges, stats, {}, [&total_cost](double rows) { total_cost += rows; });
     return total_cost;
@@ -160,42 +120,24 @@ auto EstimateCostInternal(const std::vector<int>& order, const std::vector<JoinE
 }  // anonymous namespace
 
 
-
-
-
-
-auto JoinOrderOptimizer::FindBestOrder(const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins, const std::vector<TableStats>& stats, const std::vector<TableEdge>& table_edges) -> std::vector<int> {
-    const auto n = static_cast<int>(tables.size());
-
-    if (n <= 1) {
-        std::vector<int> order(n);
-        std::iota(order.begin(), order.end(), 0);
-        return order;
-    }
-
-    if (n > 6) {
-        std::vector<int> order(n);
-        std::iota(order.begin(), order.end(), 0);
-        return order;
-    }
-
-
-    auto edges = ExtractJoinEdges(tables, joins);
+auto JoinOrderOptimizer::FindBestOrder(const std::vector<TableStats>& stats, const JoinEdgeList& edges) -> std::vector<int> {
+    const auto n = static_cast<int>(stats.size());
 
     std::vector<int> perm(n);
     std::iota(perm.begin(), perm.end(), 0);
+    if (n <= 1 || n > 6) return perm;
 
     // Try connected orders first; if none exists, try every order
     for (const bool connected_only : {true, false}) {
-        if (connected_only && table_edges.empty()) continue;
+        if (connected_only && edges.connections.empty()) continue;
 
         double best_cost = std::numeric_limits<double>::max();
         std::vector<int> best_order;
 
         do {
-            if (connected_only && !IsConnectedOrder(perm, table_edges)) continue;
+            if (connected_only && !IsConnectedOrder(perm, edges.connections)) continue;
 
-            double cost = EstimateCostInternal(perm, edges, stats);
+            double cost = EstimateCostInternal(perm, edges.equi, stats);
             if (cost < best_cost) {
                 best_cost = cost;
                 best_order = perm;
@@ -208,21 +150,18 @@ auto JoinOrderOptimizer::FindBestOrder(const std::vector<TableRef>& tables, cons
     return perm;
 }
 
-auto JoinOrderOptimizer::EstimateCost(const std::vector<int>& order, const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins, const std::vector<TableStats>& stats) -> double {
-    auto edges = ExtractJoinEdges(tables, joins);
-    return EstimateCostInternal(order, edges, stats);
+auto JoinOrderOptimizer::EstimateCost(const std::vector<int>& order, const std::vector<TableStats>& stats, const JoinEdgeList& edges) -> double {
+    return EstimateCostInternal(order, edges.equi, stats);
 }
 
-auto JoinOrderOptimizer::EstimateStepRows(const std::vector<int>& order, const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins, const std::vector<TableStats>& stats, const std::vector<bool>& keeps_left) -> std::vector<double> {
-    const auto edges = ExtractJoinEdges(tables, joins);
-
+auto JoinOrderOptimizer::EstimateStepRows(const std::vector<int>& order, const std::vector<TableStats>& stats, const JoinEdgeList& edges, const std::vector<bool>& keeps_left) -> std::vector<double> {
     std::vector<double> steps;
     steps.reserve(order.size());
-    WalkSteps(order, edges, stats, keeps_left, [&steps](double rows) { steps.push_back(rows); });
+    WalkSteps(order, edges.equi, stats, keeps_left, [&steps](double rows) { steps.push_back(rows); });
     return steps;
 }
 
-auto JoinOrderOptimizer::BuildFeatureVector(const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins, const std::vector<TableStats>& stats) -> std::vector<float> {
+auto JoinOrderOptimizer::BuildFeatureVector(const std::vector<TableStats>& stats, const JoinEdgeList& edges) -> std::vector<float> {
     constexpr int kMaxTables = 6;
     constexpr int kTableFeatures = 3;
     constexpr int kPairFeatures = 2;
@@ -230,7 +169,7 @@ auto JoinOrderOptimizer::BuildFeatureVector(const std::vector<TableRef>& tables,
     constexpr int kTotalFeatures = kMaxTables * kTableFeatures + kNumPairs * kPairFeatures;
 
     std::vector<float> features(kTotalFeatures, 0.0f);
-    const int n = std::min(static_cast<int>(tables.size()), kMaxTables);
+    const int n = std::min(static_cast<int>(stats.size()), kMaxTables);
 
     for (int i = 0; i < n; ++i) {
         features[i * kTableFeatures + 0] = static_cast<float>(std::log(static_cast<double>(stats[i].row_count) + 1.0));
@@ -249,23 +188,22 @@ auto JoinOrderOptimizer::BuildFeatureVector(const std::vector<TableRef>& tables,
     }
 
 
-    auto edges = ExtractJoinEdges(tables, joins);
     int p = 0;
 
     for (int i = 0; i < kMaxTables; ++i) {
         for (int j = i + 1; j < kMaxTables; ++j) {
             const int offset = kMaxTables * kTableFeatures + p * kPairFeatures;
 
-            for (const auto& edge : edges) {
-                if ((edge.table_a == i && edge.table_b == j) || (edge.table_a == j && edge.table_b == i)) {
+            for (const auto& edge : edges.equi) {
+                if ((edge.slot_a == i && edge.slot_b == j) || (edge.slot_a == j && edge.slot_b == i)) {
 
                     features[offset] = 1.0f;
 
                     if (!edge.column_pairs.empty() && i < n && j < n) {
                         const auto& [col_a, col_b] = edge.column_pairs[0];
 
-                        auto v_a = LookupDistinct(stats[edge.table_a], col_a);
-                        auto v_b = LookupDistinct(stats[edge.table_b], col_b);
+                        auto v_a = LookupDistinct(stats[edge.slot_a], col_a);
+                        auto v_b = LookupDistinct(stats[edge.slot_b], col_b);
 
                         auto max_v = std::max(v_a, v_b);
                         auto min_v = std::min(v_a, v_b);
@@ -281,6 +219,31 @@ auto JoinOrderOptimizer::BuildFeatureVector(const std::vector<TableRef>& tables,
     }
 
     return features;
+}
+
+auto JoinOrderOptimizer::EdgesFromClauses(const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins) -> JoinEdgeList {
+    JoinEdgeList list;
+    for (const auto& join : joins) ExtractEquiJoinPairs(join.on_condition.get(), tables, list);
+    SortConnections(list);
+    return list;
+}
+
+auto JoinOrderOptimizer::FindBestOrder(const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins, const std::vector<TableStats>& stats, const std::vector<TableEdge>& edges) -> std::vector<int> {
+    JoinEdgeList list = EdgesFromClauses(tables, joins);
+    list.connections = edges;
+    return FindBestOrder(stats, list);
+}
+
+auto JoinOrderOptimizer::EstimateCost(const std::vector<int>& order, const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins, const std::vector<TableStats>& stats) -> double {
+    return EstimateCost(order, stats, EdgesFromClauses(tables, joins));
+}
+
+auto JoinOrderOptimizer::EstimateStepRows(const std::vector<int>& order, const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins, const std::vector<TableStats>& stats, const std::vector<bool>& keeps_left) -> std::vector<double> {
+    return EstimateStepRows(order, stats, EdgesFromClauses(tables, joins), keeps_left);
+}
+
+auto JoinOrderOptimizer::BuildFeatureVector(const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins, const std::vector<TableStats>& stats) -> std::vector<float> {
+    return BuildFeatureVector(stats, EdgesFromClauses(tables, joins));
 }
 
 }  // namespace shilmandb

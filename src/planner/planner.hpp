@@ -38,7 +38,7 @@ enum class JoinOrderSource { SINGLE_TABLE, CLASSICAL, LEARNED, LEARNED_REJECTED,
 struct JoinOrderInfo {
     std::vector<std::string> tables;    // table name per slot: FROM tables, then JOIN tables, as written
     std::vector<double> est_scan_rows;  // rows each table's own WHERE filters are expected to keep, one per slot
-    std::vector<TableEdge> edges;       // tables tied by an ON condition or a two-table WHERE predicate - each pair is (low, high), sorted, no duplicates
+    std::vector<TableEdge> edges;       // tables tied by a two-table ON or WHERE term, or by a LEFT join's ON - each pair is (low, high), sorted, no duplicates
     std::vector<int> order;
     JoinOrderSource source{JoinOrderSource::SINGLE_TABLE};
     std::vector<int> model_order;       // what the model proposed; empty if it didn't run or failed first
@@ -91,10 +91,10 @@ public:
     // Negative values exist only to force a plan (tests and timing runs).
     void SetColumnarScanCosts(std::optional<ColumnarScanCosts> costs) { columnar_scan_costs_ = costs; }
 
-    // For the parallel executor: two-table WHERE equalities also count as joins when pricing orders.
-    void SetParallelPlanning(bool on) { parallel_planning_ = on; }
-
     [[nodiscard]] auto GetJoinOrderInfo() const -> const JoinOrderInfo& { return join_info_; }
+
+    // The last plan's outermost join edges: what its search, estimates and model read.
+    [[nodiscard]] auto GetJoinEdges() const -> const JoinEdgeList& { return join_edges_; }
 
     // Raw pointers into the last plan, so they're only valid while that plan lives.
     // Step k is the node whose output is the join result after k + 1 tables.
@@ -141,7 +141,6 @@ private:
     Catalog* catalog_;
     ScanCosts scan_costs_{};
     std::optional<ColumnarScanCosts> columnar_scan_costs_;
-    bool parallel_planning_{false};
 
 #ifdef SHILMANDB_HAS_LIBTORCH
     LearnedJoinOptimizer* learned_optimizer_{nullptr};
@@ -149,6 +148,7 @@ private:
 
     std::optional<std::vector<int>> forced_order_;
     JoinOrderInfo join_info_;
+    JoinEdgeList join_edges_;
     std::vector<const PlanNode*> step_nodes_;
     std::vector<const PlanNode*> scan_nodes_;
     uint32_t next_id_{1};  // the next Column::id; one counter for every level of a plan

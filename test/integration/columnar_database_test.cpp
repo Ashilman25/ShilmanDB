@@ -17,6 +17,7 @@
 #include "engine/database.hpp"
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 #include "storage/columnar/bulk_loader.hpp"
 #include "storage/disk_manager.hpp"
 #include "storage/slotted_page.hpp"
@@ -342,14 +343,9 @@ std::vector<std::string> RowsOf(Database& db, const std::string& sql) {
     return rows;
 }
 
-// How a planner with parallel planning off orders the joins of sql.
-JoinOrderInfo SerialJoinOrder(Database& db, const std::string& sql) {
-    Parser parser(sql);
-    auto stmt = parser.Parse();
-    Planner planner(db.GetCatalog());
-    planner.SetScanCosts(db.GetScanCosts());
-    (void)planner.Plan(std::move(*stmt));
-    return planner.GetJoinOrderInfo();
+// How the frozen reference, tuple mode's planner, orders the joins of sql.
+JoinOrderInfo ReferenceJoinOrder(const Database& db, const std::string& sql) {
+    return reference::Plan(db, sql).join;
 }
 
 // Loads and queries that name no storage and no mode.
@@ -406,13 +402,13 @@ TEST_F(DatabaseDefaultsTest, PlainExplainPlansAsParallel) {
     const Schema right({Column("c", ColumnType::Integer()), Column("d", ColumnType::Integer())});
     db.LoadTable("r", right, WriteTbl("right", IntLines(50)), Columnar());
 
-    // Parallel planning counts a WHERE equality as a join edge;
-    // serial planning prices it as a cross product.
+    // Default options plan as the database's planner, which counts a WHERE equality
+    // as a join edge; the reference's planner prices it as a cross product.
     const std::string sql = "SELECT a, d FROM l, r WHERE a = c";
     QueryOptions parallel;
     parallel.mode = ExecutionMode::PARALLEL;
     const JoinOrderInfo want = db.ExplainJoinOrder(sql, parallel);
-    ASSERT_NE(SerialJoinOrder(db, sql).est_step_rows, want.est_step_rows) << "the check can't tell the two plannings apart";
+    ASSERT_NE(ReferenceJoinOrder(db, sql).est_step_rows, want.est_step_rows) << "the check can't tell the two plannings apart";
 
     EXPECT_EQ(db.ExplainJoinOrder(sql).est_step_rows, want.est_step_rows);
 }

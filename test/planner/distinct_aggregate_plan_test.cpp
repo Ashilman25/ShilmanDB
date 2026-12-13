@@ -75,7 +75,6 @@ void CollectIds(const PlanNode& node, std::vector<uint32_t>& ids) {
 
 const std::string kTwoArguments = "0A000 a second DISTINCT aggregate argument isn't supported yet";
 const std::string kPlainAvg = "0A000 AVG without DISTINCT beside a DISTINCT aggregate isn't supported yet";
-const std::string kBareRefusal = "0A000 DISTINCT inside an aggregate isn't supported yet";
 
 }  // namespace
 
@@ -110,14 +109,6 @@ protected:
     [[nodiscard]] std::unique_ptr<PlanNode> PlanOf(const std::string& sql) const {
         Planner planner = db_->MakePlanner(QueryOptions{});
         return planner.Plan(std::move(*Parser(sql).Parse()));
-    }
-
-    // What a bare planner, the frozen reference's, does with sql.
-    [[nodiscard]] std::string BareErrorOf(const std::string& sql) const {
-        return StateOf([&] {
-            Planner bare(db_->GetCatalog());
-            (void)bare.Plan(std::move(*Parser(sql).Parse()));
-        });
     }
 };
 
@@ -230,7 +221,7 @@ TEST_F(ParallelDistinctAggregatePlanTest, EmptyInput) {
 }
 
 // Two distinct arguments and a plain AVG beside a distinct aggregate are refused,
-// after the errors Postgres raises first; a bare planner refuses every distinct aggregate.
+// after the errors Postgres raises first.
 TEST_F(ParallelDistinctAggregatePlanTest, RefusedShapes) {
     const std::pair<std::string, std::string> refused[] = {
         {"SELECT COUNT(DISTINCT k), COUNT(DISTINCT b) FROM t", kTwoArguments},
@@ -250,11 +241,6 @@ TEST_F(ParallelDistinctAggregatePlanTest, RefusedShapes) {
     // Allowed: AVG(DISTINCT x), and one argument written two ways.
     EXPECT_EQ(ErrorOf("SELECT AVG(DISTINCT b), COUNT(DISTINCT b), SUM(b) FROM t"), "no error");
     EXPECT_EQ(ErrorOf("SELECT COUNT(DISTINCT k), SUM(DISTINCT t.k) FROM t"), "no error");
-
-    for (const std::string sql : {"SELECT COUNT(DISTINCT b) FROM t", "SELECT k, SUM(DISTINCT b) FROM t GROUP BY k",
-                                  "SELECT k FROM t GROUP BY k HAVING COUNT(DISTINCT b) > 1", "SELECT COUNT(DISTINCT k), COUNT(DISTINCT b) FROM t"}) {
-        EXPECT_EQ(BareErrorOf(sql), kBareRefusal) << sql;
-    }
 }
 
 // Distinct aggregates in HAVING, ORDER BY and DISTINCT ON keys are rewritten too.
@@ -263,7 +249,6 @@ TEST_F(ParallelDistinctAggregatePlanTest, EveryPlaceAnAggregateStands) {
     EXPECT_EQ(Rows("SELECT k FROM t GROUP BY k ORDER BY COUNT(DISTINCT b) DESC, k"), (std::vector<std::string>{"1", "3", "NULL", "2"}));
     EXPECT_EQ(Rows("SELECT DISTINCT ON (COUNT(DISTINCT b)) COUNT(DISTINCT b), k FROM t GROUP BY k ORDER BY COUNT(DISTINCT b), k"),
               (std::vector<std::string>{"0|2", "1|3", "2|1"}));
-    EXPECT_EQ(BareErrorOf("SELECT DISTINCT ON (COUNT(DISTINCT b)) k FROM t GROUP BY k"), "0A000 DISTINCT ON isn't supported yet");
 }
 
 }  // namespace shilmandb

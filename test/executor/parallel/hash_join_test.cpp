@@ -573,19 +573,25 @@ TEST_F(ParallelHashJoinTest, BuildEitherSide) {
         EXPECT_EQ(Difference(c.result, want), "") << "build_left " << build_left;
     }
 
-    // The estimates decide: the smaller known side builds; a tie or an unknown builds right.
-    const auto builds_left = [&](double left, double right) {
+    // The estimates decide: the smaller known side builds; an unknown builds right;
+    // a tie builds left only when the planner marked it.
+    const auto builds_left = [&](double left, double right, bool tie_builds_left = false) {
         auto root = Plan(sql);
         HashJoinPlanNode* join = TopHashJoin(root.get());
         join->est_left_rows = left;
         join->est_right_rows = right;
+        join->tie_builds_left = tie_builds_left;
         return RunPlan(*root).top.build_left;
     };
     EXPECT_TRUE(builds_left(5.0, 6.0));
     EXPECT_FALSE(builds_left(6.0, 5.0));
-    EXPECT_FALSE(builds_left(5.0, 5.0));
+    EXPECT_FALSE(builds_left(5.0, 5.0, false));
+    EXPECT_TRUE(builds_left(5.0, 5.0, true));
     EXPECT_FALSE(builds_left(-1.0, 5.0));
     EXPECT_FALSE(builds_left(5.0, -1.0));
+    // The mark only breaks a tie: a smaller estimate or an unknown still decides.
+    EXPECT_FALSE(builds_left(6.0, 5.0, true));
+    EXPECT_FALSE(builds_left(-1.0, -1.0, true));
 
     // Hand-fed: the same pairs whichever side builds; the left side's slots come first.
     const std::vector<std::pair<int64_t, int64_t>> build_rows = {{1, 100}, {2, 200}, {2, 201}, {4, 400}};

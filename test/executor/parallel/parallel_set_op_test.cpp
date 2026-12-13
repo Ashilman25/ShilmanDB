@@ -863,8 +863,8 @@ TEST_F(ParallelSetOpTest, PlanReportAndEstimates) {
     EXPECT_EQ(result.profile.operators[0].rows, result.tuples.size());
 }
 
-// The bare planner, the frozen reference's, and Parse() still refuse set operations.
-TEST_F(ParallelSetOpTest, BarePlannerStillRefuses) {
+// Parse(), the frozen reference's entry, still refuses set operations; the database plans them.
+TEST_F(ParallelSetOpTest, ParseStillRefusesSetOperations) {
     const auto state = [](const std::function<void()>& run) {
         try {
             run();
@@ -874,16 +874,6 @@ TEST_F(ParallelSetOpTest, BarePlannerStillRefuses) {
         return std::string("no error");
     };
     EXPECT_EQ(state([] { (void)Parser("SELECT l_k FROM l UNION SELECT r_k FROM rt").Parse(); }), "0A000 UNION isn't supported yet");
-    EXPECT_EQ(state([] {
-                  Planner planner(db_->GetCatalog());
-                  (void)planner.PlanQuery(std::move(*Parser("SELECT l_k FROM l INTERSECT SELECT r_k FROM rt").ParseQuery()), CteScope{});
-              }),
-              "0A000 INTERSECT isn't supported yet");
-    EXPECT_EQ(state([] {
-                  Planner planner(db_->GetCatalog());
-                  (void)planner.PlanQuery(std::move(*Parser("SELECT * FROM (SELECT 1 EXCEPT SELECT 2) x").ParseQuery()), CteScope{});
-              }),
-              "0A000 a subquery in FROM isn't supported yet");
     EXPECT_EQ(state([] { (void)db_->ExplainJoinOrder("SELECT l_k FROM l EXCEPT SELECT r_k FROM rt"); }), "no error");
 }
 

@@ -221,7 +221,6 @@ Planner Database::MakePlanner(const QueryOptions& options) const {
         planner.SetForcedJoinOrder(*options.forced_join_order);
     }
     planner.SetScanCosts(GetScanCosts());
-    planner.SetParallelPlanning(true);
     planner.SetColumnarScanCosts(GetColumnarScanCosts());
     return planner;
 }

@@ -412,26 +412,11 @@ TEST_F(ParallelDerivedTablePlanTest, ValuesRowsWithColumns) {
     EXPECT_EQ(SortedRows(Run("VALUES ('x'), (CASE WHEN 1 = 1 THEN 'y' END)")), (std::vector<std::string>{"x", "y"}));
 }
 
-// The database plans derived tables and VALUES; the bare planner, the frozen
-// reference's, still refuses them, and Parse() still refuses a VALUES statement.
-TEST_F(ParallelDerivedTablePlanTest, BarePlannerStillRefuses) {
-    const auto bare = [](const std::string& sql) {
-        return StateOf([&] {
-            Planner planner(db_->GetCatalog());
-            (void)planner.Plan(std::move(*Parser(sql).Parse()));
-        });
-    };
-    EXPECT_EQ(bare("SELECT * FROM (SELECT k FROM small) x"), "0A000 a subquery in FROM isn't supported yet");
-    EXPECT_EQ(bare("SELECT * FROM (VALUES (1)) v"), "0A000 VALUES isn't supported yet");
-    EXPECT_EQ(bare("SELECT x.q FROM big x (q) WHERE x.q < 3"), "0A000 column aliases on a table isn't supported yet");
-    EXPECT_EQ(bare("SELECT 1 FROM small, big AS x (q) JOIN nope ON true"), "0A000 column aliases on a table isn't supported yet");
+// Column aliases on a table, and WITH and set operations inside derived tables, plan;
+// Parse() still refuses VALUES, and FROM items are reached in Postgres's order.
+TEST_F(ParallelDerivedTablePlanTest, ColumnAliasesAndFromItemOrder) {
     EXPECT_EQ(SortedRows(Run("SELECT x.q FROM big x (q) WHERE x.q < 3")), (std::vector<std::string>{"1", "2"}));
     EXPECT_EQ(StateOf([] { (void)Parser("VALUES (1)").Parse(); }), "0A000 VALUES isn't supported yet");
-    EXPECT_EQ(StateOf([] {
-                  Planner planner(db_->GetCatalog());
-                  (void)planner.PlanQuery(std::move(*Parser("VALUES (1)").ParseQuery()), CteScope{});
-              }),
-              "0A000 VALUES isn't supported yet");
 
     // WITH and set operations plan in derived tables too.
     EXPECT_EQ(SortedRows(Run("SELECT * FROM (WITH c AS (SELECT 1 AS a) SELECT * FROM c) x")), (std::vector<std::string>{"1"}));
@@ -439,14 +424,8 @@ TEST_F(ParallelDerivedTablePlanTest, BarePlannerStillRefuses) {
     EXPECT_EQ(StateOf([] { (void)db_->ExplainJoinOrder("SELECT 1 INTERSECT SELECT 2"); }), "no error");
 
     // Postgres's order across FROM items: a duplicate before a later unknown table.
-    for (const auto& run : {std::function<void(const std::string&)>([](const std::string& sql) { (void)Run(sql); }),
-                            std::function<void(const std::string&)>([&](const std::string& sql) {
-                                Planner planner(db_->GetCatalog());
-                                (void)planner.Plan(std::move(*Parser(sql).Parse()));
-                            })}) {
-        EXPECT_EQ(StateOf([&] { run("SELECT 1 FROM small, small, nope"); }), "42712 table name \"small\" specified more than once");
-        EXPECT_EQ(StateOf([&] { run("SELECT 1 FROM nope, small, small"); }), "42P01 Table not found: nope");
-    }
+    EXPECT_EQ(StateOf([] { (void)Run("SELECT 1 FROM small, small, nope"); }), "42712 table name \"small\" specified more than once");
+    EXPECT_EQ(StateOf([] { (void)Run("SELECT 1 FROM nope, small, small"); }), "42P01 Table not found: nope");
 }
 
 }  // namespace shilmandb

@@ -388,10 +388,9 @@ TEST_F(ParallelBasicTest, ColumnFreeWhereOnOneTable) {
         ASSERT_EQ(below->type, PlanNodeType::VALUES) << k.sql;
         EXPECT_TRUE(static_cast<const ValuesPlanNode&>(*below).rows.empty()) << k.sql;
 
-        Planner bare(db_->GetCatalog());
-        const auto reference = bare.Plan(std::move(*Parser(k.sql).Parse()));
-        ASSERT_EQ(reference->children[0]->type, PlanNodeType::FILTER) << k.sql;
-        EXPECT_EQ(test::ExprText(static_cast<const FilterPlanNode&>(*reference->children[0]).predicate.get()), k.predicate) << k.sql;
+        const auto frozen = reference::Plan(*db_, k.sql).plan;
+        ASSERT_EQ(frozen->children[0]->type, PlanNodeType::FILTER) << k.sql;
+        EXPECT_EQ(test::ExprText(static_cast<const FilterPlanNode&>(*frozen->children[0]).predicate.get()), k.predicate) << k.sql;
     }
 }
 
@@ -471,8 +470,8 @@ TEST_F(ParallelBasicTest, IntendedDifferenceIntegerBigintCaseIsBigint) {
 }
 
 // SELECT * lists columns in FROM order, Postgres's, whatever order the joins run in.
-// The reference's cross-product pricing starts with ja and jb; parallel planning counts
-// the keys and starts with jb and jc. Before names resolved, * followed each join order.
+// The reference's cross-product pricing starts with ja and jb; the database's planner
+// counts the keys and starts with jb and jc. Before names resolved, * followed each join order.
 TEST_F(ParallelBasicTest, SelectStarJoinColumnsInFromOrder) {
     std::string ja;
     std::string jb;

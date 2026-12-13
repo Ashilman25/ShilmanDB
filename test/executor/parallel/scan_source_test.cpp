@@ -483,10 +483,9 @@ protected:
     // Plans a query on db's table and finds the filter above the scan.
     static PlannedFilter PlanFilter(const std::string& where, Database& db, const std::string& table) {
         auto stmt = Parser("SELECT * FROM " + table + " WHERE " + where).Parse();
-        Planner planner(db.GetCatalog());
         PlannedFilter out;
         out.db = &db;
-        out.plan = planner.Plan(std::move(*stmt));
+        out.plan = db.MakePlanner(QueryOptions{}).Plan(std::move(*stmt));
         for (const PlanNode* n = out.plan.get(); n != nullptr && !n->children.empty(); n = n->children[0].get()) {
             if (n->type == PlanNodeType::FILTER && n->children[0]->type == PlanNodeType::SEQ_SCAN) {
                 out.predicate = static_cast<const FilterPlanNode*>(n)->predicate.get();

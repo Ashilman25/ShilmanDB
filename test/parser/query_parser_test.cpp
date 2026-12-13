@@ -686,7 +686,7 @@ TEST(QueryParserTest, ParseRefusesWhatOneSelectCantHold) {
         EXPECT_EQ(ParseError(sql).substr(0, 5), "42601") << sql;
     }
 
-    // Subqueries and VALUES lists in FROM stay in the one SELECT; the planners refuse them.
+    // Subqueries and VALUES lists in FROM stay in the one SELECT; the reference's planner refuses them.
     auto stmt = Parser("SELECT * FROM (SELECT 1) x, (VALUES (1)) v JOIN (SELECT 2) y ON true").Parse();
     ASSERT_EQ(stmt->from_clause.size(), 2u);
     EXPECT_EQ(stmt->from_clause[0].kind, TableRefKind::DERIVED);
@@ -694,11 +694,30 @@ TEST(QueryParserTest, ParseRefusesWhatOneSelectCantHold) {
     EXPECT_EQ(stmt->joins[0].right_table.kind, TableRefKind::DERIVED);
 }
 
+// Parse() refuses the shapes one SELECT can't hold, each with 0A000 and its exact text;
+// the frozen reference planner refuses the rest.
+TEST(QueryParserTest, ParseRefusesShapesTheReferenceCannotPlan) {
+    const std::pair<std::string, std::string> cases[] = {
+        {"WITH c AS (SELECT a FROM t) SELECT a FROM c", "0A000 WITH isn't supported yet"},
+        {"SELECT a FROM t UNION SELECT a FROM u", "0A000 UNION isn't supported yet"},
+        {"SELECT a FROM t INTERSECT SELECT a FROM u", "0A000 INTERSECT isn't supported yet"},
+        {"SELECT a FROM t EXCEPT SELECT a FROM u", "0A000 EXCEPT isn't supported yet"},
+        {"VALUES (1), (2)", "0A000 VALUES isn't supported yet"},
+        {"SELECT a FROM t WHERE a IN (SELECT a FROM u)", SubqueryError(28)},
+        {"SELECT (SELECT 1) FROM t", SubqueryError(8)},
+        {"SELECT * FROM t RIGHT JOIN u ON t.a = u.a", "0A000 Parse error at line 1, column 17: RIGHT JOIN isn't supported yet"},
+        {"SELECT * FROM t RIGHT OUTER JOIN u ON t.a = u.a", "0A000 Parse error at line 1, column 17: RIGHT JOIN isn't supported yet"},
+        {"SELECT * FROM t FULL JOIN u ON t.a = u.a", "0A000 Parse error at line 1, column 17: FULL JOIN isn't supported yet"},
+        {"SELECT * FROM t FULL OUTER JOIN u ON t.a = u.a", "0A000 Parse error at line 1, column 17: FULL JOIN isn't supported yet"},
+    };
+    for (const auto& [sql, error] : cases) EXPECT_EQ(ParseError(sql), error) << sql;
+}
+
 // -----------------------------------------------------------------------
-// The database and the planners
+// The database's planner
 // -----------------------------------------------------------------------
 
-class QueryShapesRefusedTest : public ::testing::Test {
+class QueryShapesDatabaseTest : public ::testing::Test {
 protected:
     std::string file_;
     std::unique_ptr<Database> db_;
@@ -726,21 +745,13 @@ protected:
         return ErrorOf([&] { (void)db_->ExplainJoinOrder(sql); });
     }
 
-    // A bare planner over Parse(), as the test reference plans.
-    std::string Bare(const std::string& sql) const {
-        return ErrorOf([&] {
-            Planner planner(db_->GetCatalog());
-            (void)planner.Plan(std::move(*Parser(sql).Parse()));
-        });
-    }
-
     // The plan the database's planner makes from Parse().
     std::string PlanText(const std::string& sql) const {
         return test::DumpPlan(*db_->MakePlanner(QueryOptions{}).Plan(std::move(*Parser(sql).Parse())));
     }
 };
 
-TEST_F(QueryShapesRefusedTest, TheDatabaseRefusesShapesItCantPlanYet) {
+TEST_F(QueryShapesDatabaseTest, TheDatabaseRefusesShapesItCantPlanYet) {
     // The parser's own errors.
     const std::pair<std::string, std::string> cases[] = {
         {"WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r", "0A000 Parse error at line 1, column 1: WITH RECURSIVE isn't supported yet"},
@@ -750,102 +761,80 @@ TEST_F(QueryShapesRefusedTest, TheDatabaseRefusesShapesItCantPlanYet) {
     for (const auto& [sql, error] : cases) {
         EXPECT_EQ(Run(sql), error) << sql;
         EXPECT_EQ(Explain(sql), error) << sql;
-        EXPECT_EQ(Bare(sql), error) << sql;
     }
 }
 
-TEST_F(QueryShapesRefusedTest, OnlyTheBarePlannerRefusesSetOperations) {
+TEST_F(QueryShapesDatabaseTest, TheDatabasePlansSetOperations) {
     const std::string unloaded = "55000 table 't' was created but never loaded";
     struct Case {
         std::string sql;
         std::string run;      // ExecuteSQL's outcome
         std::string explain;  // ExplainJoinOrder's
-        std::string bare;     // a bare planner's, over Parse()
     };
     const Case cases[] = {
-        {"SELECT a FROM t UNION SELECT b FROM t", unloaded, "no error", "0A000 UNION isn't supported yet"},
-        {"SELECT a FROM t INTERSECT SELECT b FROM t", unloaded, "no error", "0A000 INTERSECT isn't supported yet"},
-        {"SELECT a FROM t EXCEPT ALL SELECT b FROM t", unloaded, "no error", "0A000 EXCEPT isn't supported yet"},
-        {"SELECT 1 UNION ALL SELECT 2 ORDER BY 1", "no error", "no error", "0A000 UNION isn't supported yet"},
-        // Inside a subquery in FROM the bare planner refuses the subquery itself first.
-        {"SELECT * FROM t, (SELECT a FROM t UNION SELECT b FROM t) x", unloaded, "no error", "0A000 a subquery in FROM isn't supported yet"},
-        {"SELECT * FROM (SELECT 1 EXCEPT SELECT 2) x JOIN t ON true", unloaded, "no error", "0A000 a subquery in FROM isn't supported yet"},
+        {"SELECT a FROM t UNION SELECT b FROM t", unloaded, "no error"},
+        {"SELECT a FROM t INTERSECT SELECT b FROM t", unloaded, "no error"},
+        {"SELECT a FROM t EXCEPT ALL SELECT b FROM t", unloaded, "no error"},
+        {"SELECT 1 UNION ALL SELECT 2 ORDER BY 1", "no error", "no error"},
+        {"SELECT * FROM t, (SELECT a FROM t UNION SELECT b FROM t) x", unloaded, "no error"},
+        {"SELECT * FROM (SELECT 1 EXCEPT SELECT 2) x JOIN t ON true", unloaded, "no error"},
     };
     for (const Case& c : cases) {
         EXPECT_EQ(Run(c.sql), c.run) << c.sql;
         EXPECT_EQ(Explain(c.sql), c.explain) << c.sql;
-        EXPECT_EQ(Bare(c.sql), c.bare) << c.sql;
     }
-
-    // A bare planner refuses a set operation at any level of a whole query.
-    const auto bare_query = [&](const std::string& sql) {
-        return ErrorOf([&] {
-            Planner planner(db_->GetCatalog());
-            (void)planner.PlanQuery(std::move(*Parser(sql).ParseQuery()), CteScope{});
-        });
-    };
-    EXPECT_EQ(bare_query("SELECT 1 INTERSECT SELECT 2"), "0A000 INTERSECT isn't supported yet");
-    EXPECT_EQ(bare_query("SELECT 1 EXCEPT SELECT 2 UNION SELECT 3"), "0A000 UNION isn't supported yet");
 }
 
-TEST_F(QueryShapesRefusedTest, OnlyTheBarePlannerRefusesSubqueriesAndValuesInFrom) {
-    const std::string subquery = "0A000 a subquery in FROM isn't supported yet";
-    const std::string values = "0A000 VALUES isn't supported yet";
+TEST_F(QueryShapesDatabaseTest, TheDatabasePlansSubqueriesAndValuesInFrom) {
     const std::string unloaded = "55000 table 't' was created but never loaded";
     struct Case {
         std::string sql;
         std::string run;      // ExecuteSQL's outcome
         std::string explain;  // ExplainJoinOrder's
-        std::string bare;     // a bare planner's, over Parse()
     };
     const Case cases[] = {
-        {"VALUES (1, 2)", "no error", "no error", values},
-        {"SELECT * FROM (SELECT 1)", "no error", "no error", subquery},
-        {"SELECT * FROM (VALUES (1)) v (k)", "no error", "no error", values},
-        {"SELECT * FROM (SELECT a FROM t) x", unloaded, "no error", subquery},
-        {"SELECT * FROM t JOIN (SELECT a FROM t) x ON t.a = x.a", unloaded, "no error", subquery},
-        {"SELECT * FROM t LEFT JOIN (VALUES (1)) v (k) ON t.a = v.k", unloaded, "no error", values},
-        {"SELECT * FROM (VALUES (1)) v, (SELECT 1) x", "no error", "no error", values},
-        {"SELECT * FROM t JOIN (SELECT 1) x ON true JOIN (VALUES (1)) v ON true", unloaded, "no error", subquery},
-        // The database reaches FROM items in order, as Postgres does; the bare planner
-        // refuses before any table lookup.
-        {"SELECT * FROM nope, (SELECT 1) x", "42P01 Table not found: nope", "42P01 Table not found: nope", subquery},
-        {"SELECT * FROM (SELECT 1) x JOIN nope ON true", "42P01 Table not found: nope", "42P01 Table not found: nope", subquery},
-        {"SELECT zz FROM t, (VALUES (1)) v", "42703 column \"zz\" does not exist", "42703 column \"zz\" does not exist", values},
+        {"VALUES (1, 2)", "no error", "no error"},
+        {"SELECT * FROM (SELECT 1)", "no error", "no error"},
+        {"SELECT * FROM (VALUES (1)) v (k)", "no error", "no error"},
+        {"SELECT * FROM (SELECT a FROM t) x", unloaded, "no error"},
+        {"SELECT * FROM t JOIN (SELECT a FROM t) x ON t.a = x.a", unloaded, "no error"},
+        {"SELECT * FROM t LEFT JOIN (VALUES (1)) v (k) ON t.a = v.k", unloaded, "no error"},
+        {"SELECT * FROM (VALUES (1)) v, (SELECT 1) x", "no error", "no error"},
+        {"SELECT * FROM t JOIN (SELECT 1) x ON true JOIN (VALUES (1)) v ON true", unloaded, "no error"},
+        // The database reaches FROM items in order, as Postgres does.
+        {"SELECT * FROM nope, (SELECT 1) x", "42P01 Table not found: nope", "42P01 Table not found: nope"},
+        {"SELECT * FROM (SELECT 1) x JOIN nope ON true", "42P01 Table not found: nope", "42P01 Table not found: nope"},
+        {"SELECT zz FROM t, (VALUES (1)) v", "42703 column \"zz\" does not exist", "42703 column \"zz\" does not exist"},
     };
     for (const Case& c : cases) {
         EXPECT_EQ(Run(c.sql), c.run) << c.sql;
         EXPECT_EQ(Explain(c.sql), c.explain) << c.sql;
-        EXPECT_EQ(Bare(c.sql), c.bare) << c.sql;
     }
 }
 
-TEST_F(QueryShapesRefusedTest, OnlyTheBarePlannerRefusesWith) {
-    const std::string with = "0A000 WITH isn't supported yet";
+TEST_F(QueryShapesDatabaseTest, TheDatabasePlansWith) {
     const std::string unloaded = "55000 table 't' was created but never loaded";
     struct Case {
         std::string sql;
         std::string run;      // ExecuteSQL's outcome
         std::string explain;  // ExplainJoinOrder's
-        std::string bare;     // a bare planner's, over Parse()
     };
     const Case cases[] = {
-        {"WITH c AS (SELECT a FROM t) SELECT a FROM c", unloaded, "no error", with},
-        {"WITH c AS (SELECT 1 AS a) SELECT a FROM c", "no error", "no error", with},
+        {"WITH c AS (SELECT a FROM t) SELECT a FROM c", unloaded, "no error"},
+        {"WITH c AS (SELECT 1 AS a) SELECT a FROM c", "no error", "no error"},
         // Unused, it never reads t.
-        {"WITH c AS (SELECT a FROM t) SELECT 1", "no error", "no error", with},
-        {"SELECT * FROM (WITH c AS (SELECT a FROM t) SELECT a FROM c) x", unloaded, "no error", "0A000 a subquery in FROM isn't supported yet"},
+        {"WITH c AS (SELECT a FROM t) SELECT 1", "no error", "no error"},
+        {"SELECT * FROM (WITH c AS (SELECT a FROM t) SELECT a FROM c) x", unloaded, "no error"},
         // A set operation inside a WITH query plans too.
-        {"WITH c AS (SELECT a FROM t UNION SELECT b FROM t) SELECT * FROM c", unloaded, "no error", with},
+        {"WITH c AS (SELECT a FROM t UNION SELECT b FROM t) SELECT * FROM c", unloaded, "no error"},
     };
     for (const Case& c : cases) {
         EXPECT_EQ(Run(c.sql), c.run) << c.sql;
         EXPECT_EQ(Explain(c.sql), c.explain) << c.sql;
-        EXPECT_EQ(Bare(c.sql), c.bare) << c.sql;
     }
 }
 
-TEST_F(QueryShapesRefusedTest, OneBracketedSelectPlansAsItDidUnbracketed) {
+TEST_F(QueryShapesDatabaseTest, OneBracketedSelectPlansAsItDidUnbracketed) {
     const std::pair<std::string, std::string> pairs[] = {
         {"SELECT a FROM t WHERE a > 1 ORDER BY b DESC LIMIT 2 OFFSET 1", "((SELECT a FROM t WHERE a > 1) ORDER BY b DESC) LIMIT 2 OFFSET 1"},
         {"SELECT a, count(*) FROM t GROUP BY a ORDER BY 2", "(SELECT a, count(*) FROM t GROUP BY a) ORDER BY 2"},

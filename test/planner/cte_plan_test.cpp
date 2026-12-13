@@ -569,20 +569,9 @@ TEST_F(ParallelCtePlanTest, ReadTwiceUnderATightBudget) {
     }
 }
 
-// The database plans WITH; the bare planner, the frozen reference's, still refuses it.
-TEST_F(ParallelCtePlanTest, BarePlannerStillRefuses) {
-    const std::string refused = "0A000 WITH isn't supported yet";
-    EXPECT_EQ(StateOf([] { (void)Parser("WITH c AS (SELECT 1) SELECT * FROM c").Parse(); }), refused);
-    EXPECT_EQ(StateOf([] {
-                  Planner planner(db_->GetCatalog());
-                  (void)planner.PlanQuery(std::move(*Parser("WITH c AS (SELECT k FROM small) SELECT * FROM c").ParseQuery()), CteScope{});
-              }),
-              refused);
-    EXPECT_EQ(StateOf([] {
-                  Planner planner(db_->GetCatalog());
-                  (void)planner.Plan(std::move(*Parser("SELECT * FROM (WITH c AS (SELECT 1) SELECT * FROM c) x").Parse()));
-              }),
-              "0A000 a subquery in FROM isn't supported yet");
+// The database plans WITH; Parse(), the frozen reference's entry, still refuses it.
+TEST_F(ParallelCtePlanTest, ParseStillRefusesWith) {
+    EXPECT_EQ(StateOf([] { (void)Parser("WITH c AS (SELECT 1) SELECT * FROM c").Parse(); }), "0A000 WITH isn't supported yet");
     EXPECT_EQ(Run("SELECT * FROM (WITH c AS (SELECT 1 AS a) SELECT * FROM c) x"), (std::vector<std::string>{"1"}));
     EXPECT_EQ(StateOf([] { (void)Run("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r"); }),
               "0A000 Parse error at line 1, column 1: WITH RECURSIVE isn't supported yet");

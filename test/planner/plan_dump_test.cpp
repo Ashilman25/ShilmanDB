@@ -270,14 +270,14 @@ TEST_F(PlanDumpTest, JoinNodesDefaultToUnknownEstimates) {
     EXPECT_EQ(loop.est_right_rows, -1.0);
 }
 
-// Q5's join nodes carry the join decision's estimates, with parallel planning
-// off and on; so do other joins.
+// Q5's join nodes carry the join decision's estimates, in the reference's plan
+// and the database's; so do other joins.
 TEST_F(PlanDumpTest, JoinNodesCarryEstimates) {
     auto db = Load();
     const auto q5 = tpch::FindQuery("Q5");
     ASSERT_TRUE(q5.has_value());
 
-    // Parallel planning off (the reference's planner) and on.
+    // The reference's planner and the database's.
     std::vector<std::pair<std::string, PlannedQuery>> q5_plans;
     q5_plans.emplace_back("reference", PlanAsReference(*db, q5->sql));
     q5_plans.emplace_back("parallel", PlanThroughDatabase(*db, q5->sql, QueryOptions{ExecutionMode::PARALLEL}));
@@ -287,7 +287,7 @@ TEST_F(PlanDumpTest, JoinNodesCarryEstimates) {
         ExpectJoinEstimates(planned, what);
     }
 
-    // Every multi-table query, plus a nested-loop join, with the switch off and on.
+    // Every multi-table query, plus a nested-loop join, through both planners.
     std::vector<std::pair<std::string, std::string>> queries;
     for (const auto& q : tpch::Queries()) queries.emplace_back(q.tag, q.sql);
     queries.emplace_back("nested loop", "SELECT n_name, r_name FROM nation, region WHERE n_regionkey < r_regionkey");
@@ -301,12 +301,13 @@ TEST_F(PlanDumpTest, JoinNodesCarryEstimates) {
             nested_loops += CountNodes(*planned.plan, PlanNodeType::NESTED_LOOP_JOIN);
         }
     }
-    EXPECT_EQ(nested_loops, 2u) << "the nested-loop query should plan a nested-loop join in both modes";
+    EXPECT_EQ(nested_loops, 2u) << "the nested-loop query should plan a nested-loop join in both planners";
 }
 
-// Q10's WHERE joins: off, today's decision exactly; on, every step estimate within 10x of measured.
-TEST_F(PlanDumpTest, WhereJoinsCountInParallelPlanning) {
-    // Today's Q10 decision at SF=0.01, recorded before parallel planning existed.
+// Q10's WHERE joins: the reference makes tuple mode's decision exactly; the database's
+// planner counts the WHERE joins, and every step estimate is within 10x of measured.
+TEST_F(PlanDumpTest, WhereJoinsCountInTheDatabasePlanner) {
+    // Tuple mode's Q10 decision at SF=0.01, before WHERE joins counted.
     const std::vector<int> today_order = {3, 0, 1, 2};
     const std::vector<TableEdge> today_edges = {{0, 1}, {0, 3}, {1, 2}};
     const std::vector<double> today_scan_rows = {1500, 574, 20058, 25};
@@ -317,7 +318,7 @@ TEST_F(PlanDumpTest, WhereJoinsCountInParallelPlanning) {
     ASSERT_TRUE(q10.has_value());
     auto db = Load();
 
-    // Off: exactly today's order and estimates, through the reference's planner.
+    // The reference's planner: exactly tuple mode's order and estimates.
     const JoinOrderInfo off = reference::Plan(*db, q10->sql).join;
     EXPECT_EQ(off.source, JoinOrderSource::CLASSICAL);
     EXPECT_EQ(off.order, today_order);
@@ -326,7 +327,7 @@ TEST_F(PlanDumpTest, WhereJoinsCountInParallelPlanning) {
     EXPECT_EQ(off.est_step_rows, today_step_rows);
     EXPECT_EQ(off.est_cost, today_cost);
 
-    // On: WHERE joins price the orders; tables, edges and scan estimates are unchanged.
+    // The database's planner: WHERE joins price the orders; tables, edges and scan estimates are unchanged.
     const JoinOrderInfo on = db->ExplainJoinOrder(q10->sql, QueryOptions{ExecutionMode::PARALLEL});
     EXPECT_EQ(on.source, JoinOrderSource::CLASSICAL);
     EXPECT_EQ(on.edges, today_edges);
@@ -349,16 +350,16 @@ TEST_F(PlanDumpTest, WhereJoinsCountInParallelPlanning) {
         const double estimated_off = run.profile.join.est_step_rows[k];
         const std::string what = "order" + order_text + " step " + std::to_string(k);
         ASSERT_GT(measured, 0.0) << what;
-        EXPECT_LE(Ratio(estimated, measured), 10.0) << what << ": estimated " << estimated << " (switch off "
+        EXPECT_LE(Ratio(estimated, measured), 10.0) << what << ": estimated " << estimated << " (reference "
                                                     << estimated_off << "), measured " << measured;
         if (Ratio(estimated_off, measured) > 10.0) today_far_off = true;
     }
     // Without the WHERE joins the same order prices as cross products, past the bound.
     EXPECT_TRUE(today_far_off);
 
-    // Parallel planning picks the order and types COUNT columns BIGINT: the reference,
+    // The database's planner picks the order and types COUNT columns BIGINT: the reference,
     // forced to that order, plans the same tree once its COUNT columns are retyped.
-    // Q19's OR is factored in parallel planning; OrFactoringTest.Q19NewModePlan checks it.
+    // Q19's OR is factored by the database's planner; OrFactoringTest.Q19NewModePlan checks it.
     for (const auto& q : tpch::Queries()) {
         if (q.tag == "Q19") continue;
         const PlannedQuery parallel = PlanThroughDatabase(*db, q.sql, QueryOptions{ExecutionMode::PARALLEL});

@@ -54,6 +54,15 @@ public:
     BuildSideScope& operator=(const BuildSideScope&) = delete;
 };
 
+// The plan's first hash join, or nullptr.
+const HashJoinPlanNode* FindHashJoin(const PlanNode& node) {
+    if (node.type == PlanNodeType::HASH_JOIN) return static_cast<const HashJoinPlanNode*>(&node);
+    for (const auto& child : node.children) {
+        if (const auto* found = FindHashJoin(*child)) return found;
+    }
+    return nullptr;
+}
+
 // SF=0.01's tables, columnar and without indexes, loaded once for the suite.
 class ParallelLeftJoinTpchTest : public ::testing::Test {
 protected:
@@ -189,6 +198,67 @@ TEST_F(ParallelLeftJoinTpchTest, Q13MatchesSqlite) {
                 if (spill) EXPECT_GT(db_->LastParallelStats().spill_files, 0u) << where;
             }
         }
+    }
+}
+
+TEST_F(ParallelLeftJoinTpchTest, Q13BuildsCustomerOnTheTie) {
+    test::CsvTable want;
+    ASSERT_EQ(test::ReadSqliteAnswer("Q13", &want), "");
+    const auto columns = test::FindTpchColumns("Q13");
+    ASSERT_TRUE(columns.has_value());
+    size_t customers = 0;
+    for (const auto& row : want.rows) customers += std::stoull(row[1]);
+
+    // customer and the orders passing the ON estimate the same rows, but customer
+    // reads 1,500 base rows against orders' 15,000, so the planner marks the left.
+    const auto root = db_->MakePlanner(QueryOptions{}).Plan(std::move(*Parser(kQ13).Parse()));
+    const HashJoinPlanNode* join = FindHashJoin(*root);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(join->join_type, JoinType::LEFT);
+    EXPECT_GE(join->est_left_rows, 0.0);
+    EXPECT_EQ(join->est_left_rows, join->est_right_rows);
+    EXPECT_TRUE(join->tie_builds_left);
+
+    // By estimate, the customers build.
+    const auto info = JoinInfo(kQ13);
+    ASSERT_TRUE(info.has_value());
+    EXPECT_TRUE(info->build_left);
+    EXPECT_EQ(info->build_rows, customers);
+
+    for (const unsigned threads : {1u, 18u}) {
+        QueryOptions options;
+        options.threads = threads;
+        const QueryResult got = db_->ExecuteSQL(kQ13, options);
+        EXPECT_EQ(test::ColumnTypeDifference(got, columns->types), "") << threads << " threads";
+        EXPECT_EQ(test::AnswerDifference(got, want, columns->doubles, true), "") << threads << " threads";
+    }
+}
+
+TEST_F(ParallelLeftJoinTpchTest, TieStaysUnmarkedWithoutSmallerBaseTables) {
+    struct Case {
+        std::string name;
+        std::string sql;
+    };
+    const std::vector<Case> cases = {
+        // Equal base rows on both sides.
+        {"self-join", "SELECT a.c_custkey FROM customer a JOIN customer b ON a.c_custkey = b.c_custkey"},
+        // Q13's inner join with orders as a derived table: its 15,000 base rows
+        // sit under a subtree, so the planner doesn't count them.
+        {"derived table", "SELECT c_custkey, COUNT(o_orderkey) FROM customer LEFT JOIN "
+                          "(SELECT o_orderkey, o_custkey FROM orders WHERE o_comment NOT LIKE '%special%requests%') AS o "
+                          "ON c_custkey = o_custkey GROUP BY c_custkey"},
+    };
+    for (const Case& c : cases) {
+        const auto root = db_->MakePlanner(QueryOptions{}).Plan(std::move(*Parser(c.sql).Parse()));
+        const HashJoinPlanNode* join = FindHashJoin(*root);
+        ASSERT_NE(join, nullptr) << c.name;
+        ASSERT_GE(join->est_left_rows, 0.0) << c.name;
+        ASSERT_EQ(join->est_left_rows, join->est_right_rows) << c.name << ": the estimates should tie";
+        EXPECT_FALSE(join->tie_builds_left) << c.name;
+
+        const auto info = JoinInfo(c.sql);
+        ASSERT_TRUE(info.has_value()) << c.name;
+        EXPECT_FALSE(info->build_left) << c.name << ": the right builds";
     }
 }
 

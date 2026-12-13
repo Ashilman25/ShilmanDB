@@ -8,9 +8,9 @@
 #include <string>
 #include <vector>
 
-// The parallel executor's reference in tests: a frozen copy of the old tuple
-// executor that plans and answers as tuple mode did. It reads columnar tables
-// only. No new SQL feature goes in;
+// The parallel executor's reference in tests: frozen copies of the old tuple
+// executor and its planner, which plan and answer as tuple mode did. It reads
+// columnar tables only. No new SQL feature goes in;
 // a test that needs one checks it another way.
 namespace shilmandb::reference {
 
@@ -27,7 +27,7 @@ struct PlannedQuery {
     std::vector<const PlanNode*> steps;  // point into plan
 };
 
-// Plans sql as tuple mode did: a bare planner, no model, parallel planning off.
+// Plans sql as tuple mode did: the frozen planner, no model.
 [[nodiscard]] PlannedQuery Plan(const Database& db, const std::string& sql, const Options& options = {});
 
 // Plans and runs sql. COUNT columns are INTEGER, as tuple mode typed them.

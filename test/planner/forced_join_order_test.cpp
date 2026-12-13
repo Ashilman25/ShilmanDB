@@ -219,7 +219,6 @@ TEST_F(ForcedJoinOrderTest, ForcedOrderMustBeWrittenWithLeftJoin) {
 
     // The written order runs, and counts as written, not forced.
     Planner same(&catalog);
-    same.SetParallelPlanning(true);
     same.SetForcedJoinOrder({0, 1, 2});
     auto plan = PlanSql(same, sql);
     EXPECT_EQ(LeafTables(plan.get()), (std::vector<std::string>{"a", "b", "c"}));
@@ -230,7 +229,6 @@ TEST_F(ForcedJoinOrderTest, ForcedOrderMustBeWrittenWithLeftJoin) {
     for (const auto& order : {std::vector<int>{1, 0, 2}, std::vector<int>{2, 1, 0}, std::vector<int>{0, 2, 1},
                               std::vector<int>{0, 1}, std::vector<int>{0, 1, 2, 3}}) {
         Planner planner(&catalog);
-        planner.SetParallelPlanning(true);
         planner.SetForcedJoinOrder(order);
         try {
             (void)PlanSql(planner, sql);
@@ -242,7 +240,6 @@ TEST_F(ForcedJoinOrderTest, ForcedOrderMustBeWrittenWithLeftJoin) {
 
     // The written order skips the cross-product check: a x c, then the LEFT join.
     Planner cross(&catalog);
-    cross.SetParallelPlanning(true);
     cross.SetForcedJoinOrder({0, 1, 2});
     auto cross_plan = PlanSql(cross, "SELECT a.a_id FROM a, c LEFT JOIN b ON c.c_b = b.b_id");
     EXPECT_EQ(LeafTables(cross_plan.get()), (std::vector<std::string>{"a", "c", "b"}));

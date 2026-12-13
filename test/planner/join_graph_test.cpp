@@ -46,4 +46,15 @@ TEST(JoinGraphTest, ZeroTables) {
     EXPECT_TRUE(ConnectedOrders(0, {}).empty());
 }
 
+// An equality written twice, either way round, counts once; another one on the same slots adds.
+TEST(JoinGraphTest, RepeatedEqualityCountsOnce) {
+    JoinEdgeList list;
+    AddEquiPair(list, 0, "x", 1, "y");
+    AddEquiPair(list, 0, "x", 1, "y");
+    AddEquiPair(list, 1, "y", 0, "x");
+    AddEquiPair(list, 1, "z", 0, "x");
+    ASSERT_EQ(list.equi.size(), 1u);
+    EXPECT_EQ(list.equi[0].column_pairs, (std::vector<std::pair<std::string, std::string>>{{"x", "y"}, {"x", "z"}}));
+}
+
 }  // namespace shilmandb
