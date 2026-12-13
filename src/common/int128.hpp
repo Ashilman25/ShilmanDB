@@ -4,7 +4,8 @@
 
 namespace shilmandb {
 
-// True when a * b passes __int128; out gets the product mod 2^128, as the builtin gives it
+// True when a * b passes __int128; out gets the product mod 2^128, as the
+// builtin gives it. The 128-bit builtin needs compiler-rt, which libgcc builds can't link.
 constexpr bool MulOverflow128(__int128 a, __int128 b, __int128* out) {
     using U128 = unsigned __int128;
     *out = static_cast<__int128>(static_cast<U128>(a) * static_cast<U128>(b));

@@ -2,7 +2,7 @@ name: Sanitizers
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
   schedule:
     - cron: '0 7 * * *'
   workflow_dispatch:
@@ -11,12 +11,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.ref) }}${{ github.event.action == 'labeled' && github.event.label.name != 'sanitizers-full' && format('-label-{0}', github.event.label.name) || '' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  FULL_RUN: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'sanitizers-full') }}
-  SUBSET_TESTS: '(^|/)(Parallel[A-Za-z]*Test|BufferPoolConcurrentTest|BulkLoaderTest)\.'
   CC: clang-18
   CXX: clang++-18
   TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
@@ -26,9 +24,8 @@ env:
 jobs:
   # ThreadSanitizer, Debug
   tsan:
-    if: github.event.action != 'labeled' || github.event.label.name == 'sanitizers-full'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'sanitizers-full')) && 150 || 45 }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
 
@@ -63,17 +60,15 @@ jobs:
         working-directory: build
         run: |
           set -o pipefail
-          if [ "$FULL_RUN" = "true" ]; then pattern=(); else pattern=(-R "$SUBSET_TESTS"); fi
-          ctest -j 4 --no-tests=error --output-on-failure "${pattern[@]}" | tee ctest.log
+          ctest -j 4 --no-tests=error --output-on-failure | tee ctest.log
 
       - name: Check no test skipped except the known ones
         run: bash scripts/ci_check_skips.sh build/ctest.log
 
   # AddressSanitizer and UndefinedBehaviorSanitizer together, Debug
   asan-ubsan:
-    if: github.event.action != 'labeled' || github.event.label.name == 'sanitizers-full'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'sanitizers-full')) && 150 || 45 }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
 
@@ -106,8 +101,7 @@ jobs:
         working-directory: build
         run: |
           set -o pipefail
-          if [ "$FULL_RUN" = "true" ]; then pattern=(); else pattern=(-R "$SUBSET_TESTS"); fi
-          ctest -j 4 --no-tests=error --output-on-failure "${pattern[@]}" | tee ctest.log
+          ctest -j 4 --no-tests=error --output-on-failure | tee ctest.log
 
       - name: Check no test skipped except the known ones
         run: bash scripts/ci_check_skips.sh build/ctest.log

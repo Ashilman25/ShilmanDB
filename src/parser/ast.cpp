@@ -81,7 +81,7 @@ std::unique_ptr<QueryStatement> QueryStatement::Clone() const {
     for (const auto& cte : with) {
         c->with.push_back({cte.name, cte.columns, cte.materialized, cte.query ? cte.query->Clone() : nullptr});
     }
-    
+
     if (body) c->body = body->Clone();
     c->order_by = CloneOrderBy(order_by);
     c->limit = CloneOf(limit);

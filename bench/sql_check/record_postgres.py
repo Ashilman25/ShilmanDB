@@ -105,7 +105,7 @@ def read_tpch_tables(directory: Path) -> List:
                 raise Stop(f"{shown(path)}: row {number} has {len(fields)} fields, the table {len(columns)} columns")
             if any("\\" in field for field in fields):
                 raise Stop(f"{shown(path)}: row {number} holds a backslash, which COPY would read as an escape")
-            
+
             rows.append(fields)
         out.append(nc.cases.Table(name, "tpch", columns, rows))
     return out
@@ -250,7 +250,7 @@ def record(port: int, files: Sequence[Path]) -> List[Tuple[Path, List]]:
             for i, (path, items) in enumerate(read):
                 if sql_file.tables_of(items) == name:
                     recorded[i] = record_items(run, items, shown(path), reversed_run)
-                    
+
     return [(path, recorded[i]) for i, (path, _) in enumerate(read)]
 
 
