@@ -36,6 +36,17 @@ const char* SetOpName(SetOpKind kind) {
     return "UNION";
 }
 
+const char* JoinTypeName(JoinType type) {
+    switch (type) {
+        case JoinType::INNER: return "INNER";
+        case JoinType::LEFT: return "LEFT";
+        case JoinType::RIGHT: return "RIGHT";
+        case JoinType::FULL: return "FULL";
+        case JoinType::CROSS: return "CROSS";
+    }
+    return "INNER";
+}
+
 // Every field, so a copy plans exactly as the original would
 std::unique_ptr<SelectStatement> SelectStatement::Clone() const {
     auto c = std::make_unique<SelectStatement>();
@@ -45,7 +56,9 @@ std::unique_ptr<SelectStatement> SelectStatement::Clone() const {
 
     for (const auto& item : select_list) c->select_list.push_back({CloneOf(item.expr), item.alias});
     c->from_clause = from_clause;  // a TableRef copies its query deeply
-    for (const auto& join : joins) c->joins.push_back({join.join_type, join.right_table, CloneOf(join.on_condition)});
+    for (const auto& join : joins) {
+        c->joins.push_back({join.join_type, join.right_table, CloneOf(join.on_condition), join.using_columns, join.natural, join.line, join.column});
+    }
 
     c->where_clause = CloneOf(where_clause);
     c->group_by = CloneAll(group_by);

@@ -243,6 +243,21 @@ void MarkLeftJoinNullable(InputLayout& layout, const Schema& schema, const JoinS
     for (uint32_t c : sides.right) layout.slot_nullable[static_cast<size_t>(layout.slot_of_column[c + left_count])] = 1;
 }
 
+// True for a LEFT join. The planner gives a join node only INNER or LEFT so far.
+bool LeftOuter(JoinType type) {
+    switch (type) {
+        case JoinType::INNER:
+        case JoinType::CROSS:
+            return false;
+        case JoinType::LEFT:
+            return true;
+        case JoinType::RIGHT:
+        case JoinType::FULL:
+            break;
+    }
+    throw DatabaseException(sqlstate::kInternalError, std::string("the parallel executor can't run a ") + JoinTypeName(type) + " join yet");
+}
+
 // The smaller known estimate builds; an unknown builds the right, and a tie
 // the side the planner marked. Tests may pick the side instead.
 bool BuildsLeft(const HashJoinPlanNode& join) {
@@ -681,7 +696,7 @@ private:
     // the join. Candidate slots: the needed and predicate columns, left ones first.
     // A LEFT join pads each left row no pair passed with NULL right columns.
     InputLayout NestedLoopJoin(const NestedLoopJoinPlanNode& join, const std::vector<uint32_t>& needed) {
-        const bool left_outer = join.join_type == JoinType::LEFT;
+        const bool left_outer = LeftOuter(join.join_type);
         const PlanNode& left = *join.children[0];
         const PlanNode& right = *join.children[1];
         const uint32_t left_count = left.output_schema.GetColumnCount();
@@ -721,7 +736,7 @@ private:
     // when the right builds, after the probe when the left does.
     // Output slots: the needed and residual columns, left ones first.
     InputLayout HashJoin(const HashJoinPlanNode& join, const std::vector<uint32_t>& needed) {
-        const bool left_outer = join.join_type == JoinType::LEFT;
+        const bool left_outer = LeftOuter(join.join_type);
         const PlanNode& left = *join.children[0];
         const PlanNode& right = *join.children[1];
         const uint32_t left_count = left.output_schema.GetColumnCount();

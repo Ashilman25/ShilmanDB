@@ -187,14 +187,14 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
         }
         case PlanNodeType::HASH_JOIN: {
             const auto& n = static_cast<const HashJoinPlanNode&>(node);
-            line(n.join_type == JoinType::LEFT ? "HashJoin LEFT" : "HashJoin");
+            line(n.join_type == JoinType::INNER ? std::string("HashJoin") : std::string("HashJoin ") + JoinTypeName(n.join_type));
             detail("schema", SchemaText(n.output_schema));
             detail("predicate", ExprText(n.join_predicate.get()));
             break;
         }
         case PlanNodeType::NESTED_LOOP_JOIN: {
             const auto& n = static_cast<const NestedLoopJoinPlanNode&>(node);
-            line(n.join_type == JoinType::LEFT ? "NestedLoopJoin LEFT" : "NestedLoopJoin");
+            line(n.join_type == JoinType::INNER ? std::string("NestedLoopJoin") : std::string("NestedLoopJoin ") + JoinTypeName(n.join_type));
             detail("schema", SchemaText(n.output_schema));
             detail("predicate", ExprText(n.predicate.get()));
             break;

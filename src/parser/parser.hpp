@@ -47,6 +47,7 @@ private:
     [[nodiscard]] std::string TakeAlias();
     [[noreturn]] void FailAtCurrent() const;
     [[nodiscard]] bool AtQueryStart();
+    [[nodiscard]] bool AtBracketedJoin();
 
     [[nodiscard]] std::unique_ptr<QueryStatement> ParseQueryExpr();
     [[nodiscard]] std::vector<CommonTableExpr> ParseWith();

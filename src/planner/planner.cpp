@@ -1447,6 +1447,19 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     };
     const std::vector<ScopeItem> scope = ResolveNames(stmt, make, outer);
 
+    // Joins I can't plan yet, refused once names resolve. A CROSS join is an inner join with no ON.
+    for (const JoinClause& join : stmt.joins) {
+        std::string shape;
+        if (join.natural) {
+            shape = "NATURAL JOIN";
+        } else if (join.join_type == JoinType::RIGHT || join.join_type == JoinType::FULL) {
+            shape = std::string(JoinTypeName(join.join_type)) + " JOIN";
+        } else if (!join.using_columns.empty()) {
+            shape = "USING";
+        }
+        if (!shape.empty()) throw DatabaseException(sqlstate::kFeatureNotSupported, shape + " isn't supported yet");
+    }
+
     ScanColumns ids;
     for (size_t i = 0; i < scope.size(); ++i) {
         const auto& columns = scope[i].columns.GetColumns();
