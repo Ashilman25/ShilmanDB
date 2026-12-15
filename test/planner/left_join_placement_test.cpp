@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -120,10 +121,12 @@ protected:
         return "no error";
     }
 
-    // The query's rows on this many threads, cells joined by '|', NULL as "NULL", sorted.
-    std::vector<std::string> RowsAt(const std::string& sql, unsigned threads = 1) const {
+    // The query's rows on this many threads, cells joined by '|', NULL as "NULL", sorted;
+    // in a forced join order when one is given.
+    std::vector<std::string> RowsAt(const std::string& sql, unsigned threads = 1, std::optional<std::vector<int>> order = std::nullopt) const {
         QueryOptions options;
         options.threads = threads;
+        options.forced_join_order = std::move(order);
         const QueryResult result = db_->ExecuteSQL(sql, options);
         std::vector<std::string> rows;
         for (const Tuple& tuple : result.tuples) {
@@ -208,8 +211,9 @@ TEST_F(LeftJoinPlacementTest, LeftOnlyOnTermStaysInTheJoin) {
 TEST_F(LeftJoinPlacementTest, WhereOnTheRightSideSitsAboveTheJoin) {
     // The anti-join: b's term filters above the join; a's still pushes down.
     const auto anti = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k WHERE b.b_w IS NULL AND a.a_v > 10");
+    // b's LEFT join needs a first, so the search finds one order (once WRITTEN, now searched).
     EXPECT_EQ(anti.info.order, (std::vector<int>{0, 1}));
-    EXPECT_EQ(anti.info.source, JoinOrderSource::WRITTEN);
+    EXPECT_EQ(anti.info.source, JoinOrderSource::CLASSICAL);
     ASSERT_EQ(anti.scans[0]->type, PlanNodeType::FILTER);
     EXPECT_EQ(PredicateOf(*anti.scans[0]), "(a.a_v@1 > INTEGER:10)");
     EXPECT_EQ(anti.scans[1]->type, PlanNodeType::SEQ_SCAN);
@@ -223,18 +227,19 @@ TEST_F(LeftJoinPlacementTest, WhereOnTheRightSideSitsAboveTheJoin) {
     EXPECT_EQ(PredicateOf(*above), "(b.b_w@3 IS NULL)");
     EXPECT_EQ(NullableOf(*above), (std::vector<bool>{false, false, true, true, true}));
 
-    // A two-table term reading b sits above the join too.
-    const auto both = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k WHERE a.a_v < b.b_x");
+    // A two-table term reading b sits above the join too. (A term every b-less row fails,
+    // such as a.a_v < b.b_x alone, makes the join inner now, so these keep b's NULLs.)
+    const auto both = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k WHERE a.a_v < b.b_x OR b.b_x IS NULL");
     const PlanNode* both_join = ParentOf(*both.plan, both.scans[1]);
     ASSERT_NE(both_join, nullptr);
     EXPECT_EQ(PredicateOf(*both_join), "(a.a_k@0 = b.b_k@2)");
     const PlanNode* both_above = ParentOf(*both.plan, both_join);
     ASSERT_NE(both_above, nullptr);
     ASSERT_EQ(both_above->type, PlanNodeType::FILTER);
-    EXPECT_EQ(PredicateOf(*both_above), "(a.a_v@1 < b.b_x@4)");
+    EXPECT_EQ(PredicateOf(*both_above), "((a.a_v@1 < b.b_x@4) OR (b.b_x@4 IS NULL))");
 
     // Through a later LEFT join: never in that join's predicate, a filter above it.
-    const auto later = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k LEFT JOIN c ON a.a_k = c.c_k WHERE b.b_x = c.c_x");
+    const auto later = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k LEFT JOIN c ON a.a_k = c.c_k WHERE b.b_x = c.c_x OR c.c_x IS NULL");
     const PlanNode* b_join = ParentOf(*later.plan, later.scans[1]);
     const PlanNode* c_join = ParentOf(*later.plan, later.scans[2]);
     ASSERT_NE(b_join, nullptr);
@@ -245,18 +250,24 @@ TEST_F(LeftJoinPlacementTest, WhereOnTheRightSideSitsAboveTheJoin) {
     const PlanNode* c_above = ParentOf(*later.plan, c_join);
     ASSERT_NE(c_above, nullptr);
     ASSERT_EQ(c_above->type, PlanNodeType::FILTER);
-    EXPECT_EQ(PredicateOf(*c_above), "(b.b_x@4 = c.c_x@6)");
+    EXPECT_EQ(PredicateOf(*c_above), "((b.b_x@4 = c.c_x@6) OR (c.c_x@6 IS NULL))");
     EXPECT_EQ(NullableOf(*c_join), (std::vector<bool>{false, false, true, true, true, true, true}));
 
-    // Through a later inner join: that join takes it, and b stays nullable.
-    const auto inner = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k JOIN c ON a.a_k = c.c_k WHERE b.b_x = c.c_x");
+    // Through a later inner join: c must come after b, that join's step takes the term
+    // (a filter right on it, the OR not being a key), and b stays nullable.
+    const auto inner = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k JOIN c ON a.a_k = c.c_k WHERE b.b_x = c.c_x OR b.b_x IS NULL");
+    EXPECT_EQ(inner.info.order, (std::vector<int>{0, 1, 2}));
     const PlanNode* inner_join = ParentOf(*inner.plan, inner.scans[2]);
     ASSERT_NE(inner_join, nullptr);
     ASSERT_EQ(inner_join->type, PlanNodeType::HASH_JOIN);
     EXPECT_EQ(TypeOf(*inner_join), JoinType::INNER);
-    EXPECT_EQ(PredicateOf(*inner_join), "((a.a_k@0 = c.c_k@5) AND (b.b_x@4 = c.c_x@6))");
+    EXPECT_EQ(PredicateOf(*inner_join), "(a.a_k@0 = c.c_k@5)");
     EXPECT_EQ(ParentOf(*inner.plan, ParentOf(*inner.plan, inner.scans[1])), inner_join);
     EXPECT_EQ(NullableOf(*inner_join), (std::vector<bool>{false, false, true, true, true, false, false}));
+    const PlanNode* inner_above = ParentOf(*inner.plan, inner_join);
+    ASSERT_NE(inner_above, nullptr);
+    ASSERT_EQ(inner_above->type, PlanNodeType::FILTER);
+    EXPECT_EQ(PredicateOf(*inner_above), "((b.b_x@4 = c.c_x@6) OR (b.b_x@4 IS NULL))");
 }
 
 TEST_F(LeftJoinPlacementTest, LaterJoinsReadingAnEarlierNullableTable) {
@@ -288,25 +299,24 @@ TEST_F(LeftJoinPlacementTest, LaterJoinsReadingAnEarlierNullableTable) {
     EXPECT_EQ(SkipsOf(*o.scans[1]), "none");
     EXPECT_EQ(RowsAt(on_b), (std::vector<std::string>{"1|10|1|100|5|1|6", "2|20|2|200|6|NULL|NULL", "3|30|NULL|NULL|NULL|NULL|NULL"}));
 
-    // An inner ON reading only b filters right above b's LEFT join;
-    // c then joins as a cross product.
-    const std::string inner_on_b = "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k JOIN c ON b.b_x = 6";
+    // An inner ON reading only b filters right above b's LEFT join; c joins as a cross
+    // product, which the search may now put first. (ON b.b_x = 6 alone makes b's join
+    // inner now, so this ON keeps b's NULLs.)
+    const std::string inner_on_b = "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k JOIN c ON b.b_x = 6 OR b.b_x IS NULL";
     const auto i = PlanFor(inner_on_b);
     const PlanNode* i_b = ParentOf(*i.plan, i.scans[1]);
     ASSERT_NE(i_b, nullptr);
     EXPECT_EQ(TypeOf(*i_b), JoinType::LEFT);
-    EXPECT_EQ(PredicateOf(*i_b), "(a.a_k@0 = b.b_k@2)");
     const PlanNode* i_above = ParentOf(*i.plan, i_b);
     ASSERT_NE(i_above, nullptr);
     ASSERT_EQ(i_above->type, PlanNodeType::FILTER);
-    EXPECT_EQ(PredicateOf(*i_above), "(b.b_x@4 = INTEGER:6)");
-    const PlanNode* i_c = ParentOf(*i.plan, i.scans[2]);
+    EXPECT_EQ(i.info.order, (std::vector<int>{2, 0, 1}));
+    EXPECT_EQ(PredicateOf(*i_above), "((b.b_x@6 = INTEGER:6) OR (b.b_x@6 IS NULL))");
+    const PlanNode* i_c = FindType(*i.plan, PlanNodeType::NESTED_LOOP_JOIN);
     ASSERT_NE(i_c, nullptr);
-    EXPECT_EQ(i_c->children[0].get(), i_above);
-    ASSERT_EQ(i_c->type, PlanNodeType::NESTED_LOOP_JOIN);
     EXPECT_EQ(TypeOf(*i_c), JoinType::INNER);
     EXPECT_EQ(PredicateOf(*i_c), "none");
-    EXPECT_EQ(RowsAt(inner_on_b), (std::vector<std::string>{"2|20|2|200|6|1|6"}));
+    EXPECT_EQ(RowsAt(inner_on_b), (std::vector<std::string>{"2|20|2|200|6|1|6", "3|30|NULL|NULL|NULL|1|6"}));
 }
 
 TEST_F(LeftJoinPlacementTest, NoSkipCopyOrIndexBoundFromTheNullableSide) {
@@ -319,8 +329,9 @@ TEST_F(LeftJoinPlacementTest, NoSkipCopyOrIndexBoundFromTheNullableSide) {
     ASSERT_NE(inner_index, nullptr);
     EXPECT_EQ(static_cast<const IndexScanPlanNode*>(inner_index)->index_name, "b_w_idx");
 
-    // LEFT, in WHERE: b's plain scan, no skip copy, the term above the join.
-    const std::string where_sql = "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k WHERE b.b_w = 100";
+    // LEFT, in WHERE: b's plain scan, no skip copy, the term above the join. (WHERE
+    // b.b_w = 100 alone makes the join inner now, which bounds the index: below.)
+    const std::string where_sql = "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k WHERE b.b_w = 100 OR b.b_w IS NULL";
     const auto where = PlanFor(where_sql);
     EXPECT_EQ(FindType(*where.plan, PlanNodeType::INDEX_SCAN), nullptr);
     EXPECT_EQ(where.scans[1]->type, PlanNodeType::SEQ_SCAN);
@@ -330,10 +341,20 @@ TEST_F(LeftJoinPlacementTest, NoSkipCopyOrIndexBoundFromTheNullableSide) {
     const PlanNode* where_above = ParentOf(*where.plan, where_join);
     ASSERT_NE(where_above, nullptr);
     ASSERT_EQ(where_above->type, PlanNodeType::FILTER);
-    EXPECT_EQ(PredicateOf(*where_above), "(b.b_w@3 = INTEGER:100)");
+    EXPECT_EQ(PredicateOf(*where_above), "((b.b_w@3 = INTEGER:100) OR (b.b_w@3 IS NULL))");
     // a 2's b row fails the filter; a 3's padded row has a NULL b_w.
     for (const unsigned threads : {1u, 18u}) {
-        EXPECT_EQ(RowsAt(where_sql, threads), (std::vector<std::string>{"1|10|1|100|5"})) << threads << " threads";
+        EXPECT_EQ(RowsAt(where_sql, threads), (std::vector<std::string>{"1|10|1|100|5", "3|30|NULL|NULL|NULL"})) << threads << " threads";
+    }
+
+    // A strict WHERE term makes the join inner, so it bounds b's index as an inner join's would.
+    const std::string strict_sql = "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k WHERE b.b_w = 100";
+    const auto strict = PlanFor(strict_sql);
+    ASSERT_EQ(strict.scans[1]->type, PlanNodeType::INDEX_SCAN);
+    EXPECT_EQ(static_cast<const IndexScanPlanNode*>(strict.scans[1])->index_name, "b_w_idx");
+    EXPECT_EQ(test::DumpPlan(*strict.plan).find("LEFT"), std::string::npos);
+    for (const unsigned threads : {1u, 18u}) {
+        EXPECT_EQ(RowsAt(strict_sql, threads), (std::vector<std::string>{"1|10|1|100|5"})) << threads << " threads";
     }
 
     // LEFT, in ON: the right-only term may bound b's index.
@@ -434,13 +455,14 @@ TEST_F(LeftJoinPlacementTest, SharedColumnNamesInALeftQueryResolve) {
 }
 
 TEST_F(LeftJoinPlacementTest, OrFactoringSkipsTheNullableSide) {
-    const std::string where = " WHERE (a.a_v = 10 AND b.b_x = 5) OR (a.a_v = 30 AND b.b_x = 6)";
+    // One branch keeps b's NULLs, so the LEFT join stays (b.b_x = 6 there would make it inner).
+    const std::string where = " WHERE (a.a_v = 10 AND b.b_x = 5) OR (a.a_v = 30 AND b.b_x IS NULL)";
 
     // Inner: both tables get an implied filter.
     const auto inner = PlanFor("SELECT * FROM a JOIN b ON a.a_k = b.b_k" + where);
     const PlanNode* inner_b = inner.scans[1];
     ASSERT_EQ(inner_b->type, PlanNodeType::FILTER);
-    EXPECT_EQ(PredicateOf(*inner_b), "((b.b_x@2 = INTEGER:5) OR (b.b_x@2 = INTEGER:6))");
+    EXPECT_EQ(PredicateOf(*inner_b), "((b.b_x@2 = INTEGER:5) OR (b.b_x@2 IS NULL))");
 
     // LEFT: a still gets one, b none; the OR itself sits above the join.
     const auto left = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k" + where);
@@ -455,10 +477,10 @@ TEST_F(LeftJoinPlacementTest, OrFactoringSkipsTheNullableSide) {
     ASSERT_NE(above, nullptr);
     ASSERT_EQ(above->type, PlanNodeType::FILTER);
     EXPECT_EQ(PredicateOf(*above),
-              "(((a.a_v@1 = INTEGER:10) AND (b.b_x@4 = INTEGER:5)) OR ((a.a_v@1 = INTEGER:30) AND (b.b_x@4 = INTEGER:6)))");
+              "(((a.a_v@1 = INTEGER:10) AND (b.b_x@4 = INTEGER:5)) OR ((a.a_v@1 = INTEGER:30) AND (b.b_x@4 IS NULL)))");
 
     // A term every branch shares on b isn't added either.
-    const auto shared = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k WHERE (b.b_x = 5 AND a.a_v = 10) OR (b.b_x = 5 AND a.a_v = 30)");
+    const auto shared = PlanFor("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k WHERE (b.b_x IS NULL AND a.a_v = 10) OR (b.b_x IS NULL AND a.a_v = 30)");
     ASSERT_EQ(shared.scans[0]->type, PlanNodeType::FILTER);
     EXPECT_EQ(PredicateOf(*shared.scans[0]), "((a.a_v@1 = INTEGER:10) OR (a.a_v@1 = INTEGER:30))");
     EXPECT_EQ(shared.scans[1]->type, PlanNodeType::SEQ_SCAN);
@@ -467,43 +489,53 @@ TEST_F(LeftJoinPlacementTest, OrFactoringSkipsTheNullableSide) {
     ASSERT_NE(shared_above, nullptr);
     ASSERT_EQ(shared_above->type, PlanNodeType::FILTER);
     EXPECT_EQ(PredicateOf(*shared_above),
-              "(((b.b_x@4 = INTEGER:5) AND (a.a_v@1 = INTEGER:10)) OR ((b.b_x@4 = INTEGER:5) AND (a.a_v@1 = INTEGER:30)))");
+              "(((b.b_x@4 IS NULL) AND (a.a_v@1 = INTEGER:10)) OR ((b.b_x@4 IS NULL) AND (a.a_v@1 = INTEGER:30)))");
 }
 
 TEST_F(LeftJoinPlacementTest, CommaTablesBeforeALeftJoin) {
-    // FROM a, b LEFT JOIN c runs as (a x b) LEFT JOIN c.
+    // FROM a, b LEFT JOIN c is (a x b) LEFT JOIN c. It used to run as written (WRITTEN,
+    // {0, 1, 2}); now the search may start from b, the smaller table: (b x a) LEFT JOIN c.
     const std::string sql = "SELECT * FROM a, b LEFT JOIN c ON b.b_k = c.c_k WHERE a.a_k = b.b_k";
     const auto p = PlanFor(sql);
-    EXPECT_EQ(p.info.order, (std::vector<int>{0, 1, 2}));
-    EXPECT_EQ(p.info.source, JoinOrderSource::WRITTEN);
+    EXPECT_EQ(p.info.order, (std::vector<int>{1, 0, 2}));
+    EXPECT_EQ(p.info.source, JoinOrderSource::CLASSICAL);
     const JoinOrderInfo explained = db_->ExplainJoinOrder(sql);
-    EXPECT_EQ(explained.order, (std::vector<int>{0, 1, 2}));
-    EXPECT_EQ(explained.source, JoinOrderSource::WRITTEN);
+    EXPECT_EQ(explained.order, (std::vector<int>{1, 0, 2}));
+    EXPECT_EQ(explained.source, JoinOrderSource::CLASSICAL);
 
-    const PlanNode* ab = ParentOf(*p.plan, p.scans[1]);
+    const PlanNode* ab = ParentOf(*p.plan, p.scans[0]);
     const PlanNode* abc = ParentOf(*p.plan, p.scans[2]);
     ASSERT_NE(ab, nullptr);
     ASSERT_NE(abc, nullptr);
+    EXPECT_EQ(ParentOf(*p.plan, p.scans[1]), ab);
     ASSERT_EQ(ab->type, PlanNodeType::HASH_JOIN);
     EXPECT_EQ(TypeOf(*ab), JoinType::INNER);
-    EXPECT_EQ(PredicateOf(*ab), "(a.a_k@0 = b.b_k@2)");
+    EXPECT_EQ(PredicateOf(*ab), "(a.a_k@3 = b.b_k@0)");
     ASSERT_EQ(abc->type, PlanNodeType::HASH_JOIN);
     EXPECT_EQ(TypeOf(*abc), JoinType::LEFT);
-    EXPECT_EQ(PredicateOf(*abc), "(b.b_k@2 = c.c_k@5)");
+    EXPECT_EQ(PredicateOf(*abc), "(b.b_k@0 = c.c_k@5)");
     EXPECT_EQ(abc->children[0].get(), ab);
     EXPECT_EQ(NullableOf(*abc), (std::vector<bool>{false, false, false, false, false, true, true}));
+    EXPECT_EQ(RowsAt(sql), (std::vector<std::string>{"1|10|1|100|5|1|6", "2|20|2|200|6|NULL|NULL"}));
+    EXPECT_EQ(RowsAt(sql, 1, std::vector<int>{0, 1, 2}), RowsAt(sql));
 
-    // No WHERE: a cross product, then the LEFT join.
-    const auto cross = PlanFor("SELECT * FROM a, b LEFT JOIN c ON b.b_k = c.c_k");
-    const PlanNode* cross_ab = ParentOf(*cross.plan, cross.scans[1]);
-    ASSERT_NE(cross_ab, nullptr);
-    ASSERT_EQ(cross_ab->type, PlanNodeType::NESTED_LOOP_JOIN);
-    EXPECT_EQ(TypeOf(*cross_ab), JoinType::INNER);
-    EXPECT_EQ(PredicateOf(*cross_ab), "none");
-    const PlanNode* cross_abc = ParentOf(*cross.plan, cross.scans[2]);
-    ASSERT_NE(cross_abc, nullptr);
-    EXPECT_EQ(TypeOf(*cross_abc), JoinType::LEFT);
-    EXPECT_EQ(PredicateOf(*cross_abc), "(b.b_k@2 = c.c_k@5)");
+    // No WHERE: (b LEFT JOIN c) first, then the cross product with a, the same rows
+    // as (a x b) LEFT JOIN c.
+    const std::string cross_sql = "SELECT * FROM a, b LEFT JOIN c ON b.b_k = c.c_k";
+    const auto cross = PlanFor(cross_sql);
+    EXPECT_EQ(cross.info.order, (std::vector<int>{1, 2, 0}));
+    const PlanNode* cross_bc = ParentOf(*cross.plan, cross.scans[2]);
+    ASSERT_NE(cross_bc, nullptr);
+    EXPECT_EQ(TypeOf(*cross_bc), JoinType::LEFT);
+    EXPECT_EQ(PredicateOf(*cross_bc), "(b.b_k@0 = c.c_k@3)");
+    const PlanNode* cross_a = ParentOf(*cross.plan, cross.scans[0]);
+    ASSERT_NE(cross_a, nullptr);
+    ASSERT_EQ(cross_a->type, PlanNodeType::NESTED_LOOP_JOIN);
+    EXPECT_EQ(TypeOf(*cross_a), JoinType::INNER);
+    EXPECT_EQ(PredicateOf(*cross_a), "none");
+    EXPECT_EQ(cross_a->children[0].get(), cross_bc);
+    EXPECT_EQ(RowsAt(cross_sql).size(), 6u);
+    EXPECT_EQ(RowsAt(cross_sql, 1, std::vector<int>{0, 1, 2}), RowsAt(cross_sql));
 }
 
 // Name resolution refuses these now, with Postgres's texts; the planner's own
@@ -541,13 +573,15 @@ TEST_F(LeftJoinPlacementTest, LearnedModelNotAsked) {
     EXPECT_FALSE(inner.model_order.empty());
     EXPECT_TRUE(inner.source == JoinOrderSource::LEARNED || inner.source == JoinOrderSource::LEARNED_REJECTED);
 
-    for (const std::string sql : {"SELECT * FROM a JOIN b ON a.a_k = b.b_k LEFT JOIN c ON b.b_k = c.c_k",
-                                  "SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k JOIN c ON b.b_k = c.c_k"}) {
-        const auto info = db.ExplainJoinOrder(sql);
-        EXPECT_EQ(info.source, JoinOrderSource::WRITTEN) << sql;
-        EXPECT_TRUE(info.model_order.empty()) << sql;
-        EXPECT_EQ(info.order, (std::vector<int>{0, 1, 2})) << sql;
-    }
+    // A query keeping a LEFT join: the classical search (it was WRITTEN), never the model.
+    const auto info = db.ExplainJoinOrder("SELECT * FROM a JOIN b ON a.a_k = b.b_k LEFT JOIN c ON b.b_k = c.c_k");
+    EXPECT_EQ(info.source, JoinOrderSource::CLASSICAL);
+    EXPECT_TRUE(info.model_order.empty());
+
+    // c's ON is strict on b, so b's LEFT join is inner and the model is asked.
+    const auto simplified = db.ExplainJoinOrder("SELECT * FROM a LEFT JOIN b ON a.a_k = b.b_k JOIN c ON b.b_k = c.c_k");
+    EXPECT_FALSE(simplified.model_order.empty());
+    EXPECT_TRUE(simplified.source == JoinOrderSource::LEARNED || simplified.source == JoinOrderSource::LEARNED_REJECTED);
 }
 #endif
 

@@ -507,8 +507,7 @@ TableRef Parser::ParseTableRef() {
 
 // The words a join can start with.
 static bool StartsJoin(TokenType type) {
-    return type == TokenType::JOIN || type == TokenType::INNER || type == TokenType::LEFT || type == TokenType::RIGHT || type == TokenType::FULL ||
-           type == TokenType::CROSS || type == TokenType::NATURAL;
+    return type == TokenType::JOIN || type == TokenType::INNER || type == TokenType::LEFT || type == TokenType::RIGHT || type == TokenType::FULL || type == TokenType::CROSS || type == TokenType::NATURAL;
 }
 
 // [NATURAL] [INNER | LEFT | RIGHT | FULL [OUTER]] JOIN item ON expr | USING (names),
@@ -533,9 +532,7 @@ std::vector<JoinClause> Parser::ParseJoins() {
                 case TokenType::LEFT:
                 case TokenType::RIGHT:
                 case TokenType::FULL:
-                    join.join_type = current_token_.type == TokenType::LEFT    ? JoinType::LEFT
-                                     : current_token_.type == TokenType::RIGHT ? JoinType::RIGHT
-                                                                                : JoinType::FULL;
+                    join.join_type = current_token_.type == TokenType::LEFT ? JoinType::LEFT : current_token_.type == TokenType::RIGHT ? JoinType::RIGHT : JoinType::FULL;
                     Advance();
                     (void)Match(TokenType::OUTER);
                     break;

@@ -396,9 +396,10 @@ TEST_F(ParallelOuterJoinTest, OneSlotRightBecomesLeft) {
     const std::string plan = PlanText(sql);
     EXPECT_NE(plan.find("NestedLoopJoin LEFT"), std::string::npos) << plan;
     EXPECT_LT(plan.find("SeqScan b"), plan.find("SeqScan a")) << plan;
+    // b must come first, so the search finds just this order (it was WRITTEN before the search).
     const JoinOrderInfo info = db_->ExplainJoinOrder(sql);
     EXPECT_EQ(info.order, (std::vector<int>{1, 0}));
-    EXPECT_EQ(info.source, JoinOrderSource::WRITTEN);
+    EXPECT_EQ(info.source, JoinOrderSource::CLASSICAL);
 
     // With a key it's a hash join; a term on b alone stays in the match.
     EXPECT_EQ(Rows("SELECT a.x, b.y FROM a RIGHT JOIN b ON a.k = b.k AND b.y > 100"),

@@ -1,0 +1,973 @@
+# Outer joins the planner simplifies (a term above drops every padded row) and the
+# join orders it searches around the ones that stay. Each answer would change if a
+# join ran in an order that breaks its outer join.
+# t and u share id and k; v and w share k and s, with NULLs and repeats; p has 40 rows.
+
+# ON against WHERE on the nullable side
+
+query u a strict WHERE term on the nullable side makes a LEFT join inner
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE u.qty > 4
+---- 2
+10|12
+11|8
+12|6
+1|5
+2|5
+3|8
+4|8
+5|9
+7|9
+8|6
+
+query u the same term in the ON keeps every left row
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k AND u.qty > 4
+---- 2
+10|12
+11|8
+12|6
+1|5
+2|5
+3|8
+4|8
+5|9
+6|\N
+7|9
+8|6
+9|\N
+
+query u the anti-join: WHERE IS NULL keeps the LEFT join
+SELECT t.id, t.k FROM t LEFT JOIN u ON t.k = u.k WHERE u.k IS NULL
+---- 2
+6|\N
+9|\N
+
+query u a CASE standing in for COALESCE on the nullable side
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE CASE WHEN u.qty IS NULL THEN 0 ELSE u.qty END = 0
+---- 2
+6|\N
+9|\N
+
+query u RIGHT JOIN, a left-only term in ON
+SELECT v.s, w.s AS ws, w.k FROM v RIGHT JOIN w ON v.k = w.k AND v.s > 'a'
+---- 3
+\N|\N|4
+\N|\N|\N
+\N|a|1
+\N|e|5
+b|b|2
+b|b|2
+b|b|2
+b|x|2
+b|x|2
+b|x|2
+
+query u RIGHT JOIN, the same term in WHERE makes it inner
+SELECT v.s, w.s AS ws, w.k FROM v RIGHT JOIN w ON v.k = w.k WHERE v.s > 'a'
+---- 3
+b|b|2
+b|b|2
+b|b|2
+b|x|2
+b|x|2
+b|x|2
+
+query u RIGHT JOIN, a right-only term in ON filters nothing
+SELECT v.s, w.s AS ws, w.k FROM v RIGHT JOIN w ON v.k = w.k AND w.s > 'a'
+---- 3
+\N|\N|4
+\N|\N|\N
+\N|a|1
+\N|e|5
+b|b|2
+b|b|2
+b|b|2
+b|x|2
+b|x|2
+b|x|2
+
+query u RIGHT JOIN, WHERE the left side IS NULL
+SELECT w.k, w.s FROM v RIGHT JOIN w ON v.k = w.k WHERE v.k IS NULL
+---- 2
+5|e
+\N|\N
+
+query u FULL JOIN, a left-only WHERE term makes it LEFT
+SELECT v.k, v.s, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE v.s > 'a'
+---- 3
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+3|c|\N
+\N|d|\N
+
+query u FULL JOIN, a right-only WHERE term makes it RIGHT
+SELECT v.k, v.s, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE w.s > 'a'
+---- 3
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+\N|\N|e
+
+query u FULL JOIN, a WHERE term on each side makes it inner
+SELECT v.k, v.s, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE v.s > 'a' AND w.s > 'a'
+---- 3
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+
+query u FULL JOIN, a CASE standing in for COALESCE of both keys
+SELECT v.s, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE CASE WHEN v.k IS NULL THEN w.k ELSE v.k END > 1
+---- 2
+\N|\N
+\N|e
+b|b
+b|b
+b|b
+b|x
+b|x
+b|x
+c|\N
+
+query u FULL JOIN, WHERE a left column IS NULL
+SELECT v.k, v.s, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE v.s IS NULL
+---- 3
+4|\N|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|e
+
+query u FULL JOIN, the symmetric difference
+SELECT v.s, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE v.k IS NULL OR w.k IS NULL
+---- 2
+\N|\N
+\N|\N
+\N|\N
+\N|e
+c|\N
+d|\N
+
+query u LEFT JOIN of a bracketed inner join
+differs 12-later 0A000: joins in brackets aren't supported yet
+SELECT t.id, u.qty, w.s FROM t LEFT JOIN (u JOIN w ON u.k = w.k) ON t.k = u.k
+---- 3
+10|12|e
+11|3|b
+11|3|x
+11|8|b
+11|8|x
+12|6|\N
+1|4|a
+1|5|a
+2|4|a
+2|5|a
+3|3|b
+3|3|x
+3|8|b
+3|8|x
+4|3|b
+4|3|x
+4|8|b
+4|8|x
+5|\N|\N
+6|\N|\N
+7|\N|\N
+8|6|\N
+9|\N|\N
+
+query u LEFT JOIN then an inner join on the nullable side: both inner
+SELECT t.id, u.qty, w.s FROM t LEFT JOIN u ON t.k = u.k JOIN w ON w.k = u.k
+---- 3
+10|12|e
+11|3|b
+11|3|x
+11|8|b
+11|8|x
+12|6|\N
+1|4|a
+1|5|a
+2|4|a
+2|5|a
+3|3|b
+3|3|x
+3|8|b
+3|8|x
+4|3|b
+4|3|x
+4|8|b
+4|8|x
+8|6|\N
+
+query u count(*) against count of the nullable side, grouped
+SELECT t.k, count(*) AS star, count(u.k) AS cnt FROM t LEFT JOIN u ON t.k = u.k GROUP BY t.k
+---- 3
+1|4|4
+2|6|6
+3|4|4
+4|2|2
+5|1|1
+\N|2|0
+
+query u RIGHT JOIN with WHERE a nullable term OR IS NULL
+SELECT v.s, w.s AS ws FROM v RIGHT JOIN w ON v.k = w.k WHERE v.s = 'b' OR v.s IS NULL
+---- 2
+\N|\N
+\N|\N
+\N|e
+b|b
+b|b
+b|b
+b|x
+b|x
+b|x
+
+query u FULL JOIN over derived tables with constants
+SELECT l.k, l.one_, r.k AS rk, r.two_ FROM (SELECT k, 1 AS one_ FROM v) l FULL JOIN (SELECT k, 2 AS two_ FROM w) r ON l.k = r.k
+---- 4
+1|1|1|2
+1|1|1|2
+2|1|2|2
+2|1|2|2
+2|1|2|2
+2|1|2|2
+2|1|2|2
+2|1|2|2
+3|1|\N|\N
+4|1|4|2
+\N|1|\N|\N
+\N|1|\N|\N
+\N|1|\N|\N
+\N|\N|5|2
+\N|\N|\N|2
+
+query u LEFT JOIN then WHERE NOT EXISTS on the nullable side
+differs 12-later 42601: EXISTS isn't read yet
+SELECT t.id FROM t LEFT JOIN u ON t.k = u.k WHERE NOT EXISTS (SELECT 1 FROM w WHERE w.k = u.k)
+---- 1
+5
+5
+6
+7
+7
+9
+
+# Simplifying: which terms drop every padded row
+
+query u an OR with one branch keeping padded rows keeps the LEFT join
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE u.qty > 4 OR t.id = 6
+---- 2
+10|12
+11|8
+12|6
+1|5
+2|5
+3|8
+4|8
+5|9
+6|\N
+7|9
+8|6
+
+query u an OR strict in every branch makes it inner
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE u.qty > 8 OR u.qty < 2
+---- 2
+10|12
+5|1
+5|9
+7|1
+7|9
+
+query u an OR with an IS NULL branch keeps it
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE u.qty > 8 OR u.qty IS NULL
+---- 2
+10|12
+5|9
+6|\N
+7|9
+9|\N
+
+query u a CASE that keeps padded rows
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE CASE WHEN u.qty IS NULL THEN 1 ELSE 0 END = 1
+---- 2
+6|\N
+9|\N
+
+query u a CASE that drops them is still not read as strict
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE CASE WHEN u.qty > 4 THEN 1 ELSE 0 END = 1
+---- 2
+10|12
+11|8
+12|6
+1|5
+2|5
+3|8
+4|8
+5|9
+7|9
+8|6
+
+query u NOT over a comparison is strict
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE NOT (u.qty > 4)
+---- 2
+11|3
+1|4
+2|4
+3|3
+4|3
+5|1
+7|1
+
+query u arithmetic over the nullable side is strict
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE u.qty + t.id > 10
+---- 2
+10|12
+11|3
+11|8
+12|6
+3|8
+4|8
+5|9
+7|9
+8|6
+
+query u BETWEEN and IN on the nullable side are strict
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE u.qty BETWEEN 3 AND 8 AND u.name IN ('kiwi', 'lime', 'fig')
+---- 2
+11|3
+3|3
+4|3
+
+query u a cascade: WHERE makes the second LEFT join inner, its ON the first
+SELECT t.id, u.qty, w.s FROM t LEFT JOIN u ON t.k = u.k LEFT JOIN w ON u.k = w.k WHERE w.s = 'b'
+---- 3
+11|3|b
+11|8|b
+3|3|b
+3|8|b
+4|3|b
+4|8|b
+
+query u no cascade when the second ON reads only the preserved side
+SELECT t.id, u.qty, w.s FROM t LEFT JOIN u ON t.k = u.k LEFT JOIN w ON t.k = w.k WHERE w.s = 'b'
+---- 3
+11|3|b
+11|8|b
+3|3|b
+3|8|b
+4|3|b
+4|8|b
+
+query u a later inner ON strict on the nullable side makes it inner
+SELECT t.id, u.qty, v.s FROM t LEFT JOIN u ON t.k = u.k JOIN v ON v.k = u.k
+---- 3
+11|3|b
+11|3|b
+11|3|b
+11|8|b
+11|8|b
+11|8|b
+12|6|\N
+1|4|a
+1|4|a
+1|5|a
+1|5|a
+2|4|a
+2|4|a
+2|5|a
+2|5|a
+3|3|b
+3|3|b
+3|3|b
+3|8|b
+3|8|b
+3|8|b
+4|3|b
+4|3|b
+4|3|b
+4|8|b
+4|8|b
+4|8|b
+5|1|c
+5|9|c
+7|1|c
+7|9|c
+8|6|\N
+
+query u a later inner ON that isn't strict keeps it
+SELECT t.id, u.qty, v.s FROM t LEFT JOIN u ON t.k = u.k JOIN v ON v.k = t.k AND (v.s = u.name OR u.name IS NULL)
+---- 3
+
+query u a later LEFT ON never makes it inner
+SELECT t.id, u.qty, v.s FROM t LEFT JOIN u ON t.k = u.k LEFT JOIN v ON v.k = u.k
+---- 3
+10|12|\N
+11|3|b
+11|3|b
+11|3|b
+11|8|b
+11|8|b
+11|8|b
+12|6|\N
+1|4|a
+1|4|a
+1|5|a
+1|5|a
+2|4|a
+2|4|a
+2|5|a
+2|5|a
+3|3|b
+3|3|b
+3|3|b
+3|8|b
+3|8|b
+3|8|b
+4|3|b
+4|3|b
+4|3|b
+4|8|b
+4|8|b
+4|8|b
+5|1|c
+5|9|c
+6|\N|\N
+7|1|c
+7|9|c
+8|6|\N
+9|\N|\N
+
+# Orders around joins that stay
+
+query u inner joins before and after a LEFT join
+SELECT p.id, t.name, u.qty FROM p JOIN t ON t.id = p.grp LEFT JOIN u ON u.k = t.k JOIN v ON v.k = p.grp
+---- 3
+12|apple|4
+12|apple|4
+12|apple|5
+12|apple|5
+13|banana|4
+13|banana|4
+13|banana|4
+13|banana|5
+13|banana|5
+13|banana|5
+14|cherry|3
+14|cherry|8
+15|\N|3
+15|\N|8
+18|apple|4
+18|apple|4
+18|apple|5
+18|apple|5
+19|banana|4
+19|banana|4
+19|banana|4
+19|banana|5
+19|banana|5
+19|banana|5
+1|banana|4
+1|banana|4
+1|banana|4
+1|banana|5
+1|banana|5
+1|banana|5
+20|cherry|3
+20|cherry|8
+21|\N|3
+21|\N|8
+24|apple|4
+24|apple|4
+24|apple|5
+24|apple|5
+25|banana|4
+25|banana|4
+25|banana|4
+25|banana|5
+25|banana|5
+25|banana|5
+26|cherry|3
+26|cherry|8
+27|\N|3
+27|\N|8
+2|cherry|3
+2|cherry|8
+30|apple|4
+30|apple|4
+30|apple|5
+30|apple|5
+31|banana|4
+31|banana|4
+31|banana|4
+31|banana|5
+31|banana|5
+31|banana|5
+32|cherry|3
+32|cherry|8
+33|\N|3
+33|\N|8
+36|apple|4
+36|apple|4
+36|apple|5
+36|apple|5
+37|banana|4
+37|banana|4
+37|banana|4
+37|banana|5
+37|banana|5
+37|banana|5
+38|cherry|3
+38|cherry|8
+39|\N|3
+39|\N|8
+3|\N|3
+3|\N|8
+6|apple|4
+6|apple|4
+6|apple|5
+6|apple|5
+7|banana|4
+7|banana|4
+7|banana|4
+7|banana|5
+7|banana|5
+7|banana|5
+8|cherry|3
+8|cherry|8
+9|\N|3
+9|\N|8
+
+query u a LEFT join of a big side and an inner join of a small one
+SELECT p.id, u.name, w.s FROM p LEFT JOIN u ON u.id = p.grp JOIN w ON w.k = p.grp
+---- 3
+10|mango|e
+12|apple|a
+13|kiwi|b
+13|kiwi|x
+15|lime|\N
+16|mango|e
+18|apple|a
+19|kiwi|b
+19|kiwi|x
+1|kiwi|b
+1|kiwi|x
+21|lime|\N
+22|mango|e
+24|apple|a
+25|kiwi|b
+25|kiwi|x
+27|lime|\N
+28|mango|e
+30|apple|a
+31|kiwi|b
+31|kiwi|x
+33|lime|\N
+34|mango|e
+36|apple|a
+37|kiwi|b
+37|kiwi|x
+39|lime|\N
+3|lime|\N
+40|mango|e
+4|mango|e
+6|apple|a
+7|kiwi|b
+7|kiwi|x
+9|lime|\N
+
+query u a term reading the nullable side and a later inner table, not strict
+SELECT p.id, u.qty, w.s FROM p LEFT JOIN u ON u.id = p.grp JOIN w ON w.k = p.grp AND (u.k = w.k OR u.k IS NULL)
+---- 3
+10|12|e
+12|5|a
+13|3|b
+13|3|x
+16|12|e
+18|5|a
+19|3|b
+19|3|x
+1|3|b
+1|3|x
+22|12|e
+24|5|a
+25|3|b
+25|3|x
+28|12|e
+30|5|a
+31|3|b
+31|3|x
+34|12|e
+36|5|a
+37|3|b
+37|3|x
+40|12|e
+4|12|e
+6|5|a
+7|3|b
+7|3|x
+
+query u a WHERE term reading the nullable side and a later inner table, not strict
+SELECT p.id, u.qty, w.s FROM p LEFT JOIN u ON u.id = p.grp JOIN w ON w.k = p.grp WHERE u.qty > w.k OR u.qty IS NULL
+---- 3
+10|12|e
+12|5|a
+13|3|b
+13|3|x
+16|12|e
+18|5|a
+19|3|b
+19|3|x
+1|3|b
+1|3|x
+22|12|e
+24|5|a
+25|3|b
+25|3|x
+28|12|e
+30|5|a
+31|3|b
+31|3|x
+34|12|e
+36|5|a
+37|3|b
+37|3|x
+40|12|e
+4|12|e
+6|5|a
+7|3|b
+7|3|x
+
+query u chained LEFT joins, the second keyed on the first's nullable side
+SELECT t.id, u.id AS uid, v.s FROM t LEFT JOIN u ON t.k = u.k LEFT JOIN v ON v.k = u.qty
+---- 3
+10|5|\N
+11|2|c
+11|3|\N
+12|10|\N
+1|1|\N
+1|7|\N
+2|1|\N
+2|7|\N
+3|2|c
+3|3|\N
+4|2|c
+4|3|\N
+5|4|a
+5|4|a
+5|8|\N
+6|\N|\N
+7|4|a
+7|4|a
+7|8|\N
+8|10|\N
+9|\N|\N
+
+query u two LEFT joins on the preserved side commute
+SELECT t.id, u.id AS uid, w.s FROM t LEFT JOIN u ON t.k = u.k LEFT JOIN w ON w.k = t.k
+---- 3
+10|5|e
+11|2|b
+11|2|x
+11|3|b
+11|3|x
+12|10|\N
+1|1|a
+1|7|a
+2|1|a
+2|7|a
+3|2|b
+3|2|x
+3|3|b
+3|3|x
+4|2|b
+4|2|x
+4|3|b
+4|3|x
+5|4|\N
+5|8|\N
+6|\N|\N
+7|4|\N
+7|8|\N
+8|10|\N
+9|\N|\N
+
+query u a LEFT join whose ON reads no left column
+SELECT t.id, w.s FROM t LEFT JOIN w ON w.k = 2 JOIN u ON u.id = t.id
+---- 2
+10|b
+10|x
+1|b
+1|x
+2|b
+2|x
+3|b
+3|x
+4|b
+4|x
+5|b
+5|x
+6|b
+6|x
+7|b
+7|x
+8|b
+8|x
+9|b
+9|x
+
+query u comma items and a LEFT join
+SELECT v.s, t.id, u.qty FROM v, t LEFT JOIN u ON t.k = u.k WHERE v.k = t.id
+---- 3
+\N|4|3
+\N|4|8
+a|1|4
+a|1|4
+a|1|5
+a|1|5
+b|2|4
+b|2|4
+b|2|4
+b|2|5
+b|2|5
+b|2|5
+c|3|3
+c|3|8
+
+query u a RIGHT join of one item, then an inner join on its preserved side
+SELECT v.s, w.k, t.id FROM v RIGHT JOIN w ON v.k = w.k JOIN t ON t.k = w.k
+---- 3
+\N|4|12
+\N|4|8
+\N|5|10
+a|1|1
+a|1|1
+a|1|2
+a|1|2
+b|2|11
+b|2|11
+b|2|11
+b|2|11
+b|2|11
+b|2|11
+b|2|3
+b|2|3
+b|2|3
+b|2|3
+b|2|3
+b|2|3
+b|2|4
+b|2|4
+b|2|4
+b|2|4
+b|2|4
+b|2|4
+
+query u a RIGHT join of one item made inner by a later ON
+SELECT v.s, w.k, t.id FROM v RIGHT JOIN w ON v.k = w.k JOIN t ON t.k = v.k
+---- 3
+\N|4|12
+\N|4|8
+a|1|1
+a|1|1
+a|1|2
+a|1|2
+b|2|11
+b|2|11
+b|2|11
+b|2|11
+b|2|11
+b|2|11
+b|2|3
+b|2|3
+b|2|3
+b|2|3
+b|2|3
+b|2|3
+b|2|4
+b|2|4
+b|2|4
+b|2|4
+b|2|4
+b|2|4
+
+query u a FULL join is a barrier for the inner joins before it
+SELECT t.id, u.qty, v.s FROM t JOIN u ON t.id = u.id FULL JOIN v ON t.k = v.k
+---- 3
+10|6|\N
+1|5|a
+1|5|a
+2|3|a
+2|3|a
+3|8|b
+3|8|b
+3|8|b
+4|1|b
+4|1|b
+4|1|b
+5|12|c
+6|0|\N
+7|4|c
+8|9|\N
+9|2|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|d
+
+query u a FULL join, then an inner join on its right side
+SELECT t.id, v.s, w.s AS ws FROM t JOIN u ON t.id = u.id FULL JOIN v ON t.k = v.k JOIN w ON w.k = v.k
+---- 3
+1|a|a
+1|a|a
+2|a|a
+2|a|a
+3|b|b
+3|b|b
+3|b|b
+3|b|x
+3|b|x
+3|b|x
+4|b|b
+4|b|b
+4|b|b
+4|b|x
+4|b|x
+4|b|x
+8|\N|\N
+
+query u a FULL join, then a LEFT join on its left side
+SELECT t.id, v.s, w.s AS ws FROM t JOIN u ON t.id = u.id FULL JOIN v ON t.k = v.k LEFT JOIN w ON w.k = u.k
+---- 3
+10|\N|\N
+1|a|a
+1|a|a
+2|a|b
+2|a|b
+2|a|x
+2|a|x
+3|b|b
+3|b|b
+3|b|b
+3|b|x
+3|b|x
+3|b|x
+4|b|\N
+4|b|\N
+4|b|\N
+5|c|e
+6|\N|\N
+7|c|a
+8|\N|\N
+9|\N|\N
+\N|\N|\N
+\N|\N|\N
+\N|d|\N
+
+query u a multi-item RIGHT join is a barrier
+SELECT t.id, u.qty, v.s FROM t JOIN u ON t.id = u.id RIGHT JOIN v ON t.k = v.k
+---- 3
+1|5|a
+1|5|a
+2|3|a
+2|3|a
+3|8|b
+3|8|b
+3|8|b
+4|1|b
+4|1|b
+4|1|b
+5|12|c
+7|4|c
+8|9|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|d
+
+query u comma items before a FULL join join after it
+SELECT count(*) FROM w, v FULL JOIN t ON v.k = t.k
+---- 1
+138
+
+query u a FULL join with an inner ON before it, false
+SELECT t.id, v.s FROM t JOIN u ON false FULL JOIN v ON t.k = v.k
+---- 2
+\N|\N
+\N|\N
+\N|\N
+\N|a
+\N|a
+\N|b
+\N|b
+\N|b
+\N|c
+\N|d
+
+query u seven items with LEFT joins keep their written order
+SELECT t.id, u.qty, v.s, w.s AS ws, p.amt, t2.name, e.s AS es FROM t LEFT JOIN u ON t.k = u.k LEFT JOIN v ON v.k = t.k JOIN w ON w.k = t.k LEFT JOIN p ON p.id = t.id LEFT JOIN t t2 ON t2.id = u.id LEFT JOIN e ON e.k = t.k
+---- 7
+10|12|\N|e|7.50|date|\N
+11|3|b|b|5.00|banana|\N
+11|3|b|b|5.00|banana|\N
+11|3|b|b|5.00|banana|\N
+11|3|b|x|5.00|banana|\N
+11|3|b|x|5.00|banana|\N
+11|3|b|x|5.00|banana|\N
+11|8|b|b|5.00|cherry|\N
+11|8|b|b|5.00|cherry|\N
+11|8|b|b|5.00|cherry|\N
+11|8|b|x|5.00|cherry|\N
+11|8|b|x|5.00|cherry|\N
+11|8|b|x|5.00|cherry|\N
+12|6|\N|\N|2.50||\N
+1|4|a|a|13.75|fig|\N
+1|4|a|a|13.75|fig|\N
+1|5|a|a|13.75|apple|\N
+1|5|a|a|13.75|apple|\N
+2|4|a|a|11.25|fig|\N
+2|4|a|a|11.25|fig|\N
+2|5|a|a|11.25|apple|\N
+2|5|a|a|11.25|apple|\N
+3|3|b|b|8.75|banana|\N
+3|3|b|b|8.75|banana|\N
+3|3|b|b|8.75|banana|\N
+3|3|b|x|8.75|banana|\N
+3|3|b|x|8.75|banana|\N
+3|3|b|x|8.75|banana|\N
+3|8|b|b|8.75|cherry|\N
+3|8|b|b|8.75|cherry|\N
+3|8|b|b|8.75|cherry|\N
+3|8|b|x|8.75|cherry|\N
+3|8|b|x|8.75|cherry|\N
+3|8|b|x|8.75|cherry|\N
+4|3|b|b|6.25|banana|\N
+4|3|b|b|6.25|banana|\N
+4|3|b|b|6.25|banana|\N
+4|3|b|x|6.25|banana|\N
+4|3|b|x|6.25|banana|\N
+4|3|b|x|6.25|banana|\N
+4|8|b|b|6.25|cherry|\N
+4|8|b|b|6.25|cherry|\N
+4|8|b|b|6.25|cherry|\N
+4|8|b|x|6.25|cherry|\N
+4|8|b|x|6.25|cherry|\N
+4|8|b|x|6.25|cherry|\N
+8|6|\N|\N|12.50||\N
+
+# A FULL join made a RIGHT join of more than one item, with no key
+
+query u a FULL join with no key, made RIGHT by a WHERE term on its right side
+differs 12-later 0A000: a RIGHT JOIN of more than one item with no key across its sides isn't built
+SELECT t.id, u.qty, v.s FROM t JOIN u ON t.id = u.id FULL JOIN v ON t.k < v.k WHERE v.s > 'b'
+---- 3
+1|5|c
+2|3|c
+3|8|c
+4|1|c
+\N|\N|d

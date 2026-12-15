@@ -19,7 +19,7 @@ class LearnedJoinOptimizer;
 #endif
 
 // Who picked the join order. LEARNED_REJECTED means the model ran but its order wasn't used.
-// WRITTEN: a LEFT join keeps the order the query is written in.
+// WRITTEN: a query keeping an outer join over more than six tables keeps its written order.
 enum class JoinOrderSource { SINGLE_TABLE, CLASSICAL, LEARNED, LEARNED_REJECTED, FORCED, WRITTEN };
 
 [[nodiscard]] constexpr auto ToString(JoinOrderSource s) -> const char* {
@@ -80,7 +80,7 @@ public:
 
     // Join tables in exactly this order instead of picking one. Plan() throws if the order
     // doesn't list every table once or would need a cross product.
-    // With a LEFT join it must be the written order.
+    // With an outer join it must keep the outer joins' rules instead; a cross product is allowed.
     void SetForcedJoinOrder(std::vector<int> order) { forced_order_ = std::move(order); }
 
     // What scans cost when choosing between a table scan and an index (default: cached reads).
@@ -95,6 +95,9 @@ public:
 
     // The last plan's outermost join edges: what its search, estimates and model read.
     [[nodiscard]] auto GetJoinEdges() const -> const JoinEdgeList& { return join_edges_; }
+
+    // The last plan's outermost outer-join order rules: what its search and forced orders keep.
+    [[nodiscard]] auto GetOrderRules() const -> const OrderRules& { return order_rules_; }
 
     // Raw pointers into the last plan, so they're only valid while that plan lives.
     // Step k is the node whose output is the join result after k + 1 tables.
@@ -149,6 +152,7 @@ private:
     std::optional<std::vector<int>> forced_order_;
     JoinOrderInfo join_info_;
     JoinEdgeList join_edges_;
+    OrderRules order_rules_;
     std::vector<const PlanNode*> step_nodes_;
     std::vector<const PlanNode*> scan_nodes_;
     uint32_t next_id_{1};  // the next Column::id; one counter for every level of a plan
