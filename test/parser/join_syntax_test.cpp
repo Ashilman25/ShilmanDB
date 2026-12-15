@@ -308,9 +308,9 @@ TEST_F(JoinSyntaxDatabaseTest, TheDatabaseRefusesJoinsItCantPlanYet) {
         {"SELECT a.k FROM a RIGHT JOIN b ON a.k = b.k", "0A000 RIGHT JOIN isn't supported yet"},
         {"SELECT a.k FROM a RIGHT OUTER JOIN b ON a.k = b.k", "0A000 RIGHT JOIN isn't supported yet"},
         {"SELECT a.k FROM a FULL JOIN b ON a.k = b.k", "0A000 FULL JOIN isn't supported yet"},
-        {"SELECT a.k FROM a JOIN b USING (k)", "0A000 USING isn't supported yet"},
-        {"SELECT a.k FROM a NATURAL JOIN b", "0A000 NATURAL JOIN isn't supported yet"},
-        {"SELECT a.k FROM a NATURAL FULL JOIN b", "0A000 NATURAL JOIN isn't supported yet"},
+        {"SELECT a.k FROM a RIGHT JOIN b USING (k)", "0A000 RIGHT JOIN isn't supported yet"},
+        {"SELECT a.k FROM a NATURAL RIGHT JOIN b", "0A000 RIGHT JOIN isn't supported yet"},
+        {"SELECT a.k FROM a NATURAL FULL JOIN b", "0A000 FULL JOIN isn't supported yet"},
         {"SELECT a.k FROM a CROSS JOIN c FULL JOIN b ON true", "0A000 FULL JOIN isn't supported yet"},
         {"SELECT * FROM (SELECT a.k FROM a RIGHT JOIN b ON true) x", "0A000 RIGHT JOIN isn't supported yet"},
         // Names resolve first.

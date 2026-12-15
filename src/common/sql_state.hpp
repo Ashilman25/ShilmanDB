@@ -31,6 +31,7 @@ inline constexpr SqlState kUndefinedColumn{"42703"};
 inline constexpr SqlState kAmbiguousColumn{"42702"};
 inline constexpr SqlState kUndefinedTable{"42P01"};
 inline constexpr SqlState kDuplicateAlias{"42712"};
+inline constexpr SqlState kDuplicateColumn{"42701"};
 inline constexpr SqlState kInvalidColumnReference{"42P10"};
 inline constexpr SqlState kGroupingError{"42803"};
 inline constexpr SqlState kDatatypeMismatch{"42804"};

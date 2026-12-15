@@ -1404,6 +1404,8 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     // Every FROM item's columns get ids, and every name resolves to one of them.
     // The ids stay on scans' and subtrees' schemas, so binding finds the right column.
     uint32_t& next_id = next_id_;
+    // A USING or NATURAL join's type error names each column's type as Postgres does.
+    const bool merges = std::any_of(stmt.joins.begin(), stmt.joins.end(), [](const JoinClause& join) { return join.natural || !join.using_columns.empty(); });
     const MakeScopeItem make = [&](size_t slot, const std::vector<ScopeItem>& made) {
         TableRef& ref = slot < commas ? stmt.from_clause[slot] : stmt.joins[slot - commas].right_table;
         ScopeItem item;
@@ -1441,23 +1443,23 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
             item.range_name = ref.alias.value_or("unnamed_subquery");
             slot_names[slot] = ref.alias.value_or("subquery");
         }
+        if (merges) {
+            for (uint32_t c = 0; c < columns.size(); ++c) {
+                item.type_names.push_back(table_infos[slot] != nullptr ? TableTypeName(columns[c]) : SetOpTypeName(*subtrees[slot].root, c, source_type_names_));
+            }
+        }
         RenameColumns(columns, ref.column_aliases, item.range_name);
         item.columns = Schema(std::move(columns));
         return item;
     };
-    const std::vector<ScopeItem> scope = ResolveNames(stmt, make, outer);
+    const std::vector<ScopeItem> scope = ResolveNames(stmt, make, next_id, outer);
 
-    // Joins I can't plan yet, refused once names resolve. A CROSS join is an inner join with no ON.
+    // RIGHT and FULL joins I can't plan yet, refused once names resolve.
+    // A CROSS join is an inner join with no ON; USING and NATURAL joins have their equalities as ON.
     for (const JoinClause& join : stmt.joins) {
-        std::string shape;
-        if (join.natural) {
-            shape = "NATURAL JOIN";
-        } else if (join.join_type == JoinType::RIGHT || join.join_type == JoinType::FULL) {
-            shape = std::string(JoinTypeName(join.join_type)) + " JOIN";
-        } else if (!join.using_columns.empty()) {
-            shape = "USING";
+        if (join.join_type == JoinType::RIGHT || join.join_type == JoinType::FULL) {
+            throw DatabaseException(sqlstate::kFeatureNotSupported, std::string(JoinTypeName(join.join_type)) + " JOIN isn't supported yet");
         }
-        if (!shape.empty()) throw DatabaseException(sqlstate::kFeatureNotSupported, shape + " isn't supported yet");
     }
 
     ScanColumns ids;
