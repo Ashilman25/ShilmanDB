@@ -428,9 +428,13 @@ std::vector<NameColumn> MergeUsing(JoinClause& join, const std::vector<NameColum
             const TypeId a = left[l].type;
             const TypeId b = right[r].type;
             column.type = a == TypeId::INVALID ? b : b == TypeId::INVALID ? a : CommonType(a, b);
-            if (TypeNameOf(left[l]) != TypeNameOf(right[r])) column.type_name = PostgresTypeName(column.type);
+            // Postgres's common type of a double and any other number is a double.
+            const std::string left_name = TypeNameOf(left[l]);
+            const std::string right_name = TypeNameOf(right[r]);
+            const bool doubles = left_name == "double precision" || right_name == "double precision";
+            if (left_name != right_name) column.type_name = doubles ? "double precision" : PostgresTypeName(column.type);
         }
-        merged.push_back(MergedColumn{column.name, column.id, left[l].id, right[r].id, column.type});
+        merged.push_back(MergedColumn{column.name, column.id, left[l].id, right[r].id, column.type, TypeNameOf(column)});
 
         auto equal = std::make_unique<BinaryOp>();
         equal->op = BinaryOp::Op::EQ;

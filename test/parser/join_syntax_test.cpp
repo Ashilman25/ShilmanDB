@@ -302,17 +302,22 @@ TEST_F(JoinSyntaxDatabaseTest, CrossBindsTighterThanComma) {
               "42P01 invalid reference to FROM-clause entry for table \"a\"");
 }
 
-// Until they run, the database refuses these joins once names resolve.
-TEST_F(JoinSyntaxDatabaseTest, TheDatabaseRefusesJoinsItCantPlanYet) {
+// RIGHT and FULL joins run; a FULL join needs a key across its sides, checked once names resolve.
+TEST_F(JoinSyntaxDatabaseTest, TheDatabaseRunsRightAndFullJoins) {
+    const std::pair<std::string, int64_t> counts[] = {
+        {"SELECT count(*) FROM a RIGHT JOIN b ON a.k = b.k", 5},
+        {"SELECT count(*) FROM a RIGHT OUTER JOIN b ON a.k = b.k", 5},
+        {"SELECT count(*) FROM a FULL JOIN b ON a.k = b.k", 5},
+        {"SELECT count(*) FROM a RIGHT JOIN b USING (k)", 5},
+        {"SELECT count(*) FROM a NATURAL RIGHT JOIN b", 5},
+        {"SELECT count(*) FROM a NATURAL FULL JOIN b", 5},
+        {"SELECT count(*) FROM (SELECT a.k FROM a RIGHT JOIN b ON true) x", 20},
+    };
+    for (const auto& [sql, count] : counts) {
+        for (const unsigned threads : {1u, 18u}) EXPECT_EQ(Count(sql, threads), count) << sql << ", " << threads << " threads";
+    }
     const std::pair<std::string, std::string> cases[] = {
-        {"SELECT a.k FROM a RIGHT JOIN b ON a.k = b.k", "0A000 RIGHT JOIN isn't supported yet"},
-        {"SELECT a.k FROM a RIGHT OUTER JOIN b ON a.k = b.k", "0A000 RIGHT JOIN isn't supported yet"},
-        {"SELECT a.k FROM a FULL JOIN b ON a.k = b.k", "0A000 FULL JOIN isn't supported yet"},
-        {"SELECT a.k FROM a RIGHT JOIN b USING (k)", "0A000 RIGHT JOIN isn't supported yet"},
-        {"SELECT a.k FROM a NATURAL RIGHT JOIN b", "0A000 RIGHT JOIN isn't supported yet"},
-        {"SELECT a.k FROM a NATURAL FULL JOIN b", "0A000 FULL JOIN isn't supported yet"},
-        {"SELECT a.k FROM a CROSS JOIN c FULL JOIN b ON true", "0A000 FULL JOIN isn't supported yet"},
-        {"SELECT * FROM (SELECT a.k FROM a RIGHT JOIN b ON true) x", "0A000 RIGHT JOIN isn't supported yet"},
+        {"SELECT a.k FROM a CROSS JOIN c FULL JOIN b ON true", "0A000 FULL JOIN is only supported with merge-joinable or hash-joinable join conditions"},
         // Names resolve first.
         {"SELECT nope FROM a RIGHT JOIN b ON a.k = b.k", "42703 column \"nope\" does not exist"},
         {"SELECT a.k FROM a RIGHT JOIN b ON a.k = zz.k", "42P01 missing FROM-clause entry for table \"zz\""},

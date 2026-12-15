@@ -60,9 +60,11 @@ auto LookupDistinct(const TableStats& stats, const std::string& col_name) -> uin
 
 
 // Walks the join order, calling on_step with the estimated rows after each table joins.
-// keeps_left[slot]: joining that slot keeps every row before it (a LEFT join).
+// keeps_left[slot]: joining that slot keeps every row before it (a LEFT or FULL join);
+// keeps_right[slot]: it keeps every row of that slot (a RIGHT or FULL join).
 template <typename OnStep>
-void WalkSteps(const std::vector<int>& order, const std::vector<EquiEdge>& edges, const std::vector<TableStats>& stats, const std::vector<bool>& keeps_left, OnStep&& on_step) {
+void WalkSteps(const std::vector<int>& order, const std::vector<EquiEdge>& edges, const std::vector<TableStats>& stats, const std::vector<bool>& keeps_left,
+               const std::vector<bool>& keeps_right, OnStep&& on_step) {
     if (order.empty()) return;
 
     double intermediate = static_cast<double>(stats[order[0]].row_count);
@@ -101,7 +103,9 @@ void WalkSteps(const std::vector<int>& order, const std::vector<EquiEdge>& edges
 
         const double joined_rows = has_join ? intermediate * new_rows * selectivity : intermediate * new_rows;
         const bool keeps = static_cast<size_t>(new_table) < keeps_left.size() && keeps_left[new_table];
+        const bool keeps_new = static_cast<size_t>(new_table) < keeps_right.size() && keeps_right[new_table];
         intermediate = keeps ? std::max(intermediate, joined_rows) : joined_rows;
+        if (keeps_new) intermediate = std::max(intermediate, new_rows);
 
         on_step(intermediate);
         joined.insert(new_table);
@@ -113,7 +117,7 @@ void WalkSteps(const std::vector<int>& order, const std::vector<EquiEdge>& edges
 // instead of building a vector.
 auto EstimateCostInternal(const std::vector<int>& order, const std::vector<EquiEdge>& edges, const std::vector<TableStats>& stats) -> double {
     double total_cost = 0.0;
-    WalkSteps(order, edges, stats, {}, [&total_cost](double rows) { total_cost += rows; });
+    WalkSteps(order, edges, stats, {}, {}, [&total_cost](double rows) { total_cost += rows; });
     return total_cost;
 }
 
@@ -154,10 +158,11 @@ auto JoinOrderOptimizer::EstimateCost(const std::vector<int>& order, const std::
     return EstimateCostInternal(order, edges.equi, stats);
 }
 
-auto JoinOrderOptimizer::EstimateStepRows(const std::vector<int>& order, const std::vector<TableStats>& stats, const JoinEdgeList& edges, const std::vector<bool>& keeps_left) -> std::vector<double> {
+auto JoinOrderOptimizer::EstimateStepRows(const std::vector<int>& order, const std::vector<TableStats>& stats, const JoinEdgeList& edges, const std::vector<bool>& keeps_left,
+                                          const std::vector<bool>& keeps_right) -> std::vector<double> {
     std::vector<double> steps;
     steps.reserve(order.size());
-    WalkSteps(order, edges.equi, stats, keeps_left, [&steps](double rows) { steps.push_back(rows); });
+    WalkSteps(order, edges.equi, stats, keeps_left, keeps_right, [&steps](double rows) { steps.push_back(rows); });
     return steps;
 }
 

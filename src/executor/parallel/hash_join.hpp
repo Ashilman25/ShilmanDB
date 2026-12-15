@@ -25,7 +25,8 @@ struct JoinSpec {
     std::vector<VType> types;                 // one per output slot: the left side's, then the right side's
     std::unique_ptr<CompiledExpr> residual;   // the rest of the join predicate, over the output; may be null
     bool build_left{false};                   // the build side is the join's left child
-    bool left_outer{false};                   // LEFT: left rows no pair passes go out with NULL right slots
+    bool left_outer{false};                   // LEFT or FULL: left rows no pair passes go out with NULL right slots
+    bool right_outer{false};                  // RIGHT or FULL: right rows no pair passes go out with NULL left slots
 };
 
 // The sink keeps each worker's keys and payload, strings copied; Finalize builds one
@@ -34,12 +35,12 @@ struct JoinSpec {
 // throw "the parallel executor can't join keys of types <left> and <right>".
 // A NULL key matches nothing, so its build rows join no table;
 // NULL payloads come along.
-// A LEFT join building its right side sends each probe row no pair kept
+// An outer join keeping its probe side sends each probe row no pair kept
 // out once, beside NULL build slots: after its batch's pairs, or its spilled piece's.
-// Building its left side, it keeps build rows whose key matches nothing aside,
+// Keeping its build side, it keeps build rows whose key matches nothing aside,
 // flags each build row a pair kept, and sends the rest out once, beside
 // NULL probe slots: in the unmatched phase, or once a spilled piece (or chunk)
-// has seen every probe row.
+// has seen every probe row. A FULL join does both.
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeHashJoin(JoinSpec spec);
 
 // Partitions for this many build rows: 1 up to kJoinRowsPerPartition, else a power of two.
@@ -61,9 +62,9 @@ struct HashJoinInfo {
     int deepest_level{0};          // the deepest split level a piece of the spill phase reached
     uint64_t probe_rows_diverted{0};  // probe rows sent to disk for the spill phase
     uint64_t probe_rows_invalid{0};   // probe rows whose key matches nothing: NULL, NaN, too wide once rescaled
-    uint64_t probe_rows_padded{0};    // LEFT: probe rows that went out with NULL build slots
-    uint64_t build_rows_padded{0};    // LEFT building its left side: build rows that went out with NULL probe slots
-    size_t unmatchable_rows{0};       // LEFT building its left side: build rows whose key matches nothing, kept aside
+    uint64_t probe_rows_padded{0};    // probe rows that went out with NULL build slots
+    uint64_t build_rows_padded{0};    // build rows that went out with NULL probe slots
+    size_t unmatchable_rows{0};       // a kept build side's rows whose key matches nothing, kept aside
 };
 
 // For tests: a hash join probe operator's info; nullopt for any other operator.

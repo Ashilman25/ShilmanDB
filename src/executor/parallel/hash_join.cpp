@@ -293,7 +293,7 @@ constexpr size_t kTableIndexBytes = 24;
 // Per row loaded from disk, its chain 4 and bucket at most 8.
 constexpr size_t kChainBytes = 12;
 
-// A LEFT join building its left side keeps a byte per build row:
+// A kept build side keeps a byte per build row:
 // 1 once a pair kept it.
 constexpr size_t kMatchedFlagBytes = 1;
 
@@ -460,7 +460,7 @@ struct BuildLocal : LocalState {
     bool spill_everything{false};
     std::unique_ptr<PartitionedWriter> writer;  // made on the first spill; after the reservation it counts in
 
-    // A LEFT join building its left side: rows whose key matches nothing, kept aside.
+    // A kept build side: rows whose key matches nothing, kept aside.
     ColumnStore unmatched;
     size_t unmatched_bytes{0};  // their estimated bytes, part of held
     std::unique_ptr<PartitionedWriter> unmatched_writer;  // made when they first go to disk
@@ -479,7 +479,7 @@ bool AnyValid(const BatchKeys& keys, uint32_t n) {
 
 // Keeps the build rows, strings copied, then builds the table. Past the budget,
 // rows are kept by spill partition and whole partitions go to disk, largest first.
-// A LEFT join building its left side also keeps rows whose key matches nothing,
+// An outer join keeping its build side also keeps rows whose key matches nothing,
 // aside; past the budget they go to disk first, as they're never probed.
 class BuildSink final : public Sink {
 public:
@@ -643,7 +643,7 @@ private:
         l.held = Bytes(s) + l.unmatched_bytes;
     }
 
-    // A LEFT join building its left side keeps the batch's rows whose key matches nothing,
+    // A kept build side keeps the batch's rows whose key matches nothing,
     // in the same layout, keys and hashes as placeholders never read.
     void KeepUnmatched(const Batch& in, BuildLocal& l, uint32_t n) const {
         uint32_t m = 0;
@@ -984,7 +984,7 @@ private:
     KeyRule rule_;
     std::vector<uint32_t> payload_;
     std::vector<ValueArray> arrays_;  // the row layout: key, hash, payload
-    bool keep_unmatched_;             // LEFT building its left side: rows matching nothing are kept
+    bool keep_unmatched_;             // a kept build side: rows matching nothing are kept
     size_t row_bytes_;                // a row's estimated bytes beside its strings
     size_t unmatched_row_bytes_;      // the same for a row kept aside
     SharedOutput<BuildTable> table_;
@@ -1026,8 +1026,8 @@ struct ProbeLocal : LocalState {
     uint32_t next_active{0};           // the first active probe row not finished
     uint32_t resume{0};                // that row's next chain entry + 1, or 0 to start at its bucket
     bool pending{false};               // the current input still has rows to walk
-    uint32_t pad_waiting{0};           // LEFT: the batch's unmatched rows in probe_rows, going out next
-    std::vector<uint8_t> matched;      // LEFT: 1 once a pair kept the row (a batch's, a block's or a piece's)
+    uint32_t pad_waiting{0};           // a kept probe side: the batch's unmatched rows in probe_rows, going out next
+    std::vector<uint8_t> matched;      // a kept probe side: 1 once a pair kept the row (a batch's, a block's or a piece's)
     EvalScratch scratch;
 
     MemoryReservation reservation;  // the writer's buffers, then a spilled partition's loaded rows
@@ -1055,13 +1055,13 @@ struct ProbeLocal : LocalState {
     uint32_t block_rows{0};
     uint32_t block_next{0};           // its first row not finished
     uint32_t block_resume{0};         // that row's next chain entry + 1, or 0 to start at its bucket
-    uint64_t probe_base{0};           // chunked LEFT pieces: the piece's rows in blocks before this one
-    uint32_t pad_next{0};             // LEFT: the block's first row not yet padded or passed over
-    bool pad_pass{false};             // chunked LEFT pieces: the probe blocks stream once more to pad
+    uint64_t probe_base{0};           // chunked pieces keeping probe rows: the piece's rows in blocks before this one
+    uint32_t pad_next{0};             // a kept probe side: the block's first row not yet padded or passed over
+    bool pad_pass{false};             // chunked pieces keeping probe rows: the probe blocks stream once more to pad
     size_t mask_counted{0};           // what the reservation holds for a chunked piece's matched flags
     std::vector<ColumnBuffer> moving;  // a block on its way to a split
     StringArena moving_arena;
-    std::vector<uint8_t> build_matched;  // LEFT building its left side: 1 once a pair kept a loaded row
+    std::vector<uint8_t> build_matched;  // a kept build side: 1 once a pair kept a loaded row
     size_t build_pad_next{0};            // its first loaded row not yet padded or passed over
 
     // The unmatched phase: the task, and the next row of its partition,
@@ -1080,14 +1080,14 @@ struct ProbeLocal : LocalState {
 
 // Pairs probe rows with matching build rows, up to a batch per call. Rows of
 // spilled partitions go to disk instead; each spilled partition is joined in the spill phase.
-// A LEFT join building its left side then pads the build rows
-// no pair kept, in the unmatched phase.
+// An outer join keeping its build side then pads the build rows
+// no pair kept, in the unmatched phase; one keeping its probe side pads as it goes.
 class ProbeOperator final : public Operator {
 public:
     ProbeOperator(JoinSpec spec, KeyRule rule, std::vector<ValueArray> build_arrays, std::vector<ValueArray> probe_arrays, std::shared_ptr<const BuildTable> table)
         : key_(std::move(spec.probe_key)), rule_(rule), probe_slots_(std::move(spec.probe_slots)), payload_count_(spec.build_payload.size()),
-          types_(std::move(spec.types)), residual_(std::move(spec.residual)), build_left_(spec.build_left), pad_probe_(spec.left_outer && !spec.build_left),
-          pad_build_(spec.left_outer && spec.build_left), build_arrays_(std::move(build_arrays)), probe_arrays_(std::move(probe_arrays)),
+          types_(std::move(spec.types)), residual_(std::move(spec.residual)), build_left_(spec.build_left),
+          pad_probe_(spec.build_left ? spec.right_outer : spec.left_outer), pad_build_(spec.build_left ? spec.left_outer : spec.right_outer), build_arrays_(std::move(build_arrays)), probe_arrays_(std::move(probe_arrays)),
           loaded_row_bytes_(FixedBytes(build_arrays_) + kChainBytes + (pad_build_ ? kMatchedFlagBytes : 0)),
           loaded_string_extra_(StringColumns(build_arrays_) * kStringRefExtra + kChainBytes + (pad_build_ ? kMatchedFlagBytes : 0)), table_(std::move(table)) {}
 
@@ -1108,7 +1108,7 @@ public:
         return local;
     }
 
-    // HAVE_MORE_OUTPUT while pairs, or a LEFT join's padded probe rows, may remain for this input;
+    // HAVE_MORE_OUTPUT while pairs, or a kept probe side's padded rows, may remain for this input;
     // in is left untouched.
     OpResult Execute(Batch& in, Batch& out, LocalState* local) const override {
         const BuildTable& t = *table_;
@@ -1124,7 +1124,7 @@ public:
         const uint32_t active = in.Active();
         if (!l.pending) {
             if (active == 0 || (t.store.rows == 0 && t.spilled_mask == 0)) {
-                // Nothing can pair; a LEFT join building its right side pads every row.
+                // Nothing can pair; a kept probe side pads every row.
                 if (!pad_probe_) {
                     out.Reset(0);
                     return OpResult::NEED_INPUT;
@@ -1152,11 +1152,8 @@ public:
 
         const uint32_t n = Pairs(in.sel, active, l);
         EmitPairs(probe, table_->store.columns, out, l, n);
-        if (pad_probe_) {
-            MarkMatched(out, l, 0);
-        } else if (pad_build_) {
-            MarkBuildMatched(out, l);
-        }
+        if (pad_probe_) MarkMatched(out, l, 0);
+        if (pad_build_) MarkBuildMatched(out, l);
         if (l.next_active < active) return OpResult::HAVE_MORE_OUTPUT;
         l.pending = false;
         CountInvalid(l.keys, active);
@@ -1186,7 +1183,7 @@ public:
 
     // Frees the last partition's state, then queues spilled partition p from every worker's files.
     // With no rows on either side it has no pairs, so nothing is queued.
-    // A LEFT join queues the rows of its preserved side: with none
+    // An outer join queues the rows of each side it keeps: with none
     // on the other side, they go out padded.
     void StartSpilledPartition(size_t p, LocalState* local) const override {
         auto& l = static_cast<ProbeLocal&>(*local);
@@ -1207,15 +1204,14 @@ public:
                 if (f.rows[piece.partition] > 0) piece.probe.push_back(&f);
             }
         }
-        const bool keep = pad_build_ ? !piece.build.empty() : (!piece.probe.empty() && (pad_probe_ || !piece.build.empty()));
-        if (keep) l.pieces.push_back(std::move(piece));
+        if (KeepsPiece(!piece.build.empty(), !piece.probe.empty())) l.pieces.push_back(std::move(piece));
     }
 
     // Loads a piece's build rows (whole or a chunk), then streams its probe blocks through.
-    // A LEFT join building its right side pads each block's unmatched rows
-    // once its pairs are done; a chunked piece's, in one more pass over
-    // its probe blocks after the last chunk. Building its left side, it pads
-    // the loaded rows no pair kept once every probe block has passed them.
+    // A kept probe side pads each block's unmatched rows once its pairs
+    // are done; a chunked piece's, in one more pass over its probe blocks
+    // after the last chunk. A kept build side pads the loaded rows no pair
+    // kept once every probe block has passed them. A FULL join does both.
     // What a batch points into is freed only in a later call.
     bool NextSpilledBatch(LocalState* local, Batch& out) const override {
         auto& l = static_cast<ProbeLocal&>(*local);
@@ -1258,17 +1254,14 @@ public:
             const uint32_t n = BlockPairs(l);
             if (n == 0) continue;  // the block ran out with no pair
             EmitPairs(probe, l.table, out, l, n);
-            if (pad_probe_) {
-                MarkMatched(out, l, l.piece.chunked ? l.probe_base : 0);
-            } else if (pad_build_) {
-                MarkLoadedMatched(out, l);
-            }
+            if (pad_probe_) MarkMatched(out, l, l.piece.chunked ? l.probe_base : 0);
+            if (pad_build_) MarkLoadedMatched(out, l);
             return true;
         }
     }
 
     // A task per in-memory partition, then one for the rows whose key matches
-    // nothing; none unless a LEFT join builds its left side.
+    // nothing; none unless the build side is kept.
     [[nodiscard]] size_t UnmatchedTaskCount() const override {
         if (!pad_build_ || table_ == nullptr || !table_->ready) return 0;
         return MemoryPartitions() + (table_->unmatched_rows > 0 ? 1 : 0);
@@ -1335,10 +1328,15 @@ private:
         return info;
     }
 
+    // A piece pairs when both sides have rows; a kept side's rows run alone too.
+    [[nodiscard]] bool KeepsPiece(bool any_build, bool any_probe) const {
+        return (any_build && any_probe) || (pad_build_ && any_build) || (pad_probe_ && any_probe);
+    }
+
     // In-memory partitions holding rows; none when every build row went to disk or matches nothing.
     [[nodiscard]] size_t MemoryPartitions() const { return table_->store.rows > 0 ? table_->partitions.size() : 0; }
 
-    // LEFT building its left side: flags the build rows of the pairs the residual kept.
+    // A kept build side: flags the build rows of the pairs the residual kept.
     // Several workers may flag one row at once; flags only go from 0 to 1.
     void MarkBuildMatched(const Batch& out, const ProbeLocal& l) const {
         std::atomic<uint8_t>* matched = table_->matched.get();
@@ -1353,12 +1351,14 @@ private:
         for (uint32_t i = 0; i < out.Active(); ++i) l.build_matched[l.build_rows[out.sel[i]]] = 1;
     }
 
-    // LEFT building its left side: writes m build rows, rows build_rows[0..m) of build,
-    // beside NULL probe slots. The build payload leads the output.
+    // A kept build side: writes m build rows, rows build_rows[0..m) of build,
+    // beside NULL probe slots, each side in its output slots.
     void EmitBuildPadded(const std::vector<ColumnBuffer>& build, Batch& out, ProbeLocal& l, uint32_t m) const {
         out.Reset(m);
-        for (size_t s = 0; s < payload_count_; ++s) Gather(build[kFirstKept + s], l.build_rows.data(), m, out.slots[s]);
-        for (size_t s = 0; s < probe_slots_.size(); ++s) FillNulls(out.slots[payload_count_ + s], m);
+        const size_t first_probe = build_left_ ? payload_count_ : 0;
+        const size_t first_payload = build_left_ ? 0 : probe_slots_.size();
+        for (size_t s = 0; s < payload_count_; ++s) Gather(build[kFirstKept + s], l.build_rows.data(), m, out.slots[first_payload + s]);
+        for (size_t s = 0; s < probe_slots_.size(); ++s) FillNulls(out.slots[first_probe + s], m);
         build_rows_padded_.fetch_add(m, std::memory_order_relaxed);
     }
 
@@ -1468,14 +1468,14 @@ private:
         if (residual_ != nullptr && n > 0) residual_->Select(out, out.sel, l.scratch);
     }
 
-    // LEFT: flags the probe rows of the pairs the residual kept. A pair's probe
+    // A kept probe side: flags the probe rows of the pairs the residual kept. A pair's probe
     // position counts from base in matched.
     static void MarkMatched(const Batch& out, ProbeLocal& l, uint64_t base) {
         uint8_t* matched = l.matched.data() + base;
         for (uint32_t i = 0; i < out.Active(); ++i) matched[l.probe_rows[out.sel[i]]] = 1;
     }
 
-    // LEFT: puts the batch's rows no pair kept in probe_rows; rows on disk wait
+    // A kept probe side: puts the batch's rows no pair kept in probe_rows; rows on disk wait
     // for the spill phase. Returns how many.
     static uint32_t CollectUnmatched(const Batch& in, uint32_t active, ProbeLocal& l) {
         uint32_t m = 0;
@@ -1486,7 +1486,7 @@ private:
         return m;
     }
 
-    // LEFT: writes m padded rows, probe rows probe_rows[0..m) beside NULL build slots.
+    // A kept probe side: writes m padded rows, probe rows probe_rows[0..m) beside NULL build slots.
     template <typename ProbeColumn>
     void EmitPadded(ProbeColumn probe, Batch& out, ProbeLocal& l, uint32_t m) const {
         out.Reset(m);
@@ -1498,7 +1498,7 @@ private:
         probe_rows_padded_.fetch_add(m, std::memory_order_relaxed);
     }
 
-    // LEFT: pads up to a batch of the block's unmatched rows; false when none's left.
+    // A kept probe side: pads up to a batch of the block's unmatched rows; false when none's left.
     template <typename ProbeColumn>
     bool PadBlock(ProbeColumn probe, Batch& out, ProbeLocal& l) const {
         const uint8_t* matched = l.matched.data() + (l.piece.chunked ? l.probe_base : 0);
@@ -1629,7 +1629,7 @@ private:
         l.in_piece = true;
     }
 
-    // LEFT: a chunked piece keeps a byte per probe row across its chunks,
+    // A kept probe side: a chunked piece keeps a byte per probe row across its chunks,
     // counted while the reservation allows; refused, they're kept anyway.
     static void StartPieceFlags(ProbeLocal& l) {
         uint64_t rows = 0;
@@ -1638,7 +1638,7 @@ private:
         if (l.reservation.Grow(rows)) l.mask_counted = rows;
     }
 
-    // LEFT: a new probe block's padding starts at its first row. A chunked piece's
+    // A kept probe side: a new probe block's padding starts at its first row. A chunked piece's
     // last pass only pads, so its pairs are skipped.
     static void StartBlockPadding(ProbeLocal& l) {
         l.pad_next = 0;
@@ -1649,7 +1649,7 @@ private:
         }
     }
 
-    // LEFT: every chunk has run; the build rows go, the probe blocks stream again.
+    // A kept probe side: every chunk has run; the build rows go, the probe blocks stream again.
     static void StartPadPass(ProbeLocal& l) {
         ClearTable(l);
         l.pad_pass = true;
@@ -1685,7 +1685,7 @@ private:
         Index(l);
     }
 
-    // Chains the loaded rows and counts the load. A LEFT join building its left side
+    // Chains the loaded rows and counts the load. A kept build side
     // starts their flags, counted with the rows.
     void Index(ProbeLocal& l) const {
         const std::vector<int64_t>& hashes = l.table[kHashColumn].i64;
@@ -1787,7 +1787,7 @@ private:
     }
 
     // Writes both sides again by next-level partition and queues each part with rows on both,
-    // or with rows of a LEFT join's preserved side. A one-part split
+    // or with rows of a side the join keeps. A one-part split
     // marks its part chunked, since splitting again can't help.
     void Split(ProbeLocal& l) const {
         const SpillPiece in = l.piece;
@@ -1806,8 +1806,7 @@ private:
         for (size_t q = 0; q < kSpillPartitions; ++q) {
             const bool any_build = b->rows[q] > 0;
             const bool any_probe = p->rows[q] > 0;
-            const bool keep = pad_build_ ? any_build : (any_probe && (pad_probe_ || any_build));
-            if (!keep) continue;
+            if (!KeepsPiece(any_build, any_probe)) continue;
             SpillPiece next;
             next.build = {b};
             if (any_probe) next.probe = {p};
@@ -1844,8 +1843,8 @@ private:
     std::vector<VType> types_;
     std::unique_ptr<CompiledExpr> residual_;
     bool build_left_;
-    bool pad_probe_;                        // LEFT building its right side: probe rows no pair keeps go out padded
-    bool pad_build_;                        // LEFT building its left side: build rows no pair keeps go out padded
+    bool pad_probe_;                        // the probe side is kept: its rows no pair keeps go out padded
+    bool pad_build_;                        // the build side is kept: its rows no pair keeps go out padded
     std::vector<ValueArray> build_arrays_;  // spilled build rows: key, hash, payload
     std::vector<ValueArray> probe_arrays_;  // spilled probe rows: key, hash, probe slots
     size_t loaded_row_bytes_;               // a loaded row's bytes beside its strings
@@ -1890,7 +1889,7 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeHashJoin(JoinSpe
 
     SharedOutput<BuildTable> table;
     std::shared_ptr<const BuildTable> reader = table.Reader();
-    const bool keep_unmatched = spec.left_outer && spec.build_left;
+    const bool keep_unmatched = spec.build_left ? spec.left_outer : spec.right_outer;
     auto sink = std::make_unique<BuildSink>(std::move(spec.build_key), build_rule, spec.build_payload, build_arrays, keep_unmatched, std::move(table));
     auto op = std::make_unique<ProbeOperator>(std::move(spec), probe_rule, std::move(build_arrays), std::move(probe_arrays), std::move(reader));
     return {std::move(sink), std::move(op)};

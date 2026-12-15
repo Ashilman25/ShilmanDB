@@ -595,3 +595,272 @@ SELECT x.id FROM t JOIN (SELECT b AS id FROM t) x USING (id) GROUP BY id ORDER B
 ---- 1
 7
 12
+
+# RIGHT and FULL joins with USING and NATURAL
+
+query o RIGHT JOIN USING: star
+SELECT * FROM v RIGHT JOIN w USING (k) ORDER BY 1, 2, 3
+---- 3
+1|a|a
+1|a|a
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+4|\N|\N
+5|\N|e
+\N|\N|\N
+
+query o RIGHT JOIN USING: the merged column is the right's
+SELECT k, v.k AS vk, w.k AS wk FROM v RIGHT JOIN w USING (k) ORDER BY 1, 2, 3
+---- 3
+1|1|1
+1|1|1
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+4|4|4
+5|\N|5
+\N|\N|\N
+
+query o FULL JOIN USING: star
+SELECT * FROM v FULL JOIN w USING (k) ORDER BY 1, 2, 3
+---- 3
+1|a|a
+1|a|a
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+3|c|\N
+4|\N|\N
+5|\N|e
+\N|d|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+
+query o FULL JOIN USING: the merged column is the left's, else the right's
+SELECT k, v.k AS vk, w.k AS wk, v.s AS vs, w.s AS ws FROM v FULL JOIN w USING (k) ORDER BY 1, 2, 3, 4, 5
+---- 5
+1|1|1|a|a
+1|1|1|a|a
+2|2|2|b|b
+2|2|2|b|b
+2|2|2|b|b
+2|2|2|b|x
+2|2|2|b|x
+2|2|2|b|x
+3|3|\N|c|\N
+4|4|4|\N|\N
+5|\N|5|\N|e
+\N|\N|\N|d|\N
+\N|\N|\N|\N|\N
+\N|\N|\N|\N|\N
+\N|\N|\N|\N|\N
+
+query o FULL JOIN USING: GROUP BY the merged column
+SELECT k, count(*) FROM v FULL JOIN w USING (k) GROUP BY k ORDER BY 1, 2
+---- 2
+1|2
+2|6
+3|1
+4|1
+5|1
+\N|4
+
+query o FULL JOIN USING: the left's star only
+SELECT v.* FROM v FULL JOIN w USING (k) ORDER BY 1, 2
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+2|b
+2|b
+2|b
+3|c
+4|\N
+\N|d
+\N|\N
+\N|\N
+\N|\N
+\N|\N
+
+query o FULL JOIN USING: the merged column in WHERE
+SELECT k, v.s AS vs, w.s AS ws FROM v FULL JOIN w USING (k) WHERE k IS NULL OR k > 3 ORDER BY 1, 2, 3
+---- 3
+4|\N|\N
+5|\N|e
+\N|d|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+
+query o FULL JOIN USING: a chain of three
+SELECT k, v.s AS vs, w.s AS ws, t.id FROM v FULL JOIN w USING (k) FULL JOIN t USING (k) ORDER BY 1, 2, 3, 4
+---- 4
+1|a|a|1
+1|a|a|1
+1|a|a|2
+1|a|a|2
+2|b|b|3
+2|b|b|3
+2|b|b|3
+2|b|b|4
+2|b|b|4
+2|b|b|4
+2|b|b|11
+2|b|b|11
+2|b|b|11
+2|b|x|3
+2|b|x|3
+2|b|x|3
+2|b|x|4
+2|b|x|4
+2|b|x|4
+2|b|x|11
+2|b|x|11
+2|b|x|11
+3|c|\N|5
+3|c|\N|7
+4|\N|\N|8
+4|\N|\N|12
+5|\N|e|10
+\N|d|\N|\N
+\N|\N|\N|6
+\N|\N|\N|9
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+
+query o FULL JOIN USING, then an inner USING join on the merged column
+SELECT k, v.s AS vs, w.s AS ws, u.id FROM v FULL JOIN w USING (k) JOIN u USING (k) ORDER BY 1, 2, 3, 4
+---- 4
+1|a|a|1
+1|a|a|1
+1|a|a|7
+1|a|a|7
+2|b|b|2
+2|b|b|2
+2|b|b|2
+2|b|b|3
+2|b|b|3
+2|b|b|3
+2|b|x|2
+2|b|x|2
+2|b|x|2
+2|b|x|3
+2|b|x|3
+2|b|x|3
+3|c|\N|4
+3|c|\N|8
+4|\N|\N|10
+5|\N|e|5
+
+query o FULL JOIN USING of an integer and a bigint
+SELECT id FROM t FULL JOIN (SELECT b AS id FROM t) x USING (id) ORDER BY id
+---- 1
+-2500000000
+-7
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+42
+100
+3000000000
+5000000000
+\N
+\N
+\N
+
+query o FULL JOIN USING of a numeric and a double
+SELECT m FROM t FULL JOIN (SELECT f AS m FROM t) s USING (m) ORDER BY 1
+---- 1
+-2.2500000000000000
+-1.2500000000000000
+-0.50000000000000000
+0.0000000000000000
+0.12500000000000000
+1.5000000000000000
+1.5000000000000000
+1.5000000000000000
+1.5000000000000000
+2.2500000000000000
+3.0000000000000000
+3.0000000000000000
+3.7500000000000000
+4.7500000000000000
+9.9900000000000002
+1024.5000000000000
+\N
+\N
+\N
+\N
+\N
+
+error 42804 FULL JOIN USING of a numeric and a double is a double
+SELECT m FROM t FULL JOIN (SELECT f AS m FROM t) s USING (m) UNION SELECT d FROM t
+
+query o NATURAL LEFT JOIN over two common columns
+SELECT * FROM v NATURAL LEFT JOIN w ORDER BY 1, 2
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+3|c
+4|\N
+\N|d
+\N|\N
+\N|\N
+
+query o NATURAL FULL JOIN over two common columns
+SELECT * FROM v NATURAL FULL JOIN w ORDER BY 1, 2
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+2|x
+3|c
+4|\N
+4|\N
+5|e
+\N|d
+\N|\N
+\N|\N
+\N|\N
+
+query o NATURAL RIGHT JOIN over two common columns
+SELECT * FROM v NATURAL RIGHT JOIN w ORDER BY 1, 2
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+2|x
+4|\N
+5|e
+\N|\N

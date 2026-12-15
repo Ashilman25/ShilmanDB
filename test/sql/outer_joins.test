@@ -1,0 +1,1072 @@
+# RIGHT and FULL joins: NULL keys on both sides, what an ON term does,
+# chains with other joins, and where WHERE terms apply.
+# v and w share k and s, with NULLs and repeats; t and u share id, k and name.
+
+# NULL keys on both sides
+
+query u RIGHT JOIN keeps every right row
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v RIGHT JOIN w ON v.k = w.k
+---- 4
+1|a|1|a
+1|a|1|a
+2|b|2|b
+2|b|2|b
+2|b|2|b
+2|b|2|x
+2|b|2|x
+2|b|2|x
+4|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+
+query u FULL JOIN keeps every row of both
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k
+---- 4
+1|a|1|a
+1|a|1|a
+2|b|2|b
+2|b|2|b
+2|b|2|b
+2|b|2|x
+2|b|2|x
+2|b|2|x
+3|c|\N|\N
+4|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+query u RIGHT OUTER JOIN and FULL OUTER JOIN spellings
+SELECT count(*) FROM v RIGHT OUTER JOIN w ON v.k = w.k
+---- 1
+11
+
+query u FULL OUTER JOIN count
+SELECT count(*) FROM v FULL OUTER JOIN w ON v.k = w.k
+---- 1
+15
+
+query u a FULL JOIN of tables with no NULL key
+SELECT t.id AS tid, u.id AS uid FROM t FULL JOIN u ON t.id = u.qty
+---- 2
+10|\N
+11|\N
+12|5
+1|4
+2|9
+3|2
+4|7
+5|1
+6|10
+7|\N
+8|3
+9|8
+\N|6
+
+query u a FULL JOIN against an empty table
+SELECT v.k, v.s, e.k FROM v FULL JOIN e ON v.k = e.k
+---- 3
+1|a|\N
+1|a|\N
+2|b|\N
+2|b|\N
+2|b|\N
+3|c|\N
+4|\N|\N
+\N|\N|\N
+\N|\N|\N
+\N|d|\N
+
+query u an empty table FULL JOIN a table
+SELECT e.k, w.k, w.s FROM e FULL JOIN w ON e.k = w.k
+---- 3
+\N|1|a
+\N|2|b
+\N|2|x
+\N|4|\N
+\N|5|e
+\N|\N|\N
+
+# What an ON term does
+
+query u FULL JOIN ON a key and false: nothing pairs
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k AND false
+---- 4
+1|a|\N|\N
+1|a|\N|\N
+2|b|\N|\N
+2|b|\N|\N
+2|b|\N|\N
+3|c|\N|\N
+4|\N|\N|\N
+\N|\N|1|a
+\N|\N|2|b
+\N|\N|2|x
+\N|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+query u FULL JOIN ON false
+differs 12-later 0A000: a FULL JOIN with no key across its sides isn't built
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON false
+---- 4
+1|a|\N|\N
+1|a|\N|\N
+2|b|\N|\N
+2|b|\N|\N
+2|b|\N|\N
+3|c|\N|\N
+4|\N|\N|\N
+\N|\N|1|a
+\N|\N|2|b
+\N|\N|2|x
+\N|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+query u RIGHT JOIN ON false
+SELECT v.k AS vk, w.k AS wk, w.s AS ws FROM v RIGHT JOIN w ON false
+---- 3
+\N|1|a
+\N|2|b
+\N|2|x
+\N|4|\N
+\N|5|e
+\N|\N|\N
+
+query u FULL JOIN ON true
+differs 12-later 0A000: a FULL JOIN with no key across its sides isn't built
+SELECT count(*), count(v.k), count(w.k) FROM v FULL JOIN w ON true
+---- 3
+60|42|50
+
+query u FULL JOIN ON a key and a right-only term
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k AND w.s > 'a'
+---- 4
+1|a|\N|\N
+1|a|\N|\N
+2|b|2|b
+2|b|2|b
+2|b|2|b
+2|b|2|x
+2|b|2|x
+2|b|2|x
+3|c|\N|\N
+4|\N|\N|\N
+\N|\N|1|a
+\N|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+query u FULL JOIN ON a key and a left-only term
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k AND v.s > 'a'
+---- 4
+1|a|\N|\N
+1|a|\N|\N
+2|b|2|b
+2|b|2|b
+2|b|2|b
+2|b|2|x
+2|b|2|x
+2|b|2|x
+3|c|\N|\N
+4|\N|\N|\N
+\N|\N|1|a
+\N|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+error 0A000 FULL JOIN with a non-equality ON
+SELECT * FROM v FULL JOIN w ON v.k < w.k
+
+error 0A000 FULL JOIN ON a key OR a term
+SELECT * FROM v FULL JOIN w ON v.k = w.k OR v.s = 'a'
+
+query u FULL JOIN ON a key and a non-equality across sides
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k AND v.s < w.s
+---- 4
+1|a|\N|\N
+1|a|\N|\N
+2|b|2|x
+2|b|2|x
+2|b|2|x
+3|c|\N|\N
+4|\N|\N|\N
+\N|\N|1|a
+\N|\N|2|b
+\N|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+query u FULL JOIN ON an expression equality
+differs 12-later 0A000: a FULL JOIN with no key across its sides isn't built
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k + 0 = w.k
+---- 4
+1|a|1|a
+1|a|1|a
+2|b|2|b
+2|b|2|b
+2|b|2|b
+2|b|2|x
+2|b|2|x
+2|b|2|x
+3|c|\N|\N
+4|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+error 0A000 FULL JOIN ON a one-side term
+SELECT * FROM v FULL JOIN w ON v.k = 1
+
+query u FULL JOIN ON a key and an uncorrelated subquery
+differs 12-later 0A000: a subquery in an outer join's ON isn't built
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k AND w.k > (SELECT 1)
+---- 4
+1|a|\N|\N
+1|a|\N|\N
+2|b|2|b
+2|b|2|b
+2|b|2|b
+2|b|2|x
+2|b|2|x
+2|b|2|x
+3|c|\N|\N
+4|\N|4|\N
+\N|\N|1|a
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+query u FULL JOIN ON a key and a correlated EXISTS
+differs 12-later 42601: EXISTS isn't read yet
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k AND EXISTS (SELECT 1 FROM u WHERE u.k = v.k)
+---- 4
+1|a|1|a
+1|a|1|a
+2|b|2|b
+2|b|2|b
+2|b|2|b
+2|b|2|x
+2|b|2|x
+2|b|2|x
+3|c|\N|\N
+4|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+query u FULL JOIN ON a key and a one-side constant equality
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k AND v.k = 1
+---- 4
+1|a|1|a
+1|a|1|a
+2|b|\N|\N
+2|b|\N|\N
+2|b|\N|\N
+3|c|\N|\N
+4|\N|\N|\N
+\N|\N|2|b
+\N|\N|2|x
+\N|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+query u FULL JOIN ON true and a key
+SELECT count(*) FROM v FULL JOIN w ON true AND v.k = w.k
+---- 1
+15
+
+query u FULL JOIN ON a key OR false
+differs 12-later 0A000: a FULL JOIN with no key across its sides isn't built
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k OR false
+---- 4
+1|a|1|a
+1|a|1|a
+2|b|2|b
+2|b|2|b
+2|b|2|b
+2|b|2|x
+2|b|2|x
+2|b|2|x
+3|c|\N|\N
+4|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+query u FULL JOIN of an integer and a bigint key
+SELECT t.id, t.b, u.id AS uid FROM t FULL JOIN u ON t.b = u.k
+---- 3
+10|100|\N
+11|7|9
+12|\N|\N
+1|3000000000|\N
+2|-7|\N
+3|\N|\N
+4|42|\N
+5|5000000000|\N
+6|0|\N
+7|12|\N
+8|-2500000000|\N
+9|\N|\N
+\N|\N|1
+\N|\N|10
+\N|\N|2
+\N|\N|3
+\N|\N|4
+\N|\N|5
+\N|\N|6
+\N|\N|7
+\N|\N|8
+
+query u FULL JOIN on two keys
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k AND v.s = w.s
+---- 4
+1|a|1|a
+1|a|1|a
+2|b|2|b
+2|b|2|b
+2|b|2|b
+3|c|\N|\N
+4|\N|\N|\N
+\N|\N|2|x
+\N|\N|4|\N
+\N|\N|5|e
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+query u FULL JOIN on string keys
+SELECT t.id, u.id AS uid FROM t FULL JOIN u ON t.name = u.name
+---- 2
+10|\N
+11|1
+12|\N
+1|1
+2|7
+3|3
+4|\N
+5|\N
+6|\N
+7|8
+8|10
+9|\N
+\N|2
+\N|4
+\N|5
+\N|6
+\N|9
+
+query u RIGHT JOIN with a non-equality ON
+SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v RIGHT JOIN w ON v.k < w.k
+---- 4
+1|a|2|b
+1|a|2|b
+1|a|2|x
+1|a|2|x
+1|a|4|\N
+1|a|4|\N
+1|a|5|e
+1|a|5|e
+2|b|4|\N
+2|b|4|\N
+2|b|4|\N
+2|b|5|e
+2|b|5|e
+2|b|5|e
+3|c|4|\N
+3|c|5|e
+4|\N|5|e
+\N|\N|1|a
+\N|\N|\N|\N
+
+query u RIGHT JOIN with a correlated subquery in ON
+differs 12-later 0A000: a subquery in an outer join's ON isn't built
+SELECT v.s AS vs, w.s AS ws FROM v RIGHT JOIN w ON v.k = w.k AND v.k < (SELECT max(u.k) FROM u WHERE u.k = w.k)
+---- 2
+\N|\N
+\N|\N
+\N|a
+\N|b
+\N|e
+\N|x
+
+# Chains
+
+query u RIGHT JOIN then LEFT JOIN
+SELECT v.s AS vs, w.s AS ws, u.name FROM v RIGHT JOIN w ON v.k = w.k LEFT JOIN u ON u.k = w.k
+---- 3
+\N|\N|\N
+\N|\N|grape
+\N|e|mango
+a|a|apple
+a|a|apple
+a|a|banana
+a|a|banana
+b|b|cherry
+b|b|cherry
+b|b|cherry
+b|b|kiwi
+b|b|kiwi
+b|b|kiwi
+b|x|cherry
+b|x|cherry
+b|x|cherry
+b|x|kiwi
+b|x|kiwi
+b|x|kiwi
+
+query u LEFT JOIN then RIGHT JOIN
+SELECT v.s AS vs, w.s AS ws, u.name FROM v LEFT JOIN w ON v.k = w.k RIGHT JOIN u ON u.k = v.k
+---- 3
+\N|\N|grape
+\N|\N|mango
+\N|\N|nut
+\N|\N|olive
+a|a|apple
+a|a|apple
+a|a|banana
+a|a|banana
+b|b|cherry
+b|b|cherry
+b|b|cherry
+b|b|kiwi
+b|b|kiwi
+b|b|kiwi
+b|x|cherry
+b|x|cherry
+b|x|cherry
+b|x|kiwi
+b|x|kiwi
+b|x|kiwi
+c|\N|fig
+c|\N|lime
+
+query u an inner JOIN then RIGHT JOIN
+SELECT v.s AS vs, w.s AS ws, u.name FROM v JOIN w ON v.k = w.k RIGHT JOIN u ON u.k = w.k
+---- 3
+\N|\N|fig
+\N|\N|grape
+\N|\N|lime
+\N|\N|mango
+\N|\N|nut
+\N|\N|olive
+a|a|apple
+a|a|apple
+a|a|banana
+a|a|banana
+b|b|cherry
+b|b|cherry
+b|b|cherry
+b|b|kiwi
+b|b|kiwi
+b|b|kiwi
+b|x|cherry
+b|x|cherry
+b|x|cherry
+b|x|kiwi
+b|x|kiwi
+b|x|kiwi
+
+query u an inner JOIN then RIGHT JOIN with no key across its sides
+differs 12-later 0A000: a RIGHT JOIN over more than one table with no key across its sides isn't built
+SELECT v.s AS vs, w.s AS ws, u.name FROM v JOIN w ON v.k = w.k RIGHT JOIN u ON v.k < u.k
+---- 3
+\N|\N|apple
+\N|\N|banana
+\N|\N|mango
+\N|\N|nut
+\N|\N|olive
+a|a|cherry
+a|a|cherry
+a|a|fig
+a|a|fig
+a|a|grape
+a|a|grape
+a|a|kiwi
+a|a|kiwi
+a|a|lime
+a|a|lime
+a|a|mango
+a|a|mango
+a|a|nut
+a|a|nut
+a|a|olive
+a|a|olive
+b|b|fig
+b|b|fig
+b|b|fig
+b|b|grape
+b|b|grape
+b|b|grape
+b|b|lime
+b|b|lime
+b|b|lime
+b|b|mango
+b|b|mango
+b|b|mango
+b|b|nut
+b|b|nut
+b|b|nut
+b|b|olive
+b|b|olive
+b|b|olive
+b|x|fig
+b|x|fig
+b|x|fig
+b|x|grape
+b|x|grape
+b|x|grape
+b|x|lime
+b|x|lime
+b|x|lime
+b|x|mango
+b|x|mango
+b|x|mango
+b|x|nut
+b|x|nut
+b|x|nut
+b|x|olive
+b|x|olive
+b|x|olive
+
+query u FULL JOIN then FULL JOIN
+SELECT v.s AS vs, w.s AS ws, u.name FROM v FULL JOIN w ON v.k = w.k FULL JOIN u ON u.k = w.k
+---- 3
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|fig
+\N|\N|grape
+\N|\N|lime
+\N|\N|nut
+\N|\N|olive
+\N|e|mango
+a|a|apple
+a|a|apple
+a|a|banana
+a|a|banana
+b|b|cherry
+b|b|cherry
+b|b|cherry
+b|b|kiwi
+b|b|kiwi
+b|b|kiwi
+b|x|cherry
+b|x|cherry
+b|x|cherry
+b|x|kiwi
+b|x|kiwi
+b|x|kiwi
+c|\N|\N
+d|\N|\N
+
+query u FULL JOIN chained on a CASE of both keys
+differs 12-later 0A000: a FULL JOIN with no key across its sides isn't built
+SELECT v.s AS vs, w.s AS ws, u.name FROM v FULL JOIN w ON v.k = w.k FULL JOIN u ON u.k = CASE WHEN v.k IS NOT NULL THEN v.k ELSE w.k END
+---- 3
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|grape
+\N|\N|nut
+\N|\N|olive
+\N|e|mango
+a|a|apple
+a|a|apple
+a|a|banana
+a|a|banana
+b|b|cherry
+b|b|cherry
+b|b|cherry
+b|b|kiwi
+b|b|kiwi
+b|b|kiwi
+b|x|cherry
+b|x|cherry
+b|x|cherry
+b|x|kiwi
+b|x|kiwi
+b|x|kiwi
+c|\N|fig
+c|\N|lime
+d|\N|\N
+
+query u FULL JOIN then an inner JOIN on the padded side
+SELECT v.s AS vs, w.s AS ws, u.name FROM v FULL JOIN w ON v.k = w.k JOIN u ON u.k = w.k
+---- 3
+\N|\N|grape
+\N|e|mango
+a|a|apple
+a|a|apple
+a|a|banana
+a|a|banana
+b|b|cherry
+b|b|cherry
+b|b|cherry
+b|b|kiwi
+b|b|kiwi
+b|b|kiwi
+b|x|cherry
+b|x|cherry
+b|x|cherry
+b|x|kiwi
+b|x|kiwi
+b|x|kiwi
+
+query u FULL JOIN over a bracketed inner join
+differs 12-later 0A000: joins in brackets aren't supported yet
+SELECT v.s AS vs, w.s AS ws, u.name FROM v FULL JOIN (w JOIN u ON w.k = u.k) ON v.k = w.k
+---- 3
+\N|\N|\N
+\N|\N|\N
+\N|\N|grape
+\N|e|mango
+a|a|apple
+a|a|apple
+a|a|banana
+a|a|banana
+b|b|cherry
+b|b|cherry
+b|b|cherry
+b|b|kiwi
+b|b|kiwi
+b|b|kiwi
+b|x|cherry
+b|x|cherry
+b|x|cherry
+b|x|kiwi
+b|x|kiwi
+b|x|kiwi
+c|\N|\N
+d|\N|\N
+
+query u FULL JOIN over a derived inner join
+SELECT v.s AS vs, x.s AS ws, x.name FROM v FULL JOIN (SELECT w.k, w.s, u.name FROM w JOIN u ON w.k = u.k) x ON v.k = x.k
+---- 3
+\N|\N|\N
+\N|\N|\N
+\N|\N|grape
+\N|e|mango
+a|a|apple
+a|a|apple
+a|a|banana
+a|a|banana
+b|b|cherry
+b|b|cherry
+b|b|cherry
+b|b|kiwi
+b|b|kiwi
+b|b|kiwi
+b|x|cherry
+b|x|cherry
+b|x|cherry
+b|x|kiwi
+b|x|kiwi
+b|x|kiwi
+c|\N|\N
+d|\N|\N
+
+query u a comma item before a FULL JOIN sees every row of it
+SELECT p.id, v.k AS vk, w.k AS wk FROM p, v FULL JOIN w ON v.k = w.k WHERE p.id < 3
+---- 3
+1|1|1
+1|1|1
+1|2|2
+1|2|2
+1|2|2
+1|2|2
+1|2|2
+1|2|2
+1|3|\N
+1|4|4
+1|\N|5
+1|\N|\N
+1|\N|\N
+1|\N|\N
+1|\N|\N
+2|1|1
+2|1|1
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+2|3|\N
+2|4|4
+2|\N|5
+2|\N|\N
+2|\N|\N
+2|\N|\N
+2|\N|\N
+
+query u a false inner ON inside a FULL JOIN's left side empties only that side
+SELECT v.s AS vs, w.s AS ws, u.name FROM v JOIN w ON false FULL JOIN u ON u.k = v.k
+---- 3
+\N|\N|apple
+\N|\N|banana
+\N|\N|cherry
+\N|\N|fig
+\N|\N|grape
+\N|\N|kiwi
+\N|\N|lime
+\N|\N|mango
+\N|\N|nut
+\N|\N|olive
+
+query u an inner ON term inside a FULL JOIN's left side filters only that side
+SELECT v.s AS vs, w.s AS ws, u.name FROM v JOIN w ON v.k = w.k AND w.s = 'x' FULL JOIN u ON u.k = v.k
+---- 3
+\N|\N|apple
+\N|\N|banana
+\N|\N|fig
+\N|\N|grape
+\N|\N|lime
+\N|\N|mango
+\N|\N|nut
+\N|\N|olive
+b|x|cherry
+b|x|cherry
+b|x|cherry
+b|x|kiwi
+b|x|kiwi
+b|x|kiwi
+
+query u RIGHT JOIN under an aggregate
+SELECT w.k, count(v.k), count(*) FROM v RIGHT JOIN w ON v.k = w.k GROUP BY w.k
+---- 3
+1|2|2
+2|6|6
+4|1|1
+5|0|1
+\N|0|1
+
+query u FULL JOIN in a derived table
+SELECT count(*) FROM (SELECT v.k AS vk, w.k AS wk FROM v FULL JOIN w ON v.k = w.k) x WHERE vk IS NULL
+---- 1
+5
+
+query u FULL JOIN in a WITH query read twice
+WITH f AS (SELECT v.k AS vk, w.k AS wk FROM v FULL JOIN w ON v.k = w.k) SELECT a.vk, b.wk FROM f a JOIN f b ON a.vk = b.wk
+---- 2
+1|1
+1|1
+1|1
+1|1
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+4|4
+
+query u a WHERE term on a FULL JOIN's two-table left side applies above it
+SELECT v.s AS vs, w.s AS ws, u.name FROM v JOIN w ON v.k = w.k FULL JOIN u ON u.k = v.k WHERE v.s = w.s
+---- 3
+a|a|apple
+a|a|apple
+a|a|banana
+a|a|banana
+b|b|cherry
+b|b|cherry
+b|b|cherry
+b|b|kiwi
+b|b|kiwi
+b|b|kiwi
+
+query u a WHERE term on a RIGHT JOIN's two-table left side applies above it
+SELECT v.s AS vs, w.s AS ws, u.name FROM v JOIN w ON v.k = w.k RIGHT JOIN u ON u.k = w.k WHERE w.s IS NULL OR v.s = 'b'
+---- 3
+\N|\N|fig
+\N|\N|grape
+\N|\N|lime
+\N|\N|mango
+\N|\N|nut
+\N|\N|olive
+b|b|cherry
+b|b|cherry
+b|b|cherry
+b|b|kiwi
+b|b|kiwi
+b|b|kiwi
+b|x|cherry
+b|x|cherry
+b|x|cherry
+b|x|kiwi
+b|x|kiwi
+b|x|kiwi
+
+query u a LEFT JOIN inside a FULL JOIN's left side
+SELECT v.s AS vs, w.s AS ws, u.name FROM v LEFT JOIN w ON v.k = w.k AND w.s = 'x' FULL JOIN u ON u.k = w.k
+---- 3
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|apple
+\N|\N|banana
+\N|\N|fig
+\N|\N|grape
+\N|\N|lime
+\N|\N|mango
+\N|\N|nut
+\N|\N|olive
+a|\N|\N
+a|\N|\N
+b|x|cherry
+b|x|cherry
+b|x|cherry
+b|x|kiwi
+b|x|kiwi
+b|x|kiwi
+c|\N|\N
+d|\N|\N
+
+query u comma items before a RIGHT JOIN of two tables
+SELECT p.id, v.s AS vs, w.s AS ws, u.id AS uid FROM p, v JOIN w ON v.k = w.k RIGHT JOIN u ON u.k = v.k WHERE p.id = 1 AND p.id < u.id
+---- 4
+1|\N|\N|10
+1|\N|\N|4
+1|\N|\N|5
+1|\N|\N|6
+1|\N|\N|8
+1|\N|\N|9
+1|a|a|7
+1|a|a|7
+1|b|b|2
+1|b|b|2
+1|b|b|2
+1|b|b|3
+1|b|b|3
+1|b|b|3
+1|b|x|2
+1|b|x|2
+1|b|x|2
+1|b|x|3
+1|b|x|3
+1|b|x|3
+
+error 42702 a FULL JOIN USING, then a LEFT JOIN whose table has the merged name too
+SELECT k, v.s AS vs, w.s AS ws, u.name FROM v FULL JOIN w USING (k) LEFT JOIN u ON u.id = k
+
+query u a FULL JOIN USING, then a LEFT JOIN on the merged column
+SELECT k, v.s AS vs, w.s AS ws, p.tag FROM v FULL JOIN w USING (k) LEFT JOIN p ON p.id = k
+---- 4
+1|a|a|red
+1|a|a|red
+2|b|b|gold
+2|b|b|gold
+2|b|b|gold
+2|b|x|gold
+2|b|x|gold
+2|b|x|gold
+3|c|\N|blue
+4|\N|\N|green
+5|\N|e|green
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|d|\N|\N
+
+query u three FULL JOINs and a WHERE on the middle table
+SELECT v.k AS vk, w.k AS wk, u.k AS uk FROM v FULL JOIN w ON v.k = w.k FULL JOIN u ON u.k = w.k WHERE w.s = 'b' OR w.s IS NULL
+---- 3
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+3|\N|\N
+4|4|4
+\N|\N|3
+\N|\N|3
+\N|\N|6
+\N|\N|7
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+
+# Where WHERE terms apply
+
+query u RIGHT JOIN, a left-only term in ON
+SELECT v.s AS vs, w.s AS ws FROM v RIGHT JOIN w ON v.k = w.k AND v.s = 'b'
+---- 2
+\N|\N
+\N|\N
+\N|a
+\N|e
+b|b
+b|b
+b|b
+b|x
+b|x
+b|x
+
+query u RIGHT JOIN, the same term in WHERE
+SELECT v.s AS vs, w.s AS ws FROM v RIGHT JOIN w ON v.k = w.k WHERE v.s = 'b'
+---- 2
+b|b
+b|b
+b|b
+b|x
+b|x
+b|x
+
+query u RIGHT JOIN, a right-only term in ON keeps every right row
+SELECT v.s AS vs, w.s AS ws FROM v RIGHT JOIN w ON v.k = w.k AND w.s = 'b'
+---- 2
+\N|\N
+\N|\N
+\N|a
+\N|e
+\N|x
+b|b
+b|b
+b|b
+
+query u RIGHT JOIN, WHERE the left key IS NULL
+SELECT w.k, w.s FROM v RIGHT JOIN w ON v.k = w.k WHERE v.k IS NULL
+---- 2
+5|e
+\N|\N
+
+query u FULL JOIN, a left-only term in WHERE
+SELECT v.s AS vs, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE v.s > 'a'
+---- 2
+b|b
+b|b
+b|b
+b|x
+b|x
+b|x
+c|\N
+d|\N
+
+query u FULL JOIN, WHERE a CASE of both keys
+SELECT v.s AS vs, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE CASE WHEN v.k IS NOT NULL THEN v.k ELSE w.k END > 1
+---- 2
+\N|\N
+\N|e
+b|b
+b|b
+b|b
+b|x
+b|x
+b|x
+c|\N
+
+query u FULL JOIN, WHERE a left column IS NULL
+SELECT v.k AS vk, v.s AS vs, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE v.s IS NULL
+---- 3
+4|\N|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|e
+
+query u FULL JOIN, WHERE either key IS NULL
+SELECT v.s AS vs, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE v.k IS NULL OR w.k IS NULL
+---- 2
+\N|\N
+\N|\N
+\N|\N
+\N|e
+c|\N
+d|\N
+
+query u FULL JOIN, WHERE an OR across both sides
+SELECT v.s AS vs, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE (v.k = 1 AND v.s = 'a') OR (w.k = 5 AND w.s = 'e')
+---- 2
+\N|e
+a|a
+a|a
+
+# Errors
+
+error 42P01 a RIGHT JOIN's ON can't see a later table
+SELECT * FROM v RIGHT JOIN w ON v.k = u.k JOIN u ON u.k = w.k
+
+error 42P01 a FULL JOIN's ON can't see the comma item before
+SELECT * FROM t, v FULL JOIN w ON t.k = w.k
+
+# Inside an unused WITH query, which is resolved but never computed
+
+query u a RIGHT JOIN inside an unused WITH query
+WITH c AS (SELECT 1 FROM v RIGHT JOIN w ON true) SELECT 1
+---- 1
+1
+
+query u a FULL JOIN with no key inside an unused WITH query
+differs 12-later 0A000: a FULL JOIN with no key across its sides isn't built, even in an unused WITH query
+WITH c AS (SELECT 1 FROM v FULL JOIN w ON true) SELECT 1
+---- 1
+1
+
+query u a FULL JOIN with no key and a failing constant inside an unused WITH query
+differs 12-later 0A000: a FULL JOIN with no key across its sides isn't built, even in an unused WITH query
+WITH c AS (SELECT 1 FROM v FULL JOIN w ON 1 / 0 = 1) SELECT 1
+---- 1
+1

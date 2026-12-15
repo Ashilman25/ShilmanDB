@@ -236,26 +236,39 @@ JoinOutput LayOutJoin(const JoinSides& sides, uint32_t join_count, uint32_t left
     return out;
 }
 
-// A LEFT join pads its right columns with NULLs, so their slots may hold one;
-// the plan's nullability comes along too.
-void MarkLeftJoinNullable(InputLayout& layout, const Schema& schema, const JoinSides& sides, uint32_t left_count) {
-    for (uint32_t c : sides.left) layout.slot_nullable[static_cast<size_t>(layout.slot_of_column[c])] |= schema.GetColumn(c).nullable ? 1 : 0;
-    for (uint32_t c : sides.right) layout.slot_nullable[static_cast<size_t>(layout.slot_of_column[c + left_count])] = 1;
+// An outer join pads the columns of each side it doesn't keep with NULLs, so their
+// slots may hold one; the plan's nullability comes along too.
+void MarkOuterJoinNullable(InputLayout& layout, const Schema& schema, const JoinSides& sides, uint32_t left_count, bool pad_left, bool pad_right) {
+    for (uint32_t c : sides.left) layout.slot_nullable[static_cast<size_t>(layout.slot_of_column[c])] |= pad_left || schema.GetColumn(c).nullable ? 1 : 0;
+    for (uint32_t c : sides.right) {
+        const auto slot = static_cast<size_t>(layout.slot_of_column[c + left_count]);
+        layout.slot_nullable[slot] = pad_right ? 1 : layout.slot_nullable[slot] | (schema.GetColumn(c + left_count).nullable ? 1 : 0);
+    }
 }
 
-// True for a LEFT join. The planner gives a join node only INNER or LEFT so far.
-bool LeftOuter(JoinType type) {
+// Which sides a join keeps every row of: LEFT the left, RIGHT the right, FULL both.
+struct OuterSides {
+    bool left{false};
+    bool right{false};
+};
+
+OuterSides KeptSides(JoinType type) {
     switch (type) {
         case JoinType::INNER:
-        case JoinType::CROSS:
-            return false;
-        case JoinType::LEFT:
-            return true;
-        case JoinType::RIGHT:
-        case JoinType::FULL:
-            break;
+        case JoinType::CROSS: return {};
+        case JoinType::LEFT: return {true, false};
+        case JoinType::RIGHT: return {false, true};
+        case JoinType::FULL: return {true, true};
     }
-    throw DatabaseException(sqlstate::kInternalError, std::string("the parallel executor can't run a ") + JoinTypeName(type) + " join yet");
+    return {};
+}
+
+// True for a LEFT join, the only outer join the nested-loop join runs.
+bool LeftOuter(JoinType type) {
+    if (type == JoinType::RIGHT || type == JoinType::FULL) {
+        throw DatabaseException(sqlstate::kInternalError, std::string("the parallel executor can't run a ") + JoinTypeName(type) + " join yet");
+    }
+    return type == JoinType::LEFT;
 }
 
 // The smaller known estimate builds; an unknown builds the right, and a tie
@@ -714,7 +727,7 @@ private:
         const InputLayout left_in = EndLimits(Build(left, sides.left), sides.left);
 
         JoinOutput out = LayOutJoin(sides, join.output_schema.GetColumnCount(), left_count, left_in, right_in);
-        if (left_outer) MarkLeftJoinNullable(out.layout, join.output_schema, sides, left_count);
+        if (left_outer) MarkOuterJoinNullable(out.layout, join.output_schema, sides, left_count, false, true);
         NestedLoopSpec spec;
         spec.left_slots = std::move(out.left_slots);
         spec.right_slots = std::move(out.right_slots);
@@ -732,11 +745,11 @@ private:
 
     // The build child runs first, into the join's sink; probe batches stream through
     // the join. BuildsLeft picks the side to build.
-    // A LEFT join pads left rows no pair kept with NULLs: as they probe
-    // when the right builds, after the probe when the left does.
+    // An outer join pads the rows of each side it keeps that no pair kept with
+    // NULLs: as they probe, or after the probe when that side builds.
     // Output slots: the needed and residual columns, left ones first.
     InputLayout HashJoin(const HashJoinPlanNode& join, const std::vector<uint32_t>& needed) {
-        const bool left_outer = LeftOuter(join.join_type);
+        const OuterSides kept = KeptSides(join.join_type);
         const PlanNode& left = *join.children[0];
         const PlanNode& right = *join.children[1];
         const uint32_t left_count = left.output_schema.GetColumnCount();
@@ -771,7 +784,7 @@ private:
         const InputLayout& right_in = build_left ? probe_in : build_in;
 
         JoinOutput out = LayOutJoin(sides, join_count, left_count, left_in, right_in);
-        if (left_outer) MarkLeftJoinNullable(out.layout, join.output_schema, sides, left_count);
+        if (kept.left || kept.right) MarkOuterJoinNullable(out.layout, join.output_schema, sides, left_count, kept.right, kept.left);
         JoinSpec spec;
         auto left_expr = CompiledExpr::Compile(left_key, ShiftLayout(left_in, 0, join_count));
         auto right_expr = CompiledExpr::Compile(right_key, ShiftLayout(right_in, left_count, join_count));
@@ -782,7 +795,8 @@ private:
         spec.types = out.layout.slot_types;
         spec.residual = CompiledExpr::CompileAnd(rest, out.layout);
         spec.build_left = build_left;
-        spec.left_outer = left_outer;
+        spec.left_outer = kept.left;
+        spec.right_outer = kept.right;
 
         auto parts = MakeHashJoin(std::move(spec));
         current_.pipeline.depends_on.push_back(Close(std::move(build_side), Own(std::move(parts.first)), &join));

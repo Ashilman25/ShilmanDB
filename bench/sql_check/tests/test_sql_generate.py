@@ -32,7 +32,7 @@ sf = _load("sc_sql_file", "sql_file.py")
 gen = _load("sc_generate", "generate.py")
 
 # Shapes no generator may write yet: each arrives with the work that builds it.
-NOT_YET = re.compile(r"\b(RIGHT|FULL)\b", re.IGNORECASE)
+NOT_YET = re.compile(r"\bLATERAL\b", re.IGNORECASE)
 # The query shapes the names and shapes topics leave to the queries topic.
 QUERY_SHAPES = re.compile(r"\b(UNION|INTERSECT|EXCEPT|WITH|VALUES)\b|\(\s*SELECT\b", re.IGNORECASE)
 
@@ -62,9 +62,10 @@ def test_generator_stays_inside_the_shapes_built_so_far(topic):
 
 
 def test_not_yet_refuses_only_what_isnt_built():
-    for sql in ("SELECT * FROM t RIGHT JOIN u ON t.id = u.id", "SELECT * FROM t FULL JOIN u ON t.id = u.id"):
+    for sql in ("SELECT * FROM t, LATERAL (SELECT 1) x", "SELECT * FROM t JOIN LATERAL (SELECT t.id) x ON true"):
         assert NOT_YET.search(sql), sql
-    for sql in ("SELECT DISTINCT k FROM v ORDER BY 1 OFFSET 1", "SELECT DISTINCT ON (k) k, s FROM v ORDER BY k, s",
+    for sql in ("SELECT * FROM t RIGHT JOIN u ON t.id = u.id", "SELECT * FROM t FULL JOIN u ON t.id = u.id",
+                "SELECT DISTINCT k FROM v ORDER BY 1 OFFSET 1", "SELECT DISTINCT ON (k) k, s FROM v ORDER BY k, s",
                 "SELECT k, count(*) FROM v GROUP BY k HAVING count(*) > 1 ORDER BY 1 FETCH FIRST 2 ROWS ONLY",
                 "SELECT count(DISTINCT k) FROM v", "SELECT 1 WHERE false", "SELECT t.id FROM t LEFT JOIN u ON false ORDER BY 1",
                 "SELECT k FROM v UNION SELECT k FROM w", "WITH x AS (SELECT 1) SELECT * FROM x", "VALUES (1)",

@@ -154,7 +154,7 @@ inline std::string ReadColumnsText(const std::optional<std::vector<uint32_t>>& c
 inline std::string KeyText(const std::optional<Value>& key) { return key ? ValueText(*key) : "none"; }
 
 // One node and its subtree: header, "| " detail lines, children two spaces deeper.
-// A LEFT join's header says LEFT; an inner join's says nothing more.
+// An outer join's header names its type; an inner join's says nothing more.
 inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
     const std::string pad(static_cast<size_t>(depth) * 2, ' ');
     const auto line = [&](const std::string& text) { out += pad + text + "\n"; };

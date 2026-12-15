@@ -16,8 +16,10 @@ public:
 
     // Estimated row count after each table joins in. Element 0 is the first table's row count,
     // and EstimateCost is these values added up in order.
-    // keeps_left[slot]: a LEFT join adds that slot, so its step never loses rows.
-    [[nodiscard]] static auto EstimateStepRows(const std::vector<int>& order, const std::vector<TableStats>& stats, const JoinEdgeList& edges, const std::vector<bool>& keeps_left = {}) -> std::vector<double>;
+    // keeps_left[slot]: a LEFT or FULL join adds that slot, so its step never loses rows;
+    // keeps_right[slot]: a RIGHT or FULL join adds it, so the step keeps every row of it.
+    [[nodiscard]] static auto EstimateStepRows(const std::vector<int>& order, const std::vector<TableStats>& stats, const JoinEdgeList& edges, const std::vector<bool>& keeps_left = {},
+                                               const std::vector<bool>& keeps_right = {}) -> std::vector<double>;
 
     // The learned model's 48 inputs: per table its size, per slot pair its equi edge.
     [[nodiscard]] static auto BuildFeatureVector(const std::vector<TableStats>& stats, const JoinEdgeList& edges) -> std::vector<float>;

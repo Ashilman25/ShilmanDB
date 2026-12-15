@@ -17,6 +17,7 @@ struct MergedColumn {
     uint32_t left_id{0};
     uint32_t right_id{0};
     TypeId type{TypeId::INVALID};
+    std::string type_name;  // Postgres's name for its type
 };
 
 // One FROM item as names see it.
