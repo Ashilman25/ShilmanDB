@@ -55,6 +55,7 @@ struct HashJoinPlanNode : PlanNode {
     JoinType join_type{JoinType::INNER};  // LEFT keeps every left row, padding the right with NULLs
     double est_left_rows{-1.0};   // the planner's row estimate for children[0]; -1 when unknown
     double est_right_rows{-1.0};  // the same for children[1]
+    bool tie_builds_left{false};  // on an exact estimate tie, the left side reads fewer base-table rows
     // The executor builds from whichever child turns out smaller, output is always left columns, then right
     HashJoinPlanNode(Schema schema, std::unique_ptr<Expression> pred) : PlanNode(PlanNodeType::HASH_JOIN, std::move(schema)), join_predicate(std::move(pred)) {}
 };

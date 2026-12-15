@@ -476,7 +476,7 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchReference) {
             const Outcome got = RunQuery(db, sql, ExecutionMode::PARALLEL);
             // The smallest budget one thread allows; every other seed spills everything too.
             // On the other seeds every other query keeps nothing on the floors, so its finished
-            // state spills as before kept state existed; the rest keep what fits.
+            // state spills as before kept state existed, then runs again keeping what fits.
             const bool spill_all = seed % 2 == 0;
             const bool no_keep = !spill_all && n % 2 == 0;
             const Outcome tiny = [&] {
@@ -492,6 +492,11 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchReference) {
                 if (tiny_spill) ++tiny_no_keep[1];
             }
             if (!spill_all && !no_keep && tiny_spill) ++tiny_default_spilled;
+            Outcome tiny_kept;
+            if (no_keep) {
+                tiny_kept = RunQuery(db, sql, ExecutionMode::PARALLEL, 1, kTinyLimit, false);
+                if (!tiny_kept.threw && db.LastParallelStats().spill_files > 0) ++tiny_default_spilled;
+            }
 
             if (want.threw || got.threw) ++errors;
             if (!want.threw && !got.threw) {
@@ -545,16 +550,25 @@ TEST_P(ParallelDifferentialTest, RandomQueriesMatchReference) {
             };
             std::string why = differs(got, "the parallel executor", true);
             if (why.empty()) why = differs(tiny, "the parallel executor at the tiny budget", false);
+            if (why.empty() && no_keep) why = differs(tiny_kept, "the parallel executor at the tiny budget, keeping what fits", false);
             if (why.empty() && !tiny.threw && tiny_stats.memory_limit != kTinyLimit) {
                 why = "the tiny-budget run had a memory limit of " + std::to_string(tiny_stats.memory_limit);
             }
-            // Exact types: the tiny budget against the default, both on one thread, bit for bit.
-            if (why.empty() && !got.threw && !tiny.threw && !q.uses_double) {
-                ++tiny_exact;
-                Outcome got_all;
-                if (q.keys.empty() && q.limit >= 0) got_all = RunQuery(db, q.Sql(false), ExecutionMode::PARALLEL);
-                why = got_all.threw ? "the unlimited parallel query threw: " + got_all.error : ExactDifference(q, tiny.result, got.result, got_all.result);
-                if (!why.empty()) why = "the tiny budget against the default one: " + why;
+            // Exact types: each tiny-budget run against the default, both on one thread, bit for bit.
+            if (why.empty() && !got.threw && !q.uses_double) {
+                std::optional<Outcome> got_all;  // the query without its LIMIT, run once when needed
+                const auto exact = [&](const Outcome& run, const std::string& who) -> std::string {
+                    if (run.threw) return "";
+                    ++tiny_exact;
+                    if (!got_all) {
+                        got_all.emplace();
+                        if (q.keys.empty() && q.limit >= 0) *got_all = RunQuery(db, q.Sql(false), ExecutionMode::PARALLEL);
+                    }
+                    const std::string diff = got_all->threw ? "the unlimited parallel query threw: " + got_all->error : ExactDifference(q, run.result, got.result, got_all->result);
+                    return diff.empty() ? diff : who + " against the default one: " + diff;
+                };
+                why = exact(tiny, "the tiny budget");
+                if (why.empty() && no_keep) why = exact(tiny_kept, "the tiny budget keeping what fits");
             }
             if (!why.empty()) {
                 ++failures;

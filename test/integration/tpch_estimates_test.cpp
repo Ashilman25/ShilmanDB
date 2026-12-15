@@ -114,18 +114,18 @@ protected:
     static constexpr ExecutionMode kParallel = ExecutionMode::PARALLEL;
 };
 
-// Which of the 8 queries use an index depends on what a page read costs.
-// Cached reads pick Q10's orders range and Q14's lineitem range.
-// From 50 us a page, none: columnar lineitem is a few hundred pages.
-// The parallel planner prices columnar scans by its own fitted costs,
+// Which of the 8 queries use an index depends on what a page read costs, for a
+// planner priced by ScanCosts alone. Cached reads pick Q10's orders range and Q14's
+// lineitem range. From 50 us a page, none: columnar lineitem is a few hundred pages.
+// The database's planner prices columnar scans by its own fitted costs,
 // so page read costs don't move its two picks.
 TEST_F(TpchEstimatesTest, TpchScanChoices) {
     using Choice = std::tuple<std::string, std::string, std::string>;
     const std::set<Choice> both = {{"Q10", "orders", "idx_orders_orderdate"}, {"Q14", "lineitem", "idx_lineitem_shipdate"}};
     struct Case {
         ScanCosts costs;
-        std::set<Choice> bare;      // a bare planner with these costs
-        std::set<Choice> parallel;  // the parallel executor's planner
+        std::set<Choice> scan_costs;  // a planner given these costs and no columnar ones
+        std::set<Choice> parallel;    // the database's planner
     };
     const std::vector<Case> cases = {
         {ScanCosts{}, both, both},
@@ -147,21 +147,21 @@ TEST_F(TpchEstimatesTest, TpchScanChoices) {
     };
 
     for (const auto& c : cases) {
-        std::set<Choice> bare;
+        std::set<Choice> scan_costs;
         std::set<Choice> parallel;
         db_->SetScanCosts(c.costs);
         for (const auto& query : tpch::Queries()) {
             std::unique_ptr<PlanNode> plan;
             Planner planner(db_->GetCatalog());
             planner.SetScanCosts(c.costs);
-            collect(query.tag, LeafScans(query.sql, &plan, &planner), bare);
+            collect(query.tag, LeafScans(query.sql, &plan, &planner), scan_costs);
 
             std::unique_ptr<PlanNode> parallel_plan;
             Planner parallel_planner = db_->MakePlanner(QueryOptions{kParallel});
             collect(query.tag, LeafScans(query.sql, &parallel_plan, &parallel_planner), parallel);
         }
         db_->SetScanCosts(std::nullopt);
-        EXPECT_EQ(bare, c.bare) << "page read " << c.costs.seq_page_us << " us";
+        EXPECT_EQ(scan_costs, c.scan_costs) << "page read " << c.costs.seq_page_us << " us";
         EXPECT_EQ(parallel, c.parallel) << "parallel, page read " << c.costs.seq_page_us << " us";
     }
 }

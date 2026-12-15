@@ -42,9 +42,9 @@ protected:
                                       std::optional<std::vector<int>> order = std::nullopt) {
         Parser parser(sql);
         auto stmt = parser.Parse();
-        Planner planner(db_->GetCatalog());
-        if (order) planner.SetForcedJoinOrder(*order);
-        return planner.Plan(std::move(*stmt));
+        QueryOptions options;
+        options.forced_join_order = std::move(order);
+        return db_->MakePlanner(options).Plan(std::move(*stmt));
     }
 
     static const PlanNode* FindNode(const PlanNode* node, PlanNodeType type) {
@@ -194,10 +194,9 @@ TEST_F(ExpressionBinderTest, CountStarPlans) {
 TEST_F(ExpressionBinderTest, HavingWithAggregatePlans) {
     MakeTable("t", Schema({Column("x", TypeId::INTEGER), Column("y", TypeId::INTEGER)}), {});
     const std::string sql = "SELECT x, COUNT(*) FROM t GROUP BY x HAVING COUNT(*) > 1";
-    // A bare planner refuses it; the database's planner binds HAVING to the aggregate's column.
-    EXPECT_THROW(PlanSql(sql), DatabaseException);
+    // HAVING binds to the aggregate's column.
     std::unique_ptr<PlanNode> plan;
-    EXPECT_NO_THROW(plan = db_->MakePlanner(QueryOptions{}).Plan(std::move(*Parser(sql).Parse())));
+    EXPECT_NO_THROW(plan = PlanSql(sql));
     ASSERT_NE(plan, nullptr);
     const auto* having = static_cast<const FilterPlanNode*>(FindNode(plan.get(), PlanNodeType::FILTER));
     ASSERT_NE(having, nullptr);

@@ -248,7 +248,7 @@ Queries made of queries plan one query level at a time. `Planner::PlanQuery` pla
 - **A set operation** is a `SetOp` node over its two branches, each its own query level. The branches must have the same number of columns (42601), and each column gets one type by Postgres's rules (`src/planner/type_unify.*`: integers widen, a string literal is read as the other side's type, a `NULL` takes it, and a mix of kinds is 42804, naming each side's type as Postgres does). An `ORDER BY` over it may name only its outputs.
 - **A `VALUES` list** gets columns `column1`, `column2`, ... typed the same way.
 
-Every planner the database makes (`Database::MakePlanner`) plans with **parallel planning** on and the columnar scan prices below. The planner still has its older path (parallel planning off, the old scan prices), used only by the test reference.
+There is one planner. `Database::MakePlanner` gives it the columnar scan prices below and the learned join model, if one is loaded. The older planning path, which the test reference still uses, is a frozen copy under `test/reference/planner/`, not part of the engine.
 
 ### Name resolution
 
@@ -279,9 +279,10 @@ The `WHERE` clause is split at its top-level `AND`s. A condition on one table go
 
 `JoinOrderOptimizer::FindBestOrder` tries every order of the tables (up to 6 tables, at most 720 orders) and keeps the cheapest. Above 6 tables it keeps the order the query wrote.
 
-- **Connected orders only.** Two tables are linked when an `ON` or a two-table `WHERE` condition ties them. Only orders where each new table links to one already joined compete, so the search never picks a cross product the query didn't ask for. If no order is connected, it tries them all. The learned path's check counts only `ON` links, so a query joined only in `WHERE` always gets the classical order.
+- **One list of join links per query level.** The planner reads every inner `ON` condition and every `WHERE` condition once, finding each column's table from name resolution, not from how the column was written. A two-table equality (`a.x = b.y`, or `x = y` with bare names) is a link that also prices the join; any other two-table condition is a link only; a condition over three or more tables is no link. The search, the cost, the row estimates, the forced-order check and the learned model all read this one list.
+- **Connected orders only.** Only orders where each new table links to one already joined compete, so the search never picks a cross product the query didn't ask for. If no order is connected, it tries them all. The learned path checks the same links, so a query joined in `WHERE` reaches its 1.5× rule like any other.
 - **A query with a `LEFT` join keeps its written order** (`FROM` tables, then each `JOIN`): a `LEFT` join's answer depends on what was joined before it, so there is no search and no learned model, and `JoinOrderInfo::source` says `written`. A forced order must equal the written one.
-- **The cost** of an order is the estimated row count after each join, added up. Each join multiplies the rows so far by the new table's filtered rows and by `1 / max(distinct values)` for each pair of columns it compares. With parallel planning a two-table `WHERE` equality counts as a join condition here, like an `ON`.
+- **The cost** of an order is the estimated row count after each join, added up. Each join multiplies the rows so far by the new table's filtered rows and by `1 / max(distinct values)` for each pair of columns it compares. An equality counts the same here whether it's written in `ON` or `WHERE`, and with or without table names.
 
 ### Building each join
 
@@ -422,7 +423,7 @@ Both models are trained in Python with PyTorch (`ml/join_optimizer/`, `ml/evicti
 ```
 Planner::Plan, with a model loaded
   -> model proposes an order
-  -> not connected by ON?      use the classical order
+  -> not connected?            use the classical order
   -> learned cost <= 1.5 x     use the model's order     (source LEARNED)
      classical best cost?
   -> otherwise                 use the classical order   (source LEARNED_REJECTED)
@@ -447,8 +448,6 @@ The main gaps today (all from the code):
 - **Only `LEFT` outer joins.** `LEFT [OUTER] JOIN` works with either build side, spilled or not, but a query with one runs its joins in written order (a query mixing inner and `LEFT` joins can get a slower plan). `RIGHT` and `FULL JOIN` are parse errors. NULLs themselves follow the SQL standard: queries read them, three-valued logic, aggregates that skip them (NULL over no rows, `COUNT` 0), one NULL group, NULLs last when sorting ascending, and indexes over the non-NULL keys.
 - **No NULL statistics.** `IS NULL` and `IS NOT NULL` are priced at flat rates, zone maps don't skip on them, and `IS NULL` scans the table.
 - **No functions** (`extract`, `substring`, casts), no subqueries inside expressions (`EXISTS`, `IN (SELECT ...)`, a subquery as a value), no `WITH RECURSIVE` and no window functions. Subqueries in `FROM`, `WITH`, `UNION` / `INTERSECT` / `EXCEPT` (with `ALL`) and `VALUES` work; a derived table or inlined `WITH` query gets no filter pushdown and a simple row estimate. A few shapes are refused with SQLSTATE 0A000, such as two `DISTINCT` aggregates over different arguments in one query level, a plain `AVG` beside a `DISTINCT` aggregate, and `FETCH ... WITH TIES`.
-- **Joins written in `WHERE`** are priced as joins, but the learned path's check counts only `ON` links, so such a query always gets the classical order.
-- **A `JOIN ... ON` equality with bare column names** (`ON s_suppkey = l_suppkey`) gives the cost formula no link between its tables, since `ExtractEquiJoinPairs` reads only written qualifiers, so such a query can get a slow join order. Qualified columns (`s.s_suppkey`) or the equality in `WHERE` avoid it.
 - **Read-only SQL.** No `CREATE`, `INSERT`, `UPDATE` or `DELETE`; tables are bulk-loaded.
 - **One query at a time,** and the buffer pool's single latch limits scaling past about 6-8 threads.
 - **No write-ahead log.** Loads and index builds commit atomically, but there is no log for small writes, no file lock (a second process opening the file during a load cuts that load off), and the pages of a replaced table are never reused.

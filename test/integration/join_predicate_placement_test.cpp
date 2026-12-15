@@ -8,6 +8,7 @@
 #include "planner/join_graph.hpp"
 #include "planner/plan_dump.hpp"
 #include "planner/planner.hpp"
+#include "reference/reference.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -129,7 +130,8 @@ TEST_F(JoinPredicatePlacementTest, CycleAllOrdersSameRows) {
         {"1|10|100|5|", "2|11|101|6|"}, 16);
 }
 
-// One ON spans x, y and z. It can only be applied once all three are placed.
+// One ON reads x, y and z, two tables per term.
+// Each term ties its own pair, so all 6 triangle orders are connected.
 TEST_F(JoinPredicatePlacementTest, ThreeTableOnAllOrdersSameRows) {
     LoadSimpleTable("x", Schema({Column("x_id", TypeId::INTEGER), Column("x_v", TypeId::INTEGER)}),
                     {{1, 10}, {2, 20}});
@@ -145,9 +147,63 @@ TEST_F(JoinPredicatePlacementTest, ThreeTableOnAllOrdersSameRows) {
         {"1|1|7|", "1|2|9|", "2|3|8|"}, 6);
 }
 
+// Each ON conjunct joins at its own step.
+// Forced x, z, y joins z on its key, not as a cross product.
+TEST_F(JoinPredicatePlacementTest, ForcedOrderJoinsEachOnConjunctAtItsStep) {
+    LoadSimpleTable("x", Schema({Column("x_id", TypeId::INTEGER), Column("x_v", TypeId::INTEGER)}), {{1, 10}, {2, 20}});
+    LoadSimpleTable("y", Schema({Column("y_id", TypeId::INTEGER), Column("y_x", TypeId::INTEGER)}), {{1, 1}, {2, 1}, {3, 2}});
+    LoadSimpleTable("z", Schema({Column("z_id", TypeId::INTEGER), Column("z_x", TypeId::INTEGER), Column("z_y", TypeId::INTEGER)}),
+                    {{7, 1, 1}, {8, 2, 3}, {9, 1, 2}});
+    const std::string sql = "SELECT x.x_id, y.y_id, z.z_id FROM x JOIN y ON y.y_x = x.x_id JOIN z ON z.z_x = x.x_id AND z.z_y = y.y_id";
+
+    QueryOptions options;
+    options.forced_join_order = std::vector<int>{0, 2, 1};
+    Planner planner = db_->MakePlanner(options);
+    const auto plan = planner.Plan(std::move(*Parser(sql).Parse()));
+    const auto& steps = planner.GetStepNodes();
+    ASSERT_EQ(steps.size(), 3U);
+
+    ASSERT_EQ(steps[1]->type, PlanNodeType::HASH_JOIN);
+    EXPECT_EQ(test::ExprText(static_cast<const HashJoinPlanNode*>(steps[1])->join_predicate.get()), "(z.z_x@3 = x.x_id@0)");
+    // y joins on both of its keys: its own ON and z's other conjunct.
+    ASSERT_EQ(steps[2]->type, PlanNodeType::HASH_JOIN);
+    EXPECT_EQ(test::ExprText(static_cast<const HashJoinPlanNode*>(steps[2])->join_predicate.get()), "((y.y_x@6 = x.x_id@0) AND (z.z_y@4 = y.y_id@5))");
+
+    EXPECT_EQ(SortedRows(db_->ExecuteSQL(sql, options)), (std::vector<std::string>{"1|1|7|", "1|2|9|", "2|3|8|"}));
+}
+
+// A conjunct reading three tables is no edge.
+// It joins at the step its last table comes in.
+TEST_F(JoinPredicatePlacementTest, ThreeSlotConjunctWaitsForItsLastSlot) {
+    LoadSimpleTable("x", Schema({Column("x_id", TypeId::INTEGER), Column("x_v", TypeId::INTEGER)}), {{1, 10}, {2, 20}});
+    LoadSimpleTable("y", Schema({Column("y_id", TypeId::INTEGER), Column("y_x", TypeId::INTEGER), Column("y_v", TypeId::INTEGER)}),
+                    {{1, 1, 1}, {2, 1, 2}, {3, 2, 3}});
+    LoadSimpleTable("z", Schema({Column("z_id", TypeId::INTEGER), Column("z_x", TypeId::INTEGER), Column("z_v", TypeId::INTEGER)}),
+                    {{7, 1, 11}, {8, 2, 23}, {9, 1, 12}, {10, 1, 99}});
+    const std::string sql = "SELECT x.x_id, y.y_id, z.z_id FROM x JOIN y ON y.y_x = x.x_id JOIN z ON z.z_x = x.x_id AND z.z_v = x.x_v + y.y_v";
+
+    // A star around x: y and z each tie only to x.
+    EXPECT_EQ(db_->ExplainJoinOrder(sql).edges, (std::vector<TableEdge>{{0, 1}, {0, 2}}));
+    ExpectAllOrdersMatch(sql, {"1|1|7|", "1|2|9|", "2|3|8|"}, 4);
+
+    // Forced x, z, y: z joins on its key; the three-table term filters y's step.
+    QueryOptions options;
+    options.forced_join_order = std::vector<int>{0, 2, 1};
+    Planner planner = db_->MakePlanner(options);
+    const auto plan = planner.Plan(std::move(*Parser(sql).Parse()));
+    const auto& steps = planner.GetStepNodes();
+    ASSERT_EQ(steps.size(), 3U);
+    ASSERT_EQ(steps[1]->type, PlanNodeType::HASH_JOIN);
+    EXPECT_EQ(test::ExprText(static_cast<const HashJoinPlanNode*>(steps[1])->join_predicate.get()), "(z.z_x@3 = x.x_id@0)");
+    ASSERT_EQ(steps[2]->type, PlanNodeType::FILTER);
+    EXPECT_EQ(test::ExprText(static_cast<const FilterPlanNode*>(steps[2])->predicate.get()), "(z.z_v@4 = (x.x_v@1 + y.y_v@7))");
+    ASSERT_EQ(steps[2]->children[0]->type, PlanNodeType::HASH_JOIN);
+    EXPECT_EQ(test::ExprText(static_cast<const HashJoinPlanNode&>(*steps[2]->children[0]).join_predicate.get()), "(y.y_x@6 = x.x_id@0)");
+}
+
 // An inner ON term reading one table, or none, applies as it would in WHERE:
 // it filters its table's scan, or folds as a constant.
-// An ON of joining terms stays as written.
+// An ON's joining terms reach the join in written order.
 TEST_F(JoinPredicatePlacementTest, OneTableOnTermsFilterLikeWhereTerms) {
     LoadSimpleTable("a", Schema({Column("a_id", TypeId::INTEGER), Column("a_k", TypeId::INTEGER)}), {{1, 1}, {2, 1}, {3, 2}});
     LoadSimpleTable("b", Schema({Column("b_id", TypeId::INTEGER), Column("b_a", TypeId::INTEGER), Column("b_k", TypeId::INTEGER)}),
@@ -192,21 +248,20 @@ TEST_F(JoinPredicatePlacementTest, OneTableOnTermsFilterLikeWhereTerms) {
     EXPECT_EQ(filter_of(plan_for(self).scans[1]), "(y.a_id@0 = INTEGER:3)");
 
     // A term reading no column folds, as its WHERE form does: false reads nothing,
-    // true drops out. A bare planner keeps it as the filter on the whole result.
+    // true drops out. The reference keeps it as the filter on the whole result.
     const std::string none = "SELECT a.a_id, b.b_id FROM a JOIN b ON 1 = 0";
     EXPECT_TRUE(rows_of(none).empty());
     const Planned no_column = plan_for(none, false);
     ASSERT_EQ(no_column.plan->children[0]->type, PlanNodeType::VALUES);
     EXPECT_TRUE(no_column.scans.empty());
-    Planner bare(db_->GetCatalog());
-    const auto bare_plan = bare.Plan(std::move(*Parser(none).Parse()));
-    ASSERT_EQ(bare_plan->children[0]->type, PlanNodeType::FILTER);
-    EXPECT_EQ(filter_of(bare_plan->children[0].get()), "(INTEGER:1 = INTEGER:0)");
+    const auto frozen = reference::Plan(*db_, none).plan;
+    ASSERT_EQ(frozen->children[0]->type, PlanNodeType::FILTER);
+    EXPECT_EQ(filter_of(frozen->children[0].get()), "(INTEGER:1 = INTEGER:0)");
     const std::string always = "SELECT a.a_id, b.b_id FROM a JOIN b ON a.a_id = b.b_a AND 1 = 1";
     EXPECT_EQ(rows_of(always), (std::vector<std::string>{"1|10|", "1|13|", "2|11|", "3|12|"}));
     EXPECT_EQ(test::DumpPlan(*plan_for(always, false).plan), test::DumpPlan(*plan_for("SELECT a.a_id, b.b_id FROM a JOIN b ON a.a_id = b.b_a", false).plan));
 
-    // Joining terms only: the ON reaches the join exactly as written.
+    // Joining terms only: both key the join, in written order.
     const std::string joining = "SELECT a.a_id, b.b_id FROM a JOIN b ON a.a_id = b.b_a AND a.a_k = b.b_k";
     EXPECT_EQ(rows_of(joining), (std::vector<std::string>{"1|10|"}));
     const Planned kept = plan_for(joining);

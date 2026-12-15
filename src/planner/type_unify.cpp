@@ -172,7 +172,7 @@ TypeId UnifyColumn(std::vector<ColumnInput>& inputs, const std::string& context)
             throw DatabaseException(sqlstate::kDatatypeMismatch, context + " types " + name + " and " + in.type_name + " cannot be matched");
         }
     }
-    
+
     if (type == TypeId::INVALID) type = TypeId::VARCHAR;
 
     // A NULL stays NULL; only strings are read.

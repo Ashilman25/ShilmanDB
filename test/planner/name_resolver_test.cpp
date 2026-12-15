@@ -359,7 +359,22 @@ TEST_F(NameResolverTest, SelfJoinsAreJoinedBySlot) {
     EXPECT_EQ(info.tables, (std::vector<std::string>{"t", "t"}));
     EXPECT_EQ(info.edges, (std::vector<TableEdge>{{0, 1}}));
 
-    // The cost formula and the learned model's features read a qualifier as a range name:
+    // The planner's edge list reads each column's slot by id, bare names too.
+    const auto equi_of = [&](const std::string& sql) {
+        Planner planner = db_->MakePlanner(QueryOptions{});
+        (void)planner.Plan(std::move(*Parser(sql).Parse()));
+        return planner.GetJoinEdges().equi;
+    };
+    for (const auto& [sql, pair] : std::vector<std::pair<std::string, std::pair<std::string, std::string>>>{
+             {"SELECT x.id FROM t x JOIN t y ON x.k = y.id", {"k", "id"}}, {"SELECT t.id FROM t JOIN u ON b = e", {"b", "e"}}}) {
+        const std::vector<EquiEdge> equi = equi_of(sql);
+        ASSERT_EQ(equi.size(), 1U) << sql;
+        EXPECT_EQ(equi[0].slot_a, 0) << sql;
+        EXPECT_EQ(equi[0].slot_b, 1) << sql;
+        EXPECT_EQ(equi[0].column_pairs, (std::vector<std::pair<std::string, std::string>>{pair})) << sql;
+    }
+
+    // Hand-built clauses (EdgesFromClauses) read a qualifier as a range name:
     // t is the second item here, under its alias, though the first is the table t.
     TableRef first;
     first.table_name = "t";

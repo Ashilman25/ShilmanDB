@@ -270,12 +270,12 @@ TEST_F(PlannerTest, AggregateGroupBy) {
     EXPECT_EQ(agg->aggregate_funcs.size(), 1u);
     EXPECT_EQ(agg->aggregate_funcs[0], Aggregate::Func::COUNT);
 
-    // Output schema: group-by col (x, INTEGER) + aggregate (count_star, INTEGER)
+    // Output schema: group-by col (x, INTEGER) + aggregate (count_star, BIGINT)
     EXPECT_EQ(agg->output_schema.GetColumnCount(), 2u);
     EXPECT_EQ(agg->output_schema.GetColumn(0).name, "x");
     EXPECT_EQ(agg->output_schema.GetColumn(0).type, TypeId::INTEGER);
     EXPECT_EQ(agg->output_schema.GetColumn(1).name, "count_star");
-    EXPECT_EQ(agg->output_schema.GetColumn(1).type, TypeId::INTEGER);
+    EXPECT_EQ(agg->output_schema.GetColumn(1).type, TypeId::BIGINT);
 
     ASSERT_EQ(agg->children.size(), 1u);
     EXPECT_EQ(agg->children[0]->type, PlanNodeType::SEQ_SCAN);
@@ -317,19 +317,7 @@ TEST_F(PlannerTest, HavingFilter) {
     }));
 
     const std::string sql = "SELECT x, COUNT(*) FROM t GROUP BY x HAVING COUNT(*) > 1";
-
-    // A bare planner, the frozen reference's, refuses an aggregate in HAVING.
-    Planner bare(&catalog);
-    try {
-        (void)bare.Plan(std::move(*Parser(sql).Parse()));
-        ADD_FAILURE() << "a bare planner planned HAVING over an aggregate";
-    } catch (const DatabaseException& e) {
-        EXPECT_EQ(std::string(e.what()), "HAVING with an aggregate isn't supported yet");
-        EXPECT_EQ(e.State(), sqlstate::kFeatureNotSupported);
-    }
-
     Planner planner(&catalog);
-    planner.SetParallelPlanning(true);
     auto plan = planner.Plan(std::move(*Parser(sql).Parse()));
 
     // Projection -> Filter (HAVING) -> Aggregate -> SeqScan
@@ -848,8 +836,8 @@ TEST_F(PlannerTest, ImplicitJoinOrderHasNoCrossProduct) {
     EXPECT_EQ(info.order, (std::vector<int>{0, 1, 2}));
 }
 
-// Plans through the database's own planner for each mode, as ExecuteSQL does.
-class ParallelPlanningTest : public ::testing::Test {
+// Plans through the database's own planner, as ExecuteSQL does.
+class DatabasePlanningTest : public ::testing::Test {
 protected:
     std::string file_;
     std::unique_ptr<Database> db_;
@@ -884,7 +872,7 @@ protected:
     }
 };
 
-TEST_F(ParallelPlanningTest, CountIsBigintOnlyWhenParallel) {
+TEST_F(DatabasePlanningTest, CountIsBigintExceptInTheReference) {
     const std::string sql = "SELECT l_returnflag, COUNT(*) FROM lineitem GROUP BY l_returnflag";
     EXPECT_EQ(PlanFor(sql, ExecutionMode::PARALLEL)->output_schema.GetColumn(1).type, TypeId::BIGINT);
     EXPECT_EQ(reference::Plan(*db_, sql).plan->output_schema.GetColumn(1).type, TypeId::INTEGER);
@@ -892,7 +880,7 @@ TEST_F(ParallelPlanningTest, CountIsBigintOnlyWhenParallel) {
     // The aggregate's own columns, an alias, an expression above one and a sort follow.
     const std::string more = "SELECT COUNT(l_quantity) AS n, COUNT(*) + 1, SUM(l_quantity), MIN(l_quantity) "
                              "FROM lineitem ORDER BY n";
-    // The parallel planner and the reference's (parallel planning off).
+    // The database's planner and the reference's.
     struct Planned {
         std::string what;
         TypeId count;
@@ -1025,34 +1013,32 @@ TEST_F(PlannerTest, DatabasePlannerPlansLeftJoin) {
     EXPECT_EQ(db.ExecuteSQL("SELECT * FROM a JOIN b ON a.k = b.j").tuples.size(), 1u);
 }
 
-// A planner without parallel planning, the reference's, refuses LEFT JOIN before anything.
-TEST_F(PlannerTest, BarePlannerStillRefusesLeftJoin) {
+// A planner built directly plans as the database's does: COUNT is BIGINT.
+TEST_F(PlannerTest, DirectPlannerTypesCountAsBigint) {
     auto bundle = MakeBPM(test_file_);
     Catalog catalog(bundle.bpm.get());
-    (void)catalog.CreateTable("a", Schema({Column("k", TypeId::INTEGER)}));
-    (void)catalog.CreateTable("b", Schema({Column("j", TypeId::INTEGER)}));
-    (void)catalog.CreateTable("c", Schema({Column("m", TypeId::INTEGER)}));
+    (void)catalog.CreateTable("t", Schema({Column("x", TypeId::INTEGER)}));
 
-    const std::string refused = "LEFT JOIN isn't supported yet";
-    for (const std::string sql : {"SELECT * FROM a LEFT JOIN b ON a.k = b.j",
-                                  "SELECT k FROM a LEFT OUTER JOIN b ON k = j",
-                                  "SELECT k FROM a JOIN b ON k = j LEFT JOIN c ON k = m"}) {
-        Planner bare(&catalog);
-        EXPECT_EQ(ErrorOf([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
+    Planner planner(&catalog);
+    const auto plan = planner.Plan(std::move(*Parser("SELECT COUNT(*) FROM t").Parse()));
+    EXPECT_EQ(plan->output_schema.GetColumn(0).type, TypeId::BIGINT);
+}
 
-        Planner forced(&catalog);
-        forced.SetForcedJoinOrder({1, 0});
-        EXPECT_EQ(ErrorOf([&] { (void)forced.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
+// A planner built directly refuses none of the shapes only the frozen reference refuses.
+TEST_F(PlannerTest, DirectPlannerHasNoBareRefusals) {
+    auto bundle = MakeBPM(test_file_);
+    Catalog catalog(bundle.bpm.get());
+    (void)catalog.CreateTable("t", Schema({Column("a", TypeId::INTEGER), Column("k", TypeId::INTEGER)}));
+    (void)catalog.CreateTable("u", Schema({Column("k", TypeId::INTEGER)}));
 
-        Planner parallel(&catalog);
-        parallel.SetParallelPlanning(true);
-        EXPECT_EQ(ErrorOf([&] { (void)parallel.Plan(std::move(*Parser(sql).Parse())); }), "no error") << sql;
+    for (const std::string sql : {"SELECT DISTINCT a FROM t", "SELECT * FROM t LEFT JOIN u ON t.k = u.k"}) {
+        Planner planner(&catalog);
+        EXPECT_EQ(ErrorOf([&] { (void)planner.Plan(std::move(*Parser(sql).Parse())); }), "no error") << sql;
     }
 }
 
-// ORDER BY a bare integer names a select position: the database's planner sorts by it,
-// a bare planner (the frozen reference's) refuses it.
-TEST_F(PlannerTest, OrderByPositionSortsAndBarePlannerRefusesIt) {
+// ORDER BY a bare integer names a select position, and the database's planner sorts by it.
+TEST_F(PlannerTest, OrderByPositionSorts) {
     Database db(test_file_);
     test::LoadColumnarInts(db, "t", Schema({Column("id", TypeId::INTEGER), Column("k", TypeId::INTEGER)}), {{1, 20}, {2, 10}, {3, 30}});
     const auto state_of = [](const std::function<void()>& fn) -> std::string {
@@ -1064,11 +1050,8 @@ TEST_F(PlannerTest, OrderByPositionSortsAndBarePlannerRefusesIt) {
         return "no error";
     };
 
-    const std::string refused = "0A000 ORDER BY position isn't supported yet";
     for (const std::string sql : {"SELECT id FROM t ORDER BY 1 DESC", "SELECT id, k FROM t ORDER BY 2 DESC, 1", "SELECT id FROM t ORDER BY id, (1)"}) {
         EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), "no error") << sql;
-        Planner bare(db.GetCatalog());
-        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
     }
     const QueryResult by_position = db.ExecuteSQL("SELECT id, k FROM t ORDER BY 2 DESC, 1");
     ASSERT_EQ(by_position.tuples.size(), 3u);
@@ -1079,8 +1062,6 @@ TEST_F(PlannerTest, OrderByPositionSortsAndBarePlannerRefusesIt) {
     for (const std::string sql : {"SELECT id FROM t ORDER BY true", "SELECT id, k FROM t ORDER BY k, false DESC", "SELECT id FROM t ORDER BY (TRUE)"}) {
         EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "42601 non-integer constant in ORDER BY") << sql;
         EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), "42601 non-integer constant in ORDER BY") << sql;
-        Planner bare(db.GetCatalog());
-        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), "42601 non-integer constant in ORDER BY") << sql;
     }
     const QueryResult not_true = db.ExecuteSQL("SELECT id FROM t ORDER BY NOT true, id DESC");
     ASSERT_EQ(not_true.tuples.size(), 3u);
@@ -1094,8 +1075,8 @@ TEST_F(PlannerTest, OrderByPositionSortsAndBarePlannerRefusesIt) {
     EXPECT_EQ(constant.tuples[2].GetValue(constant.schema, 0).integer_, 2);
 }
 
-// Shapes that parse but aren't built yet: both planners refuse each with 0A000.
-TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
+// The one-query shapes the database's planner builds, and the errors it gives on the way.
+TEST_F(PlannerTest, OneQueryShapesPlan) {
     Database db(test_file_);
     test::LoadColumnarInts(db, "t", Schema({Column("id", TypeId::INTEGER), Column("k", TypeId::INTEGER)}), {{1, 20}, {2, 10}, {3, 30}});
     const auto state_of = [](const std::function<void()>& fn) -> std::string {
@@ -1107,69 +1088,38 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
         return "no error";
     };
 
-    const std::pair<std::string, std::string> cases[] = {
-        {"SELECT id FROM t LIMIT (2)", "no error"},
-    };
-    for (const auto& c : cases) {
-        const std::string& sql = c.first;
-        const std::string& refused = c.second;
-        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), refused) << sql;
-        EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), refused) << sql;
-        Planner bare(db.GetCatalog());
-        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), refused) << sql;
-    }
+    EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL("SELECT id FROM t LIMIT (2)"); }), "no error");
+    EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder("SELECT id FROM t LIMIT (2)"); }), "no error");
 
-    // Paging: the database's planner answers, a bare planner refuses anything but LIMIT n.
-    // A column or a boolean is refused as Postgres does, by both, while names resolve.
-    const std::string expression_limit = "0A000 a LIMIT other than a non-negative integer isn't supported yet";
-    const std::tuple<std::string, std::string, std::string> paging[] = {
-        {"SELECT id FROM t ORDER BY id OFFSET 1", "no error", "0A000 OFFSET isn't supported yet"},
-        {"SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 0 ROWS", "no error", "0A000 OFFSET isn't supported yet"},
-        {"SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY", "no error", "0A000 FETCH isn't supported yet"},
-        {"SELECT id FROM t FETCH NEXT ROW ONLY", "no error", "0A000 FETCH isn't supported yet"},
-        {"SELECT id FROM t LIMIT ALL", "no error", "0A000 LIMIT ALL isn't supported yet"},
-        {"SELECT id FROM t LIMIT NULL", "no error", "0A000 LIMIT ALL isn't supported yet"},
-        {"SELECT id FROM t ORDER BY id LIMIT 1 + 1", "no error", expression_limit},
-        {"SELECT id FROM t LIMIT 1.5", "no error", expression_limit},
-        {"SELECT id FROM t LIMIT 99999999999999999999", "22003 bigint out of range", expression_limit},
-        {"SELECT id FROM t LIMIT -1", "2201W LIMIT must not be negative", expression_limit},
-        {"SELECT id FROM t LIMIT k", "42P10 argument of LIMIT must not contain variables", "42P10 argument of LIMIT must not contain variables"},
-        {"SELECT id FROM t LIMIT true", "42804 argument of LIMIT must be type bigint, not type boolean",
-         "42804 argument of LIMIT must be type bigint, not type boolean"},
-        {"SELECT id FROM t ORDER BY id LIMIT FALSE", "42804 argument of LIMIT must be type bigint, not type boolean",
-         "42804 argument of LIMIT must be type bigint, not type boolean"},
+    // Paging answers; a column or a boolean is refused as Postgres does, while names resolve.
+    const std::pair<std::string, std::string> paging[] = {
+        {"SELECT id FROM t ORDER BY id OFFSET 1", "no error"},
+        {"SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 0 ROWS", "no error"},
+        {"SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY", "no error"},
+        {"SELECT id FROM t FETCH NEXT ROW ONLY", "no error"},
+        {"SELECT id FROM t LIMIT ALL", "no error"},
+        {"SELECT id FROM t LIMIT NULL", "no error"},
+        {"SELECT id FROM t ORDER BY id LIMIT 1 + 1", "no error"},
+        {"SELECT id FROM t LIMIT 1.5", "no error"},
+        {"SELECT id FROM t LIMIT 99999999999999999999", "22003 bigint out of range"},
+        {"SELECT id FROM t LIMIT -1", "2201W LIMIT must not be negative"},
+        {"SELECT id FROM t LIMIT k", "42P10 argument of LIMIT must not contain variables"},
+        {"SELECT id FROM t LIMIT true", "42804 argument of LIMIT must be type bigint, not type boolean"},
+        {"SELECT id FROM t ORDER BY id LIMIT FALSE", "42804 argument of LIMIT must be type bigint, not type boolean"},
     };
     for (const auto& c : paging) {
-        const std::string& sql = std::get<0>(c);
-        const std::string& database = std::get<1>(c);
-        const std::string& bare_planner = std::get<2>(c);
-        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), database) << sql;
-        EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), database) << sql;
-        Planner bare(db.GetCatalog());
-        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), bare_planner) << sql;
+        const std::string& sql = c.first;
+        EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), c.second) << sql;
+        EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), c.second) << sql;
     }
 
-    // DISTINCT, DISTINCT ON, NULLS FIRST / LAST and distinct aggregates: the database's
-    // planner builds them, a bare planner refuses them, DISTINCT before an ORDER BY position.
-    const std::pair<std::string, std::string> database_only[] = {
-        {"SELECT COUNT(DISTINCT k) FROM t", "0A000 DISTINCT inside an aggregate isn't supported yet"},
-        {"SELECT k, SUM(DISTINCT id) + 1 FROM t GROUP BY k", "0A000 DISTINCT inside an aggregate isn't supported yet"},
-        {"SELECT k FROM t GROUP BY k HAVING COUNT(DISTINCT id) > 1", "0A000 DISTINCT inside an aggregate isn't supported yet"},
-        {"SELECT k FROM t GROUP BY k ORDER BY MAX(DISTINCT id)", "0A000 DISTINCT inside an aggregate isn't supported yet"},
-        {"SELECT DISTINCT id FROM t", "0A000 DISTINCT isn't supported yet"},
-        {"SELECT DISTINCT * FROM t ORDER BY id", "0A000 DISTINCT isn't supported yet"},
-        {"SELECT DISTINCT id + 1 FROM t ORDER BY id + 1", "0A000 DISTINCT isn't supported yet"},
-        {"SELECT DISTINCT id FROM t ORDER BY 1", "0A000 DISTINCT isn't supported yet"},
-        {"SELECT DISTINCT ON (k) id, k FROM t ORDER BY k", "0A000 DISTINCT ON isn't supported yet"},
-        {"SELECT DISTINCT ON (1) id, k FROM t", "0A000 DISTINCT ON isn't supported yet"},
-        {"SELECT id FROM t ORDER BY id NULLS FIRST", "0A000 NULLS FIRST isn't supported yet"},
-        {"SELECT id, k FROM t ORDER BY k, id DESC NULLS LAST", "0A000 NULLS LAST isn't supported yet"},
-    };
-    for (const auto& c : database_only) {
-        const std::string& sql = c.first;
+    // DISTINCT, DISTINCT ON, NULLS FIRST / LAST and distinct aggregates answer.
+    for (const std::string sql : {"SELECT COUNT(DISTINCT k) FROM t", "SELECT k, SUM(DISTINCT id) + 1 FROM t GROUP BY k",
+                                  "SELECT k FROM t GROUP BY k HAVING COUNT(DISTINCT id) > 1", "SELECT k FROM t GROUP BY k ORDER BY MAX(DISTINCT id)",
+                                  "SELECT DISTINCT id FROM t", "SELECT DISTINCT * FROM t ORDER BY id", "SELECT DISTINCT id + 1 FROM t ORDER BY id + 1",
+                                  "SELECT DISTINCT id FROM t ORDER BY 1", "SELECT DISTINCT ON (k) id, k FROM t ORDER BY k", "SELECT DISTINCT ON (1) id, k FROM t",
+                                  "SELECT id FROM t ORDER BY id NULLS FIRST", "SELECT id, k FROM t ORDER BY k, id DESC NULLS LAST"}) {
         EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "no error") << sql;
-        Planner bare(db.GetCatalog());
-        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), c.second) << sql;
     }
 
     // A bad name comes first wherever names resolve.
@@ -1178,8 +1128,7 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
         EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "42703 column \"zz\" does not exist") << sql;
     }
 
-    // DISTINCT ON keys and DISTINCT's sort keys resolve in both planners,
-    // so their errors come before a bare planner's refusal.
+    // DISTINCT ON keys and DISTINCT's sort keys resolve with Postgres's errors.
     const std::pair<std::string, std::string> distinct_errors[] = {
         {"SELECT DISTINCT ON (zz) id FROM t", "42703 column \"zz\" does not exist"},
         {"SELECT DISTINCT ON (3) id, k FROM t", "42P10 DISTINCT ON position 3 is not in select list"},
@@ -1190,8 +1139,6 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
     };
     for (const auto& c : distinct_errors) {
         EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(c.first); }), c.second) << c.first;
-        Planner bare(db.GetCatalog());
-        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(c.first).Parse())); }), c.second) << c.first;
     }
 
     // agg(DISTINCT x) in a DISTINCT ON key answers in the database's planner.
@@ -1199,21 +1146,15 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
                                   "SELECT DISTINCT ON (k, SUM(DISTINCT id) + 1) k FROM t GROUP BY k ORDER BY k"}) {
         EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "no error") << sql;
         EXPECT_EQ(state_of([&] { (void)db.ExplainJoinOrder(sql); }), "no error") << sql;
-        Planner bare(db.GetCatalog());
-        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), "0A000 DISTINCT ON isn't supported yet") << sql;
     }
 
-    // WITH TIES is a parse error. A query with no FROM answers in the database's
-    // planner; a bare one refuses it once names resolve.
+    // WITH TIES is a parse error. A query with no FROM answers.
     EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL("SELECT id FROM t ORDER BY id FETCH FIRST 1 ROWS WITH TIES"); }),
               "0A000 Parse error at line 1, column 49: WITH TIES isn't supported yet");
     for (const std::string sql : {"SELECT 1", "SELECT 1 + 2 AS x WHERE false", "SELECT COUNT(*)"}) {
         EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL(sql); }), "no error") << sql;
-        Planner bare(db.GetCatalog());
-        EXPECT_EQ(state_of([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); }), "0A000 SELECT without FROM isn't supported yet") << sql;
     }
-    Planner bare_name(db.GetCatalog());
-    EXPECT_EQ(state_of([&] { (void)bare_name.Plan(std::move(*Parser("SELECT nope").Parse())); }), "42703 column \"nope\" does not exist");
+    EXPECT_EQ(state_of([&] { (void)db.ExecuteSQL("SELECT nope"); }), "42703 column \"nope\" does not exist");
 
     // What answers as before: LIMIT n, ALL, TRUE and FALSE.
     const auto count_of = [&](const std::string& sql) { return db.ExecuteSQL(sql).tuples.size(); };
@@ -1225,10 +1166,8 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
     EXPECT_EQ(count_of("SELECT id FROM t WHERE false"), 0u);
     EXPECT_EQ(count_of("SELECT id FROM t WHERE k > 15 AND TRUE"), 2u);
 
-    // TRUE and FALSE answer through the bare planner and the reference too.
+    // TRUE and FALSE answer through the reference too.
     for (const std::string sql : {"SELECT id FROM t WHERE true", "SELECT id FROM t WHERE false", "SELECT id FROM t WHERE k > 15 AND TRUE"}) {
-        Planner bare_where(db.GetCatalog());
-        EXPECT_EQ(state_of([&] { (void)bare_where.Plan(std::move(*Parser(sql).Parse())); }), "no error") << sql;
         EXPECT_EQ(reference::RunQuery(db, sql).tuples.size(), db.ExecuteSQL(sql).tuples.size()) << sql;
     }
     EXPECT_EQ(reference::RunQuery(db, "SELECT id FROM t WHERE true").tuples.size(), 3u);
@@ -1240,9 +1179,8 @@ TEST_F(PlannerTest, ShapesNotBuiltAreRefused) {
     ASSERT_EQ(counted.tuples.size(), 1u);
     EXPECT_EQ(counted.tuples[0].GetValue(counted.schema, 0).bigint_, 3);
 
-    // The bare planner keeps LIMIT n too.
-    Planner bare(db.GetCatalog());
-    const auto plan = bare.Plan(std::move(*Parser("SELECT id FROM t LIMIT 3000000000").Parse()));
+    // The reference keeps LIMIT n too.
+    const auto plan = reference::Plan(db, "SELECT id FROM t LIMIT 3000000000").plan;
     ASSERT_EQ(plan->type, PlanNodeType::LIMIT);
     EXPECT_EQ(static_cast<const LimitPlanNode&>(*plan).limit, 3000000000);
 }
@@ -1417,7 +1355,6 @@ TEST_F(PlannerTest, LeftJoinKeepsWrittenOrder) {
 
     const auto plan_info = [&](const std::string& sql) {
         Planner planner(&catalog);
-        planner.SetParallelPlanning(true);
         auto plan = planner.Plan(std::move(*Parser(sql).Parse()));
         EXPECT_NE(plan, nullptr) << sql;
         return planner.GetJoinOrderInfo();
@@ -1447,6 +1384,106 @@ TEST_F(PlannerTest, LeftJoinKeepsWrittenOrder) {
     const auto left = plan_info("SELECT * FROM big LEFT JOIN tiny ON big.bk = tiny.tk");
     EXPECT_EQ(left.est_step_rows, (std::vector<double>{10000.0, 10000.0}));
     EXPECT_EQ(left.est_scan_rows, (std::vector<double>{10000.0, 10.0}));
+}
+
+namespace {
+
+// Every hash join in the plan, root first.
+void CollectHashJoins(const PlanNode& node, std::vector<const HashJoinPlanNode*>& out) {
+    if (node.type == PlanNodeType::HASH_JOIN) out.push_back(static_cast<const HashJoinPlanNode*>(&node));
+    for (const auto& child : node.children) CollectHashJoins(*child, out);
+}
+
+}  // namespace
+
+// On an estimate tie the left side is marked only when every table joined so far,
+// summed, holds fewer base rows than the new one; a subtree on the left never is.
+TEST_F(PlannerTest, TieMarkSumsEveryJoinedTable) {
+    auto bundle = MakeBPM(test_file_);
+    Catalog catalog(bundle.bpm.get());
+    auto* a = catalog.CreateTable("a", Schema({Column("k", TypeId::INTEGER)}));
+    auto* b = catalog.CreateTable("b", Schema({Column("k", TypeId::INTEGER), Column("j", TypeId::INTEGER)}));
+    auto* c = catalog.CreateTable("c", Schema({Column("j", TypeId::INTEGER)}));
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(c, nullptr);
+
+    // a joins b first; their estimate ties c's rows. Each count keeps the estimates exact.
+    struct Case {
+        uint64_t a_rows, b_rows, k_distinct, c_rows;
+        bool marked;
+    };
+    const Case cases[] = {
+        {8, 16, 2, 64, true},      // 8 + 16 base rows against 64
+        {48, 48, 32, 72, false},  // 48 + 48 against 72, though each alone holds fewer
+    };
+    for (const Case& t : cases) {
+        a->stats.row_count = t.a_rows;
+        a->stats.distinct_counts["k"] = t.k_distinct;
+        b->stats.row_count = t.b_rows;
+        b->stats.distinct_counts["k"] = t.k_distinct;
+        c->stats.row_count = t.c_rows;
+
+        Planner planner(&catalog);
+        planner.SetForcedJoinOrder({0, 1, 2});
+        const auto plan = planner.Plan(std::move(*Parser("SELECT * FROM a JOIN b ON a.k = b.k JOIN c ON b.j = c.j").Parse()));
+        std::vector<const HashJoinPlanNode*> joins;
+        CollectHashJoins(*plan, joins);
+        ASSERT_EQ(joins.size(), 2u);
+        const HashJoinPlanNode& top = *joins[0];
+        ASSERT_EQ(top.est_left_rows, static_cast<double>(t.c_rows)) << t.c_rows << ": the estimates should tie";
+        ASSERT_EQ(top.est_right_rows, static_cast<double>(t.c_rows));
+        EXPECT_EQ(top.tie_builds_left, t.marked) << t.c_rows;
+        EXPECT_FALSE(joins[1]->tie_builds_left) << "a and b don't tie";
+    }
+
+    // A derived table on the left ties c's 64 rows, but its base rows sit under a subtree.
+    a->stats.row_count = 64;
+    c->stats.row_count = 64;
+    Planner planner(&catalog);
+    planner.SetForcedJoinOrder({0, 1});
+    const auto plan = planner.Plan(std::move(*Parser("SELECT * FROM (SELECT k FROM a) d JOIN c ON d.k = c.j").Parse()));
+    std::vector<const HashJoinPlanNode*> joins;
+    CollectHashJoins(*plan, joins);
+    ASSERT_EQ(joins.size(), 1u);
+    ASSERT_EQ(joins[0]->est_left_rows, 64.0) << "the estimates should tie";
+    ASSERT_EQ(joins[0]->est_right_rows, 64.0);
+    EXPECT_FALSE(joins[0]->tie_builds_left);
+}
+
+// A LEFT join ties its own table to each other table its ON reads, never those
+// tables to each other; only equalities on its own table count in the estimate.
+TEST_F(PlannerTest, LeftJoinOnTiesItsTableToEachTableItReads) {
+    auto bundle = MakeBPM(test_file_);
+    Catalog catalog(bundle.bpm.get());
+    for (const std::string name : {"a", "b", "c"}) {
+        ASSERT_NE(catalog.CreateTable(name, Schema({Column("x", TypeId::INTEGER), Column("y", TypeId::INTEGER)})), nullptr) << name;
+    }
+
+    using Pairs = std::vector<std::pair<std::string, std::string>>;
+    struct Case {
+        std::string on;
+        std::vector<std::pair<TableEdge, Pairs>> equi;  // each equi edge's slots and column pairs
+    };
+    const Case cases[] = {
+        {"c.x = a.x AND c.y = b.y", {{{0, 2}, Pairs{{"x", "x"}}}, {{1, 2}, Pairs{{"y", "y"}}}}},
+        {"c.x = a.x + b.y", {}},
+        {"c.x = a.x AND a.y = b.y", {{{0, 2}, Pairs{{"x", "x"}}}}},
+    };
+    for (const Case& t : cases) {
+        // ON true ties a and b to nothing, so only the LEFT join's ON adds connections.
+        const std::string sql = "SELECT * FROM a JOIN b ON true LEFT JOIN c ON " + t.on;
+        Planner planner(&catalog);
+        (void)planner.Plan(std::move(*Parser(sql).Parse()));
+        const JoinEdgeList& edges = planner.GetJoinEdges();
+        EXPECT_EQ(edges.connections, (std::vector<TableEdge>{{0, 2}, {1, 2}})) << sql;
+        EXPECT_EQ(planner.GetJoinOrderInfo().edges, edges.connections) << sql;
+        ASSERT_EQ(edges.equi.size(), t.equi.size()) << sql;
+        for (size_t i = 0; i < t.equi.size(); ++i) {
+            EXPECT_EQ(TableEdge(edges.equi[i].slot_a, edges.equi[i].slot_b), t.equi[i].first) << sql;
+            EXPECT_EQ(edges.equi[i].column_pairs, t.equi[i].second) << sql;
+        }
+    }
 }
 
 // The database's planner and the reference's, over the 8 TPC-H queries: only a global

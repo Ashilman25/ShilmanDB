@@ -238,13 +238,13 @@ TEST_F(JoinOrderParityTest, Q19AllOrders) { CheckAllOrders("Q19", 2); }
 
 // The classical planner's picks, as slots into info.tables. Pinned so a planner change
 // can't move them without anyone noticing: the answer would stay right, the time wouldn't.
-// The orders follow each table's filtered row count. Parallel planning also counts
+// The orders follow each table's filtered row count. The database's planner also counts
 // WHERE joins as edges, so its Q10 starts from the orders range.
 TEST_F(JoinOrderParityTest, DefaultOrdersUnchanged) {
     struct Expected {
         std::string tag;
-        std::vector<int> order;           // parallel planning off, as the reference plans
-        std::vector<int> parallel_order;  // the parallel executor's plan
+        std::vector<int> order;           // the reference's planner
+        std::vector<int> parallel_order;  // the database's planner
     };
     const std::vector<Expected> expected = {
         {"Q3", {0, 1, 2}, {0, 1, 2}},              // customer, orders, lineitem
@@ -281,9 +281,9 @@ TEST_F(JoinOrderParityTest, PlansAreFullyBound) {
                                 const std::optional<std::vector<int>>& order) {
         Parser parser(sql);
         auto stmt = parser.Parse();
-        Planner planner(db_->GetCatalog());
-        if (order) planner.SetForcedJoinOrder(*order);
-        const auto plan = planner.Plan(std::move(*stmt));
+        QueryOptions options;
+        options.forced_join_order = order;
+        const auto plan = db_->MakePlanner(options).Plan(std::move(*stmt));
         CheckPlanBound(plan.get(), where, &problems);
         ++plans_checked;
     };

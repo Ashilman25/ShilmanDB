@@ -131,7 +131,7 @@ public:
     [[nodiscard]] DiskManager* GetDiskManager() const;
 
     // ScanCosts prices: the database's planner prices loaded tables with the columnar costs,
-    // so these reach only a table with no storage and a bare Planner.
+    // so these reach only a table with no storage, a Planner given no columnar costs and the test reference.
     // Read from the disk manager on every call, so it follows the read penalty
     // and direct I/O, unless an override is set.
     [[nodiscard]] ScanCosts GetScanCosts() const;

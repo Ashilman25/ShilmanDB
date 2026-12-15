@@ -342,26 +342,5 @@ TEST_F(ParallelConstantWhereTest, LeftJoinOnFalsePadsEveryRow) {
     EXPECT_EQ(RowsIn(db_->ExecuteSQL("SELECT count(*) FROM t LEFT JOIN u ON true")), (std::vector<std::string>{std::to_string(kRows * 3)}));
 }
 
-// Without parallel planning nothing new is built: no FROM is refused after names
-// resolve, and a constant WHERE term stays the filter it was.
-TEST_F(ParallelConstantWhereTest, BarePlannerKeepsItsShapes) {
-    const auto bare_state = [&](const std::string& sql) {
-        Planner bare(db_->GetCatalog());
-        return StateOf([&] { (void)bare.Plan(std::move(*Parser(sql).Parse())); });
-    };
-    for (const std::string sql : {"SELECT 1", "SELECT count(*)", "SELECT 1 WHERE false", "SELECT DISTINCT 1"}) {
-        EXPECT_EQ(bare_state(sql), "0A000 SELECT without FROM isn't supported yet") << sql;
-    }
-    EXPECT_EQ(bare_state("SELECT a"), "42703 column \"a\" does not exist");
-    EXPECT_EQ(bare_state("SELECT a FROM e WHERE 1 / 0 = 1"), "no error");
-
-    Planner bare(db_->GetCatalog());
-    const auto plan = bare.Plan(std::move(*Parser("SELECT a FROM t WHERE 1 = 0").Parse()));
-    EXPECT_FALSE(Has(*plan, PlanNodeType::VALUES));
-    ASSERT_EQ(plan->children[0]->type, PlanNodeType::FILTER);
-    EXPECT_EQ(test::ExprText(static_cast<const FilterPlanNode&>(*plan->children[0]).predicate.get()), "(INTEGER:1 = INTEGER:0)");
-    EXPECT_EQ(plan->children[0]->children[0]->type, PlanNodeType::SEQ_SCAN);
-}
-
 }  // namespace
 }  // namespace shilmandb

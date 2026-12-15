@@ -1389,7 +1389,7 @@ TEST_F(ParallelHashAggregateTest, IntendedDifferencesFromToday) {
     LoadSmall();
     const std::string refused = "HAVING with an aggregate isn't supported yet";
 
-    // The reference's bare planner refuses an aggregate in HAVING; the database's planner
+    // The reference's planner refuses an aggregate in HAVING; the database's planner
     // computes it in the aggregate and filters on its column.
     const std::string empty = "SELECT x, COUNT(*) FROM e WHERE x < -1000000 GROUP BY x HAVING COUNT(*) > 0";
     EXPECT_EQ(ErrorOf([&] { (void)Reference(empty); }), refused);

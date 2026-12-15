@@ -3,6 +3,7 @@
 #include "executor/executor_context.hpp"
 #include "parser/parser.hpp"
 #include "reference/executor_factory.hpp"
+#include "reference/planner/planner.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -83,14 +84,13 @@ void FillAnalyzeProfile(const Planner& planner, const PlanNode* root, const Oper
     CollectOperators(root, 0, op_stats, profile.operators);
 }
 
-// The planner tuple mode got from the database, without a learned model.
+// The frozen planner, with the database's scan costs and no learned model.
 [[nodiscard]] Planner MakePlanner(const Database& db, const Options& options) {
     Planner planner(db.GetCatalog());
     if (options.forced_join_order) {
         planner.SetForcedJoinOrder(*options.forced_join_order);
     }
     planner.SetScanCosts(db.GetScanCosts());
-    planner.SetParallelPlanning(false);
     return planner;
 }
 

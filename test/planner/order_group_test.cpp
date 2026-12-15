@@ -111,14 +111,6 @@ protected:
         Planner planner = db_->MakePlanner(QueryOptions{});
         return planner.Plan(std::move(*Parser(sql).Parse()));
     }
-
-    // What a bare planner, the frozen reference's, does with sql.
-    [[nodiscard]] std::string BareErrorOf(const std::string& sql) const {
-        return StateOf([&] {
-            Planner bare(db_->GetCatalog());
-            (void)bare.Plan(std::move(*Parser(sql).Parse()));
-        });
-    }
 };
 
 // A sort key that isn't selected is a hidden column: the LIMIT stays right above
@@ -313,29 +305,6 @@ TEST_F(ParallelOrderGroupPlanTest, NullsFirstAndLast) {
     EXPECT_EQ(sort.order_by[0].nulls_first, std::optional<bool>(true));
     EXPECT_EQ(sort.order_by[1].nulls_first, std::nullopt);
     EXPECT_NE(test::DumpPlan(*plan).find("b@0 ASC NULLS FIRST, b@0 DESC"), std::string::npos) << test::DumpPlan(*plan);
-}
-
-// A bare planner plans only what the frozen reference runs: each new shape is refused.
-TEST_F(ParallelOrderGroupPlanTest, BarePlannerRefusesNewShapes) {
-    const std::pair<std::string, std::string> cases[] = {
-        {"SELECT a FROM t ORDER BY 1", "0A000 ORDER BY position isn't supported yet"},
-        {"SELECT a FROM t ORDER BY a NULLS FIRST", "0A000 NULLS FIRST isn't supported yet"},
-        {"SELECT a FROM t ORDER BY a DESC NULLS LAST", "0A000 NULLS LAST isn't supported yet"},
-        {"SELECT a FROM t ORDER BY b", "0A000 ORDER BY a key that isn't selected isn't supported yet"},
-        {"SELECT b FROM t GROUP BY b ORDER BY COUNT(*)", "0A000 ORDER BY a key that isn't selected isn't supported yet"},
-        {"SELECT b, COUNT(*) FROM t GROUP BY 1", "0A000 GROUP BY position isn't supported yet"},
-        {"SELECT b + 1 AS c, COUNT(*) FROM t GROUP BY c", "0A000 GROUP BY an alias isn't supported yet"},
-        {"SELECT b + 1, COUNT(*) FROM t GROUP BY b + 1", "0A000 GROUP BY an expression isn't supported yet"},
-        {"SELECT b FROM t GROUP BY b HAVING COUNT(*) > 1", "0A000 HAVING with an aggregate isn't supported yet"},
-        // Errors are the database planner's.
-        {"SELECT a FROM t ORDER BY 2", "42P10 ORDER BY position 2 is not in select list"},
-        {"SELECT a FROM t ORDER BY 'x'", "42601 non-integer constant in ORDER BY"},
-        {"SELECT a, b FROM t GROUP BY a", "42803 column \"t.b\" must appear in the GROUP BY clause or be used in an aggregate function"},
-        // What the reference ran before still plans.
-        {"SELECT b, COUNT(*) FROM t GROUP BY b HAVING b > 1 ORDER BY b, COUNT(*) DESC", "no error"},
-        {"SELECT a, b FROM t ORDER BY b + a DESC, a", "no error"},
-    };
-    for (const auto& [sql, want] : cases) EXPECT_EQ(BareErrorOf(sql), want) << sql;
 }
 
 // Hidden keys, NULLS FIRST / LAST and expression keys over several row groups give the

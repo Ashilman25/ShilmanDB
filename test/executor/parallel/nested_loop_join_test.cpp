@@ -346,8 +346,7 @@ TEST_F(ParallelNestedLoopJoinTest, PipelinesInDependencyOrder) {
     QueryContext ctx{db_->GetBufferPoolManager(), db_->GetCatalog(), 1};
     const auto compile = [&](const std::string& sql) {
         Compiled c;
-        Planner planner(db_->GetCatalog());
-        c.root = planner.Plan(std::move(*Parser(sql).Parse()));
+        c.root = db_->MakePlanner(QueryOptions{}).Plan(std::move(*Parser(sql).Parse()));
         c.physical = CompilePlan(*c.root, ctx);
         return c;
     };
@@ -691,8 +690,7 @@ TEST_F(ParallelNestedLoopJoinTest, OnlyANestedLoopJoinOrSpillingEverythingStopsK
     const auto compiled = [&](const std::string& sql, bool spill_everything) {
         QueryContext ctx{db_->GetBufferPoolManager(), db_->GetCatalog(), 1};
         ctx.spill_everything = spill_everything;
-        Planner planner(db_->GetCatalog());
-        const std::unique_ptr<PlanNode> root = planner.Plan(std::move(*Parser(sql).Parse()));
+        const std::unique_ptr<PlanNode> root = db_->MakePlanner(QueryOptions{}).Plan(std::move(*Parser(sql).Parse()));
         (void)CompilePlan(*root, ctx);
         return ctx;
     };

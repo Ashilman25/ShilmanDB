@@ -298,7 +298,7 @@ void MaterializeSink::Finalize(QueryContext& ctx) {
             for (size_t left = p.reservation.LeaveFloor(); left > 0; left = p.reservation.LeaveFloor()) SpillAll(p, arrays_);
         });
     }
-    
+
     ForEachTask(ctx, parts_.size(), [this](size_t i) {
         BufferPart& p = PartOf(parts_[i]);
         if (p.file) p.file->FinishWriting();
