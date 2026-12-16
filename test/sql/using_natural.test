@@ -1,0 +1,866 @@
+# CROSS JOIN, JOIN ... USING and NATURAL JOIN: merged columns, their order and Postgres's errors.
+# t and u share id, k and name; v and w share k and s; p shares nothing with v.
+
+# CROSS JOIN
+
+query u every pair
+SELECT count(*) FROM t CROSS JOIN u
+---- 1
+120
+
+query o star lists the left's columns, then the right's
+SELECT * FROM w CROSS JOIN v WHERE v.k = 1 ORDER BY 1, 2, 3, 4
+---- 4
+1|a|1|a
+1|a|1|a
+2|b|1|a
+2|b|1|a
+2|x|1|a
+2|x|1|a
+4|\N|1|a
+4|\N|1|a
+5|e|1|a
+5|e|1|a
+\N|\N|1|a
+\N|\N|1|a
+
+error 42601 CROSS JOIN takes no ON
+SELECT * FROM t CROSS JOIN u ON t.k = u.k
+
+query u CROSS JOIN binds tighter than a comma: the ON sees u, v and w
+SELECT count(*) FROM t, u CROSS JOIN v JOIN w ON w.k = u.k
+---- 1
+960
+
+error 42P01 the ON can't see the comma item before
+SELECT count(*) FROM t, u CROSS JOIN v JOIN w ON w.k = t.k
+
+query o CROSS JOIN then a LEFT JOIN reading both
+SELECT v.k AS vk, w.k AS wk, u.id FROM v CROSS JOIN w LEFT JOIN u ON u.k = w.k AND u.id > v.k WHERE v.s = 'c' ORDER BY 1, 2, 3
+---- 3
+3|1|7
+3|2|\N
+3|2|\N
+3|4|10
+3|5|5
+3|\N|\N
+
+# USING: the merged column, then each side's others
+
+query o star over USING
+SELECT * FROM v JOIN w USING (k) ORDER BY 1, 2, 3
+---- 3
+1|a|a
+1|a|a
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+4|\N|\N
+
+query o star over USING, wider tables
+SELECT * FROM u JOIN t USING (k) WHERE u.id < 4 ORDER BY u.id, t.id
+---- 12
+1|1|apple|5|10.00|2024-01-20|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15
+1|1|apple|5|10.00|2024-01-20|2|banana|-7|2.25|-0.50000000000000000|2024-02-29
+2|2|kiwi|3|4.50|2024-02-10|3|cherry|\N|3.00|2.2500000000000000|2024-03-01
+2|2|kiwi|3|4.50|2024-02-10|4|\N|42|\N|0.0000000000000000|2024-03-01
+2|2|kiwi|3|4.50|2024-02-10|11|apple|7|3.00|3.7500000000000000|2024-03-01
+2|3|cherry|8|7.25|2024-03-05|3|cherry|\N|3.00|2.2500000000000000|2024-03-01
+2|3|cherry|8|7.25|2024-03-05|4|\N|42|\N|0.0000000000000000|2024-03-01
+2|3|cherry|8|7.25|2024-03-05|11|apple|7|3.00|3.7500000000000000|2024-03-01
+
+query o qualified stars keep each side's own k
+SELECT v.*, w.* FROM v JOIN w USING (k) ORDER BY 1, 2, 3, 4
+---- 4
+1|a|1|a
+1|a|1|a
+2|b|2|b
+2|b|2|b
+2|b|2|b
+2|b|2|x
+2|b|2|x
+2|b|2|x
+4|\N|4|\N
+
+query o a comma item keeps its place before the join
+SELECT * FROM p, v JOIN w USING (k) WHERE p.id = 1 ORDER BY 6, 7, 8
+---- 8
+1|2|13.75|red|2024-02-11|1|a|a
+1|2|13.75|red|2024-02-11|1|a|a
+1|2|13.75|red|2024-02-11|2|b|b
+1|2|13.75|red|2024-02-11|2|b|b
+1|2|13.75|red|2024-02-11|2|b|b
+1|2|13.75|red|2024-02-11|2|b|x
+1|2|13.75|red|2024-02-11|2|b|x
+1|2|13.75|red|2024-02-11|2|b|x
+1|2|13.75|red|2024-02-11|4|\N|\N
+
+query o LEFT JOIN USING: the merged column is the left's
+SELECT t.k AS tk, u.k AS uk, k FROM t LEFT JOIN u USING (k) ORDER BY t.id, u.id
+---- 3
+1|1|1
+1|1|1
+1|1|1
+1|1|1
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+3|3|3
+3|3|3
+\N|\N|\N
+3|3|3
+3|3|3
+4|4|4
+\N|\N|\N
+5|5|5
+2|2|2
+2|2|2
+4|4|4
+
+query o LEFT JOIN USING with NULL keys on both sides
+SELECT v.k AS vk, w.k AS wk, k, v.s FROM v LEFT JOIN w USING (k) ORDER BY 1, 2, 3, 4
+---- 4
+1|1|1|a
+1|1|1|a
+2|2|2|b
+2|2|2|b
+2|2|2|b
+2|2|2|b
+2|2|2|b
+2|2|2|b
+3|\N|3|c
+4|4|4|\N
+\N|\N|\N|d
+\N|\N|\N|\N
+\N|\N|\N|\N
+
+query o the merged column in WHERE, above a LEFT JOIN
+SELECT v.s AS vs, w.s AS ws FROM v LEFT JOIN w USING (k) WHERE k IS NULL ORDER BY 1, 2
+---- 2
+d|\N
+\N|\N
+\N|\N
+
+query o the merged column in WHERE, on an inner join
+SELECT k, v.s AS vs, w.s AS ws FROM v JOIN w USING (k) WHERE k = 2 ORDER BY 1, 2, 3
+---- 3
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+
+query o GROUP BY the merged column
+SELECT k, count(*) FROM v JOIN w USING (k) GROUP BY k ORDER BY k
+---- 2
+1|2
+2|6
+4|1
+
+query o GROUP BY the merged column, selecting the left's
+SELECT t.k FROM t JOIN u USING (k) GROUP BY k ORDER BY 1
+---- 1
+1
+2
+3
+4
+5
+
+error 42803 GROUP BY the merged column, selecting the right's
+SELECT u.k FROM t JOIN u USING (k) GROUP BY k
+
+query o an integer and a bigint merge by value
+SELECT id FROM t JOIN (SELECT b AS id FROM t) x USING (id) ORDER BY id
+---- 1
+7
+12
+
+query o a numeric and a double merge by value
+SELECT m FROM t JOIN (SELECT f AS m FROM t) s USING (m) ORDER BY 1
+---- 1
+-0.50000000000000000
+0.0000000000000000
+1.5000000000000000
+1.5000000000000000
+1.5000000000000000
+1.5000000000000000
+2.2500000000000000
+
+query o USING over column aliases
+SELECT * FROM t x (i, k) JOIN u USING (k) ORDER BY i, u.id
+---- 12
+1|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15|1|apple|5|10.00|2024-01-20
+1|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15|7|banana|4|3.75|2024-07-04
+1|2|banana|-7|2.25|-0.50000000000000000|2024-02-29|1|apple|5|10.00|2024-01-20
+1|2|banana|-7|2.25|-0.50000000000000000|2024-02-29|7|banana|4|3.75|2024-07-04
+2|3|cherry|\N|3.00|2.2500000000000000|2024-03-01|2|kiwi|3|4.50|2024-02-10
+2|3|cherry|\N|3.00|2.2500000000000000|2024-03-01|3|cherry|8|7.25|2024-03-05
+2|4|\N|42|\N|0.0000000000000000|2024-03-01|2|kiwi|3|4.50|2024-02-10
+2|4|\N|42|\N|0.0000000000000000|2024-03-01|3|cherry|8|7.25|2024-03-05
+3|5|date|5000000000|-1.25|\N|\N|4|lime|1|0.99|2024-03-05
+3|5|date|5000000000|-1.25|\N|\N|8|fig|9|1.10|2024-08-08
+3|7|fig|12|0.00|-2.2500000000000000|2024-07-04|4|lime|1|0.99|2024-03-05
+3|7|fig|12|0.00|-2.2500000000000000|2024-07-04|8|fig|9|1.10|2024-08-08
+4|8|grape|-2500000000|9.99|0.12500000000000000|2024-12-25|10|grape|6|5.55|2024-10-10
+5|10||100|1.50|1.5000000000000000|2025-01-01|5|mango|12|15.00|2024-05-01
+2|11|apple|7|3.00|3.7500000000000000|2024-03-01|2|kiwi|3|4.50|2024-02-10
+2|11|apple|7|3.00|3.7500000000000000|2024-03-01|3|cherry|8|7.25|2024-03-05
+4|12|Apple|\N|-0.50|\N|2024-06-30|10|grape|6|5.55|2024-10-10
+
+query o a chain of three: the bare name
+SELECT k FROM v JOIN w USING (k) JOIN t USING (k) ORDER BY 1
+---- 1
+1
+1
+1
+1
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+4
+4
+
+query o a chain of three: star
+SELECT * FROM v JOIN w USING (k) JOIN t USING (k) ORDER BY id, 2, 3
+---- 9
+1|a|a|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15
+1|a|a|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15
+1|a|a|2|banana|-7|2.25|-0.50000000000000000|2024-02-29
+1|a|a|2|banana|-7|2.25|-0.50000000000000000|2024-02-29
+2|b|b|3|cherry|\N|3.00|2.2500000000000000|2024-03-01
+2|b|b|3|cherry|\N|3.00|2.2500000000000000|2024-03-01
+2|b|b|3|cherry|\N|3.00|2.2500000000000000|2024-03-01
+2|b|x|3|cherry|\N|3.00|2.2500000000000000|2024-03-01
+2|b|x|3|cherry|\N|3.00|2.2500000000000000|2024-03-01
+2|b|x|3|cherry|\N|3.00|2.2500000000000000|2024-03-01
+2|b|b|4|\N|42|\N|0.0000000000000000|2024-03-01
+2|b|b|4|\N|42|\N|0.0000000000000000|2024-03-01
+2|b|b|4|\N|42|\N|0.0000000000000000|2024-03-01
+2|b|x|4|\N|42|\N|0.0000000000000000|2024-03-01
+2|b|x|4|\N|42|\N|0.0000000000000000|2024-03-01
+2|b|x|4|\N|42|\N|0.0000000000000000|2024-03-01
+4|\N|\N|8|grape|-2500000000|9.99|0.12500000000000000|2024-12-25
+2|b|b|11|apple|7|3.00|3.7500000000000000|2024-03-01
+2|b|b|11|apple|7|3.00|3.7500000000000000|2024-03-01
+2|b|b|11|apple|7|3.00|3.7500000000000000|2024-03-01
+2|b|x|11|apple|7|3.00|3.7500000000000000|2024-03-01
+2|b|x|11|apple|7|3.00|3.7500000000000000|2024-03-01
+2|b|x|11|apple|7|3.00|3.7500000000000000|2024-03-01
+4|\N|\N|12|Apple|\N|-0.50|\N|2024-06-30
+
+error 42702 a later ON sees the merged column beside the new table's own
+SELECT 1 FROM v JOIN w USING (k) JOIN t ON k = 1
+
+query u a comma then USING: USING sees only its own join
+SELECT count(*) FROM t, v JOIN w USING (k)
+---- 1
+108
+
+error 42702 a comma then USING: the bare name is in two items
+SELECT k FROM t, v JOIN w USING (k)
+
+query u a USING join inside an unused WITH query
+WITH c AS (SELECT 1 FROM v JOIN w USING (k)) SELECT 1
+---- 1
+1
+
+# USING errors
+
+error 42703 a USING column missing on the right
+SELECT * FROM t JOIN v USING (id)
+
+error 42703 a USING column missing on the left
+SELECT * FROM t JOIN u USING (qty)
+
+error 42703 a USING column renamed away on the left
+SELECT * FROM t x (a1, a2) JOIN u USING (k)
+
+error 42702 a USING column twice on the left, in brackets
+differs 12-later 0A000: joins in brackets aren't supported yet
+SELECT * FROM (t CROSS JOIN v) JOIN w USING (k)
+
+error 42702 a USING column twice on the left, a subquery
+SELECT * FROM (SELECT k, s, k FROM v) l JOIN w USING (k)
+
+error 42702 a USING column twice on the left, no brackets
+SELECT * FROM t CROSS JOIN v JOIN w USING (k)
+
+error 42702 a USING column twice on the right, in brackets
+differs 12-later 0A000: joins in brackets aren't supported yet
+SELECT * FROM w JOIN (v CROSS JOIN t) USING (k)
+
+error 42702 a USING column twice on the right, a subquery
+SELECT * FROM w JOIN (SELECT k, s, k FROM v) r USING (k)
+
+error 42701 the same USING column twice
+SELECT * FROM v JOIN w USING (k, k)
+
+error 42883 USING types that can't be compared, after a USING join
+SELECT * FROM v JOIN w USING (k) JOIN (SELECT name AS k FROM u) s USING (k)
+
+error 42883 USING an integer and a text
+SELECT * FROM t JOIN (SELECT 'x' AS k) s USING (k)
+
+error 42883 USING a date and a varchar
+SELECT * FROM t JOIN (SELECT name AS d FROM u) s USING (d)
+
+error 42883 the FROM's type error comes before a bad select name
+SELECT nope FROM t JOIN (SELECT 'x' AS k) s USING (k)
+
+error 42703 every USING name is checked before any type
+SELECT * FROM t JOIN (SELECT 'x' AS k) s USING (k, nope)
+
+error 42601 a qualified USING name
+SELECT * FROM t JOIN u USING (t.k)
+
+# A join alias
+
+query o a join alias reads the merged column
+differs 12-later 0A000: a USING join alias isn't built
+SELECT j.k FROM v JOIN w USING (k) AS j ORDER BY 1
+---- 1
+1
+1
+2
+2
+2
+2
+2
+2
+4
+
+error 42703 a join alias shows only the merged columns
+differs 12-later 0A000: a USING join alias isn't built
+SELECT j.s FROM v JOIN w USING (k) AS j
+
+query o the tables stay visible beside a join alias
+differs 12-later 0A000: a USING join alias isn't built
+SELECT j.k, v.s, w.s FROM v JOIN w USING (k) AS j ORDER BY 1, 2, 3
+---- 3
+1|a|a
+1|a|a
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+4|\N|\N
+
+error 42712 a join alias that names a table again
+differs 12-later 0A000: a USING join alias isn't built
+SELECT 1 FROM v JOIN w USING (k) AS v
+
+# NATURAL JOIN
+
+query o NATURAL over one common column
+SELECT * FROM t NATURAL JOIN (SELECT k, id AS uid FROM u) x ORDER BY id, uid
+---- 8
+1|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15|1
+1|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15|7
+1|2|banana|-7|2.25|-0.50000000000000000|2024-02-29|1
+1|2|banana|-7|2.25|-0.50000000000000000|2024-02-29|7
+2|3|cherry|\N|3.00|2.2500000000000000|2024-03-01|2
+2|3|cherry|\N|3.00|2.2500000000000000|2024-03-01|3
+2|4|\N|42|\N|0.0000000000000000|2024-03-01|2
+2|4|\N|42|\N|0.0000000000000000|2024-03-01|3
+3|5|date|5000000000|-1.25|\N|\N|4
+3|5|date|5000000000|-1.25|\N|\N|8
+3|7|fig|12|0.00|-2.2500000000000000|2024-07-04|4
+3|7|fig|12|0.00|-2.2500000000000000|2024-07-04|8
+4|8|grape|-2500000000|9.99|0.12500000000000000|2024-12-25|10
+5|10||100|1.50|1.5000000000000000|2025-01-01|5
+2|11|apple|7|3.00|3.7500000000000000|2024-03-01|2
+2|11|apple|7|3.00|3.7500000000000000|2024-03-01|3
+4|12|Apple|\N|-0.50|\N|2024-06-30|10
+
+query u NATURAL with no common column is a cross join
+SELECT count(*) FROM v NATURAL JOIN p
+---- 1
+400
+
+query o NATURAL with no common column, star
+SELECT * FROM v NATURAL JOIN p WHERE p.id = 1 ORDER BY 1, 2
+---- 7
+1|a|1|2|13.75|red|2024-02-11
+1|a|1|2|13.75|red|2024-02-11
+2|b|1|2|13.75|red|2024-02-11
+2|b|1|2|13.75|red|2024-02-11
+2|b|1|2|13.75|red|2024-02-11
+3|c|1|2|13.75|red|2024-02-11
+4|\N|1|2|13.75|red|2024-02-11
+\N|d|1|2|13.75|red|2024-02-11
+\N|\N|1|2|13.75|red|2024-02-11
+\N|\N|1|2|13.75|red|2024-02-11
+
+query o NATURAL over three common columns
+SELECT * FROM t NATURAL JOIN u ORDER BY id
+---- 10
+1|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15|5|10.00|2024-01-20
+3|2|cherry|\N|3.00|2.2500000000000000|2024-03-01|8|7.25|2024-03-05
+
+query o NATURAL over two columns with NULLs
+SELECT * FROM v NATURAL JOIN w ORDER BY k, s
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+
+query o NATURAL LEFT JOIN
+SELECT * FROM t NATURAL LEFT JOIN (SELECT k, qty FROM u) x ORDER BY id, qty
+---- 8
+1|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15|4
+1|1|apple|3000000000|1.50|1.5000000000000000|2024-01-15|5
+1|2|banana|-7|2.25|-0.50000000000000000|2024-02-29|4
+1|2|banana|-7|2.25|-0.50000000000000000|2024-02-29|5
+2|3|cherry|\N|3.00|2.2500000000000000|2024-03-01|3
+2|3|cherry|\N|3.00|2.2500000000000000|2024-03-01|8
+2|4|\N|42|\N|0.0000000000000000|2024-03-01|3
+2|4|\N|42|\N|0.0000000000000000|2024-03-01|8
+3|5|date|5000000000|-1.25|\N|\N|1
+3|5|date|5000000000|-1.25|\N|\N|9
+\N|6|elder|0|4.75|1024.5000000000000|2023-12-31|\N
+3|7|fig|12|0.00|-2.2500000000000000|2024-07-04|1
+3|7|fig|12|0.00|-2.2500000000000000|2024-07-04|9
+4|8|grape|-2500000000|9.99|0.12500000000000000|2024-12-25|6
+\N|9|\N|\N|\N|\N|\N|\N
+5|10||100|1.50|1.5000000000000000|2025-01-01|12
+2|11|apple|7|3.00|3.7500000000000000|2024-03-01|3
+2|11|apple|7|3.00|3.7500000000000000|2024-03-01|8
+4|12|Apple|\N|-0.50|\N|2024-06-30|6
+
+query u NATURAL LEFT JOIN with no common column and an empty right side
+SELECT count(*) FROM v NATURAL LEFT JOIN (SELECT * FROM p WHERE id < 0) x
+---- 1
+10
+
+error 42601 NATURAL CROSS JOIN
+SELECT * FROM v NATURAL CROSS JOIN w
+
+error 42601 NATURAL JOIN with ON
+SELECT * FROM v NATURAL JOIN w ON v.k = w.k
+
+error 42601 a JOIN with neither ON nor USING
+SELECT * FROM v JOIN w
+
+error 42702 NATURAL where the left has the name twice, in brackets
+differs 12-later 0A000: joins in brackets aren't supported yet
+SELECT * FROM (t CROSS JOIN v) NATURAL JOIN w
+
+error 42702 NATURAL where the left has the name twice, a subquery
+SELECT * FROM (SELECT k, s, k FROM v) l NATURAL JOIN w
+
+error 42883 NATURAL over types that can't be compared
+SELECT * FROM (SELECT 'x' AS k) s NATURAL JOIN v
+
+# USING inside other queries
+
+query o a LEFT JOIN USING inside a derived table
+SELECT * FROM (SELECT * FROM v LEFT JOIN w USING (k)) s ORDER BY 1, 2, 3
+---- 3
+1|a|a
+1|a|a
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+3|c|\N
+4|\N|\N
+\N|d|\N
+\N|\N|\N
+\N|\N|\N
+
+query o NATURAL JOIN inside a derived table, grouped outside
+SELECT x.k, count(*) FROM (SELECT * FROM t NATURAL JOIN u) x GROUP BY x.k ORDER BY 1
+---- 2
+1|1
+2|1
+
+query o a USING join in a WITH query read twice
+WITH j AS (SELECT k, v.s AS vs, w.s AS ws FROM v JOIN w USING (k)) SELECT a.k, a.vs, b.ws FROM j a JOIN j b USING (k) WHERE a.vs = b.ws ORDER BY 1, 2, 3
+---- 3
+1|a|a
+1|a|a
+1|a|a
+1|a|a
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+2|b|b
+
+query o chained LEFT JOIN USING joins with NULL keys
+SELECT k, v.s AS vs, w.s AS ws, t.id FROM v LEFT JOIN w USING (k) LEFT JOIN t USING (k) ORDER BY 1, 2, 3, 4
+---- 4
+1|a|a|1
+1|a|a|1
+1|a|a|2
+1|a|a|2
+2|b|b|3
+2|b|b|3
+2|b|b|3
+2|b|b|4
+2|b|b|4
+2|b|b|4
+2|b|b|11
+2|b|b|11
+2|b|b|11
+2|b|x|3
+2|b|x|3
+2|b|x|3
+2|b|x|4
+2|b|x|4
+2|b|x|4
+2|b|x|11
+2|b|x|11
+2|b|x|11
+3|c|\N|5
+3|c|\N|7
+4|\N|\N|8
+4|\N|\N|12
+\N|d|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+
+query o chained NATURAL LEFT JOINs
+SELECT * FROM v NATURAL LEFT JOIN w NATURAL LEFT JOIN (SELECT k, id FROM t) x ORDER BY 1, 2, 3
+---- 3
+1|a|1
+1|a|1
+1|a|2
+1|a|2
+2|b|3
+2|b|3
+2|b|3
+2|b|4
+2|b|4
+2|b|4
+2|b|11
+2|b|11
+2|b|11
+3|c|5
+3|c|7
+4|\N|8
+4|\N|12
+\N|d|\N
+\N|\N|\N
+\N|\N|\N
+
+# Postgres's merged column is the right's when the left's needs a cast
+
+error 42803 GROUP BY the merged name, selecting the left's integer
+differs 12a answers: the merged column is the left's here, the right's bigint in Postgres
+SELECT t.id FROM t JOIN (SELECT b AS id FROM t) x USING (id) GROUP BY id
+
+query o GROUP BY the merged name, selecting the right's bigint
+differs 12a 42803: the merged column is the left's here, the right's bigint in Postgres
+SELECT x.id FROM t JOIN (SELECT b AS id FROM t) x USING (id) GROUP BY id ORDER BY 1
+---- 1
+7
+12
+
+# RIGHT and FULL joins with USING and NATURAL
+
+query o RIGHT JOIN USING: star
+SELECT * FROM v RIGHT JOIN w USING (k) ORDER BY 1, 2, 3
+---- 3
+1|a|a
+1|a|a
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+4|\N|\N
+5|\N|e
+\N|\N|\N
+
+query o RIGHT JOIN USING: the merged column is the right's
+SELECT k, v.k AS vk, w.k AS wk FROM v RIGHT JOIN w USING (k) ORDER BY 1, 2, 3
+---- 3
+1|1|1
+1|1|1
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+2|2|2
+4|4|4
+5|\N|5
+\N|\N|\N
+
+query o FULL JOIN USING: star
+SELECT * FROM v FULL JOIN w USING (k) ORDER BY 1, 2, 3
+---- 3
+1|a|a
+1|a|a
+2|b|b
+2|b|b
+2|b|b
+2|b|x
+2|b|x
+2|b|x
+3|c|\N
+4|\N|\N
+5|\N|e
+\N|d|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+
+query o FULL JOIN USING: the merged column is the left's, else the right's
+SELECT k, v.k AS vk, w.k AS wk, v.s AS vs, w.s AS ws FROM v FULL JOIN w USING (k) ORDER BY 1, 2, 3, 4, 5
+---- 5
+1|1|1|a|a
+1|1|1|a|a
+2|2|2|b|b
+2|2|2|b|b
+2|2|2|b|b
+2|2|2|b|x
+2|2|2|b|x
+2|2|2|b|x
+3|3|\N|c|\N
+4|4|4|\N|\N
+5|\N|5|\N|e
+\N|\N|\N|d|\N
+\N|\N|\N|\N|\N
+\N|\N|\N|\N|\N
+\N|\N|\N|\N|\N
+
+query o FULL JOIN USING: GROUP BY the merged column
+SELECT k, count(*) FROM v FULL JOIN w USING (k) GROUP BY k ORDER BY 1, 2
+---- 2
+1|2
+2|6
+3|1
+4|1
+5|1
+\N|4
+
+query o FULL JOIN USING: the left's star only
+SELECT v.* FROM v FULL JOIN w USING (k) ORDER BY 1, 2
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+2|b
+2|b
+2|b
+3|c
+4|\N
+\N|d
+\N|\N
+\N|\N
+\N|\N
+\N|\N
+
+query o FULL JOIN USING: the merged column in WHERE
+SELECT k, v.s AS vs, w.s AS ws FROM v FULL JOIN w USING (k) WHERE k IS NULL OR k > 3 ORDER BY 1, 2, 3
+---- 3
+4|\N|\N
+5|\N|e
+\N|d|\N
+\N|\N|\N
+\N|\N|\N
+\N|\N|\N
+
+query o FULL JOIN USING: a chain of three
+SELECT k, v.s AS vs, w.s AS ws, t.id FROM v FULL JOIN w USING (k) FULL JOIN t USING (k) ORDER BY 1, 2, 3, 4
+---- 4
+1|a|a|1
+1|a|a|1
+1|a|a|2
+1|a|a|2
+2|b|b|3
+2|b|b|3
+2|b|b|3
+2|b|b|4
+2|b|b|4
+2|b|b|4
+2|b|b|11
+2|b|b|11
+2|b|b|11
+2|b|x|3
+2|b|x|3
+2|b|x|3
+2|b|x|4
+2|b|x|4
+2|b|x|4
+2|b|x|11
+2|b|x|11
+2|b|x|11
+3|c|\N|5
+3|c|\N|7
+4|\N|\N|8
+4|\N|\N|12
+5|\N|e|10
+\N|d|\N|\N
+\N|\N|\N|6
+\N|\N|\N|9
+\N|\N|\N|\N
+\N|\N|\N|\N
+\N|\N|\N|\N
+
+query o FULL JOIN USING, then an inner USING join on the merged column
+SELECT k, v.s AS vs, w.s AS ws, u.id FROM v FULL JOIN w USING (k) JOIN u USING (k) ORDER BY 1, 2, 3, 4
+---- 4
+1|a|a|1
+1|a|a|1
+1|a|a|7
+1|a|a|7
+2|b|b|2
+2|b|b|2
+2|b|b|2
+2|b|b|3
+2|b|b|3
+2|b|b|3
+2|b|x|2
+2|b|x|2
+2|b|x|2
+2|b|x|3
+2|b|x|3
+2|b|x|3
+3|c|\N|4
+3|c|\N|8
+4|\N|\N|10
+5|\N|e|5
+
+query o FULL JOIN USING of an integer and a bigint
+SELECT id FROM t FULL JOIN (SELECT b AS id FROM t) x USING (id) ORDER BY id
+---- 1
+-2500000000
+-7
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+42
+100
+3000000000
+5000000000
+\N
+\N
+\N
+
+query o FULL JOIN USING of a numeric and a double
+SELECT m FROM t FULL JOIN (SELECT f AS m FROM t) s USING (m) ORDER BY 1
+---- 1
+-2.2500000000000000
+-1.2500000000000000
+-0.50000000000000000
+0.0000000000000000
+0.12500000000000000
+1.5000000000000000
+1.5000000000000000
+1.5000000000000000
+1.5000000000000000
+2.2500000000000000
+3.0000000000000000
+3.0000000000000000
+3.7500000000000000
+4.7500000000000000
+9.9900000000000002
+1024.5000000000000
+\N
+\N
+\N
+\N
+\N
+
+error 42804 FULL JOIN USING of a numeric and a double is a double
+SELECT m FROM t FULL JOIN (SELECT f AS m FROM t) s USING (m) UNION SELECT d FROM t
+
+query o NATURAL LEFT JOIN over two common columns
+SELECT * FROM v NATURAL LEFT JOIN w ORDER BY 1, 2
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+3|c
+4|\N
+\N|d
+\N|\N
+\N|\N
+
+query o NATURAL FULL JOIN over two common columns
+SELECT * FROM v NATURAL FULL JOIN w ORDER BY 1, 2
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+2|x
+3|c
+4|\N
+4|\N
+5|e
+\N|d
+\N|\N
+\N|\N
+\N|\N
+
+query o NATURAL RIGHT JOIN over two common columns
+SELECT * FROM v NATURAL RIGHT JOIN w ORDER BY 1, 2
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+2|x
+4|\N
+5|e
+\N|\N

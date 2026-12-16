@@ -64,7 +64,6 @@ SELECT t.id, u.qty FROM t LEFT JOIN u ON t.id = u.id ORDER BY t.id
 # 0A000: shapes Postgres answers that ShilmanDB doesn't run yet
 
 query o RIGHT JOIN
-differs 12d 0A000: RIGHT JOIN is refused with 0A000
 SELECT t.id, u.id FROM t RIGHT JOIN u ON t.k = u.id WHERE u.id < 4 ORDER BY u.id, t.id
 ---- 2
 1|1
@@ -76,7 +75,6 @@ SELECT t.id, u.id FROM t RIGHT JOIN u ON t.k = u.id WHERE u.id < 4 ORDER BY u.id
 7|3
 
 query o FULL JOIN
-differs 12d 0A000: FULL JOIN is refused with 0A000
 SELECT v.k, w.s FROM v FULL JOIN w ON v.s = w.s ORDER BY v.k, w.s
 ---- 2
 1|a

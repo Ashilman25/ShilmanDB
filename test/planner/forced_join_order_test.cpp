@@ -211,39 +211,49 @@ TEST_F(ForcedJoinOrderTest, ClassicalDecisionRecorded) {
     EXPECT_EQ(planner.GetScanNodes().size(), 3u);
 }
 
-TEST_F(ForcedJoinOrderTest, ForcedOrderMustBeWrittenWithLeftJoin) {
+// With a LEFT join a forced order no longer has to be the written one (it used to be,
+// and counted as WRITTEN): it must keep the join's rules, and counts as forced.
+TEST_F(ForcedJoinOrderTest, ForcedOrderKeepsTheLeftJoinsRules) {
     auto bundle = MakeBPM(test_file_);
     Catalog catalog(bundle.bpm.get());
     CreateTables(catalog);
     const std::string sql = "SELECT a.a_id FROM a JOIN b ON a.a_id = b.b_a LEFT JOIN c ON b.b_id = c.c_b";
 
-    // The written order runs, and counts as written, not forced.
-    Planner same(&catalog);
-    same.SetForcedJoinOrder({0, 1, 2});
-    auto plan = PlanSql(same, sql);
-    EXPECT_EQ(LeafTables(plan.get()), (std::vector<std::string>{"a", "b", "c"}));
-    EXPECT_EQ(same.GetJoinOrderInfo().source, JoinOrderSource::WRITTEN);
-    EXPECT_EQ(same.GetJoinOrderInfo().order, (std::vector<int>{0, 1, 2}));
+    // The written order and another that keeps c after b both run, as forced.
+    for (const auto& order : {std::vector<int>{0, 1, 2}, std::vector<int>{1, 0, 2}}) {
+        Planner planner(&catalog);
+        planner.SetForcedJoinOrder(order);
+        auto plan = PlanSql(planner, sql);
+        EXPECT_EQ(planner.GetJoinOrderInfo().source, JoinOrderSource::FORCED);
+        EXPECT_EQ(planner.GetJoinOrderInfo().order, order);
+    }
 
-    // Any other order is refused, connected or not, even one of the wrong length.
-    for (const auto& order : {std::vector<int>{1, 0, 2}, std::vector<int>{2, 1, 0}, std::vector<int>{0, 2, 1},
-                              std::vector<int>{0, 1}, std::vector<int>{0, 1, 2, 3}}) {
+    // c before b breaks the LEFT join (the new 22023); a wrong length keeps its own text.
+    const std::string breaks = "forced join order breaks the query's outer joins";
+    const std::vector<std::pair<std::vector<int>, std::string>> refused = {
+        {{2, 1, 0}, breaks},
+        {{0, 2, 1}, breaks},
+        {{0, 1}, "forced join order has 2 tables but the query has 3"},
+        {{0, 1, 2, 3}, "forced join order has 4 tables but the query has 3"},
+    };
+    for (const auto& [order, text] : refused) {
         Planner planner(&catalog);
         planner.SetForcedJoinOrder(order);
         try {
             (void)PlanSql(planner, sql);
             ADD_FAILURE() << "order " << ::testing::PrintToString(order) << " did not throw";
         } catch (const DatabaseException& e) {
-            EXPECT_STREQ(e.what(), "a query with LEFT JOIN keeps its written join order");
+            EXPECT_EQ(e.State(), sqlstate::kInvalidParameterValue);
+            EXPECT_STREQ(e.what(), text.c_str());
         }
     }
 
-    // The written order skips the cross-product check: a x c, then the LEFT join.
+    // With an outer join a cross product may be forced: a x c, then the LEFT join.
     Planner cross(&catalog);
     cross.SetForcedJoinOrder({0, 1, 2});
     auto cross_plan = PlanSql(cross, "SELECT a.a_id FROM a, c LEFT JOIN b ON c.c_b = b.b_id");
     EXPECT_EQ(LeafTables(cross_plan.get()), (std::vector<std::string>{"a", "c", "b"}));
-    EXPECT_EQ(cross.GetJoinOrderInfo().source, JoinOrderSource::WRITTEN);
+    EXPECT_EQ(cross.GetJoinOrderInfo().source, JoinOrderSource::FORCED);
 }
 
 TEST_F(ForcedJoinOrderTest, SingleTableDecisionRecorded) {

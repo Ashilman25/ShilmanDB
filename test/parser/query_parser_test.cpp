@@ -457,11 +457,13 @@ TEST(QueryParserTest, DerivedTables) {
     for (const auto& [sql, text] : cases) EXPECT_EQ(Text(sql), text) << sql;
 
     // A FROM item's brackets hold a query, and column names need an alias before them.
-    for (const std::string sql : {"SELECT * FROM (SELECT 1) (q)", "SELECT * FROM (t) x", "SELECT * FROM (t JOIN u ON t.a = u.a)", "SELECT * FROM (SELECT 1) x ()",
+    for (const std::string sql : {"SELECT * FROM (SELECT 1) (q)", "SELECT * FROM (t) x", "SELECT * FROM (SELECT 1) x ()",
                                   "SELECT * FROM (SELECT 1) x (q,)", "SELECT * FROM (SELECT 1", "SELECT * FROM t (q)", "SELECT * FROM ()",
                                   "SELECT * FROM (SELECT 1) x (union)"}) {
         EXPECT_EQ(QueryError(sql).substr(0, 5), "42601") << sql;
     }
+    // A join in brackets is Postgres's, not built yet.
+    EXPECT_EQ(QueryError("SELECT * FROM (t JOIN u ON t.a = u.a)"), "0A000 Parse error at line 1, column 15: joins in brackets aren't supported yet");
 
     // A table takes column names after its alias too, as in Postgres.
     EXPECT_EQ(Text("SELECT x.q FROM t x (q, r) JOIN u AS y (s) ON x.q = y.s"), "SELECT x.q@? FROM t x(q, r) JOIN u y(s) ON (x.q@? = y.s@?)");
@@ -694,8 +696,8 @@ TEST(QueryParserTest, ParseRefusesWhatOneSelectCantHold) {
     EXPECT_EQ(stmt->joins[0].right_table.kind, TableRefKind::DERIVED);
 }
 
-// Parse() refuses the shapes one SELECT can't hold, each with 0A000 and its exact text;
-// the frozen reference planner refuses the rest.
+// Parse() refuses what the frozen reference planner can't plan, each with 0A000 and
+// its exact text; that planner refuses the rest.
 TEST(QueryParserTest, ParseRefusesShapesTheReferenceCannotPlan) {
     const std::pair<std::string, std::string> cases[] = {
         {"WITH c AS (SELECT a FROM t) SELECT a FROM c", "0A000 WITH isn't supported yet"},
@@ -709,6 +711,9 @@ TEST(QueryParserTest, ParseRefusesShapesTheReferenceCannotPlan) {
         {"SELECT * FROM t RIGHT OUTER JOIN u ON t.a = u.a", "0A000 Parse error at line 1, column 17: RIGHT JOIN isn't supported yet"},
         {"SELECT * FROM t FULL JOIN u ON t.a = u.a", "0A000 Parse error at line 1, column 17: FULL JOIN isn't supported yet"},
         {"SELECT * FROM t FULL OUTER JOIN u ON t.a = u.a", "0A000 Parse error at line 1, column 17: FULL JOIN isn't supported yet"},
+        {"SELECT * FROM t CROSS JOIN u", "0A000 Parse error at line 1, column 17: CROSS JOIN isn't supported yet"},
+        {"SELECT * FROM t JOIN u USING (a)", "0A000 Parse error at line 1, column 17: USING isn't supported yet"},
+        {"SELECT * FROM t NATURAL JOIN u", "0A000 Parse error at line 1, column 17: NATURAL JOIN isn't supported yet"},
     };
     for (const auto& [sql, error] : cases) EXPECT_EQ(ParseError(sql), error) << sql;
 }

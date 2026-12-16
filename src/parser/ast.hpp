@@ -197,12 +197,20 @@ struct TableRef {
     std::vector<std::string> column_aliases{};  // AS x (a, b): new names for its first columns
 };
 
-enum class JoinType { INNER, LEFT };
+// CROSS comes only from the parser; the planner reads it as INNER with no ON.
+enum class JoinType { INNER, LEFT, RIGHT, FULL, CROSS };
+
+// The word a join type is written with: INNER, LEFT, RIGHT, FULL or CROSS.
+[[nodiscard]] const char* JoinTypeName(JoinType type);
 
 struct JoinClause {
     JoinType join_type{JoinType::INNER};
     TableRef right_table;
-    std::unique_ptr<Expression> on_condition;
+    std::unique_ptr<Expression> on_condition;  // null for CROSS, USING and NATURAL
+    std::vector<std::string> using_columns{};  // USING (a, b), as written
+    bool natural{false};
+    int line{0};    // the join's first keyword, for refusals raised later
+    int column{0};
 };
 
 struct OrderByItem {

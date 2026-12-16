@@ -60,9 +60,9 @@ auto LookupDistinct(const TableStats& stats, const std::string& col_name) -> uin
 
 
 // Walks the join order, calling on_step with the estimated rows after each table joins.
-// keeps_left[slot]: joining that slot keeps every row before it (a LEFT join).
+// step_types[slot]: the join adding that slot, which may keep rows a plain join would lose.
 template <typename OnStep>
-void WalkSteps(const std::vector<int>& order, const std::vector<EquiEdge>& edges, const std::vector<TableStats>& stats, const std::vector<bool>& keeps_left, OnStep&& on_step) {
+void WalkSteps(const std::vector<int>& order, const std::vector<EquiEdge>& edges, const std::vector<TableStats>& stats, const std::vector<JoinType>& step_types, OnStep&& on_step) {
     if (order.empty()) return;
 
     double intermediate = static_cast<double>(stats[order[0]].row_count);
@@ -100,8 +100,12 @@ void WalkSteps(const std::vector<int>& order, const std::vector<EquiEdge>& edges
         }
 
         const double joined_rows = has_join ? intermediate * new_rows * selectivity : intermediate * new_rows;
-        const bool keeps = static_cast<size_t>(new_table) < keeps_left.size() && keeps_left[new_table];
-        intermediate = keeps ? std::max(intermediate, joined_rows) : joined_rows;
+        const JoinType type = static_cast<size_t>(new_table) < step_types.size() ? step_types[new_table] : JoinType::INNER;
+        // A kept side never shrinks: LEFT keeps the rows so far, RIGHT the new slot's, FULL both.
+        double rows = joined_rows;
+        if (type == JoinType::LEFT || type == JoinType::FULL) rows = std::max(rows, intermediate);
+        if (type == JoinType::RIGHT || type == JoinType::FULL) rows = std::max(rows, new_rows);
+        intermediate = rows;
 
         on_step(intermediate);
         joined.insert(new_table);
@@ -111,23 +115,23 @@ void WalkSteps(const std::vector<int>& order, const std::vector<EquiEdge>& edges
 
 // Cost is the sum of every step's row count. Runs once per permutation, so it adds up in place
 // instead of building a vector.
-auto EstimateCostInternal(const std::vector<int>& order, const std::vector<EquiEdge>& edges, const std::vector<TableStats>& stats) -> double {
+auto EstimateCostInternal(const std::vector<int>& order, const std::vector<EquiEdge>& edges, const std::vector<TableStats>& stats, const std::vector<JoinType>& step_types) -> double {
     double total_cost = 0.0;
-    WalkSteps(order, edges, stats, {}, [&total_cost](double rows) { total_cost += rows; });
+    WalkSteps(order, edges, stats, step_types, [&total_cost](double rows) { total_cost += rows; });
     return total_cost;
 }
 
 }  // anonymous namespace
 
 
-auto JoinOrderOptimizer::FindBestOrder(const std::vector<TableStats>& stats, const JoinEdgeList& edges) -> std::vector<int> {
+auto JoinOrderOptimizer::FindBestOrder(const std::vector<TableStats>& stats, const JoinEdgeList& edges, const OrderRules& rules, const std::vector<JoinType>& step_types) -> std::vector<int> {
     const auto n = static_cast<int>(stats.size());
 
     std::vector<int> perm(n);
     std::iota(perm.begin(), perm.end(), 0);
     if (n <= 1 || n > 6) return perm;
 
-    // Try connected orders first; if none exists, try every order
+    // Try connected valid orders first; if none exists, try every valid order
     for (const bool connected_only : {true, false}) {
         if (connected_only && edges.connections.empty()) continue;
 
@@ -136,8 +140,9 @@ auto JoinOrderOptimizer::FindBestOrder(const std::vector<TableStats>& stats, con
 
         do {
             if (connected_only && !IsConnectedOrder(perm, edges.connections)) continue;
+            if (!IsValidOrder(perm, rules)) continue;
 
-            double cost = EstimateCostInternal(perm, edges.equi, stats);
+            double cost = EstimateCostInternal(perm, edges.equi, stats, step_types);
             if (cost < best_cost) {
                 best_cost = cost;
                 best_order = perm;
@@ -150,14 +155,14 @@ auto JoinOrderOptimizer::FindBestOrder(const std::vector<TableStats>& stats, con
     return perm;
 }
 
-auto JoinOrderOptimizer::EstimateCost(const std::vector<int>& order, const std::vector<TableStats>& stats, const JoinEdgeList& edges) -> double {
-    return EstimateCostInternal(order, edges.equi, stats);
+auto JoinOrderOptimizer::EstimateCost(const std::vector<int>& order, const std::vector<TableStats>& stats, const JoinEdgeList& edges, const std::vector<JoinType>& step_types) -> double {
+    return EstimateCostInternal(order, edges.equi, stats, step_types);
 }
 
-auto JoinOrderOptimizer::EstimateStepRows(const std::vector<int>& order, const std::vector<TableStats>& stats, const JoinEdgeList& edges, const std::vector<bool>& keeps_left) -> std::vector<double> {
+auto JoinOrderOptimizer::EstimateStepRows(const std::vector<int>& order, const std::vector<TableStats>& stats, const JoinEdgeList& edges, const std::vector<JoinType>& step_types) -> std::vector<double> {
     std::vector<double> steps;
     steps.reserve(order.size());
-    WalkSteps(order, edges.equi, stats, keeps_left, [&steps](double rows) { steps.push_back(rows); });
+    WalkSteps(order, edges.equi, stats, step_types, [&steps](double rows) { steps.push_back(rows); });
     return steps;
 }
 
@@ -238,8 +243,8 @@ auto JoinOrderOptimizer::EstimateCost(const std::vector<int>& order, const std::
     return EstimateCost(order, stats, EdgesFromClauses(tables, joins));
 }
 
-auto JoinOrderOptimizer::EstimateStepRows(const std::vector<int>& order, const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins, const std::vector<TableStats>& stats, const std::vector<bool>& keeps_left) -> std::vector<double> {
-    return EstimateStepRows(order, stats, EdgesFromClauses(tables, joins), keeps_left);
+auto JoinOrderOptimizer::EstimateStepRows(const std::vector<int>& order, const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins, const std::vector<TableStats>& stats, const std::vector<JoinType>& step_types) -> std::vector<double> {
+    return EstimateStepRows(order, stats, EdgesFromClauses(tables, joins), step_types);
 }
 
 auto JoinOrderOptimizer::BuildFeatureVector(const std::vector<TableRef>& tables, const std::vector<JoinClause>& joins, const std::vector<TableStats>& stats) -> std::vector<float> {

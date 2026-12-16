@@ -2,12 +2,14 @@
 #include <unistd.h>
 
 #include "engine/database.hpp"
+#include "executor/parallel/hash_join.hpp"
 #include "sql/sql_test_file.hpp"
 #include "tpch/tpch_workload.hpp"
 
 #include <cctype>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -33,7 +35,32 @@ constexpr int kShownFailures = 25;
 
 // How a file's cases run. The fixtures and SF=0.01's TPC-H tables are one row group
 // each, so a scan runs on one worker at any thread count; spilling reaches the merges.
-enum class Config { kOneThread, kEighteenThreads, kSpilled };
+// The last two spill everything with every hash join's loads capped at 2 build rows
+// (so splits and chunked pieces), building the left child or the right one.
+enum class Config { kOneThread, kEighteenThreads, kSpilled, kBuildLeftCapped, kBuildRightCapped };
+
+constexpr Config kConfigs[] = {Config::kOneThread, Config::kEighteenThreads, Config::kSpilled, Config::kBuildLeftCapped, Config::kBuildRightCapped};
+
+// Forces the side every hash join builds while alive, then puts the old one back.
+class BuildSideScope {
+public:
+    explicit BuildSideScope(int side) : old_(parallel::HashJoinBuildSideForTest()) { parallel::SetHashJoinBuildSideForTest(side); }
+    ~BuildSideScope() { parallel::SetHashJoinBuildSideForTest(old_); }
+    BuildSideScope(const BuildSideScope&) = delete;
+    BuildSideScope& operator=(const BuildSideScope&) = delete;
+
+private:
+    int old_;
+};
+
+// Caps every spilled hash join load at `most` build rows while alive; no cap afterwards.
+class LoadCapScope {
+public:
+    explicit LoadCapScope(size_t most) { parallel::SetHashJoinLoadRowsForTest(most); }
+    ~LoadCapScope() { parallel::SetHashJoinLoadRowsForTest(0); }
+    LoadCapScope(const LoadCapScope&) = delete;
+    LoadCapScope& operator=(const LoadCapScope&) = delete;
+};
 
 // One file run one way.
 struct SqlRun {
@@ -47,6 +74,8 @@ std::string ConfigName(Config config) {
         case Config::kOneThread: return "OneThread";
         case Config::kEighteenThreads: return "EighteenThreads";
         case Config::kSpilled: return "Spilled";
+        case Config::kBuildLeftCapped: return "BuildLeftCapped";
+        case Config::kBuildRightCapped: return "BuildRightCapped";
     }
     return "Unknown";
 }
@@ -73,7 +102,7 @@ std::vector<SqlRun> SqlRuns() {
         const size_t comma = list.find(',', start);
         const size_t end = comma == std::string::npos ? list.size() : comma;
         if (end > start) {
-            for (const Config config : {Config::kOneThread, Config::kEighteenThreads, Config::kSpilled}) {
+            for (const Config config : kConfigs) {
                 runs.push_back(SqlRun{list.substr(start, end - start), config});
             }
         }
@@ -130,7 +159,14 @@ TEST_P(ParallelSqlFileTest, MatchesPostgres) {
     const auto& [file, config] = GetParam();
     QueryOptions options;
     options.threads = config == Config::kOneThread ? 1 : 18;
-    options.spill_everything = config == Config::kSpilled;
+    const bool capped = config == Config::kBuildLeftCapped || config == Config::kBuildRightCapped;
+    options.spill_everything = config == Config::kSpilled || capped;
+    std::optional<BuildSideScope> side;
+    std::optional<LoadCapScope> cap;
+    if (capped) {
+        side.emplace(config == Config::kBuildLeftCapped ? 1 : 0);
+        cap.emplace(2);
+    }
 
     std::string tables;
     const std::vector<SqlCase> cases = ReadSqlTestFile(kSqlDir + "/" + file, &tables);

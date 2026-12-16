@@ -90,6 +90,78 @@ bool Parser::AtQueryStart() {
     return type == TokenType::SELECT || type == TokenType::WITH || (type == TokenType::VALUES && lexer_.PeekToken().type == TokenType::LPAREN);
 }
 
+// After an opening bracket in FROM: true when it holds a join, not a query,
+// and closes. Reads ahead on a copy of the lexer.
+bool Parser::AtBracketedJoin() {
+    if (current_token_.type == TokenType::SELECT || current_token_.type == TokenType::WITH) return false;
+    try {
+        Lexer ahead = lexer_;
+        Token token = current_token_;
+        size_t depth = 1;
+        while (token.type == TokenType::LPAREN) {
+            token = ahead.NextToken();
+            ++depth;
+        }
+        if (token.type == TokenType::SELECT || token.type == TokenType::WITH) return false;
+        if (token.type == TokenType::VALUES) {
+            token = ahead.NextToken();
+            if (token.type == TokenType::LPAREN) return false;
+        }
+
+        bool join = false;
+        for (; token.type != TokenType::END_OF_INPUT; token = ahead.NextToken()) {
+            join = join || token.type == TokenType::JOIN || token.type == TokenType::CROSS || token.type == TokenType::NATURAL;
+            if (token.type == TokenType::LPAREN) ++depth;
+            if (token.type == TokenType::RPAREN && --depth == 0) return join;
+        }
+    } catch (const ParseException&) {
+        // A word that can't be read: the parse proper reports it where it is
+    }
+    return false;
+}
+
+// Postgres's syntax error, naming the word as written
+[[noreturn]] static void SyntaxErrorNear(const Token& token) {
+    const std::string text = token.word.empty() ? token.value : token.word;
+    throw ParseException(sqlstate::kSyntaxError, "syntax error at or near \"" + text + "\"", token.line, token.column);
+}
+
+// A join the reference's planner can't plan, named by its first word written
+static std::string NewJoinShape(const JoinClause& join) {
+    if (join.natural) return "NATURAL JOIN";
+    if (join.join_type == JoinType::RIGHT || join.join_type == JoinType::FULL || join.join_type == JoinType::CROSS) {
+        return std::string(JoinTypeName(join.join_type)) + " JOIN";
+    }
+    if (!join.using_columns.empty()) return "USING";
+    return "";
+}
+
+static void RefuseNewJoins(const QueryStatement& query);
+
+// Refuses the first such join in written order, at its first keyword
+static void RefuseNewJoins(const SelectStatement& select) {
+    for (const TableRef& ref : select.from_clause) {
+        if (ref.query) RefuseNewJoins(*ref.query);
+    }
+    for (const JoinClause& join : select.joins) {
+        const std::string shape = NewJoinShape(join);
+        if (!shape.empty()) {
+            throw ParseException(sqlstate::kFeatureNotSupported, shape + " isn't supported yet", static_cast<size_t>(join.line), static_cast<size_t>(join.column));
+        }
+        if (join.right_table.query) RefuseNewJoins(*join.right_table.query);
+    }
+}
+
+static void RefuseNewJoins(const QueryStatement& query) {
+    for (const CommonTableExpr& cte : query.with) RefuseNewJoins(*cte.query);
+    const QueryBody& body = *query.body;
+    if (body.kind == QueryBody::Kind::SELECT) RefuseNewJoins(*body.select);
+    if (body.kind == QueryBody::Kind::SET_OP) {
+        RefuseNewJoins(*body.set_op.left);
+        RefuseNewJoins(*body.set_op.right);
+    }
+}
+
 
 // WITH first, then the body's kind
 std::unique_ptr<SelectStatement> SingleSelect(std::unique_ptr<QueryStatement> query) {
@@ -102,6 +174,9 @@ std::unique_ptr<SelectStatement> SingleSelect(std::unique_ptr<QueryStatement> qu
     QueryBody& body = *query->body;
     if (body.kind == QueryBody::Kind::SET_OP) refuse(SetOpName(body.set_op.kind));
     if (body.kind == QueryBody::Kind::VALUES) refuse("VALUES");
+
+    // RIGHT, FULL, CROSS, USING and NATURAL joins stay out of the reference
+    RefuseNewJoins(*body.select);
     return std::move(body.select);
 }
 
@@ -395,9 +470,18 @@ static bool IsValuesList(const QueryStatement& query) {
 // A table, or a bracketed query or VALUES list, then an alias,
 // and after the alias maybe column names: AS x (a, b)
 TableRef Parser::ParseTableRef() {
+    if (current_token_.type == TokenType::LATERAL) {
+        throw ParseException(sqlstate::kFeatureNotSupported, "LATERAL isn't supported yet", current_token_.line, current_token_.column);
+    }
+
     TableRef ref;
+    const Token open = current_token_;
     const bool bracketed = Match(TokenType::LPAREN);
     if (bracketed) {
+        // Postgres also takes a join in brackets here; I don't yet
+        if (AtBracketedJoin()) {
+            throw ParseException(sqlstate::kFeatureNotSupported, "joins in brackets aren't supported yet", open.line, open.column);
+        }
         ref.query = ParseQueryExpr();
         Expect(TokenType::RPAREN);
         ref.kind = IsValuesList(*ref.query) ? TableRefKind::VALUES : TableRefKind::DERIVED;
@@ -423,39 +507,61 @@ TableRef Parser::ParseTableRef() {
 
 // The words a join can start with.
 static bool StartsJoin(TokenType type) {
-    return type == TokenType::JOIN || type == TokenType::INNER || type == TokenType::LEFT || type == TokenType::RIGHT || type == TokenType::FULL;
+    return type == TokenType::JOIN || type == TokenType::INNER || type == TokenType::LEFT || type == TokenType::RIGHT || type == TokenType::FULL || type == TokenType::CROSS || type == TokenType::NATURAL;
 }
 
+// [NATURAL] [INNER | LEFT | RIGHT | FULL [OUTER]] JOIN item ON expr | USING (names),
+// or CROSS JOIN item. NATURAL and CROSS joins take neither ON nor USING.
 std::vector<JoinClause> Parser::ParseJoins() {
     std::vector<JoinClause> joins;
 
     while (StartsJoin(current_token_.type)) {
-        auto join_type = JoinType::INNER;
+        JoinClause join;
+        join.line = static_cast<int>(current_token_.line);
+        join.column = static_cast<int>(current_token_.column);
 
-        if (current_token_.type == TokenType::LEFT) {
-            join_type = JoinType::LEFT;
-            Advance();
-            (void)Match(TokenType::OUTER);
-        } else if (current_token_.type == TokenType::INNER) {
-            Advance();
-        } else if (current_token_.type == TokenType::RIGHT || current_token_.type == TokenType::FULL) {
-            // RIGHT and FULL joins can't run yet, so I refuse them here
-            const Token word = current_token_;
-            const std::string kind = word.type == TokenType::RIGHT ? "RIGHT" : "FULL";
-            Advance();
-            (void)Match(TokenType::OUTER);
-            Expect(TokenType::JOIN);
-            throw ParseException(sqlstate::kFeatureNotSupported, kind + " JOIN isn't supported yet", word.line, word.column);
+        if (Match(TokenType::CROSS)) {
+            join.join_type = JoinType::CROSS;
+        } else {
+            join.natural = Match(TokenType::NATURAL);
+            if (current_token_.type == TokenType::CROSS) SyntaxErrorNear(current_token_);
+            switch (current_token_.type) {
+                case TokenType::INNER:
+                    Advance();
+                    break;
+                case TokenType::LEFT:
+                case TokenType::RIGHT:
+                case TokenType::FULL:
+                    join.join_type = current_token_.type == TokenType::LEFT ? JoinType::LEFT : current_token_.type == TokenType::RIGHT ? JoinType::RIGHT : JoinType::FULL;
+                    Advance();
+                    (void)Match(TokenType::OUTER);
+                    break;
+                default:
+                    break;
+            }
         }
 
         Expect(TokenType::JOIN);
-
-        JoinClause join;
-        join.join_type = join_type;
         join.right_table = ParseTableRef();
 
-        Expect(TokenType::ON);
-        join.on_condition = ParseExpression();
+        if (join.natural || join.join_type == JoinType::CROSS) {
+            if (current_token_.type == TokenType::ON || current_token_.type == TokenType::USING) SyntaxErrorNear(current_token_);
+        } else if (Match(TokenType::USING)) {
+            Expect(TokenType::LPAREN);
+            do {
+                join.using_columns.push_back(ExpectName());
+                if (current_token_.type == TokenType::DOT) SyntaxErrorNear(current_token_);
+            } while (Match(TokenType::COMMA));
+            Expect(TokenType::RPAREN);
+
+            // USING (k) AS j names the join, which I don't handle yet
+            if (current_token_.type == TokenType::AS) {
+                throw ParseException(sqlstate::kFeatureNotSupported, "a join alias isn't supported yet", current_token_.line, current_token_.column);
+            }
+        } else {
+            Expect(TokenType::ON);
+            join.on_condition = ParseExpression();
+        }
         joins.push_back(std::move(join));
     }
 

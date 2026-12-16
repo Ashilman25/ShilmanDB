@@ -53,8 +53,9 @@ TEST(JoinGraphTest, RepeatedEqualityCountsOnce) {
     AddEquiPair(list, 0, "x", 1, "y");
     AddEquiPair(list, 1, "y", 0, "x");
     AddEquiPair(list, 1, "z", 0, "x");
+    AddEquiPair(list, 0, "y", 1, "x");  // the names swapped: another equality
     ASSERT_EQ(list.equi.size(), 1u);
-    EXPECT_EQ(list.equi[0].column_pairs, (std::vector<std::pair<std::string, std::string>>{{"x", "y"}, {"x", "z"}}));
+    EXPECT_EQ(list.equi[0].column_pairs, (std::vector<std::pair<std::string, std::string>>{{"x", "y"}, {"x", "z"}, {"y", "x"}}));
 }
 
 }  // namespace shilmandb

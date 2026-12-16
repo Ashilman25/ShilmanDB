@@ -113,6 +113,7 @@ shilmandb_add_test(case_test parser/case_test.cpp)
 shilmandb_add_test(between_in_case_test parser/between_in_case_test.cpp)
 shilmandb_add_test(like_test parser/like_test.cpp)
 shilmandb_add_test(query_parser_test parser/query_parser_test.cpp)
+shilmandb_add_test(join_syntax_test parser/join_syntax_test.cpp)
 
 # Planner tests
 shilmandb_add_test(join_order_optimizer_test planner/join_order_optimizer_test.cpp)
@@ -139,6 +140,10 @@ shilmandb_add_test(nullability_test planner/nullability_test.cpp)
 shilmandb_add_test(left_join_placement_test planner/left_join_placement_test.cpp)
 target_compile_definitions(left_join_placement_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt")
 shilmandb_add_test(name_resolver_test planner/name_resolver_test.cpp)
+shilmandb_add_test(using_natural_test planner/using_natural_test.cpp)
+shilmandb_add_test(outer_join_order_test planner/outer_join_order_test.cpp)
+target_include_directories(outer_join_order_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(outer_join_order_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt")
 shilmandb_add_test(order_group_test planner/order_group_test.cpp)
 shilmandb_add_test(distinct_aggregate_plan_test planner/distinct_aggregate_plan_test.cpp)
 shilmandb_add_test(constant_folder_test planner/constant_folder_test.cpp)
@@ -181,6 +186,7 @@ shilmandb_add_test(parallel_distinct_aggregate_test executor/parallel/parallel_d
 shilmandb_add_test(parallel_constant_where_test executor/parallel/parallel_constant_where_test.cpp)
 shilmandb_add_test(parallel_materialize_test executor/parallel/parallel_materialize_test.cpp)
 shilmandb_add_test(parallel_set_op_test executor/parallel/parallel_set_op_test.cpp)
+shilmandb_add_test(parallel_outer_join_test executor/parallel/parallel_outer_join_test.cpp)
 
 # Integration tests
 shilmandb_add_test(end_to_end_test integration/end_to_end_test.cpp)

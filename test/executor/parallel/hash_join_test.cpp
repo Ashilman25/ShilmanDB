@@ -1595,7 +1595,8 @@ struct JoinCase {
     uint32_t build_key_slot{0};
     uint32_t probe_key_slot{0};
     bool nullable{false};  // every slot may hold NULLs
-    bool left_outer{false};  // probe rows no pair passes go out with NULL build slots
+    bool left_outer{false};  // left rows no pair passes go out with NULL right slots
+    bool right_outer{false};  // right rows no pair passes go out with NULL left slots
 };
 
 // The join's output types: the left side's slots, then the right side's.
@@ -1612,13 +1613,13 @@ InputLayout LayoutOf(const std::vector<VType>& types, bool nullable) {
     return in;
 }
 
-// The join's output layout: every slot nullable when asked, and a LEFT join's right side.
+// The join's output layout: every slot nullable when asked, and each padded side.
 InputLayout OutputLayout(const JoinCase& c) {
     InputLayout out = LayoutOf(JoinTypes(), c.nullable);
-    if (c.left_outer) {
-        out.slot_nullable.resize(out.slot_types.size(), 0);
-        std::fill(out.slot_nullable.begin() + static_cast<std::ptrdiff_t>(SideTypes().size()), out.slot_nullable.end(), uint8_t{1});
-    }
+    const auto side = static_cast<std::ptrdiff_t>(SideTypes().size());
+    out.slot_nullable.resize(out.slot_types.size(), 0);
+    if (c.left_outer) std::fill(out.slot_nullable.begin() + side, out.slot_nullable.end(), uint8_t{1});
+    if (c.right_outer) std::fill(out.slot_nullable.begin(), out.slot_nullable.begin() + side, uint8_t{1});
     return out;
 }
 
@@ -1633,6 +1634,7 @@ JoinSpec SpecOf(const JoinCase& c) {
     spec.types = JoinTypes();
     spec.build_left = c.build_left;
     spec.left_outer = c.left_outer;
+    spec.right_outer = c.right_outer;
     if (c.residual) spec.residual = Compare(BinaryOp::Op::LT, RefTo(2), RefTo(7), OutputLayout(c));
     return spec;
 }
@@ -4510,6 +4512,365 @@ TEST_F(ParallelHashJoinTest, LeftJoinEndToEnd) {
             }
         }
     }
+}
+
+//  RIGHT and FULL joins
+
+// A RIGHT case's runs: LEFT's three, then spilling everything with loads capped at two rows.
+std::vector<JoinSpillConfig> RightConfigs(unsigned threads) {
+    std::vector<JoinSpillConfig> configs = LeftConfigs(threads);
+    JoinSpillConfig capped = Everything(threads);
+    capped.load_cap = 2;
+    configs.push_back(capped);
+    return configs;
+}
+
+// A FULL case's runs: RIGHT's, then squeezed to no shared room with loads capped at two rows.
+std::vector<JoinSpillConfig> FullConfigs(unsigned threads) {
+    std::vector<JoinSpillConfig> configs = RightConfigs(threads);
+    JoinSpillConfig capped = Squeezed(threads, 0);
+    capped.load_cap = 2;
+    configs.push_back(capped);
+    return configs;
+}
+
+// How a spill run is named in messages.
+std::string ConfigName(const JoinSpillConfig& cfg) {
+    return std::to_string(cfg.threads) + " threads" + (cfg.spill_everything ? ", everything" : "") + (cfg.limit && !cfg.spill_everything ? ", squeezed" : "") +
+           (cfg.load_cap != 0 ? ", capped" : "");
+}
+
+// What an outer join pads, by side.
+struct OuterPadded {
+    size_t probe{0};
+    size_t build{0};
+};
+
+// Any outer join written out, as BytesSink rows: the pairs ExpectedJoin makes, then
+// each preserved left row no pair kept, then each preserved right row, beside NULLs.
+std::vector<std::string> ExpectedOuterJoin(const JoinCase& c, OuterPadded* padded = nullptr) {
+    std::vector<JoinRow> build;
+    std::vector<JoinRow> probe;
+    for (uint32_t i = 0; i < c.build.rows; ++i) build.push_back(c.build.make(i));
+    for (uint32_t i = 0; i < c.probe.rows; ++i) probe.push_back(c.probe.make(i));
+    const std::vector<JoinRow>& left = c.build_left ? build : probe;
+    const std::vector<JoinRow>& right = c.build_left ? probe : build;
+    const uint32_t left_key = c.build_left ? c.build_key_slot : c.probe_key_slot;
+    const uint32_t right_key = c.build_left ? c.probe_key_slot : c.build_key_slot;
+
+    std::unordered_multimap<std::string, size_t> by_key;
+    for (size_t j = 0; j < right.size(); ++j) {
+        if (const auto key = KeyText(right[j], right_key)) by_key.emplace(*key, j);
+    }
+    const std::string nulls = [] {
+        std::string cells;
+        for (size_t s = 0; s < SideTypes().size(); ++s) cells += kNullCell;
+        return cells;
+    }();
+    std::vector<std::string> rows;
+    std::vector<uint8_t> right_matched(right.size(), 0);
+    size_t left_padded = 0;
+    for (const JoinRow& a : left) {
+        const auto key = KeyText(a, left_key);
+        const auto range = key ? by_key.equal_range(*key) : std::make_pair(by_key.end(), by_key.end());
+        size_t kept = 0;
+        for (auto it = range.first; it != range.second; ++it) {
+            const JoinRow& b = right[it->second];
+            // A NULL v makes the residual NULL, which keeps nothing.
+            if (c.residual && ((a.nulls | b.nulls) >> 2 & 1) != 0) continue;
+            if (c.residual && !(a.v < b.v)) continue;
+            std::string row;
+            AppendSide(a, row);
+            AppendSide(b, row);
+            rows.push_back(std::move(row));
+            right_matched[it->second] = 1;
+            ++kept;
+        }
+        if (!c.left_outer || kept > 0) continue;
+        std::string row;
+        AppendSide(a, row);
+        rows.push_back(row + nulls);
+        ++left_padded;
+    }
+    size_t right_padded = 0;
+    for (size_t j = 0; j < right.size() && c.right_outer; ++j) {
+        if (right_matched[j] != 0) continue;
+        std::string row = nulls;
+        AppendSide(right[j], row);
+        rows.push_back(std::move(row));
+        ++right_padded;
+    }
+    if (padded != nullptr) {
+        padded->build = c.build_left ? left_padded : right_padded;
+        padded->probe = c.build_left ? right_padded : left_padded;
+    }
+    return rows;
+}
+
+// A hand-fed outer join of (key, value) left rows against (key, payload) right rows:
+// the value, then the payload. With the residual, a pair needs value < payload.
+std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> OuterIntJoin(bool left_outer, bool right_outer, bool residual, bool build_left) {
+    const InputLayout two = LayoutOf({kInt, kInt}, true);
+    JoinSpec spec;
+    spec.build_key = Col(0, two);
+    spec.probe_key = Col(0, two);
+    spec.build_payload = {1};
+    spec.probe_slots = {1};
+    spec.types = {kInt, kInt};
+    spec.build_left = build_left;
+    spec.left_outer = left_outer;
+    spec.right_outer = right_outer;
+    if (residual) spec.residual = Compare(BinaryOp::Op::LT, RefTo(0), RefTo(1), two);
+    return MakeHashJoin(std::move(spec));
+}
+
+TEST_F(ParallelHashJoinTest, RightAndFullPadByHand) {
+    // Hand-fed: left key 3 and the NULL key match nothing, nor do right keys 5 and NULL.
+    // With the residual, 250's pairs are FALSE and the NULL value's pair is NULL.
+    // RIGHT pads the right rows no pair kept; FULL also the left ones. Either side builds.
+    const auto null = std::nullopt;
+    const std::vector<NullablePair> left_rows = {{2, 20}, {3, 30}, {1, 10}, {2, 250}, {4, null}, {null, 50}};
+    const std::vector<NullablePair> right_rows = {{1, 100}, {2, 200}, {2, 201}, {4, 400}, {null, 500}, {5, 600}};
+    const std::vector<NullablePair> pairs = {{20, 200}, {20, 201}, {10, 100}, {250, 200}, {250, 201}, {null, 400}};
+    const std::vector<NullablePair> kept_pairs = {{20, 200}, {20, 201}, {10, 100}};
+    for (const bool full : {false, true}) {
+        for (const bool residual : {false, true}) {
+            std::vector<NullablePair> want = residual ? kept_pairs : pairs;
+            const std::vector<NullablePair> right_padded = residual ? std::vector<NullablePair>{{null, 400}, {null, 500}, {null, 600}} : std::vector<NullablePair>{{null, 500}, {null, 600}};
+            const std::vector<NullablePair> left_padded = residual ? std::vector<NullablePair>{{30, null}, {250, null}, {null, null}, {50, null}} : std::vector<NullablePair>{{30, null}, {50, null}};
+            want.insert(want.end(), right_padded.begin(), right_padded.end());
+            if (full) want.insert(want.end(), left_padded.begin(), left_padded.end());
+            for (const bool build_left : {false, true}) {
+                const std::string where = std::string(full ? "FULL" : "RIGHT") + (residual ? ", residual" : "") + (build_left ? ", build left" : ", build right");
+                auto made = OuterIntJoin(full, true, residual, build_left);
+                QueryContext ctx{nullptr, nullptr};
+                Batch rows = NullablePairBatch(build_left ? left_rows : right_rows);
+                auto build = made.first->MakeLocal();
+                made.first->Consume(rows, *build);
+                made.first->Combine(std::move(build));
+                made.first->Finalize(ctx);
+                Batch probe = NullablePairBatch(build_left ? right_rows : left_rows);
+                auto local = made.second->MakeLocal();
+                std::vector<NullablePair> got = DrainNullable(*made.second, probe, local.get());
+                const std::vector<NullablePair> after = DrainUnmatched(*made.second, local.get());
+                got.insert(got.end(), after.begin(), after.end());
+                EXPECT_EQ(Sorted(got), Sorted(want)) << where;
+                const HashJoinInfo info = *InspectHashJoin(*made.second);
+                const size_t probe_padded = (build_left ? right_padded : left_padded).size();
+                const size_t build_padded = (build_left ? left_padded : right_padded).size();
+                const bool pads_probe = build_left || full;
+                const bool pads_build = !build_left || full;
+                EXPECT_EQ(info.probe_rows_padded, pads_probe ? probe_padded : 0u) << where;
+                EXPECT_EQ(info.build_rows_padded, pads_build ? build_padded : 0u) << where;
+                EXPECT_EQ(info.unmatchable_rows, pads_build ? 1u : 0u) << where << ": the build side's NULL key waits aside";
+            }
+        }
+    }
+
+    // FULL with nothing built: every probe row goes out at once, and the build's
+    // unmatched phase has nothing; with nothing probed, every build row goes out after.
+    for (const bool build_left : {false, true}) {
+        auto made = OuterIntJoin(true, true, false, build_left);
+        QueryContext ctx{nullptr, nullptr};
+        made.first->Combine(made.first->MakeLocal());
+        made.first->Finalize(ctx);
+        Batch probe = NullablePairBatch(left_rows);
+        auto local = made.second->MakeLocal();
+        std::vector<NullablePair> got = DrainNullable(*made.second, probe, local.get());
+        EXPECT_EQ(made.second->UnmatchedTaskCount(), 0u);
+        EXPECT_EQ(got.size(), left_rows.size()) << "build left " << build_left;
+        for (const NullablePair& p : got) EXPECT_FALSE(build_left ? p.first.has_value() : p.second.has_value());
+    }
+}
+
+TEST_F(ParallelHashJoinTest, RightAndFullPadEveryPreservedRow) {
+    // NULL keys on both sides and the residual's FALSE and NULL, against an empty side and
+    // a side whose every key is NULL, with each side built, on 1 and 18 threads, unspilled,
+    // spilled, squeezed and with loads capped, against ExpectedOuterJoin.
+    WorkerPool pool(kLeftThreads);
+    const std::string dir = TempPath("_outer_pads_dir");
+    std::filesystem::remove_all(dir);
+    enum class Right { kKeys, kEmpty, kEveryKeyNull };
+    for (const bool full : {false, true}) {
+        for (const Right right : {Right::kKeys, Right::kEmpty, Right::kEveryKeyNull}) {
+            for (const bool residual : {false, true}) {
+                JoinCase c;
+                c.label = std::string(full ? "FULL" : "RIGHT") + (right == Right::kEmpty ? ", empty right" : right == Right::kEveryKeyNull ? ", every right key NULL" : "") +
+                          (residual ? ", residual" : "");
+                c.nullable = true;
+                c.left_outer = full;
+                c.right_outer = true;
+                c.residual = residual;
+                const uint32_t right_rows = right == Right::kEmpty ? 0 : 3000;
+                c.build = SideData{right_rows,
+                                   [right](uint32_t i) {
+                                       JoinRow r = NullKeyRow(i, 300, 0);
+                                       if (right == Right::kEveryKeyNull) r.nulls |= 1u;
+                                       return r;
+                                   },
+                                   true, kLeftThreads};
+                c.probe = SideData{1500, [](uint32_t i) { return NullKeyRow(i * 7, 350, 0); }, false, kLeftThreads};
+                OuterPadded padded;
+                const std::vector<std::string> want = ExpectedOuterJoin(c, &padded);
+                if (right == Right::kKeys) {
+                    ASSERT_GT(padded.build, 0u) << c.label;
+                    ASSERT_GT(want.size(), padded.build + padded.probe + 1000) << c.label;
+                }
+                if (full) ASSERT_GT(padded.probe, 0u) << c.label;
+                for (const JoinCase& one : {c, Twin(c)}) {
+                    OuterPadded side_padded;
+                    (void)ExpectedOuterJoin(one, &side_padded);
+                    for (const unsigned threads : {1u, kLeftThreads}) {
+                        for (const JoinSpillConfig& cfg : full ? FullConfigs(threads) : RightConfigs(threads)) {
+                            const JoinSpillResult got = RunSpillIn(dir, &pool, one.label, cfg, [&one] { return OneJoin(one); });
+                            const std::string where = one.label + (one.build_left ? ", build left, " : ", build right, ") + ConfigName(cfg);
+                            EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+                            const HashJoinInfo& info = got.Join();
+                            EXPECT_EQ(info.build_left, one.build_left) << where;
+                            EXPECT_EQ(info.probe_rows_padded, side_padded.probe) << where;
+                            EXPECT_EQ(info.build_rows_padded, side_padded.build) << where;
+                            const bool keys_built = MatchableRows(one.build, one.build_key_slot) > 0;
+                            if (cfg.limit && keys_built) EXPECT_GT(info.spilled_partitions, 0u) << where;
+                            if (cfg.limit && !keys_built && one.build.rows > 0) EXPECT_GT(got.files, 0u) << where << ": the unmatchable rows go to disk";
+                            if (cfg.load_cap != 0 && keys_built && right == Right::kKeys) {
+                                EXPECT_GT(info.splits, 0u) << where;
+                                EXPECT_GT(info.chunked_pieces, 0u) << where;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(ParallelHashJoinTest, FullChunkedPieceKeepsBothSidesFlags) {
+    // 3,000 left rows of key 7 (v = i), loaded at most 300 at a time when they build,
+    // so the level-0 piece splits into one part, which loads in chunks; then the
+    // 80 right rows of 2,000 bytes fill several probe blocks. Only right row 79
+    // (v = 2,500) pairs left rows 500 to 2,499; right rows with v = 500 pair those
+    // below 500. Left rows of NULL keys, NULL v and keys sharing 7's piece, and
+    // right rows of NULL v, go out padded too. Each side builds in turn.
+    std::vector<int64_t> neighbours;
+    for (int64_t k = 8; neighbours.size() < 3; ++k) {
+        if (KeyPartition(k) == KeyPartition(7) && KeyPartition(k, 1) == KeyPartition(7, 1)) neighbours.push_back(k);
+    }
+    JoinCase c;
+    c.label = "FULL, chunked piece";
+    c.nullable = true;
+    c.left_outer = true;
+    c.right_outer = true;
+    c.build_left = true;
+    c.residual = true;
+    c.build = SideData{3000,
+                       [neighbours](uint32_t i) {
+                           JoinRow r = PlainRow(7, i);
+                           if (i % 97 == 3) r.k = neighbours[i % 3];
+                           if (i % 101 == 7) r.nulls |= 1u;
+                           if (i % 89 == 11) r.nulls |= 1u << 2;
+                           return r;
+                       },
+                       false, kLeftThreads};
+    c.probe = SideData{80,
+                       [](uint32_t i) {
+                           JoinRow r = PlainRow(7, i, 2000);
+                           r.v = i == 79 ? 2500 : (i % 4 == 0 ? 500 : -1);
+                           if (i % 4 == 1) r.nulls |= 1u << 2;
+                           return r;
+                       },
+                       false, kLeftThreads};
+    OuterPadded padded;
+    const std::vector<std::string> want = ExpectedOuterJoin(c, &padded);
+    ASSERT_GT(padded.build, 500u);
+    ASSERT_GT(padded.probe, 30u);
+
+    WorkerPool pool(kLeftThreads);
+    const std::string dir = TempPath("_full_chunked_dir");
+    std::filesystem::remove_all(dir);
+    for (const JoinCase& one : {c, Twin(c)}) {
+        OuterPadded side_padded;
+        (void)ExpectedOuterJoin(one, &side_padded);
+        for (const unsigned threads : {1u, kLeftThreads}) {
+            std::vector<JoinSpillConfig> configs = FullConfigs(threads);
+            for (JoinSpillConfig capped : {Everything(threads), Squeezed(threads, 0)}) {
+                capped.load_cap = 300;
+                configs.push_back(capped);
+            }
+            for (const JoinSpillConfig& cfg : configs) {
+                const JoinSpillResult got = RunSpillIn(dir, &pool, one.label, cfg, [&one] { return OneJoin(one); });
+                const std::string where = one.label + (one.build_left ? ", build left, " : ", build right, ") + ConfigName(cfg);
+                EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+                const HashJoinInfo& info = got.Join();
+                EXPECT_EQ(info.probe_rows_padded, side_padded.probe) << where;
+                EXPECT_EQ(info.build_rows_padded, side_padded.build) << where;
+                if (cfg.load_cap != 300 || !one.build_left) continue;
+                EXPECT_EQ(info.spilled_partitions, 1u) << where;
+                EXPECT_EQ(info.splits, 1u) << where;
+                EXPECT_EQ(info.chunked_pieces, 1u) << where;
+                EXPECT_GE(info.loads, 3u) << where << ": a block or two per chunk";
+                EXPECT_EQ(info.probe_rows_diverted, 80u) << where;
+            }
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(ParallelHashJoinTest, FullSplitKeepsPiecesOfEitherSide) {
+    // 2,000 keys of level-0 partition 5. Left rows for the keys in level-1 parts
+    // 0 and 1 mod 4, right rows for parts 0 and 2 mod 4. With loads capped at
+    // 1,000 rows the partition splits once; parts with rows of one side alone
+    // still run, padding every row, on either side built.
+    const std::vector<int64_t> keys = KeysIn(5, 2000);
+    std::vector<int64_t> left_keys;
+    std::vector<int64_t> right_keys;
+    uint64_t parts = 0;
+    for (const int64_t k : keys) {
+        const size_t part = KeyPartition(k, 1);
+        if (part % 4 == 0 || part % 4 == 1) left_keys.push_back(k);
+        if (part % 4 == 0 || part % 4 == 2) right_keys.push_back(k);
+        if (part % 4 != 3) parts |= uint64_t{1} << part;
+    }
+    JoinCase c;
+    c.label = "FULL, split";
+    c.left_outer = true;
+    c.right_outer = true;
+    c.build_left = true;
+    c.build = SideData{static_cast<uint32_t>(left_keys.size() * 3), [&left_keys](uint32_t i) { return PlainRow(left_keys[i % left_keys.size()], i); }, false,
+                       kLeftThreads};
+    c.probe = SideData{static_cast<uint32_t>(right_keys.size() * 2), [&right_keys](uint32_t i) { return PlainRow(right_keys[i % right_keys.size()], i); }, false,
+                       kLeftThreads};
+    OuterPadded padded;
+    const std::vector<std::string> want = ExpectedOuterJoin(c, &padded);
+    ASSERT_GT(padded.build, 500u);
+    ASSERT_GT(padded.probe, 500u);
+    ASSERT_GT(c.build.rows, 1000u);
+
+    WorkerPool pool(kLeftThreads);
+    const std::string dir = TempPath("_full_split_dir");
+    std::filesystem::remove_all(dir);
+    for (const JoinCase& one : {c, Twin(c)}) {
+        OuterPadded side_padded;
+        (void)ExpectedOuterJoin(one, &side_padded);
+        for (const unsigned threads : {1u, kLeftThreads}) {
+            for (JoinSpillConfig capped : {Everything(threads), Squeezed(threads, 0)}) {
+                capped.load_cap = 1000;
+                const std::string where = one.label + (one.build_left ? ", build left, " : ", build right, ") + ConfigName(capped);
+                const JoinSpillResult got = RunSpillIn(dir, &pool, one.label, capped, [&one] { return OneJoin(one); });
+                EXPECT_EQ(BytesDifference(got.rows, want), "") << where;
+                const HashJoinInfo& info = got.Join();
+                EXPECT_EQ(info.spilled_partitions, 1u) << where;
+                EXPECT_EQ(info.splits, 1u) << where;
+                EXPECT_EQ(info.chunked_pieces, 0u) << where;
+                EXPECT_EQ(info.deepest_level, 1) << where;
+                // One load per level-1 part with rows on either side.
+                EXPECT_EQ(info.loads, static_cast<size_t>(__builtin_popcountll(parts))) << where;
+                EXPECT_EQ(info.probe_rows_padded, side_padded.probe) << where;
+                EXPECT_EQ(info.build_rows_padded, side_padded.build) << where;
+            }
+        }
+    }
+    std::filesystem::remove_all(dir);
 }
 
 TEST_F(ParallelHashJoinTest, BuildSideSeamPicksTheChild) {

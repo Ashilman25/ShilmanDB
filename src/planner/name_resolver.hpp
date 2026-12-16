@@ -1,6 +1,8 @@
 #pragma once
 #include "catalog/schema.hpp"
 #include "parser/ast.hpp"
+#include "types/types.hpp"
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -8,12 +10,24 @@
 
 namespace shilmandb {
 
+// A column a USING or NATURAL join merges from its two sides.
+struct MergedColumn {
+    std::string name;
+    uint32_t id{0};        // what a bare name reads: the left's, the right's for RIGHT, a new one for FULL
+    uint32_t left_id{0};
+    uint32_t right_id{0};
+    TypeId type{TypeId::INVALID};
+    std::string type_name;  // Postgres's name for its type
+};
+
 // One FROM item as names see it.
 struct ScopeItem {
     std::string range_name;                 // its alias, else its table name, else unnamed_subquery
     std::optional<std::string> table_name;  // the table or WITH query it names, if any
     Schema columns;                         // each column carries its plan id
     bool unnamed{false};                    // a subquery with no alias: no qualifier reaches it
+    std::vector<std::string> type_names;    // Postgres's name for each column's type; empty: by its type
+    std::vector<MergedColumn> merged;       // on a USING or NATURAL join's right item, what it merges
 };
 
 // Makes FROM slot `slot`'s scope item, given the items made before it.
@@ -26,7 +40,9 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope);
 
 // The same, making each FROM item as Postgres reaches it, so its errors come in
 // Postgres's order. outer: enclosing queries' items, known but out of reach.
-std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, const std::vector<ScopeItem>& outer = {});
+// A USING or NATURAL join's ON becomes its merged pairs' equalities; a FULL
+// join's merged columns take new ids from next_id.
+std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, uint32_t& next_id, const std::vector<ScopeItem>& outer = {});
 
 // Resolves a VALUES list's rows in order, each against no FROM item, and checks
 // each row's length once it's read, as Postgres does.

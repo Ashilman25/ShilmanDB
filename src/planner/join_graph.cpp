@@ -51,6 +51,37 @@ auto IsConnectedOrder(const std::vector<int>& order, const std::vector<TableEdge
     return true;
 }
 
+bool IsValidOrder(const std::vector<int>& order, const OrderRules& rules) {
+    const auto n = static_cast<long>(order.size());
+    std::vector<long> pos(order.size(), -1);
+    for (long k = 0; k < n; ++k) {
+        const int s = order[static_cast<size_t>(k)];
+        if (s < 0 || s >= n || pos[static_cast<size_t>(s)] >= 0) return false;
+        pos[static_cast<size_t>(s)] = k;
+    }
+    // A slot's place in the order; -1 for one the order doesn't hold.
+    const auto at = [&](int s) { return s >= 0 && s < n ? pos[static_cast<size_t>(s)] : -1L; };
+
+    for (const SpecialJoin& join : rules.special) {
+        const long p = at(join.slot);
+        if (p < 0) return false;
+        if (std::any_of(join.needs.begin(), join.needs.end(), [&](int need) { return at(need) < 0 || at(need) > p; })) return false;
+    }
+    for (const auto& [r, s] : rules.after) {
+        if (at(r) < 0 || at(s) < at(r)) return false;
+    }
+    // A barrier sits right after its left side, which is exactly the chain slots written before it.
+    for (const int b : rules.barriers) {
+        const long expected = static_cast<long>(b) - rules.chain_start;
+        if (expected < 0 || at(b) != expected) return false;
+        for (long k = 0; k < expected; ++k) {
+            const int s = order[static_cast<size_t>(k)];
+            if (s < rules.chain_start || s >= b) return false;
+        }
+    }
+    return true;
+}
+
 auto ConnectedOrders(int num_tables, const std::vector<TableEdge>& edges) -> std::vector<std::vector<int>> {
     if (num_tables <= 0) return {};
 

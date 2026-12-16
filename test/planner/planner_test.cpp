@@ -2,6 +2,7 @@
 #include <string>
 #include <unistd.h>
 #include "planner/planner.hpp"
+#include "planner/join_graph.hpp"
 #include "parser/parser.hpp"
 #include "catalog/catalog.hpp"
 #include "buffer/buffer_pool_manager.hpp"
@@ -962,7 +963,7 @@ std::string ErrorOf(const std::function<void()>& fn) {
 
 }  // namespace
 
-// The database's planner plans LEFT JOIN in written order, and the executor runs it.
+// The database's planner plans LEFT JOIN, searching the orders that keep it, and the executor runs it.
 TEST_F(PlannerTest, DatabasePlannerPlansLeftJoin) {
     Database db(test_file_);
     test::LoadColumnarInts(db, "a", Schema({Column("k", TypeId::INTEGER)}), {{1}, {2}});
@@ -994,17 +995,27 @@ TEST_F(PlannerTest, DatabasePlannerPlansLeftJoin) {
     for (const auto& c : cases) {
         const std::string& sql = c.sql;
         const std::vector<int>& written = c.written;
+        // The search picks among the orders that keep the LEFT join (it used to keep the
+        // written one, WRITTEN); with b the smallest it may start the three-table one.
         const JoinOrderInfo info = db.ExplainJoinOrder(sql);
-        EXPECT_EQ(info.source, JoinOrderSource::WRITTEN) << sql;
-        EXPECT_EQ(info.order, written) << sql;
+        EXPECT_EQ(info.source, JoinOrderSource::CLASSICAL) << sql;
+        EXPECT_EQ(info.order.size(), written.size()) << sql;
+        // The chosen order keeps the LEFT join; with two tables only the written one does.
+        Planner planner = db.MakePlanner(QueryOptions{});
+        (void)planner.PlanQuery(std::move(*Parser(sql).ParseQuery()), CteScope{});
+        EXPECT_EQ(planner.GetJoinOrderInfo().order, info.order) << sql;
+        EXPECT_TRUE(IsValidOrder(info.order, planner.GetOrderRules())) << sql;
+        if (written.size() == 2) EXPECT_EQ(info.order, written) << sql;
 
         // The frozen reference never meets one; the executor runs it.
         EXPECT_EQ(ErrorOf([&] { (void)reference::Plan(db, sql); }), refused) << sql;
         EXPECT_EQ(rows_of(db.ExecuteSQL(sql)), c.rows) << sql;
 
+        // The written order, forced, counts as forced now and answers the same.
         QueryOptions forced;
         forced.forced_join_order = written;
-        EXPECT_EQ(db.ExplainJoinOrder(sql, forced).source, JoinOrderSource::WRITTEN) << sql;
+        EXPECT_EQ(db.ExplainJoinOrder(sql, forced).source, JoinOrderSource::FORCED) << sql;
+        EXPECT_EQ(rows_of(db.ExecuteSQL(sql, forced)), c.rows) << sql;
     }
     EXPECT_STREQ(ToString(JoinOrderSource::WRITTEN), "written");
 
@@ -1335,8 +1346,8 @@ TEST_F(PlannerTest, PagingErrorsFollowPostgres) {
     for (const auto& [sql, want] : cases) EXPECT_EQ(state_of(sql), want) << sql;
 }
 
-// With a LEFT join anywhere the joins run as written: no search, no model.
-TEST_F(PlannerTest, LeftJoinKeepsWrittenOrder) {
+// With a LEFT join the search orders the joins around it, and its step never loses rows.
+TEST_F(PlannerTest, LeftJoinOrderIsSearched) {
     auto bundle = MakeBPM(test_file_);
     Catalog catalog(bundle.bpm.get());
     auto* big = catalog.CreateTable("big", Schema({Column("bk", TypeId::INTEGER), Column("bx", TypeId::INTEGER)}));
@@ -1365,16 +1376,20 @@ TEST_F(PlannerTest, LeftJoinKeepsWrittenOrder) {
     EXPECT_EQ(inner.source, JoinOrderSource::CLASSICAL);
     EXPECT_NE(inner.order, (std::vector<int>{0, 1, 2}));
 
-    // A LEFT join after an inner join, and before one, with its step number.
-    const std::vector<std::pair<std::string, size_t>> cases = {
+    // A LEFT join after an inner join, and before one, with the slot it adds. These were
+    // WRITTEN in {0, 1, 2}; now the search picks among the orders that keep the LEFT join.
+    // tiny's ON reads big, not mid, so mid's LEFT join isn't made inner by it.
+    const std::vector<std::pair<std::string, int>> cases = {
         {"SELECT * FROM big JOIN mid ON big.bk = mid.mk LEFT JOIN tiny ON mid.mx = tiny.tk", 2},
-        {"SELECT * FROM big LEFT JOIN mid ON big.bk = mid.mk JOIN tiny ON mid.mx = tiny.tk", 1},
+        {"SELECT * FROM big LEFT JOIN mid ON big.bk = mid.mk JOIN tiny ON big.bx = tiny.tk", 1},
     };
-    for (const auto& [sql, left_step] : cases) {
+    for (const auto& [sql, left_slot] : cases) {
         const auto info = plan_info(sql);
-        EXPECT_EQ(info.source, JoinOrderSource::WRITTEN) << sql;
-        EXPECT_EQ(info.order, (std::vector<int>{0, 1, 2})) << sql;
+        EXPECT_EQ(info.source, JoinOrderSource::CLASSICAL) << sql;
+        ASSERT_EQ(info.order.size(), 3u) << sql;
+        ASSERT_NE(info.order[0], left_slot) << sql;
         EXPECT_TRUE(info.model_order.empty()) << sql;
+        const auto left_step = static_cast<size_t>(std::find(info.order.begin(), info.order.end(), left_slot) - info.order.begin());
         ASSERT_EQ(info.est_step_rows.size(), 3u) << sql;
         EXPECT_EQ(info.est_cost, std::accumulate(info.est_step_rows.begin(), info.est_step_rows.end(), 0.0)) << sql;
         EXPECT_GE(info.est_step_rows[left_step], info.est_step_rows[left_step - 1]) << sql;
@@ -1434,7 +1449,7 @@ TEST_F(PlannerTest, TieMarkSumsEveryJoinedTable) {
         ASSERT_EQ(top.est_left_rows, static_cast<double>(t.c_rows)) << t.c_rows << ": the estimates should tie";
         ASSERT_EQ(top.est_right_rows, static_cast<double>(t.c_rows));
         EXPECT_EQ(top.tie_builds_left, t.marked) << t.c_rows;
-        EXPECT_FALSE(joins[1]->tie_builds_left) << "a and b don't tie";
+        EXPECT_FALSE(joins[1]->tie_builds_left) << "the first join isn't marked: a and b don't tie in the first case, and tie at 48 in the second, which isn't under 48";
     }
 
     // A derived table on the left ties c's 64 rows, but its base rows sit under a subtree.

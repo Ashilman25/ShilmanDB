@@ -1,6 +1,8 @@
 #include "planner/name_resolver.hpp"
 #include "common/exception.hpp"
 #include "planner/or_factoring.hpp"
+#include "planner/type_unify.hpp"
+#include "types/value.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <functional>
@@ -15,10 +17,35 @@ namespace shilmandb {
 
 namespace {
 
-struct Reach {
-    std::vector<size_t> visible;  // scope indexes, in scope order
-    size_t known{0};              // items before this one are in the FROM list so far
+// A column a bare name or a star reaches: a FROM item's own, or a join's merged one.
+struct NameColumn {
+    std::string name;
+    uint32_t id{0};
+    TypeId type{TypeId::INVALID};
+    std::string type_name;  // Postgres's name for its type when the item gave one
 };
+
+struct Reach {
+    std::vector<size_t> visible;      // scope indexes, in scope order: what a qualifier reaches
+    size_t known{0};                  // items before this one are in the FROM list so far
+    std::vector<NameColumn> columns;  // what a bare name or a star reaches, in order
+};
+
+// An item's own columns as bare names reach them.
+std::vector<NameColumn> ItemColumns(const ScopeItem& item) {
+    std::vector<NameColumn> out;
+    const auto& columns = item.columns.GetColumns();
+    out.reserve(columns.size());
+    for (size_t c = 0; c < columns.size(); ++c) {
+        out.push_back(NameColumn{columns[c].name, columns[c].id, columns[c].type, c < item.type_names.size() ? item.type_names[c] : ""});
+    }
+    return out;
+}
+
+// Postgres's name for a column's type, for a USING join's type error.
+std::string TypeNameOf(const NameColumn& column) {
+    return column.type_name.empty() ? PostgresTypeName(column.type) : column.type_name;
+}
 
 // Postgres's texts for an aggregate where none may stand.
 constexpr const char* kNestedAggregate = "aggregate function calls cannot be nested";
@@ -163,27 +190,20 @@ public:
         if (reads_column) throw DatabaseException(sqlstate::kInvalidColumnReference, "argument of " + clause + " must not contain variables");
     }
 
-    // True when a visible item has a column with this name.
+    // True when a bare name finds a column with this name.
     [[nodiscard]] bool HasColumn(const std::string& name, const Reach& reach) const {
-        return std::any_of(reach.visible.begin(), reach.visible.end(), [&](size_t i) {
-            const auto& columns = scope_[i].columns.GetColumns();
-            return std::any_of(columns.begin(), columns.end(), [&](const Column& c) { return c.name == name; });
-        });
+        return std::any_of(reach.columns.begin(), reach.columns.end(), [&](const NameColumn& c) { return c.name == name; });
     }
 
-    // A star's columns as resolved references: every visible item, or the one t.* names.
+    // A star's columns as resolved references: what bare names reach, or the one item t.* names.
     [[nodiscard]] std::vector<std::unique_ptr<Expression>> Star(const StarExpr& star, const Reach& reach) const {
-        std::vector<size_t> items = reach.visible;
-        if (star.table) items = {VisibleNamed(*star.table, reach)};
-
+        const std::vector<NameColumn> columns = star.table ? ItemColumns(scope_[VisibleNamed(*star.table, reach)]) : reach.columns;
         std::vector<std::unique_ptr<Expression>> out;
-        for (size_t i : items) {
-            for (const Column& column : scope_[i].columns.GetColumns()) {
-                auto ref = std::make_unique<ColumnRef>();
-                ref->column_name = column.name;
-                ref->column_id = column.id;
-                out.push_back(std::move(ref));
-            }
+        for (const NameColumn& column : columns) {
+            auto ref = std::make_unique<ColumnRef>();
+            ref->column_name = column.name;
+            ref->column_id = column.id;
+            out.push_back(std::move(ref));
         }
         return out;
     }
@@ -270,6 +290,12 @@ private:
                 }
             }
         }
+        // A FULL join's merged column is the left's kind of value.
+        for (const ScopeItem& item : scope_) {
+            for (const MergedColumn& merged : item.merged) {
+                if (merged.id == id && merged.left_id != id) return ColumnArgType(merged.left_id);
+            }
+        }
         throw DatabaseException(sqlstate::kInternalError, "name resolution lost column " + std::to_string(id));
     }
 
@@ -290,12 +316,10 @@ private:
         }
 
         int matches = 0;
-        for (size_t i : reach.visible) {
-            for (const auto& column : scope_[i].columns.GetColumns()) {
-                if (column.name != name) continue;
-                ++matches;
-                col.column_id = column.id;
-            }
+        for (const NameColumn& column : reach.columns) {
+            if (column.name != name) continue;
+            ++matches;
+            col.column_id = column.id;
         }
         if (matches == 0) throw DatabaseException(sqlstate::kUndefinedColumn, "column \"" + name + "\" does not exist");
         if (matches > 1) throw DatabaseException(sqlstate::kAmbiguousColumn, "column reference \"" + name + "\" is ambiguous");
@@ -328,6 +352,117 @@ void CheckNewName(const std::vector<ScopeItem>& scope, const std::vector<size_t>
             throw DatabaseException(sqlstate::kDuplicateAlias, "table name \"" + scope[added].range_name + "\" specified more than once");
         }
     }
+}
+
+// The kinds of value Postgres has = between: a USING pair must be one kind.
+enum class ValueKind { kNumber, kDate, kText };
+
+// A NULL column is text, as Postgres types an untyped one.
+ValueKind KindOf(TypeId type) {
+    switch (type) {
+        case TypeId::INTEGER:
+        case TypeId::BIGINT:
+        case TypeId::DECIMAL: return ValueKind::kNumber;
+        case TypeId::DATE: return ValueKind::kDate;
+        case TypeId::VARCHAR:
+        case TypeId::INVALID: break;
+    }
+    return ValueKind::kText;
+}
+
+// The one column on a side with this name, or Postgres's error for that side.
+size_t UsingColumn(const std::vector<NameColumn>& side, const std::string& name, const char* which) {
+    std::optional<size_t> found;
+    for (size_t i = 0; i < side.size(); ++i) {
+        if (side[i].name != name) continue;
+        if (found) throw DatabaseException(sqlstate::kAmbiguousColumn, "common column name \"" + name + "\" appears more than once in " + which + " table");
+        found = i;
+    }
+    if (!found) throw DatabaseException(sqlstate::kUndefinedColumn, "column \"" + name + "\" specified in USING clause does not exist in " + which + " table");
+    return *found;
+}
+
+// A resolved reference to one column.
+std::unique_ptr<Expression> RefTo(const NameColumn& column) {
+    auto ref = std::make_unique<ColumnRef>();
+    ref->column_name = column.name;
+    ref->column_id = column.id;
+    return ref;
+}
+
+// Merges a USING or NATURAL join's columns as Postgres does: every name on both
+// sides first, then each pair's types. The join's ON becomes the pairs' equalities.
+// Returns what bare names reach after the join: merged, then the left's, then the right's.
+std::vector<NameColumn> MergeUsing(JoinClause& join, const std::vector<NameColumn>& left, const std::vector<NameColumn>& right, std::vector<MergedColumn>& merged, uint32_t& next_id) {
+    // NATURAL is USING over every left name the right has too, in the left's order.
+    std::vector<std::string> names = join.using_columns;
+    if (join.natural) {
+        names.clear();
+        for (const NameColumn& l : left) {
+            if (std::any_of(right.begin(), right.end(), [&](const NameColumn& r) { return r.name == l.name; })) names.push_back(l.name);
+        }
+    }
+
+    std::vector<std::pair<size_t, size_t>> pairs;
+    for (size_t n = 0; n < names.size(); ++n) {
+        const auto before = names.begin() + static_cast<std::ptrdiff_t>(n);
+        if (std::find(names.begin(), before, names[n]) != before) {
+            throw DatabaseException(sqlstate::kDuplicateColumn, "column name \"" + names[n] + "\" appears more than once in USING clause");
+        }
+        const size_t l = UsingColumn(left, names[n], "left");
+        pairs.emplace_back(l, UsingColumn(right, names[n], "right"));
+    }
+    for (const auto& [l, r] : pairs) {
+        if (KindOf(left[l].type) != KindOf(right[r].type)) {
+            throw DatabaseException(sqlstate::kUndefinedFunction, "operator does not exist: " + TypeNameOf(left[l]) + " = " + TypeNameOf(right[r]));
+        }
+    }
+
+    std::vector<NameColumn> out;
+    std::unique_ptr<Expression> on;
+    for (const auto& [l, r] : pairs) {
+        // Inner and LEFT joins read the left's column, RIGHT the right's, FULL a new one.
+        NameColumn column = join.join_type == JoinType::RIGHT ? right[r] : left[l];
+        if (join.join_type == JoinType::FULL) {
+            column.id = next_id++;
+            const TypeId a = left[l].type;
+            const TypeId b = right[r].type;
+            column.type = a == TypeId::INVALID ? b : b == TypeId::INVALID ? a : CommonType(a, b);
+            // Postgres's common type of a double and any other number is a double.
+            const std::string left_name = TypeNameOf(left[l]);
+            const std::string right_name = TypeNameOf(right[r]);
+            const bool doubles = left_name == "double precision" || right_name == "double precision";
+            if (left_name != right_name) column.type_name = doubles ? "double precision" : PostgresTypeName(column.type);
+        }
+        merged.push_back(MergedColumn{column.name, column.id, left[l].id, right[r].id, column.type, TypeNameOf(column)});
+
+        auto equal = std::make_unique<BinaryOp>();
+        equal->op = BinaryOp::Op::EQ;
+        equal->left = RefTo(left[l]);
+        equal->right = RefTo(right[r]);
+        if (on) {
+            auto both = std::make_unique<BinaryOp>();
+            both->op = BinaryOp::Op::AND;
+            both->left = std::move(on);
+            both->right = std::move(equal);
+            on = std::move(both);
+        } else {
+            on = std::move(equal);
+        }
+        out.push_back(std::move(column));
+    }
+
+    // Then each side's columns that weren't merged.
+    const auto rest = [&](const std::vector<NameColumn>& side, bool is_left) {
+        for (size_t i = 0; i < side.size(); ++i) {
+            const bool used = std::any_of(pairs.begin(), pairs.end(), [&](const auto& p) { return (is_left ? p.first : p.second) == i; });
+            if (!used) out.push_back(side[i]);
+        }
+    };
+    rest(left, true);
+    rest(right, false);
+    join.on_condition = std::move(on);
+    return out;
 }
 
 // The aggregate function's output prefix.
@@ -561,10 +696,15 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
     if (scope.size() != stmt.from_clause.size() + stmt.joins.size()) {
         throw DatabaseException(sqlstate::kInternalError, "name resolution needs one scope item per FROM item");
     }
-    (void)ResolveNames(stmt, [&](size_t slot, const std::vector<ScopeItem>&) { return scope[slot]; });
+    // New ids go past every id the scope has.
+    uint32_t next_id = 1;
+    for (const ScopeItem& item : scope) {
+        for (const Column& column : item.columns.GetColumns()) next_id = std::max(next_id, column.id + 1);
+    }
+    (void)ResolveNames(stmt, [&](size_t slot, const std::vector<ScopeItem>&) { return scope[slot]; }, next_id);
 }
 
-std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, const std::vector<ScopeItem>& outer) {
+std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, uint32_t& next_id, const std::vector<ScopeItem>& outer) {
     const size_t commas = stmt.from_clause.size();
     std::vector<ScopeItem> scope;
     scope.reserve(commas + stmt.joins.size());
@@ -581,15 +721,27 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
     }
 
     // An ON sees its own join so far: the last comma item and tables joined.
+    // Bare names see the join's columns, each merged one once (joined_columns).
+    std::vector<NameColumn> joined_columns;
     if (commas > 0) {
         add(commas - 1);
         std::vector<size_t> joined = {commas - 1};
+        joined_columns = ItemColumns(scope[commas - 1]);
         for (size_t j = 0; j < stmt.joins.size(); ++j) {
             const size_t right = commas + j;
             add(right);
             CheckNewName(scope, joined, right);
             joined.push_back(right);
-            resolver.Expr(stmt.joins[j].on_condition.get(), Reach{joined, right + 1}, kAggregateInJoin);
+            JoinClause& join = stmt.joins[j];
+            std::vector<NameColumn> right_columns = ItemColumns(scope[right]);
+            if (join.natural || !join.using_columns.empty()) {
+                joined_columns = MergeUsing(join, joined_columns, right_columns, scope[right].merged, next_id);
+                continue;
+            }
+            Reach on{joined, right + 1, std::move(joined_columns)};
+            on.columns.insert(on.columns.end(), right_columns.begin(), right_columns.end());
+            resolver.Expr(join.on_condition.get(), on, kAggregateInJoin);
+            joined_columns = std::move(on.columns);
         }
         for (size_t i : joined) CheckNewName(scope, before, i);
     }
@@ -598,6 +750,11 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
     all.visible.resize(scope.size());
     std::iota(all.visible.begin(), all.visible.end(), size_t{0});
     all.known = scope.size();
+    for (size_t i : before) {
+        const std::vector<NameColumn> columns = ItemColumns(scope[i]);
+        all.columns.insert(all.columns.end(), columns.begin(), columns.end());
+    }
+    all.columns.insert(all.columns.end(), joined_columns.begin(), joined_columns.end());
 
     // The select list first, with stars expanded in scope order.
     std::vector<SelectItem> items;

@@ -31,6 +31,23 @@ void AddConnection(JoinEdgeList& list, int slot_x, int slot_y);
 // Sorts the connections and drops repeats.
 void SortConnections(JoinEdgeList& list);
 
+// A join that attaches one slot after every slot its ON reads.
+struct SpecialJoin {
+    int slot;
+    std::vector<int> needs;
+};
+
+// Which left-deep orders keep outer joins' answers.
+struct OrderRules {
+    std::vector<SpecialJoin> special;        // LEFT now; SEMI, ANTI, MARK, SINGLE later
+    std::vector<std::pair<int, int>> after;  // (r, s): s comes after r
+    std::vector<int> barriers;               // FULL and multi-slot RIGHT slots, by written index
+    int chain_start{0};                      // a barrier's left side starts here; FROM items before it join after every barrier
+};
+
+// True when the order keeps every rule: needs first, after pairs, barriers in place.
+[[nodiscard]] bool IsValidOrder(const std::vector<int>& order, const OrderRules& rules);
+
 // True if every table after the first shares an edge with a table already placed
 [[nodiscard]] auto IsConnectedOrder(const std::vector<int>& order, const std::vector<TableEdge>& edges) -> bool;
 
