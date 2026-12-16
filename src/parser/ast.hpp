@@ -202,9 +202,11 @@ struct TableRef {
 };
 
 // CROSS comes only from the parser; the planner reads it as INNER with no ON.
-enum class JoinType { INNER, LEFT, RIGHT, FULL, CROSS };
+// SEMI, ANTI, MARK and SINGLE are the planner's own, for subqueries; no SQL writes them.
+enum class JoinType { INNER, LEFT, RIGHT, FULL, CROSS, SEMI, ANTI, MARK, SINGLE };
 
-// The word a join type is written with: INNER, LEFT, RIGHT, FULL or CROSS.
+// The word a join type is written with: INNER, LEFT, RIGHT, FULL or CROSS;
+// the planner's own are SEMI, ANTI, MARK and SINGLE.
 [[nodiscard]] const char* JoinTypeName(JoinType type);
 
 struct JoinClause {

@@ -109,8 +109,10 @@ struct JoinLocal : LocalState {
     size_t next_right{0};              // the first right row not yet paired with this batch
     std::vector<uint32_t> left_rows;   // per candidate: its left batch row
     std::vector<uint32_t> right_rows;  // per candidate: its right row
-    std::vector<uint8_t> matched;      // LEFT: per left batch row, 1 once a pair passed
+    std::vector<uint8_t> matched;      // LEFT, SEMI and ANTI: per left batch row, 1 once a pair passed
     uint32_t pad_waiting{0};           // LEFT: the batch's unmatched rows in left_rows, going out next
+    Batch pairs;                       // SEMI and ANTI: the candidates, tested and never handed up
+    std::vector<uint8_t> is_false;     // a null-aware ANTI: per candidate, 1 when its predicate is FALSE
     EvalScratch scratch;
 
     JoinLocal() : left_rows(kBatchSize), right_rows(kBatchSize) {}
@@ -119,7 +121,9 @@ struct JoinLocal : LocalState {
 // Pairs left batches with right rows, a block at a time, keeping passing pairs.
 class NestedLoopOperator final : public Operator {
 public:
-    NestedLoopOperator(NestedLoopSpec spec, std::shared_ptr<const RightRows> right) : spec_(std::move(spec)), right_(std::move(right)) {
+    NestedLoopOperator(NestedLoopSpec spec, std::shared_ptr<const RightRows> right)
+        : spec_(std::move(spec)), right_(std::move(right)), keeps_left_(KeepsLeftRows(spec_.mode)), null_aware_(spec_.null_aware && spec_.mode == JoinMode::ANTI),
+          out_types_(keeps_left_ ? std::vector<VType>(spec_.types.begin(), spec_.types.begin() + static_cast<std::ptrdiff_t>(spec_.left_slots.size())) : spec_.types) {
         assert(spec_.right_materialized && "the right side is always kept whole first");
         assert(spec_.types.size() == spec_.left_slots.size() + spec_.right_slots.size() && "one type per candidate slot");
     }
@@ -133,6 +137,7 @@ public:
     OpResult Execute(Batch& in, Batch& out, LocalState* local) const override {
         assert(right_->ready && "the right side must be finalized before the join runs");
         auto& l = static_cast<JoinLocal&>(*local);
+        if (keeps_left_) return KeepLeftRows(in, out, l);
         ShapeBatch(out, spec_.types);
         if (l.pad_waiting > 0) {
             EmitPadded(in, out, l, std::exchange(l.pad_waiting, 0));
@@ -196,6 +201,55 @@ public:
     void PipelineDone() override { right_.reset(); }
 
 private:
+    // SEMI and ANTI: pairs the whole batch with every right row, a block at a time into
+    // a scratch batch, flagging each left row some pair passes (for a null-aware ANTI,
+    // some pair not FALSE). Then hands up the rows SEMI or ANTI keeps, left slots only.
+    OpResult KeepLeftRows(const Batch& in, Batch& out, JoinLocal& l) const {
+        ShapeBatch(out, out_types_);
+        const uint32_t active = in.Active();
+        const size_t right = right_->store.rows;
+        l.matched.assign(kBatchSize, 0);
+        if (right > 0 && spec_.predicate == nullptr) {
+            // Every pair passes.
+            for (uint32_t k = 0; k < active; ++k) l.matched[in.sel[k]] = 1;
+        }
+        const size_t lefts = spec_.left_slots.size();
+        for (size_t next = 0; active > 0 && spec_.predicate != nullptr && next < right;) {
+            const auto block = static_cast<uint32_t>(std::min<size_t>(std::max(1u, kBatchSize / active), right - next));
+            const uint32_t n = block * active;
+            for (uint32_t b = 0; b < block; ++b) {
+                for (uint32_t k = 0; k < active; ++k) {
+                    l.left_rows[b * active + k] = in.sel[k];
+                    l.right_rows[b * active + k] = static_cast<uint32_t>(next + b);
+                }
+            }
+            ShapeBatch(l.pairs, spec_.types);
+            l.pairs.Reset(n);
+            for (size_t s = 0; s < lefts; ++s) Gather(in.slots[spec_.left_slots[s]], l.left_rows.data(), n, l.pairs.slots[s]);
+            for (size_t s = 0; s < spec_.right_slots.size(); ++s) Gather(right_->store.columns[s], l.right_rows.data(), n, l.pairs.slots[lefts + s]);
+            if (null_aware_) {
+                spec_.predicate->SelectFalse(l.pairs, l.pairs.sel, l.scratch);
+                l.is_false.assign(n, 0);
+                for (uint32_t i = 0; i < l.pairs.Active(); ++i) l.is_false[l.pairs.sel[i]] = 1;
+                for (uint32_t i = 0; i < n; ++i) {
+                    if (l.is_false[i] == 0) l.matched[l.left_rows[i]] = 1;
+                }
+            } else {
+                spec_.predicate->Select(l.pairs, l.pairs.sel, l.scratch);
+                for (uint32_t i = 0; i < l.pairs.Active(); ++i) l.matched[l.left_rows[l.pairs.sel[i]]] = 1;
+            }
+            next += block;
+        }
+        const bool want = spec_.mode == JoinMode::SEMI;
+        uint32_t m = 0;
+        for (uint32_t k = 0; k < active; ++k) {
+            if ((l.matched[in.sel[k]] != 0) == want) l.left_rows[m++] = in.sel[k];
+        }
+        out.Reset(m);
+        for (size_t s = 0; s < lefts && m > 0; ++s) Gather(in.slots[spec_.left_slots[s]], l.left_rows.data(), m, out.slots[s]);
+        return OpResult::NEED_INPUT;
+    }
+
     // LEFT: writes m padded rows, left rows left_rows[0..m) beside NULL right slots.
     void EmitPadded(const Batch& in, Batch& out, JoinLocal& l, uint32_t m) const {
         out.Reset(m);
@@ -207,6 +261,9 @@ private:
 
     NestedLoopSpec spec_;
     std::shared_ptr<const RightRows> right_;
+    bool keeps_left_;               // SEMI or ANTI: left rows go out, never pairs
+    bool null_aware_;               // a null-aware ANTI
+    std::vector<VType> out_types_;  // what goes out: a candidate's types, or the left side's
 };
 
 }  // namespace
@@ -217,6 +274,8 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeNestedLoopJoin(N
     const bool sizes_match = spec.types.size() == spec.left_slots.size() + spec.right_slots.size();
     assert(sizes_match && "one type per candidate slot");
     if (!sizes_match) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's nested-loop join spec has mismatched lists");
+    if (spec.mode == JoinMode::MARK || spec.mode == JoinMode::SINGLE) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's nested-loop join has no MARK or SINGLE mode yet");
+    if (KeepsLeftRows(spec.mode) && spec.left_outer) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's nested-loop join can't be LEFT and SEMI or ANTI at once");
     SharedOutput<RightRows> right;
     std::shared_ptr<const RightRows> reader = right.Reader();
     const std::vector<VType> right_types(spec.types.begin() + static_cast<std::ptrdiff_t>(spec.left_slots.size()), spec.types.end());

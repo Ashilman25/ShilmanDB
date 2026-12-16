@@ -1,5 +1,6 @@
 #pragma once
 #include "executor/parallel/expression.hpp"
+#include "executor/parallel/join_mode.hpp"
 #include "executor/parallel/pipeline.hpp"
 #include "executor/parallel/vector.hpp"
 #include <cstddef>
@@ -17,16 +18,20 @@ inline constexpr size_t kJoinRowsPerPartition = 65536;
 // An equi-join on one key pair. The build side goes into the sink first;
 // probe batches then stream through the operator, which writes the left side's
 // slots, then the right side's, in the join's output column order.
+// SEMI and ANTI write the pairs only to test them, and hand up the left side's slots,
+// the first of `types`. The right child is the subquery's side.
 struct JoinSpec {
     std::unique_ptr<CompiledExpr> build_key;  // over a build batch
     std::unique_ptr<CompiledExpr> probe_key;  // over a probe batch
     std::vector<uint32_t> build_payload;      // build batch slots kept for the output
     std::vector<uint32_t> probe_slots;        // probe batch slots copied to the output
-    std::vector<VType> types;                 // one per output slot: the left side's, then the right side's
-    std::unique_ptr<CompiledExpr> residual;   // the rest of the join predicate, over the output; may be null
+    std::vector<VType> types;                 // one per pair slot: the left side's, then the right side's
+    std::unique_ptr<CompiledExpr> residual;   // the rest of the join predicate, over a pair; may be null
     bool build_left{false};                   // the build side is the join's left child
     bool left_outer{false};                   // LEFT or FULL: left rows no pair passes go out with NULL right slots
     bool right_outer{false};                  // RIGHT or FULL: right rows no pair passes go out with NULL left slots
+    JoinMode mode{JoinMode::PAIRS};
+    bool null_aware{false};                   // ANTI for NOT IN, keyed alone, with no residual: see MakeHashJoin
 };
 
 // The sink keeps each worker's keys and payload, strings copied; Finalize builds one
@@ -41,6 +46,12 @@ struct JoinSpec {
 // flags each build row a pair kept, and sends the rest out once, beside
 // NULL probe slots: in the unmatched phase, or once a spilled piece (or chunk)
 // has seen every probe row. A FULL join does both.
+// SEMI and ANTI keep the left side the same way: building the right, a left row
+// goes out after its batch's pairs (or its spilled piece's); building the left,
+// each row is flagged and goes out once every probe row is seen. A left key that
+// matches nothing never passes. A null-aware ANTI first counts the right side's rows
+// and NULL keys: with no row it keeps every left row; with a NULL key, none;
+// otherwise it drops the rows whose own key is NULL. It takes no residual (XX000).
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeHashJoin(JoinSpec spec);
 
 // Partitions for this many build rows: 1 up to kJoinRowsPerPartition, else a power of two.
@@ -65,6 +76,8 @@ struct HashJoinInfo {
     uint64_t probe_rows_padded{0};    // probe rows that went out with NULL build slots
     uint64_t build_rows_padded{0};    // build rows that went out with NULL probe slots
     size_t unmatchable_rows{0};       // a kept build side's rows whose key matches nothing, kept aside
+    uint64_t subquery_rows{0};        // a null-aware ANTI: the right side's rows, once counted
+    uint64_t subquery_null_keys{0};   // and those whose key is NULL
 };
 
 // For tests: a hash join probe operator's info; nullopt for any other operator.

@@ -435,7 +435,11 @@ WrittenJoins WriteJoins(const std::vector<LevelJoin>& joins, size_t commas) {
                 for (size_t i = 0; i <= k; ++i) w.pads[static_cast<size_t>(w.order[i])].push_back(k);
                 break;
             case JoinType::INNER:
-            case JoinType::CROSS: break;
+            case JoinType::CROSS:
+            case JoinType::SEMI:
+            case JoinType::ANTI:
+            case JoinType::MARK:
+            case JoinType::SINGLE: break;  // the last four never come from written joins
         }
     }
     return w;

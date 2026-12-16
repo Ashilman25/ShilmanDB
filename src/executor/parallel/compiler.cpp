@@ -255,12 +255,43 @@ struct OuterSides {
 OuterSides KeptSides(JoinType type) {
     switch (type) {
         case JoinType::INNER:
-        case JoinType::CROSS: return {};
+        case JoinType::CROSS:
+        case JoinType::SEMI:
+        case JoinType::ANTI:
+        case JoinType::MARK:
+        case JoinType::SINGLE: return {};
         case JoinType::LEFT: return {true, false};
         case JoinType::RIGHT: return {false, true};
         case JoinType::FULL: return {true, true};
     }
     return {};
+}
+
+// What a join of this type hands up: pairs, or SEMI's and ANTI's left rows.
+// MARK and SINGLE have no executor yet.
+JoinMode ModeOf(JoinType type) {
+    switch (type) {
+        case JoinType::INNER:
+        case JoinType::CROSS:
+        case JoinType::LEFT:
+        case JoinType::RIGHT:
+        case JoinType::FULL: return JoinMode::PAIRS;
+        case JoinType::SEMI: return JoinMode::SEMI;
+        case JoinType::ANTI: return JoinMode::ANTI;
+        case JoinType::MARK:
+        case JoinType::SINGLE: break;
+    }
+    throw DatabaseException(sqlstate::kInternalError, std::string("the parallel executor can't run a ") + JoinTypeName(type) + " join yet");
+}
+
+// A SEMI or ANTI join's layout: the left side's part of its pair layout,
+// whose left columns and slots come first.
+InputLayout LeftPart(InputLayout pair, uint32_t left_count, size_t left_slots) {
+    pair.slot_of_column.resize(left_count);
+    pair.slot_types.resize(left_slots);
+    pair.slot_precision.resize(std::min(pair.slot_precision.size(), left_slots));
+    pair.slot_nullable.resize(std::min(pair.slot_nullable.size(), left_slots));
+    return pair;
 }
 
 // True for a LEFT join, the only outer join the nested-loop join runs.
@@ -708,12 +739,15 @@ private:
     // The right side runs first, into the join's sink; left batches stream through
     // the join. Candidate slots: the needed and predicate columns, left ones first.
     // A LEFT join pads each left row no pair passed with NULL right columns.
+    // SEMI and ANTI hand up the left slots alone; the predicate still reads a pair.
     InputLayout NestedLoopJoin(const NestedLoopJoinPlanNode& join, const std::vector<uint32_t>& needed) {
+        const JoinMode mode = ModeOf(join.join_type);
         const bool left_outer = LeftOuter(join.join_type);
         const PlanNode& left = *join.children[0];
         const PlanNode& right = *join.children[1];
         const uint32_t left_count = left.output_schema.GetColumnCount();
-        assert(join.output_schema.GetColumnCount() == left_count + right.output_schema.GetColumnCount());
+        const uint32_t pair_count = left_count + right.output_schema.GetColumnCount();
+        assert(join.output_schema.GetColumnCount() == (KeepsLeftRows(mode) ? left_count : pair_count));
 
         std::vector<uint32_t> columns = needed;
         if (join.predicate) CollectColumns(*join.predicate, columns);
@@ -726,20 +760,24 @@ private:
         Building right_side = std::exchange(current_, std::move(outer));
         const InputLayout left_in = EndLimits(Build(left, sides.left), sides.left);
 
-        JoinOutput out = LayOutJoin(sides, join.output_schema.GetColumnCount(), left_count, left_in, right_in);
+        JoinOutput out = LayOutJoin(sides, pair_count, left_count, left_in, right_in);
         if (left_outer) MarkOuterJoinNullable(out.layout, join.output_schema, sides, left_count, false, true);
+        const size_t left_slots = out.left_slots.size();
         NestedLoopSpec spec;
         spec.left_slots = std::move(out.left_slots);
         spec.right_slots = std::move(out.right_slots);
         spec.types = out.layout.slot_types;
         if (join.predicate) spec.predicate = CompiledExpr::Compile(*join.predicate, out.layout);
         spec.left_outer = left_outer;
+        spec.mode = mode;
+        spec.null_aware = join.null_aware;
 
         auto parts = MakeNestedLoopJoin(std::move(spec));
         ctx_.nested_loop_join = true;  // its right side can't spill, so no breaker keeps the floors
         current_.pipeline.depends_on.push_back(Close(std::move(right_side), Own(std::move(parts.first)), &join));
         current_.expanding.push_back(parts.second.get());
         AddOperator(std::move(parts.second), &join);
+        if (KeepsLeftRows(mode)) return LeftPart(std::move(out.layout), left_count, left_slots);
         return std::move(out.layout);
     }
 
@@ -748,13 +786,15 @@ private:
     // An outer join pads the rows of each side it keeps that no pair kept with
     // NULLs: as they probe, or after the probe when that side builds.
     // Output slots: the needed and residual columns, left ones first.
+    // SEMI and ANTI hand up the left slots alone; the residual still reads a pair.
     InputLayout HashJoin(const HashJoinPlanNode& join, const std::vector<uint32_t>& needed) {
+        const JoinMode mode = ModeOf(join.join_type);
         const OuterSides kept = KeptSides(join.join_type);
         const PlanNode& left = *join.children[0];
         const PlanNode& right = *join.children[1];
         const uint32_t left_count = left.output_schema.GetColumnCount();
-        const uint32_t join_count = join.output_schema.GetColumnCount();
-        assert(join_count == left_count + right.output_schema.GetColumnCount());
+        const uint32_t join_count = left_count + right.output_schema.GetColumnCount();  // a pair's columns
+        assert(join.output_schema.GetColumnCount() == (KeepsLeftRows(mode) ? left_count : join_count));
 
         const std::optional<JoinKey> key = join.join_predicate ? FindJoinKey(*join.join_predicate, left.output_schema, right.output_schema) : std::nullopt;
         if (!key) throw DatabaseException(sqlstate::kInternalError, "HashJoinExecutor: no equi-join predicate found");
@@ -797,11 +837,15 @@ private:
         spec.build_left = build_left;
         spec.left_outer = kept.left;
         spec.right_outer = kept.right;
+        spec.mode = mode;
+        spec.null_aware = join.null_aware;
+        const size_t left_slots = out.left_slots.size();
 
         auto parts = MakeHashJoin(std::move(spec));
         current_.pipeline.depends_on.push_back(Close(std::move(build_side), Own(std::move(parts.first)), &join));
         current_.expanding.push_back(parts.second.get());
         AddOperator(std::move(parts.second), &join);
+        if (KeepsLeftRows(mode)) return LeftPart(std::move(out.layout), left_count, left_slots);
         return std::move(out.layout);
     }
 

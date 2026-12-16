@@ -170,6 +170,10 @@ const char* JoinTypeName(JoinType type) {
         case JoinType::RIGHT: return "RIGHT";
         case JoinType::FULL: return "FULL";
         case JoinType::CROSS: return "CROSS";
+        case JoinType::SEMI: return "SEMI";
+        case JoinType::ANTI: return "ANTI";
+        case JoinType::MARK: return "MARK";
+        case JoinType::SINGLE: return "SINGLE";
     }
     return "INNER";
 }

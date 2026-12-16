@@ -165,6 +165,13 @@ inline std::string ReadColumnsText(const std::optional<std::vector<uint32_t>>& c
 // An index scan bound, or "none" when open.
 inline std::string KeyText(const std::optional<Value>& key) { return key ? ValueText(*key) : "none"; }
 
+// A join's header: an inner join's name alone, any other's with its type,
+// and " null_aware" when set.
+inline std::string JoinLine(const std::string& name, JoinType type, bool null_aware) {
+    std::string out = type == JoinType::INNER ? name : name + " " + JoinTypeName(type);
+    return null_aware ? out + " null_aware" : out;
+}
+
 // One node and its subtree: header, "| " detail lines, children two spaces deeper.
 // An outer join's header names its type; an inner join's says nothing more.
 inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
@@ -199,14 +206,14 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
         }
         case PlanNodeType::HASH_JOIN: {
             const auto& n = static_cast<const HashJoinPlanNode&>(node);
-            line(n.join_type == JoinType::INNER ? std::string("HashJoin") : std::string("HashJoin ") + JoinTypeName(n.join_type));
+            line(JoinLine("HashJoin", n.join_type, n.null_aware));
             detail("schema", SchemaText(n.output_schema));
             detail("predicate", ExprText(n.join_predicate.get()));
             break;
         }
         case PlanNodeType::NESTED_LOOP_JOIN: {
             const auto& n = static_cast<const NestedLoopJoinPlanNode&>(node);
-            line(n.join_type == JoinType::INNER ? std::string("NestedLoopJoin") : std::string("NestedLoopJoin ") + JoinTypeName(n.join_type));
+            line(JoinLine("NestedLoopJoin", n.join_type, n.null_aware));
             detail("schema", SchemaText(n.output_schema));
             detail("predicate", ExprText(n.predicate.get()));
             break;
