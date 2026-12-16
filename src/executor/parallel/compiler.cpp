@@ -247,6 +247,7 @@ void MarkOuterJoinNullable(InputLayout& layout, const Schema& schema, const Join
 }
 
 // Which sides a join keeps every row of: LEFT the left, RIGHT the right, FULL both.
+// SINGLE keeps the left as LEFT does.
 struct OuterSides {
     bool left{false};
     bool right{false};
@@ -258,17 +259,17 @@ OuterSides KeptSides(JoinType type) {
         case JoinType::CROSS:
         case JoinType::SEMI:
         case JoinType::ANTI:
-        case JoinType::MARK:
-        case JoinType::SINGLE: return {};
-        case JoinType::LEFT: return {true, false};
+        case JoinType::MARK: return {};
+        case JoinType::LEFT:
+        case JoinType::SINGLE: return {true, false};
         case JoinType::RIGHT: return {false, true};
         case JoinType::FULL: return {true, true};
     }
     return {};
 }
 
-// What a join of this type hands up: pairs, or SEMI's and ANTI's left rows.
-// MARK and SINGLE have no executor yet.
+// What a join of this type hands up: pairs (SINGLE's as LEFT's), or SEMI's, ANTI's
+// and MARK's left rows.
 JoinMode ModeOf(JoinType type) {
     switch (type) {
         case JoinType::INNER:
@@ -278,33 +279,56 @@ JoinMode ModeOf(JoinType type) {
         case JoinType::FULL: return JoinMode::PAIRS;
         case JoinType::SEMI: return JoinMode::SEMI;
         case JoinType::ANTI: return JoinMode::ANTI;
-        case JoinType::MARK:
-        case JoinType::SINGLE: break;
+        case JoinType::MARK: return JoinMode::MARK;
+        case JoinType::SINGLE: return JoinMode::SINGLE;
     }
     throw DatabaseException(sqlstate::kInternalError, std::string("the parallel executor can't run a ") + JoinTypeName(type) + " join yet");
 }
 
-// A SEMI or ANTI join's layout: the left side's part of its pair layout,
-// whose left columns and slots come first.
-InputLayout LeftPart(InputLayout pair, uint32_t left_count, size_t left_slots) {
+// A join's output columns: a pair's, the left's alone, or the left's and a mark.
+uint32_t OutputColumns(JoinMode mode, uint32_t left_count, uint32_t pair_count) {
+    if (mode == JoinMode::MARK) return left_count + 1;
+    return KeepsLeftRows(mode) ? left_count : pair_count;
+}
+
+// The pair columns a join reads for what's needed above it. A MARK join's mark is
+// column left_count above it but no pair column, so it isn't read from the right.
+std::vector<uint32_t> PairColumns(const std::vector<uint32_t>& needed, JoinMode mode, uint32_t left_count) {
+    std::vector<uint32_t> columns = needed;
+    if (mode == JoinMode::MARK) columns.erase(std::remove(columns.begin(), columns.end(), left_count), columns.end());
+    return columns;
+}
+
+// A SEMI, ANTI or MARK join's layout: the left side's part of its pair layout,
+// whose left columns and slots come first. MARK's mark follows them: a nullable
+// INTEGER, column left_count.
+InputLayout LeftPart(InputLayout pair, uint32_t left_count, size_t left_slots, bool mark) {
     pair.slot_of_column.resize(left_count);
     pair.slot_types.resize(left_slots);
-    pair.slot_precision.resize(std::min(pair.slot_precision.size(), left_slots));
-    pair.slot_nullable.resize(std::min(pair.slot_nullable.size(), left_slots));
+    pair.slot_precision.resize(left_slots, 0);
+    pair.slot_nullable.resize(left_slots, 0);
+    if (!mark) return pair;
+    pair.slot_of_column.push_back(static_cast<int>(left_slots));
+    pair.slot_types.push_back(VType{});
+    pair.slot_precision.push_back(0);
+    pair.slot_nullable.push_back(1);
     return pair;
 }
 
-// True for a LEFT join, the only outer join the nested-loop join runs.
+// True for a LEFT join, the only outer join the nested-loop join runs, and SINGLE,
+// which runs as one.
 bool LeftOuter(JoinType type) {
     if (type == JoinType::RIGHT || type == JoinType::FULL) {
         throw DatabaseException(sqlstate::kInternalError, std::string("the parallel executor can't run a ") + JoinTypeName(type) + " join yet");
     }
-    return type == JoinType::LEFT;
+    return type == JoinType::LEFT || type == JoinType::SINGLE;
 }
 
 // The smaller known estimate builds; an unknown builds the right, and a tie
-// the side the planner marked. Tests may pick the side instead.
+// the side the planner marked. Tests may pick the side instead. MARK and SINGLE
+// always build the right child, the subquery's side.
 bool BuildsLeft(const HashJoinPlanNode& join) {
+    if (join.join_type == JoinType::MARK || join.join_type == JoinType::SINGLE) return false;
     const int side = HashJoinBuildSideForTest();
     if (side >= 0) return side == 1;
     if (join.est_left_rows < 0 || join.est_right_rows < 0) return false;
@@ -738,19 +762,22 @@ private:
 
     // The right side runs first, into the join's sink; left batches stream through
     // the join. Candidate slots: the needed and predicate columns, left ones first.
-    // A LEFT join pads each left row no pair passed with NULL right columns.
-    // SEMI and ANTI hand up the left slots alone; the predicate still reads a pair.
+    // A LEFT join pads each left row no pair passed with NULL right columns, as SINGLE does.
+    // SEMI and ANTI hand up the left slots alone, MARK with its mark; the predicate
+    // still reads a pair.
     InputLayout NestedLoopJoin(const NestedLoopJoinPlanNode& join, const std::vector<uint32_t>& needed) {
         const JoinMode mode = ModeOf(join.join_type);
         const bool left_outer = LeftOuter(join.join_type);
+        if (join.null_safe_key) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's nested-loop join has no NULL-safe keys");
         const PlanNode& left = *join.children[0];
         const PlanNode& right = *join.children[1];
         const uint32_t left_count = left.output_schema.GetColumnCount();
         const uint32_t pair_count = left_count + right.output_schema.GetColumnCount();
-        assert(join.output_schema.GetColumnCount() == (KeepsLeftRows(mode) ? left_count : pair_count));
+        assert(join.output_schema.GetColumnCount() == OutputColumns(mode, left_count, pair_count));
 
-        std::vector<uint32_t> columns = needed;
+        std::vector<uint32_t> columns = PairColumns(needed, mode, left_count);
         if (join.predicate) CollectColumns(*join.predicate, columns);
+        if (join.mark_null_predicate) CollectColumns(*join.mark_null_predicate, columns);
         const JoinSides sides = SplitSides(columns, left_count);
 
         // The right side gets a pipeline of its own; it closes once the join's
@@ -768,6 +795,7 @@ private:
         spec.right_slots = std::move(out.right_slots);
         spec.types = out.layout.slot_types;
         if (join.predicate) spec.predicate = CompiledExpr::Compile(*join.predicate, out.layout);
+        if (join.mark_null_predicate) spec.mark_null = CompiledExpr::Compile(*join.mark_null_predicate, out.layout);
         spec.left_outer = left_outer;
         spec.mode = mode;
         spec.null_aware = join.null_aware;
@@ -777,7 +805,7 @@ private:
         current_.pipeline.depends_on.push_back(Close(std::move(right_side), Own(std::move(parts.first)), &join));
         current_.expanding.push_back(parts.second.get());
         AddOperator(std::move(parts.second), &join);
-        if (KeepsLeftRows(mode)) return LeftPart(std::move(out.layout), left_count, left_slots);
+        if (KeepsLeftRows(mode)) return LeftPart(std::move(out.layout), left_count, left_slots, mode == JoinMode::MARK);
         return std::move(out.layout);
     }
 
@@ -786,7 +814,8 @@ private:
     // An outer join pads the rows of each side it keeps that no pair kept with
     // NULLs: as they probe, or after the probe when that side builds.
     // Output slots: the needed and residual columns, left ones first.
-    // SEMI and ANTI hand up the left slots alone; the residual still reads a pair.
+    // SEMI and ANTI hand up the left slots alone, MARK with its mark; the residual
+    // still reads a pair. MARK and SINGLE always build the right child.
     InputLayout HashJoin(const HashJoinPlanNode& join, const std::vector<uint32_t>& needed) {
         const JoinMode mode = ModeOf(join.join_type);
         const OuterSides kept = KeptSides(join.join_type);
@@ -794,7 +823,7 @@ private:
         const PlanNode& right = *join.children[1];
         const uint32_t left_count = left.output_schema.GetColumnCount();
         const uint32_t join_count = left_count + right.output_schema.GetColumnCount();  // a pair's columns
-        assert(join.output_schema.GetColumnCount() == (KeepsLeftRows(mode) ? left_count : join_count));
+        assert(join.output_schema.GetColumnCount() == OutputColumns(mode, left_count, join_count));
 
         const std::optional<JoinKey> key = join.join_predicate ? FindJoinKey(*join.join_predicate, left.output_schema, right.output_schema) : std::nullopt;
         if (!key) throw DatabaseException(sqlstate::kInternalError, "HashJoinExecutor: no equi-join predicate found");
@@ -805,8 +834,9 @@ private:
         rest.erase(std::remove(rest.begin(), rest.end(), key->eq), rest.end());
 
         // Each side hands up its output and residual columns, plus its key.
-        std::vector<uint32_t> columns = needed;
+        std::vector<uint32_t> columns = PairColumns(needed, mode, left_count);
         for (const Expression* e : rest) CollectColumns(*e, columns);
+        if (join.mark_null_predicate) CollectColumns(*join.mark_null_predicate, columns);
         const JoinSides sides = SplitSides(columns, left_count);
         std::vector<uint32_t> left_read = sides.left;
         std::vector<uint32_t> right_read = sides.right;
@@ -839,13 +869,15 @@ private:
         spec.right_outer = kept.right;
         spec.mode = mode;
         spec.null_aware = join.null_aware;
+        if (join.mark_null_predicate) spec.mark_null = CompiledExpr::Compile(*join.mark_null_predicate, out.layout);
+        spec.null_safe = join.null_safe_key;
         const size_t left_slots = out.left_slots.size();
 
         auto parts = MakeHashJoin(std::move(spec));
         current_.pipeline.depends_on.push_back(Close(std::move(build_side), Own(std::move(parts.first)), &join));
         current_.expanding.push_back(parts.second.get());
         AddOperator(std::move(parts.second), &join);
-        if (KeepsLeftRows(mode)) return LeftPart(std::move(out.layout), left_count, left_slots);
+        if (KeepsLeftRows(mode)) return LeftPart(std::move(out.layout), left_count, left_slots, mode == JoinMode::MARK);
         return std::move(out.layout);
     }
 

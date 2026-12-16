@@ -48,9 +48,6 @@ size_t test_merge_groups = 0;
 // Tables written out by any aggregate sink; read only by tests.
 std::atomic<uint64_t> table_spills{0};
 
-// What a NULL key folds into its row's hash, in place of its placeholder's bits.
-constexpr uint64_t kNullKeyBits = 0x6e756c6c2d6b6579ULL;
-
 // How an aggregate keeps its state.
 enum class StateKind : uint8_t { COUNT, SUM_EXACT, SUM_DOUBLE, AVG_EXACT, AVG_DOUBLE, MIN, MAX, NOT_NUMERIC };
 
@@ -130,6 +127,7 @@ struct GroupTable {
 using detail::DoubleBits;
 using detail::FoldKey;
 using detail::HashBytes;
+using detail::kNullKeyBits;
 using detail::WideBits;
 
 // Equal as group keys: by value, NaN equal to NaN.

@@ -52,6 +52,7 @@ inline constexpr SqlState kProgramLimitExceeded{"54000"};
 inline constexpr SqlState kIoError{"58030"};
 inline constexpr SqlState kDataCorrupted{"XX001"};
 inline constexpr SqlState kObjectNotInPrerequisiteState{"55000"};
+inline constexpr SqlState kCardinalityViolation{"21000"};
 
 }  // namespace sqlstate
 

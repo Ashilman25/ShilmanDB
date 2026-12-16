@@ -1276,21 +1276,7 @@ TEST_F(ParallelSemiJoinPlanTest, NestedLoopPlans) {
     CheckPlan([&] { return Join(false, JoinType::ANTI, false, none(), less()); }, false, OuterRows([](uint32_t) { return true; }), "loop ANTI, empty S");
 }
 
-TEST_F(ParallelSemiJoinPlanTest, MarkAndSingleAreRefusedAndDumpsNameTheMode) {
-    // MARK and SINGLE have no executor yet: XX000 before anything runs.
-    for (const bool hash : {true, false}) {
-        for (const JoinType type : {JoinType::MARK, JoinType::SINGLE}) {
-            const std::unique_ptr<PlanNode> plan = Join(hash, type, false, Scan("s"), KeysMeet());
-            QueryContext ctx{db_->GetBufferPoolManager(), db_->GetCatalog(), 1};
-            try {
-                (void)CompilePlan(*plan, ctx);
-                ADD_FAILURE() << JoinTypeName(type) << " compiled";
-            } catch (const DatabaseException& e) {
-                EXPECT_EQ(e.State(), sqlstate::kInternalError);
-                EXPECT_EQ(std::string(e.what()), std::string("the parallel executor can't run a ") + JoinTypeName(type) + " join yet");
-            }
-        }
-    }
+TEST_F(ParallelSemiJoinPlanTest, DumpsNameTheMode) {
     EXPECT_STREQ(JoinTypeName(JoinType::SEMI), "SEMI");
     EXPECT_STREQ(JoinTypeName(JoinType::ANTI), "ANTI");
     EXPECT_STREQ(JoinTypeName(JoinType::MARK), "MARK");

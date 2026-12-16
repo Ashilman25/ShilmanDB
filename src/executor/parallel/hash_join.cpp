@@ -108,9 +108,10 @@ struct BatchKeys {
     std::vector<uint64_t> entry_hashes;  // a string key's dictionary entries, hashed
     const uint8_t* nulls{nullptr};       // the key vector's NULL flags, or null when it has none
     const Selection* sel{nullptr};       // the batch's selection the keys were read through
+    bool null_safe{false};               // NULL meets NULL and NaN meets NaN, so every such key is valid
 
     // Room for a batch in the form's array.
-    explicit BatchKeys(KeyForm form) : hashes(kBatchSize), valid(kBatchSize, 1), diverted(kBatchSize, 0) {
+    explicit BatchKeys(KeyForm form, bool safe = false) : hashes(kBatchSize), valid(kBatchSize, 1), diverted(kBatchSize, 0), null_safe(safe) {
         switch (form) {
             case KeyForm::I64: i64.resize(kBatchSize); break;
             case KeyForm::I128: i128.resize(kBatchSize); break;
@@ -148,26 +149,39 @@ double AsDouble(const Vector& v, uint32_t i) {
 // The hash a NULL key gets; never looked up, as a NULL key matches nothing.
 constexpr uint64_t kNullKeyHash = 0;
 
+// The hash a NULL-safe NULL key gets, which every NULL key shares, as group keys do.
+constexpr uint64_t kNullSafeKeyHash = FoldKey(0, detail::kNullKeyBits);
+
 // A NULL string key's placeholder.
 constexpr StringRef kNullKey{"", 0};
 
 // Moves v's active rows into the rule's form, hashed; position k is active row k.
 // A small dictionary's entries are hashed once each. With kNulls, a NULL row gets a
 // placeholder and kNullKeyHash and is marked not valid; its value is never read.
-template <bool kNulls>
+// With kNullSafe, a NULL row stays valid with kNullSafeKeyHash, and so does a NaN.
+template <bool kNulls, bool kNullSafe>
 void NormalizeRows(const Vector& v, const uint8_t* nulls, const Selection& sel, uint32_t n, const KeyRule& rule, BatchKeys& out) {
     out.all_valid = true;
-    if constexpr (kNulls) {
+    if constexpr (kNulls && !kNullSafe) {
         for (uint32_t k = 0; k < n; ++k) {
             out.valid[k] = nulls[sel[k]] != 0 ? 0 : 1;
             out.all_valid = out.all_valid && out.valid[k] != 0;
         }
     }
     // True for a NULL row, after writing its placeholder hash; called only with kNulls.
-    const auto null_row = [&out](uint32_t k) {
-        if (out.valid[k] != 0) return false;
-        out.hashes[k] = kNullKeyHash;
-        return true;
+    const auto null_row = [&out, nulls, &sel](uint32_t k) {
+        if constexpr (kNullSafe) {
+            if (nulls[sel[k]] == 0) return false;
+            out.valid[k] = 1;
+            out.hashes[k] = kNullSafeKeyHash;
+            return true;
+        } else {
+            (void)nulls;
+            (void)sel;
+            if (out.valid[k] != 0) return false;
+            out.hashes[k] = kNullKeyHash;
+            return true;
+        }
     };
     switch (rule.form) {
         case KeyForm::I64: {
@@ -207,7 +221,7 @@ void NormalizeRows(const Vector& v, const uint8_t* nulls, const Selection& sel, 
                     continue;
                 }
                 const double d = AsDouble(v, sel[k]);
-                const bool number = !std::isnan(d);
+                const bool number = kNullSafe || !std::isnan(d);
                 out.f64[k] = d;
                 out.valid[k] = number ? 1 : 0;
                 out.all_valid = out.all_valid && number;
@@ -248,14 +262,53 @@ void Normalize(const Vector& v, const Selection& sel, uint32_t n, const KeyRule&
     const uint8_t* nulls = v.Nulls();
     out.nulls = nulls;
     out.sel = &sel;
+    if (out.null_safe) {
+        if (nulls == nullptr) {
+            NormalizeRows<false, true>(v, nullptr, sel, n, rule, out);
+        } else {
+            NormalizeRows<true, true>(v, nulls, sel, n, rule, out);
+        }
+        return;
+    }
     if (nulls == nullptr) {
-        NormalizeRows<false>(v, nullptr, sel, n, rule, out);
+        NormalizeRows<false, false>(v, nullptr, sel, n, rule, out);
     } else {
-        NormalizeRows<true>(v, nulls, sel, n, rule, out);
+        NormalizeRows<true, false>(v, nulls, sel, n, rule, out);
     }
 }
 
+// Values a key buffer holds in its form's array.
+size_t KeyCount(const ColumnBuffer& buf, KeyForm form) {
+    switch (form) {
+        case KeyForm::I64: return buf.i64.size();
+        case KeyForm::I128: return buf.i128.size();
+        case KeyForm::F64: return buf.f64.size();
+        case KeyForm::STR: return buf.str.size();
+    }
+    return 0;
+}
+
+// NULL-safe keys: notes the newest key's NULL flag; flags start at the first NULL.
+void PushKeyNull(ColumnBuffer& buf, KeyForm form, bool null) {
+    if (buf.nulls.empty()) {
+        if (!null) return;
+        buf.nulls.assign(KeyCount(buf, form) - 1, 0);
+    }
+    buf.nulls.push_back(null ? 1 : 0);
+}
+
+// True when a kept key is NULL; only NULL-safe keys keep flags.
+inline bool NullKey(const ColumnBuffer& buf, uint32_t g) {
+    return !buf.nulls.empty() && buf.nulls[g] != 0;
+}
+
+// Doubles as NULL-safe keys meet: by value, and NaN meets NaN.
+inline bool SameDoubleKey(double a, double b) {
+    return a == b || (std::isnan(a) && std::isnan(b));
+}
+
 // Appends the valid keys among positions 0..n-1; strings are copied into arena.
+// NULL-safe keys bring their NULL flags.
 void AppendKeys(const BatchKeys& keys, uint32_t n, KeyForm form, ColumnBuffer& buf, StringArena& arena) {
     for (uint32_t k = 0; k < n; ++k) {
         if (!keys.Valid(k)) continue;
@@ -265,10 +318,12 @@ void AppendKeys(const BatchKeys& keys, uint32_t n, KeyForm form, ColumnBuffer& b
             case KeyForm::F64: buf.f64.push_back(keys.f64[k]); break;
             case KeyForm::STR: buf.str.push_back(arena.Copy(View(keys.str[k]))); break;
         }
+        if (keys.null_safe) PushKeyNull(buf, form, keys.IsNull(k));
     }
 }
 
 // Appends the keys at positions[0..n) in the shared form; strings are copied into arena.
+// NULL-safe keys bring their NULL flags.
 void AppendKeysAt(const BatchKeys& keys, KeyForm form, const uint32_t* positions, uint32_t n, ColumnBuffer& buf, StringArena& arena) {
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t k = positions[i];
@@ -278,6 +333,7 @@ void AppendKeysAt(const BatchKeys& keys, KeyForm form, const uint32_t* positions
             case KeyForm::F64: buf.f64.push_back(keys.f64[k]); break;
             case KeyForm::STR: buf.str.push_back(arena.Copy(View(keys.str[k]))); break;
         }
+        if (keys.null_safe) PushKeyNull(buf, form, keys.IsNull(k));
     }
 }
 
@@ -310,6 +366,10 @@ constexpr size_t kChainBytes = 12;
 // A kept build side keeps a byte per build row:
 // 1 once a pair kept it.
 constexpr size_t kMatchedFlagBytes = 1;
+
+// A row's matched flag: a pair passed; for MARK, a pair passed its NULL predicate.
+constexpr uint8_t kPassedFlag = 1;
+constexpr uint8_t kMaybeFlag = 2;
 
 // A string in memory is a 16-byte reference; on disk, a 4-byte length.
 constexpr size_t kStringRefExtra = sizeof(StringRef) - sizeof(uint32_t);
@@ -492,7 +552,8 @@ struct BuildLocal : LocalState {
     uint64_t rows_seen{0};
     uint64_t null_keys{0};
 
-    BuildLocal(VType key_type, KeyForm form, size_t columns, size_t unmatched_columns) : store(columns), marked_rows(columns), key_values(key_type), keys(form), part_of(kBatchSize), order(kBatchSize), unmatched(unmatched_columns) {}
+    BuildLocal(VType key_type, KeyForm form, bool null_safe, size_t columns, size_t unmatched_columns)
+        : store(columns), marked_rows(columns), key_values(key_type), keys(form, null_safe), part_of(kBatchSize), order(kBatchSize), unmatched(unmatched_columns) {}
 
     // True once spilling started and the rows are kept by spill partition.
     [[nodiscard]] bool Partitioned() const { return !parts.empty(); }
@@ -508,8 +569,9 @@ bool AnyValid(const BatchKeys& keys, uint32_t n) {
 struct BuildKeeps {
     bool unmatched{false};   // rows whose key matches nothing, aside
     bool flags{false};       // a matched flag per row
-    bool counts{false};      // a null-aware ANTI's right side: its rows and NULL keys counted
+    bool counts{false};      // a null-aware ANTI's or MARK's right side: its rows and NULL keys counted
     bool null_marks{false};  // a null-aware ANTI's left side: unmatchable rows note a NULL key
+    bool null_safe{false};   // NULL-safe keys
 };
 
 // Keeps the build rows, strings copied, then builds the table. Past the budget,
@@ -521,17 +583,17 @@ class BuildSink final : public Sink {
 public:
     BuildSink(std::unique_ptr<CompiledExpr> key, KeyRule rule, std::vector<uint32_t> payload, std::vector<ValueArray> arrays, BuildKeeps keeps, SharedOutput<BuildTable> table)
         : key_(std::move(key)), rule_(rule), payload_(std::move(payload)), arrays_(std::move(arrays)), keep_unmatched_(keeps.unmatched), flag_rows_(keeps.flags),
-          count_keys_(keeps.counts), mark_nulls_(keeps.null_marks), row_bytes_(FixedBytes(arrays_) + kTableIndexBytes + (keeps.flags ? kMatchedFlagBytes : 0)),
+          count_keys_(keeps.counts), mark_nulls_(keeps.null_marks), null_safe_(keeps.null_safe), row_bytes_(FixedBytes(arrays_) + kTableIndexBytes + (keeps.flags ? kMatchedFlagBytes : 0)),
           unmatched_row_bytes_(FixedBytes(arrays_)), table_(std::move(table)) {}
 
     // A local without a budget, so it never spills.
     [[nodiscard]] std::unique_ptr<LocalState> MakeLocal() const override {
-        return std::make_unique<BuildLocal>(key_->Type(), rule_.form, arrays_.size(), keep_unmatched_ ? arrays_.size() : 0);
+        return std::make_unique<BuildLocal>(key_->Type(), rule_.form, null_safe_, arrays_.size(), keep_unmatched_ ? arrays_.size() : 0);
     }
 
     // A local counted against this worker's budget, spilling to the query's temp directory.
     [[nodiscard]] std::unique_ptr<LocalState> MakeWorkerLocal(const QueryContext& ctx, unsigned worker) const override {
-        auto local = std::make_unique<BuildLocal>(key_->Type(), rule_.form, arrays_.size(), keep_unmatched_ ? arrays_.size() : 0);
+        auto local = std::make_unique<BuildLocal>(key_->Type(), rule_.form, null_safe_, arrays_.size(), keep_unmatched_ ? arrays_.size() : 0);
         local->reservation = MemoryReservation(ctx.budget, worker);
         local->temp_dir = ctx.temp_dir;
         local->counters = ctx.spill;
@@ -1034,6 +1096,7 @@ private:
     bool flag_rows_;                  // each row gets a matched flag
     bool count_keys_;                 // the rows and NULL keys are counted
     bool mark_nulls_;                 // unmatchable rows note a NULL key in their hash column
+    bool null_safe_;                  // NULL-safe keys: NULL and NaN keys are kept like any other
     size_t row_bytes_;                // a row's estimated bytes beside its strings
     size_t unmatched_row_bytes_;      // the same for a row kept aside
     SharedOutput<BuildTable> table_;
@@ -1077,7 +1140,8 @@ struct ProbeLocal : LocalState {
     bool pending{false};               // the current input still has rows to walk
     uint32_t pad_waiting{0};           // a kept probe side: the batch's unmatched rows in probe_rows, going out next
     std::vector<uint8_t> matched;      // a kept probe side: 1 once a pair kept the row (a batch's, a block's or a piece's)
-    Batch pairs;                       // SEMI and ANTI: the pairs, tested and never handed up
+    Batch pairs;                       // SEMI, ANTI and MARK: the pairs, tested and never handed up
+    Selection mark_sel;                // MARK: the pairs its NULL predicate passes
     EvalScratch scratch;
 
     MemoryReservation reservation;  // the writer's buffers, then a spilled partition's loaded rows
@@ -1125,37 +1189,41 @@ struct ProbeLocal : LocalState {
     StringArena stream_arena;
     size_t stream_rows{0};
 
-    ProbeLocal(VType key_type, KeyForm form, size_t columns) : key_values(key_type), keys(form), probe_rows(kBatchSize), build_rows(kBatchSize), diverted_rows(columns), part_of(kBatchSize), order(kBatchSize) {}
+    ProbeLocal(VType key_type, KeyForm form, bool null_safe, size_t columns)
+        : key_values(key_type), keys(form, null_safe), probe_rows(kBatchSize), build_rows(kBatchSize), diverted_rows(columns), part_of(kBatchSize), order(kBatchSize) {}
 };
 
 // Pairs probe rows with matching build rows, up to a batch per call. Rows of
 // spilled partitions go to disk instead; each spilled partition is joined in the spill phase.
 // An outer join keeping its build side then pads the build rows
 // no pair kept, in the unmatched phase; one keeping its probe side pads as it goes.
-// SEMI and ANTI flag the left side's rows the same way and hand up those they keep.
+// SEMI and ANTI flag the left side's rows the same way and hand up those they keep;
+// MARK hands up every left row with its mark. SINGLE pads as LEFT does, and raises
+// when a left row's second pair passes.
 class ProbeOperator final : public Operator {
 public:
     ProbeOperator(JoinSpec spec, KeyRule rule, std::vector<ValueArray> build_arrays, std::vector<ValueArray> probe_arrays, std::shared_ptr<const BuildTable> table)
         : key_(std::move(spec.probe_key)), rule_(rule), probe_slots_(std::move(spec.probe_slots)), payload_count_(spec.build_payload.size()),
-          types_(std::move(spec.types)), residual_(std::move(spec.residual)), build_left_(spec.build_left),
+          types_(std::move(spec.types)), residual_(std::move(spec.residual)), mark_null_(std::move(spec.mark_null)), build_left_(spec.build_left),
           pad_probe_(spec.build_left ? spec.right_outer : spec.left_outer), pad_build_(spec.build_left ? spec.left_outer : spec.right_outer),
           mode_(spec.mode), keeps_left_(KeepsLeftRows(spec.mode)), null_aware_(spec.null_aware && spec.mode == JoinMode::ANTI),
+          null_aware_mark_(spec.null_aware && spec.mode == JoinMode::MARK), single_(spec.mode == JoinMode::SINGLE), null_safe_(spec.null_safe),
           track_probe_(keeps_left_ ? !build_left_ : pad_probe_), track_build_(keeps_left_ ? build_left_ : pad_build_),
-          alone_probe_(pad_probe_ || (mode_ == JoinMode::ANTI && !build_left_)), alone_build_(pad_build_ || (mode_ == JoinMode::ANTI && build_left_)),
-          out_types_(keeps_left_ ? LeftTypes(types_, build_left_ ? payload_count_ : probe_slots_.size()) : types_),
+          alone_probe_(pad_probe_ || ((mode_ == JoinMode::ANTI || mode_ == JoinMode::MARK) && !build_left_)), alone_build_(pad_build_ || (mode_ == JoinMode::ANTI && build_left_)),
+          out_types_(OutTypes(types_, build_left_ ? payload_count_ : probe_slots_.size(), mode_)),
           build_arrays_(std::move(build_arrays)), probe_arrays_(std::move(probe_arrays)),
           loaded_row_bytes_(FixedBytes(build_arrays_) + kChainBytes + (track_build_ ? kMatchedFlagBytes : 0)),
           loaded_string_extra_(StringColumns(build_arrays_) * kStringRefExtra + kChainBytes + (track_build_ ? kMatchedFlagBytes : 0)), table_(std::move(table)) {}
 
     // Each worker keeps its own cursor, so workers never share one.
     [[nodiscard]] std::unique_ptr<LocalState> MakeLocal() const override {
-        return std::make_unique<ProbeLocal>(key_->Type(), rule_.form, probe_arrays_.size());
+        return std::make_unique<ProbeLocal>(key_->Type(), rule_.form, null_safe_, probe_arrays_.size());
     }
 
     // A local counted against this worker's budget, spilling to the temp directory.
     // Runs on the calling thread before any worker, so it may size the file slots.
     [[nodiscard]] std::unique_ptr<LocalState> MakeWorkerLocal(const QueryContext& ctx, unsigned worker) const override {
-        auto local = std::make_unique<ProbeLocal>(key_->Type(), rule_.form, probe_arrays_.size());
+        auto local = std::make_unique<ProbeLocal>(key_->Type(), rule_.form, null_safe_, probe_arrays_.size());
         local->reservation = MemoryReservation(ctx.budget, worker);
         local->temp_dir = ctx.temp_dir;
         local->counters = ctx.spill;
@@ -1313,9 +1381,9 @@ public:
             const uint32_t n = BlockPairs(l);
             if (n == 0) continue;  // the block ran out with no pair
             if (keeps_left_) {
-                ShapeBatch(l.pairs, types_);
-                EmitPairs(probe, l.table, l.pairs, l, n);
-                if (track_probe_) MarkMatched(l.pairs, l, l.piece.chunked ? l.probe_base : 0);
+                const uint64_t base = l.piece.chunked ? l.probe_base : 0;
+                FlagPairs(probe, l.table, l, n, base);
+                if (track_probe_) MarkMatched(l.pairs, l, base);
                 if (track_build_) MarkLoadedMatched(l.pairs, l);
                 continue;
             }
@@ -1409,14 +1477,61 @@ private:
         return (any_build && any_probe) || (alone_build_ && any_build) || (alone_probe_ && any_probe);
     }
 
-    // The first `count` of a pair's types: the left side's.
-    static std::vector<VType> LeftTypes(const std::vector<VType>& types, size_t count) {
-        return std::vector<VType>(types.begin(), types.begin() + static_cast<std::ptrdiff_t>(count));
+    // What goes out: a pair's types; or the first `count`, the left side's, with
+    // MARK's mark after them.
+    static std::vector<VType> OutTypes(const std::vector<VType>& types, size_t count, JoinMode mode) {
+        if (!KeepsLeftRows(mode)) return types;
+        std::vector<VType> out(types.begin(), types.begin() + static_cast<std::ptrdiff_t>(count));
+        if (mode == JoinMode::MARK) out.push_back(VType{});
+        return out;
     }
 
     // True when a row with this matched flag goes out: SEMI hands up the flagged
-    // rows; ANTI and the outer joins the others.
-    [[nodiscard]] bool Emits(uint8_t flag) const { return (flag != 0) == (mode_ == JoinMode::SEMI); }
+    // rows; ANTI and the outer joins the others; MARK every row.
+    [[nodiscard]] bool Emits(uint8_t flag) const { return mode_ == JoinMode::MARK || (flag != 0) == (mode_ == JoinMode::SEMI); }
+
+    // MARK's NULL rule for a left row no pair passed: with null_aware, NULL when the
+    // subquery side has rows and the row's key or one of the side's keys is NULL.
+    [[nodiscard]] bool NullAwareMarkIsNull(bool key_null) const {
+        return null_aware_mark_ && SubqueryRows() > 0 && (key_null || SubqueryNullKeys() > 0);
+    }
+
+    // SEMI, ANTI and MARK: writes n pairs into the scratch batch and keeps those the
+    // residual passes. Before that, MARK flags the left rows (offset base in matched)
+    // whose pair passes its NULL predicate.
+    template <typename ProbeColumn>
+    void FlagPairs(ProbeColumn probe, const std::vector<ColumnBuffer>& build, ProbeLocal& l, uint32_t n, uint64_t base) const {
+        ShapeBatch(l.pairs, types_);
+        if (mark_null_ == nullptr) {
+            EmitPairs(probe, build, l.pairs, l, n);
+            return;
+        }
+        GatherPairs(probe, build, l.pairs, l, n);
+        l.mark_sel = l.pairs.sel;
+        mark_null_->Select(l.pairs, l.mark_sel, l.scratch);
+        uint8_t* flags = l.matched.data() + base;
+        for (uint32_t i = 0; i < l.mark_sel.Size(); ++i) flags[l.probe_rows[l.mark_sel[i]]] |= kMaybeFlag;
+        if (residual_ != nullptr && n > 0) residual_->Select(l.pairs, l.pairs.sel, l.scratch);
+    }
+
+    // MARK: hands up m left rows, probe rows probe_rows[0..m), each with its mark from
+    // flags (by probe row): 1 when a pair passed, NULL when one passed the NULL
+    // predicate or the null-aware rule says so, else 0. key_nulls flags the rows'
+    // NULL keys, or is null when none can be.
+    template <typename ProbeColumn>
+    void EmitMarked(ProbeColumn probe, Batch& out, ProbeLocal& l, uint32_t m, const uint8_t* flags, const uint8_t* key_nulls) const {
+        EmitPadded(probe, out, l, m);
+        if (m == 0) return;
+        Vector& mark = out.slots[probe_slots_.size()];
+        int64_t* values = mark.I64();
+        for (uint32_t i = 0; i < m; ++i) {
+            const uint32_t row = l.probe_rows[i];
+            const uint8_t flag = flags[row];
+            values[i] = (flag & kPassedFlag) != 0 ? 1 : 0;
+            const bool null = (flag & kPassedFlag) == 0 && ((flag & kMaybeFlag) != 0 || NullAwareMarkIsNull(key_nulls != nullptr && key_nulls[row] != 0));
+            if (null) mark.MutableNulls()[i] = 1;
+        }
+    }
 
     // A null-aware ANTI: the subquery side's rows and NULL keys. Building the left,
     // they're the probe rows, complete once the morsels are done.
@@ -1428,8 +1543,8 @@ private:
     // A null-aware ANTI whose subquery side holds a NULL key keeps no row.
     [[nodiscard]] bool EmitsNothing() const { return null_aware_ && SubqueryNullKeys() > 0; }
 
-    // SEMI and ANTI: walks every pair of the batch into a scratch batch, keeping the
-    // ones the residual passes as flags. Building the right side, the batch's kept
+    // SEMI, ANTI and MARK: walks every pair of the batch into a scratch batch, keeping
+    // the ones the residual passes as flags. Building the right side, the batch's kept
     // left rows then go out, its rows on disk waiting for the spill phase; building
     // the left, the pairs only flag build rows, which go out once every probe row is
     // seen. A null-aware ANTI counts the subquery side first: building the right, its
@@ -1464,7 +1579,7 @@ private:
             while (l.next_active < active) {
                 const uint32_t n = Pairs(in.sel, active, l);
                 if (n == 0) continue;  // the walk is done
-                EmitPairs(probe, t.store.columns, l.pairs, l, n);
+                FlagPairs(probe, t.store.columns, l, n, 0);
                 if (build_left_) {
                     MarkBuildMatched(l.pairs, l);
                 } else {
@@ -1482,7 +1597,11 @@ private:
             if (l.keys.Diverted(k) || !Emits(l.matched[row]) || (drop_null_keys && l.keys.IsNull(k))) continue;
             l.probe_rows[m++] = row;
         }
-        EmitPadded(probe, out, l, m);
+        if (mode_ == JoinMode::MARK) {
+            EmitMarked(probe, out, l, m, l.matched.data(), l.keys.nulls);
+        } else {
+            EmitPadded(probe, out, l, m);
+        }
         return OpResult::NEED_INPUT;
     }
 
@@ -1585,11 +1704,30 @@ private:
     uint32_t Pairs(const Selection& sel, uint32_t active, ProbeLocal& l) const {
         const ColumnBuffer& built = table_->store.columns[kKeyColumn];
         const BatchKeys& keys = l.keys;
+        if (null_safe_) return SafePairs(sel, active, l, built);
         switch (rule_.form) {
             case KeyForm::I64: return Walk(sel, active, l, [&](uint32_t g, uint32_t k) { return built.i64[g] == keys.i64[k]; });
             case KeyForm::I128: return Walk(sel, active, l, [&](uint32_t g, uint32_t k) { return built.i128[g] == keys.i128[k]; });
             case KeyForm::F64: return Walk(sel, active, l, [&](uint32_t g, uint32_t k) { return built.f64[g] == keys.f64[k]; });
             case KeyForm::STR: return Walk(sel, active, l, [&](uint32_t g, uint32_t k) { return View(built.str[g]) == View(keys.str[k]); });
+        }
+        return 0;
+    }
+
+    // The same for NULL-safe keys: NULL meets NULL, NaN meets NaN, a value never meets NULL.
+    uint32_t SafePairs(const Selection& sel, uint32_t active, ProbeLocal& l, const ColumnBuffer& built) const {
+        const BatchKeys& keys = l.keys;
+        const auto walk = [&](auto equal) {
+            return Walk(sel, active, l, [&](uint32_t g, uint32_t k) {
+                const bool null = NullKey(built, g);
+                return null == keys.IsNull(k) && (null || equal(g, k));
+            });
+        };
+        switch (rule_.form) {
+            case KeyForm::I64: return walk([&](uint32_t g, uint32_t k) { return built.i64[g] == keys.i64[k]; });
+            case KeyForm::I128: return walk([&](uint32_t g, uint32_t k) { return built.i128[g] == keys.i128[k]; });
+            case KeyForm::F64: return walk([&](uint32_t g, uint32_t k) { return SameDoubleKey(built.f64[g], keys.f64[k]); });
+            case KeyForm::STR: return walk([&](uint32_t g, uint32_t k) { return View(built.str[g]) == View(keys.str[k]); });
         }
         return 0;
     }
@@ -1630,19 +1768,33 @@ private:
     // probe(s) is probe slot s's column: a batch's vector, or a spilled block's.
     template <typename ProbeColumn>
     void EmitPairs(ProbeColumn probe, const std::vector<ColumnBuffer>& build, Batch& out, ProbeLocal& l, uint32_t n) const {
+        GatherPairs(probe, build, out, l, n);
+        if (residual_ != nullptr && n > 0) residual_->Select(out, out.sel, l.scratch);
+    }
+
+    // Writes n pairs in output order, left side's slots first, every one of them.
+    template <typename ProbeColumn>
+    void GatherPairs(ProbeColumn probe, const std::vector<ColumnBuffer>& build, Batch& out, ProbeLocal& l, uint32_t n) const {
         out.Reset(n);
         const size_t first_probe = build_left_ ? payload_count_ : 0;
         const size_t first_payload = build_left_ ? 0 : probe_slots_.size();
         for (size_t s = 0; s < probe_slots_.size(); ++s) Gather(probe(s), l.probe_rows.data(), n, out.slots[first_probe + s]);
         for (size_t s = 0; s < payload_count_; ++s) Gather(build[kFirstKept + s], l.build_rows.data(), n, out.slots[first_payload + s]);
-        if (residual_ != nullptr && n > 0) residual_->Select(out, out.sel, l.scratch);
     }
 
     // A kept probe side: flags the probe rows of the pairs the residual kept. A pair's probe
-    // position counts from base in matched.
-    static void MarkMatched(const Batch& out, ProbeLocal& l, uint64_t base) {
+    // position counts from base in matched. SINGLE raises on a row's second pair.
+    void MarkMatched(const Batch& out, ProbeLocal& l, uint64_t base) const {
         uint8_t* matched = l.matched.data() + base;
-        for (uint32_t i = 0; i < out.Active(); ++i) matched[l.probe_rows[out.sel[i]]] = 1;
+        if (single_) {
+            for (uint32_t i = 0; i < out.Active(); ++i) {
+                uint8_t& flag = matched[l.probe_rows[out.sel[i]]];
+                if (flag != 0) throw DatabaseException(sqlstate::kCardinalityViolation, kSecondRowText);
+                flag = kPassedFlag;
+            }
+            return;
+        }
+        for (uint32_t i = 0; i < out.Active(); ++i) matched[l.probe_rows[out.sel[i]]] = kPassedFlag;
     }
 
     // A kept probe side: puts the batch's rows no pair kept in probe_rows; rows on disk wait
@@ -1671,6 +1823,7 @@ private:
     }
 
     // A kept probe side: pads up to a batch of the block's unmatched rows; false when none's left.
+    // MARK hands up every row with its mark; a row on disk never has a NULL key.
     template <typename ProbeColumn>
     bool PadBlock(ProbeColumn probe, Batch& out, ProbeLocal& l) const {
         const uint8_t* matched = l.matched.data() + (l.piece.chunked ? l.probe_base : 0);
@@ -1679,7 +1832,11 @@ private:
             if (Emits(matched[l.pad_next])) l.probe_rows[m++] = l.pad_next;
         }
         if (m == 0) return false;
-        EmitPadded(probe, out, l, m);
+        if (mode_ == JoinMode::MARK) {
+            EmitMarked(probe, out, l, m, matched, nullptr);
+        } else {
+            EmitPadded(probe, out, l, m);
+        }
         return true;
     }
 
@@ -1919,11 +2076,29 @@ private:
     uint32_t BlockPairs(ProbeLocal& l) const {
         const ColumnBuffer& built = l.table[kKeyColumn];
         const ColumnBuffer& probe = l.block[kKeyColumn];
+        if (null_safe_) return SafeBlockPairs(l, built, probe);
         switch (rule_.form) {
             case KeyForm::I64: return WalkBlock(l, [&](uint32_t g, uint32_t i) { return built.i64[g] == probe.i64[i]; });
             case KeyForm::I128: return WalkBlock(l, [&](uint32_t g, uint32_t i) { return built.i128[g] == probe.i128[i]; });
             case KeyForm::F64: return WalkBlock(l, [&](uint32_t g, uint32_t i) { return built.f64[g] == probe.f64[i]; });
             case KeyForm::STR: return WalkBlock(l, [&](uint32_t g, uint32_t i) { return View(built.str[g]) == View(probe.str[i]); });
+        }
+        return 0;
+    }
+
+    // The same for NULL-safe keys, whose NULL flags came along to disk.
+    uint32_t SafeBlockPairs(ProbeLocal& l, const ColumnBuffer& built, const ColumnBuffer& probe) const {
+        const auto walk = [&](auto equal) {
+            return WalkBlock(l, [&](uint32_t g, uint32_t i) {
+                const bool null = NullKey(built, g);
+                return null == NullKey(probe, i) && (null || equal(g, i));
+            });
+        };
+        switch (rule_.form) {
+            case KeyForm::I64: return walk([&](uint32_t g, uint32_t i) { return built.i64[g] == probe.i64[i]; });
+            case KeyForm::I128: return walk([&](uint32_t g, uint32_t i) { return built.i128[g] == probe.i128[i]; });
+            case KeyForm::F64: return walk([&](uint32_t g, uint32_t i) { return SameDoubleKey(built.f64[g], probe.f64[i]); });
+            case KeyForm::STR: return walk([&](uint32_t g, uint32_t i) { return View(built.str[g]) == View(probe.str[i]); });
         }
         return 0;
     }
@@ -2014,17 +2189,21 @@ private:
     size_t payload_count_;
     std::vector<VType> types_;
     std::unique_ptr<CompiledExpr> residual_;
+    std::unique_ptr<CompiledExpr> mark_null_;  // MARK's NULL predicate, over a pair; may be null
     bool build_left_;
     bool pad_probe_;                        // the probe side is kept: its rows no pair keeps go out padded
     bool pad_build_;                        // the build side is kept: its rows no pair keeps go out padded
     JoinMode mode_;
-    bool keeps_left_;                       // SEMI or ANTI: the left side's rows go out, never pairs
+    bool keeps_left_;                       // SEMI, ANTI or MARK: the left side's rows go out, never pairs
     bool null_aware_;                       // a null-aware ANTI
-    bool track_probe_;                      // the probe rows get matched flags: a kept probe side, or SEMI / ANTI building the right
-    bool track_build_;                      // the build rows do: a kept build side, or SEMI / ANTI building the left
+    bool null_aware_mark_;                  // a null-aware MARK
+    bool single_;                           // SINGLE: a left row's second passing pair raises
+    bool null_safe_;                        // NULL-safe keys
+    bool track_probe_;                      // the probe rows get matched flags: a kept probe side, or SEMI, ANTI or MARK building the right
+    bool track_build_;                      // the build rows do: a kept build side, or SEMI or ANTI building the left (MARK never does)
     bool alone_probe_;                      // a spilled piece with probe rows alone still runs
     bool alone_build_;                      // and one with build rows alone
-    std::vector<VType> out_types_;          // what goes out: a pair's types, or the left side's
+    std::vector<VType> out_types_;          // what goes out: a pair's types, or the left side's (and MARK's mark)
     std::vector<ValueArray> build_arrays_;  // spilled build rows: key, hash, payload
     std::vector<ValueArray> probe_arrays_;  // spilled probe rows: key, hash, probe slots
     size_t loaded_row_bytes_;               // a loaded row's bytes beside its strings
@@ -2053,12 +2232,21 @@ private:
 // Spilled rows share one layout: the key in the shared form, its hash, kept slots.
 std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeHashJoin(JoinSpec spec) {
     if (spec.build_key == nullptr || spec.probe_key == nullptr) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's hash join needs both keys");
-    if (spec.mode == JoinMode::MARK || spec.mode == JoinMode::SINGLE) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's hash join has no MARK or SINGLE mode yet");
+    const bool mark = spec.mode == JoinMode::MARK;
+    if ((mark || spec.mode == JoinMode::SINGLE) && spec.build_left) {
+        throw DatabaseException(sqlstate::kInternalError, "the parallel executor's hash join can't build a MARK or SINGLE join's left side");
+    }
+    if (spec.mode == JoinMode::SINGLE && (!spec.left_outer || spec.right_outer)) throw DatabaseException(sqlstate::kInternalError, "the parallel executor runs a SINGLE join as a LEFT join");
+    if (mark && (spec.left_outer || spec.right_outer)) throw DatabaseException(sqlstate::kInternalError, "the parallel executor's hash join can't be outer and MARK at once");
     const bool keeps_left = KeepsLeftRows(spec.mode);
     if (keeps_left && (spec.left_outer || spec.right_outer)) {
         throw DatabaseException(sqlstate::kInternalError, "the parallel executor's hash join can't be outer and SEMI or ANTI at once");
     }
-    if (spec.null_aware && spec.residual != nullptr) throw DatabaseException(sqlstate::kInternalError, "a null-aware anti join can't take a residual");
+    if (spec.mark_null != nullptr && !mark) throw DatabaseException(sqlstate::kInternalError, "the parallel executor takes a NULL predicate only on a MARK join");
+    if (spec.null_aware && spec.residual != nullptr) {
+        throw DatabaseException(sqlstate::kInternalError, mark ? "a null-aware mark join can't take a residual" : "a null-aware anti join can't take a residual");
+    }
+    if (spec.null_aware && spec.null_safe) throw DatabaseException(sqlstate::kInternalError, "a null-aware join can't take NULL-safe keys");
     if (spec.types.size() != spec.build_payload.size() + spec.probe_slots.size()) {
         throw DatabaseException(sqlstate::kInternalError, "the parallel executor's hash join spec has mismatched lists");
     }
@@ -2079,8 +2267,10 @@ std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeHashJoin(JoinSpe
     std::shared_ptr<const BuildTable> reader = table.Reader();
     // A kept build side keeps rows matching nothing and flags the rest. So does an ANTI
     // building its left side; a SEMI there only flags, as rows matching nothing never go.
+    // A null-aware MARK counts its right side as a null-aware ANTI building the right does.
     BuildKeeps keeps;
-    const bool null_aware = spec.null_aware && spec.mode == JoinMode::ANTI;
+    const bool null_aware = spec.null_aware && (spec.mode == JoinMode::ANTI || mark);
+    keeps.null_safe = spec.null_safe;
     if (keeps_left) {
         keeps.flags = spec.build_left;
         keeps.unmatched = spec.build_left && spec.mode == JoinMode::ANTI;

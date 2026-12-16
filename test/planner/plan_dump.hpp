@@ -166,10 +166,11 @@ inline std::string ReadColumnsText(const std::optional<std::vector<uint32_t>>& c
 inline std::string KeyText(const std::optional<Value>& key) { return key ? ValueText(*key) : "none"; }
 
 // A join's header: an inner join's name alone, any other's with its type,
-// and " null_aware" when set.
-inline std::string JoinLine(const std::string& name, JoinType type, bool null_aware) {
+// and " null_aware" and " null_safe" when set.
+inline std::string JoinLine(const std::string& name, JoinType type, bool null_aware, bool null_safe) {
     std::string out = type == JoinType::INNER ? name : name + " " + JoinTypeName(type);
-    return null_aware ? out + " null_aware" : out;
+    if (null_aware) out += " null_aware";
+    return null_safe ? out + " null_safe" : out;
 }
 
 // One node and its subtree: header, "| " detail lines, children two spaces deeper.
@@ -206,16 +207,18 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
         }
         case PlanNodeType::HASH_JOIN: {
             const auto& n = static_cast<const HashJoinPlanNode&>(node);
-            line(JoinLine("HashJoin", n.join_type, n.null_aware));
+            line(JoinLine("HashJoin", n.join_type, n.null_aware, n.null_safe_key));
             detail("schema", SchemaText(n.output_schema));
             detail("predicate", ExprText(n.join_predicate.get()));
+            if (n.mark_null_predicate) detail("mark_null", ExprText(n.mark_null_predicate.get()));
             break;
         }
         case PlanNodeType::NESTED_LOOP_JOIN: {
             const auto& n = static_cast<const NestedLoopJoinPlanNode&>(node);
-            line(JoinLine("NestedLoopJoin", n.join_type, n.null_aware));
+            line(JoinLine("NestedLoopJoin", n.join_type, n.null_aware, n.null_safe_key));
             detail("schema", SchemaText(n.output_schema));
             detail("predicate", ExprText(n.predicate.get()));
+            if (n.mark_null_predicate) detail("mark_null", ExprText(n.mark_null_predicate.get()));
             break;
         }
         case PlanNodeType::SORT: {

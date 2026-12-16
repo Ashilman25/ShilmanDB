@@ -58,6 +58,12 @@ struct HashJoinPlanNode : PlanNode {
     // predicate reads the left's columns, then the right's, as a pair's.
     JoinType join_type{JoinType::INNER};
     bool null_aware{false};       // ANTI for NOT IN: an empty right side keeps every row, a NULL key on it none, and a NULL left key is dropped
+    // MARK hands up each left row once with a nullable INTEGER mark after the left's columns:
+    // 1 when a pair passes, else NULL when a pair passes this (over a pair, may be null), else 0.
+    // With null_aware, NULL also when the right side has rows and the left key or one of its keys is NULL.
+    // SINGLE is LEFT with at most one passing pair per left row; a second raises 21000.
+    std::unique_ptr<Expression> mark_null_predicate;
+    bool null_safe_key{false};    // the key meets NULL with NULL and NaN with NaN, as group keys do
     double est_left_rows{-1.0};   // the planner's row estimate for children[0]; -1 when unknown
     double est_right_rows{-1.0};  // the same for children[1]
     bool tie_builds_left{false};  // on an exact estimate tie, the left side reads fewer base-table rows
@@ -70,6 +76,9 @@ struct NestedLoopJoinPlanNode : PlanNode {
     // LEFT keeps every left row, padding the right with NULLs; SEMI and ANTI as on the hash join
     JoinType join_type{JoinType::INNER};
     bool null_aware{false};       // ANTI for NOT IN: a left row stays only when every pair is FALSE, never NULL
+    // MARK and SINGLE as on the hash join; null_aware MARK gives NULL when a pair is NULL and none is TRUE
+    std::unique_ptr<Expression> mark_null_predicate;
+    bool null_safe_key{false};    // the executor refuses it: the loop has no keys
     double est_left_rows{-1.0};   // the planner's row estimate for children[0]; -1 when unknown
     double est_right_rows{-1.0};  // the same for children[1]
     NestedLoopJoinPlanNode(Schema schema, std::unique_ptr<Expression> pred) : PlanNode(PlanNodeType::NESTED_LOOP_JOIN, std::move(schema)), predicate(std::move(pred)) {}

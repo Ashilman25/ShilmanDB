@@ -18,8 +18,9 @@ inline constexpr size_t kJoinRowsPerPartition = 65536;
 // An equi-join on one key pair. The build side goes into the sink first;
 // probe batches then stream through the operator, which writes the left side's
 // slots, then the right side's, in the join's output column order.
-// SEMI and ANTI write the pairs only to test them, and hand up the left side's slots,
-// the first of `types`. The right child is the subquery's side.
+// SEMI, ANTI and MARK write the pairs only to test them, and hand up the left side's
+// slots, the first of `types` (MARK adds its mark after them). The right child is the
+// subquery's side; MARK and SINGLE always build it.
 struct JoinSpec {
     std::unique_ptr<CompiledExpr> build_key;  // over a build batch
     std::unique_ptr<CompiledExpr> probe_key;  // over a probe batch
@@ -31,7 +32,9 @@ struct JoinSpec {
     bool left_outer{false};                   // LEFT or FULL: left rows no pair passes go out with NULL right slots
     bool right_outer{false};                  // RIGHT or FULL: right rows no pair passes go out with NULL left slots
     JoinMode mode{JoinMode::PAIRS};
-    bool null_aware{false};                   // ANTI for NOT IN, keyed alone, with no residual: see MakeHashJoin
+    bool null_aware{false};                   // ANTI or MARK for IN / NOT IN, keyed alone, with no residual: see MakeHashJoin
+    std::unique_ptr<CompiledExpr> mark_null;  // MARK: a pair passing this makes the mark NULL, unless another pair passes; may be null
+    bool null_safe{false};                    // the keys meet NULL with NULL and NaN with NaN
 };
 
 // The sink keeps each worker's keys and payload, strings copied; Finalize builds one
@@ -52,6 +55,11 @@ struct JoinSpec {
 // matches nothing never passes. A null-aware ANTI first counts the right side's rows
 // and NULL keys: with no row it keeps every left row; with a NULL key, none;
 // otherwise it drops the rows whose own key is NULL. It takes no residual (XX000).
+// MARK hands up every left row once with its mark: 1 when a pair passes, else NULL
+// when a pair passes mark_null or, null-aware, when the right side has rows and the
+// row's key or one of its keys is NULL, else 0. SINGLE runs as LEFT, and a left row's
+// second passing pair raises 21000, across a spilled piece's chunks too.
+// NULL-safe keys meet NULL with NULL and NaN with NaN, so no such row matches nothing.
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeHashJoin(JoinSpec spec);
 
 // Partitions for this many build rows: 1 up to kJoinRowsPerPartition, else a power of two.
