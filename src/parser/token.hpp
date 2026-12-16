@@ -33,7 +33,8 @@ enum class TokenType {
     DISTINCT, OFFSET, FETCH, FIRST, NEXT, ROW, ROWS, ONLY, ALL, TIES, NULLS, LAST,
     TRUE_LITERAL, FALSE_LITERAL,
     WITH, RECURSIVE, MATERIALIZED, UNION, INTERSECT, EXCEPT, VALUES,
-    CROSS, NATURAL, USING, LATERAL
+    CROSS, NATURAL, USING, LATERAL,
+    EXISTS, ANY, SOME
 };
 
 // Keywords that still work as names: columns, tables and aliases
@@ -50,6 +51,7 @@ constexpr bool IsNonReservedKeyword(TokenType type) {
         case TokenType::RECURSIVE:
         case TokenType::MATERIALIZED:
         case TokenType::VALUES:
+        case TokenType::EXISTS:
             return true;
         default:
             return false;

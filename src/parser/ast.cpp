@@ -89,6 +89,18 @@ std::unique_ptr<QueryBody> QueryBody::Clone() const {
     return c;
 }
 
+// The query and the left operand are copied whole, positions too
+std::unique_ptr<Expression> SubqueryExpr::Clone() const {
+    auto c = std::make_unique<SubqueryExpr>();
+    c->kind = kind;
+    c->op = op;
+    c->lhs = CloneOf(lhs);
+    c->query = query;
+    c->line = line;
+    c->column = column;
+    return c;
+}
+
 std::unique_ptr<QueryStatement> QueryStatement::Clone() const {
     auto c = std::make_unique<QueryStatement>();
     for (const auto& cte : with) {

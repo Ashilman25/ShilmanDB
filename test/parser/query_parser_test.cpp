@@ -635,8 +635,8 @@ TEST(QueryParserTest, NewKeywords) {
     EXPECT_EQ(Text("SELECT t.union, t.With, a AS except FROM t"), "SELECT t.union@?, t.With@?, a@? AS EXCEPT FROM t");
 }
 
-TEST(QueryParserTest, ASubqueryInAnExpressionIsRefused) {
-    // The error points at the subquery's opening bracket.
+TEST(QueryParserTest, ParseRefusesASubqueryInAnExpression) {
+    // ParseQuery() reads them; Parse() refuses them at the subquery's opening bracket.
     const std::pair<std::string, int> cases[] = {
         {"SELECT (SELECT 1)", 8},
         {"SELECT a FROM t WHERE a IN (SELECT a FROM u)", 28},
@@ -646,17 +646,25 @@ TEST(QueryParserTest, ASubqueryInAnExpressionIsRefused) {
         {"SELECT (WITH c AS (SELECT 1) SELECT * FROM c)", 8},
         {"SELECT a FROM t WHERE a = (SELECT max(a) FROM t)", 27},
         {"SELECT a FROM t WHERE ((SELECT 1)) = 1", 24},
-        {"SELECT a FROM t LIMIT (SELECT 1)", 23},
-        {"SELECT a FROM t OFFSET (SELECT 1)", 24},
-        {"SELECT a FROM t FETCH FIRST (SELECT 1) ROWS ONLY", 29},
         {"SELECT a + (SELECT 1 UNION SELECT 2) FROM t", 12},
         {"SELECT CASE WHEN (SELECT 1) = 1 THEN 1 END", 18},
         {"VALUES ((SELECT 1))", 9},
         {"SELECT * FROM (SELECT (SELECT 1)) x", 23},
     };
     for (const auto& [sql, column] : cases) {
-        EXPECT_EQ(QueryError(sql), SubqueryError(column)) << sql;
+        EXPECT_EQ(QueryError(sql), "no error") << sql;
         EXPECT_EQ(ParseError(sql), SubqueryError(column)) << sql;
+    }
+
+    // Paging is refused while it parses, so both refuse it with its own text.
+    const std::pair<std::string, std::string> paging[] = {
+        {"SELECT a FROM t LIMIT (SELECT 1)", "column 23: a subquery in LIMIT isn't supported yet"},
+        {"SELECT a FROM t OFFSET (SELECT 1)", "column 24: a subquery in OFFSET isn't supported yet"},
+        {"SELECT a FROM t FETCH FIRST (SELECT 1) ROWS ONLY", "column 29: a subquery in FETCH isn't supported yet"},
+    };
+    for (const auto& [sql, error] : paging) {
+        EXPECT_EQ(QueryError(sql), "0A000 Parse error at line 1, " + error) << sql;
+        EXPECT_EQ(ParseError(sql), "0A000 Parse error at line 1, " + error) << sql;
     }
 
     // Brackets around an expression, an IN list and a bracketed whole query still parse.
@@ -707,6 +715,11 @@ TEST(QueryParserTest, ParseRefusesShapesTheReferenceCannotPlan) {
         {"VALUES (1), (2)", "0A000 VALUES isn't supported yet"},
         {"SELECT a FROM t WHERE a IN (SELECT a FROM u)", SubqueryError(28)},
         {"SELECT (SELECT 1) FROM t", SubqueryError(8)},
+        {"SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u)", SubqueryError(30)},
+        {"SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u)", SubqueryError(34)},
+        {"SELECT a FROM t WHERE a = ANY (SELECT a FROM u)", SubqueryError(31)},
+        {"SELECT a FROM t WHERE a <> ALL (SELECT a FROM u)", SubqueryError(32)},
+        {"SELECT a FROM t WHERE a > SOME (SELECT a FROM u)", SubqueryError(32)},
         {"SELECT * FROM t RIGHT JOIN u ON t.a = u.a", "0A000 Parse error at line 1, column 17: RIGHT JOIN isn't supported yet"},
         {"SELECT * FROM t RIGHT OUTER JOIN u ON t.a = u.a", "0A000 Parse error at line 1, column 17: RIGHT JOIN isn't supported yet"},
         {"SELECT * FROM t FULL JOIN u ON t.a = u.a", "0A000 Parse error at line 1, column 17: FULL JOIN isn't supported yet"},
@@ -760,13 +773,17 @@ TEST_F(QueryShapesDatabaseTest, TheDatabaseRefusesShapesItCantPlanYet) {
     // The parser's own errors.
     const std::pair<std::string, std::string> cases[] = {
         {"WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r", "0A000 Parse error at line 1, column 1: WITH RECURSIVE isn't supported yet"},
-        {"SELECT a FROM t WHERE a IN (SELECT a FROM t)", SubqueryError(28)},
         {"(SELECT a FROM t ORDER BY a) ORDER BY a", "42601 Parse error at line 1, column 30: multiple ORDER BY clauses not allowed"},
     };
     for (const auto& [sql, error] : cases) {
         EXPECT_EQ(Run(sql), error) << sql;
         EXPECT_EQ(Explain(sql), error) << sql;
     }
+
+    // A subquery parses; the planner refuses it once names resolve.
+    const std::string subquery = "SELECT a FROM t WHERE a IN (SELECT a FROM t)";
+    EXPECT_EQ(Run(subquery), "0A000 a subquery in an expression isn't supported yet");
+    EXPECT_EQ(Explain(subquery), "0A000 a subquery in an expression isn't supported yet");
 }
 
 TEST_F(QueryShapesDatabaseTest, TheDatabasePlansSetOperations) {

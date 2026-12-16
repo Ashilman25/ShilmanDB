@@ -9,7 +9,7 @@
 namespace shilmandb {
 
 enum class ExprType {
-    COLUMN_REF, LITERAL, BINARY_OP, UNARY_OP, AGGREGATE, STAR, CASE, IS_NULL
+    COLUMN_REF, LITERAL, BINARY_OP, UNARY_OP, AGGREGATE, STAR, CASE, IS_NULL, SUBQUERY
 };
 
 struct Expression {
@@ -288,6 +288,21 @@ struct QueryStatement {
 
     // A deep copy: every query it holds, at any depth, is copied too
     [[nodiscard]] std::unique_ptr<QueryStatement> Clone() const;
+};
+
+// A query in an expression: (query), EXISTS (query), lhs IN (query), lhs op ANY / ALL (query).
+// NOT IN and NOT EXISTS are a NOT over it; SOME is ANY.
+struct SubqueryExpr : Expression {
+    enum class Kind { SCALAR, EXISTS, IN, ANY, ALL };
+    Kind kind{Kind::SCALAR};
+    BinaryOp::Op op{BinaryOp::Op::EQ};  // ANY / ALL comparison; IN is = ANY
+    std::unique_ptr<Expression> lhs;    // IN, ANY, ALL
+    ClonePtr<QueryStatement> query;
+    int line{0};                        // the opening bracket
+    int column{0};
+    SubqueryExpr() : Expression(ExprType::SUBQUERY) {}
+
+    [[nodiscard]] std::unique_ptr<Expression> Clone() const override;
 };
 
 

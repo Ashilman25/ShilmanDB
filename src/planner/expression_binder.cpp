@@ -71,6 +71,10 @@ void BindExpression(Expression* expr, const Schema& schema) {
             BindExpression(c->else_clause.get(), schema);
             break;
         }
+        case ExprType::SUBQUERY:
+            // Its query is planned and bound on its own; only the left operand reads this row.
+            BindExpression(static_cast<SubqueryExpr*>(expr)->lhs.get(), schema);
+            break;
         case ExprType::LITERAL:
         case ExprType::STAR:
             break;

@@ -260,7 +260,7 @@ SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.
 \N|d|\N|\N
 
 query u FULL JOIN ON a key and a correlated EXISTS
-differs 12-later 42601: EXISTS isn't read yet
+differs 12-later 0A000: a subquery in an outer join's ON isn't built
 SELECT v.k AS vk, v.s AS vs, w.k AS wk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k AND EXISTS (SELECT 1 FROM u WHERE u.k = v.k)
 ---- 4
 1|a|1|a

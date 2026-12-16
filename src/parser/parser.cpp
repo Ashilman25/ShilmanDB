@@ -79,9 +79,27 @@ static bool IsSetOperation(TokenType type) {
     return type == TokenType::UNION || type == TokenType::INTERSECT || type == TokenType::EXCEPT;
 }
 
-// A query in brackets where an expression goes, which isn't built yet
+// A query in brackets where an expression goes, which the reference's planner can't plan
 [[noreturn]] static void RefuseSubquery(const Token& open) {
     throw ParseException(sqlstate::kFeatureNotSupported, "a subquery in an expression isn't supported yet", open.line, open.column);
+}
+
+// Refuses subqueries with a clause's text while it lives, then puts back what was there
+class SubqueryRefusal {
+public:
+    SubqueryRefusal(const char*& slot, const char* text) : slot_(slot), saved_(slot) { slot_ = text; }
+    ~SubqueryRefusal() { slot_ = saved_; }
+    SubqueryRefusal(const SubqueryRefusal&) = delete;
+    SubqueryRefusal& operator=(const SubqueryRefusal&) = delete;
+
+private:
+    const char*& slot_;
+    const char* saved_;
+};
+
+// ANY, SOME or ALL after a comparison or LIKE
+static bool IsQuantifier(TokenType type) {
+    return type == TokenType::ANY || type == TokenType::SOME || type == TokenType::ALL;
 }
 
 // True at a query's first word: SELECT, WITH, or VALUES before its first row
@@ -118,6 +136,63 @@ bool Parser::AtBracketedJoin() {
         // A word that can't be read: the parse proper reports it where it is
     }
     return false;
+}
+
+// After an opening bracket where an expression goes: true when the brackets hold a
+// whole query. A bracketed query only starts one when a set operation, ORDER BY or
+// paging follows it; else it's a value, as in ((SELECT 1) + 1). Reads ahead on a copy.
+bool Parser::AtSubqueryStart() {
+    if (AtQueryStart()) return true;
+    if (current_token_.type != TokenType::LPAREN) return false;
+    try {
+        Lexer ahead = lexer_;
+        Token token = current_token_;
+        size_t depth = 0;
+        while (token.type == TokenType::LPAREN) {
+            token = ahead.NextToken();
+            ++depth;
+        }
+        const bool values = token.type == TokenType::VALUES && Lexer(ahead).NextToken().type == TokenType::LPAREN;
+        if (token.type != TokenType::SELECT && token.type != TokenType::WITH && !values) return false;
+
+        // Past the end of that first bracketed query
+        for (; depth > 0; token = ahead.NextToken()) {
+            if (token.type == TokenType::END_OF_INPUT) return false;
+            if (token.type == TokenType::LPAREN) ++depth;
+            if (token.type == TokenType::RPAREN) --depth;
+        }
+        switch (token.type) {
+            case TokenType::UNION:
+            case TokenType::INTERSECT:
+            case TokenType::EXCEPT:
+            case TokenType::ORDER:
+            case TokenType::LIMIT:
+            case TokenType::OFFSET:
+            case TokenType::FETCH:
+                return true;
+            default:
+                return false;
+        }
+    } catch (const ParseException&) {
+        // A word that can't be read: the parse proper reports it where it is
+    }
+    return false;
+}
+
+// The query inside a subquery's brackets, the opening one already taken.
+// Refused where the clause being read takes none.
+std::unique_ptr<SubqueryExpr> Parser::ParseSubquery(SubqueryExpr::Kind kind, const Token& open) {
+    if (no_subquery_ != nullptr) throw ParseException(sqlstate::kFeatureNotSupported, no_subquery_, open.line, open.column);
+    if (!first_subquery_) first_subquery_ = open;
+
+    auto sub = std::make_unique<SubqueryExpr>();
+    sub->kind = kind;
+    sub->line = static_cast<int>(open.line);
+    sub->column = static_cast<int>(open.column);
+    sub->query = ParseQueryExpr();
+    Expect(TokenType::RPAREN);
+    ends_in_not_ = false;  // the bracket closes the operand
+    return sub;
 }
 
 // Postgres's syntax error, naming the word as written
@@ -180,8 +255,11 @@ std::unique_ptr<SelectStatement> SingleSelect(std::unique_ptr<QueryStatement> qu
     return std::move(body.select);
 }
 
+// The reference's planner plans no subquery in an expression: the first one written is refused
 std::unique_ptr<SelectStatement> Parser::Parse() {
-    return SingleSelect(ParseQuery());
+    auto query = ParseQuery();
+    if (first_subquery_) RefuseSubquery(*first_subquery_);
+    return SingleSelect(std::move(query));
 }
 
 std::unique_ptr<QueryStatement> Parser::ParseQuery() {
@@ -560,6 +638,8 @@ std::vector<JoinClause> Parser::ParseJoins() {
             }
         } else {
             Expect(TokenType::ON);
+            const bool outer = join.join_type != JoinType::INNER;
+            SubqueryRefusal refusal(no_subquery_, outer ? "a subquery in an outer join's ON isn't supported yet" : no_subquery_);
             join.on_condition = ParseExpression();
         }
         joins.push_back(std::move(join));
@@ -673,13 +753,47 @@ std::unique_ptr<Expression> Parser::ParseComparisonTail(std::unique_ptr<Expressi
     if (!op) return left;
     Advance();
 
-    auto node = std::make_unique<BinaryOp>();
-    node->op = *op;
-    node->left = std::move(left);
-    node->right = ParseBetweenInLikeTail(ParseAddSub());
+    std::unique_ptr<Expression> node;
+    if (IsQuantifier(current_token_.type)) {
+        node = ParseQuantified(std::move(left), *op);
+    } else {
+        auto bin = std::make_unique<BinaryOp>();
+        bin->op = *op;
+        bin->left = std::move(left);
+        bin->right = ParseBetweenInLikeTail(ParseAddSub());
+        node = std::move(bin);
+    }
 
     if (ComparisonOp(current_token_.type)) FailAtCurrent();
     return node;
+}
+
+// lhs op ANY | SOME | ALL (query). A bracketed value there would be an array, which I don't have
+std::unique_ptr<Expression> Parser::ParseQuantified(std::unique_ptr<Expression> lhs, BinaryOp::Op op) {
+    const Token word = current_token_;
+    const bool all = word.type == TokenType::ALL;
+    Advance();
+
+    const Token open = current_token_;
+    Expect(TokenType::LPAREN);
+    std::unique_ptr<SubqueryExpr> sub;
+    if (AtSubqueryStart()) {
+        sub = ParseSubquery(SubqueryExpr::Kind::ANY, open);
+    } else {
+        // ((query)) is still the query, as in Postgres
+        auto value = ParseExpression();
+        Expect(TokenType::RPAREN);
+        const bool scalar = value->type == ExprType::SUBQUERY && static_cast<const SubqueryExpr&>(*value).kind == SubqueryExpr::Kind::SCALAR;
+        if (!scalar) {
+            throw ParseException(sqlstate::kFeatureNotSupported, std::string(all ? "ALL" : "ANY") + " over an array isn't supported yet", word.line, word.column);
+        }
+        sub.reset(static_cast<SubqueryExpr*>(value.release()));
+    }
+
+    sub->kind = all ? SubqueryExpr::Kind::ALL : SubqueryExpr::Kind::ANY;
+    sub->op = op;
+    sub->lhs = std::move(lhs);
+    return sub;
 }
 
 // The [NOT] BETWEEN, IN or LIKE that may follow an operand.
@@ -869,14 +983,26 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         return node;
     }
 
-    // stuff in paranthetsis
+    // stuff in paranthetsis: a subquery, or an expression
     if (current_token_.type == TokenType::LPAREN) {
         const Token open = current_token_;
         Advance();
-        if (AtQueryStart()) RefuseSubquery(open);
+        if (AtSubqueryStart()) return ParseSubquery(SubqueryExpr::Kind::SCALAR, open);
         auto expr = ParseExpression();
+        if (current_token_.type == TokenType::COMMA) {
+            throw ParseException(sqlstate::kFeatureNotSupported, "a row constructor isn't supported yet", open.line, open.column);
+        }
         Expect(TokenType::RPAREN);
         return expr;
+    }
+
+    // EXISTS (query); a bare exists is a name, as in Postgres
+    if (current_token_.type == TokenType::EXISTS && lexer_.PeekToken().type == TokenType::LPAREN) {
+        Advance();
+        const Token open = current_token_;
+        Advance();
+        if (!AtQueryStart() && current_token_.type != TokenType::LPAREN) SyntaxErrorNear(current_token_);
+        return ParseSubquery(SubqueryExpr::Kind::EXISTS, open);
     }
 
     // CASE WHEN <cond> THEN <result> [WHEN <cond> THEN <result> ...]
@@ -971,6 +1097,7 @@ std::vector<std::unique_ptr<Expression>> Parser::ParseGroupBy() {
     Expect(TokenType::GROUP);
     Expect(TokenType::BY);
 
+    SubqueryRefusal refusal(no_subquery_, "a subquery in GROUP BY isn't supported yet");
     std::vector<std::unique_ptr<Expression>> exprs;
     do {
         exprs.push_back(ParseExpression());
@@ -1025,17 +1152,21 @@ void Parser::ParsePaging(QueryTail& tail) {
     while (true) {
         switch (current_token_.type) {
             case TokenType::LIMIT:
-            case TokenType::FETCH:
+            case TokenType::FETCH: {
                 if (tail.limit) FailAtCurrent();
                 tail.limit_at = current_token_;
                 tail.fetch = current_token_.type == TokenType::FETCH;
+                SubqueryRefusal refusal(no_subquery_, tail.fetch ? "a subquery in FETCH isn't supported yet" : "a subquery in LIMIT isn't supported yet");
                 tail.limit = tail.fetch ? ParseFetch() : ParseLimit();
                 break;
-            case TokenType::OFFSET:
+            }
+            case TokenType::OFFSET: {
                 if (tail.offset) FailAtCurrent();
                 tail.offset_at = current_token_;
+                SubqueryRefusal refusal(no_subquery_, "a subquery in OFFSET isn't supported yet");
                 tail.offset = ParseOffset();
                 break;
+            }
             default:
                 return;
         }
@@ -1166,10 +1297,23 @@ std::unique_ptr<Expression> Parser::ParseBetweenTail(std::unique_ptr<Expression>
     return and_node;
 }
 
+// lhs [NOT] IN (query), or lhs [NOT] IN (values) as a chain of comparisons
 std::unique_ptr<Expression> Parser::ParseInTail(std::unique_ptr<Expression> lhs, bool negated) {
+    // NOT IN is a NOT over IN
+    const auto in_query = [&](std::unique_ptr<SubqueryExpr> sub) -> std::unique_ptr<Expression> {
+        sub->kind = SubqueryExpr::Kind::IN;
+        sub->op = BinaryOp::Op::EQ;
+        sub->lhs = std::move(lhs);
+        if (!negated) return sub;
+        auto not_node = std::make_unique<UnaryOp>();
+        not_node->op = UnaryOp::Op::NOT;
+        not_node->operand = std::move(sub);
+        return not_node;
+    };
+
     const Token open = current_token_;
     Expect(TokenType::LPAREN);
-    if (AtQueryStart()) RefuseSubquery(open);
+    if (AtSubqueryStart()) return in_query(ParseSubquery(SubqueryExpr::Kind::IN, open));
 
     std::vector<std::unique_ptr<Expression>> values;
     values.push_back(ParseAddSub());
@@ -1177,6 +1321,15 @@ std::unique_ptr<Expression> Parser::ParseInTail(std::unique_ptr<Expression> lhs,
         values.push_back(ParseAddSub());
     }
     Expect(TokenType::RPAREN);
+
+    // A lone bracketed query is the IN's query, as in Postgres: a IN ((SELECT ...))
+    if (values.size() == 1 && values.front()->type == ExprType::SUBQUERY) {
+        auto* sub = static_cast<SubqueryExpr*>(values.front().get());
+        if (sub->kind == SubqueryExpr::Kind::SCALAR) {
+            (void)values.front().release();
+            return in_query(std::unique_ptr<SubqueryExpr>(sub));
+        }
+    }
 
     const BinaryOp::Op leaf = negated ? BinaryOp::Op::NEQ : BinaryOp::Op::EQ;
     const BinaryOp::Op glue = negated ? BinaryOp::Op::AND : BinaryOp::Op::OR;
@@ -1207,6 +1360,9 @@ std::unique_ptr<Expression> Parser::ParseInTail(std::unique_ptr<Expression> lhs,
 }
 
 std::unique_ptr<Expression> Parser::ParseLikeTail(std::unique_ptr<Expression> lhs, bool negated) {
+    if (IsQuantifier(current_token_.type)) {
+        throw ParseException(sqlstate::kFeatureNotSupported, "LIKE ANY isn't supported yet", current_token_.line, current_token_.column);
+    }
     auto pattern = ParseAddSub();
 
     auto like = std::make_unique<BinaryOp>();

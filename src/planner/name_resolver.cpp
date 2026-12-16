@@ -174,6 +174,10 @@ public:
                 (void)VisibleNamed(*star.table, reach);
                 throw DatabaseException(sqlstate::kFeatureNotSupported, *star.table + ".* inside an expression isn't supported yet");
             }
+            case ExprType::SUBQUERY:
+                // Only the left operand reads this level; the query's names are its own.
+                Expr(static_cast<SubqueryExpr*>(expr)->lhs.get(), reach, no_aggregate);
+                return;
             case ExprType::LITERAL:
                 return;
         }
@@ -266,7 +270,8 @@ private:
             }
             case ExprType::AGGREGATE:
             case ExprType::STAR:
-                break;  // refused while resolving
+            case ExprType::SUBQUERY:
+                break;  // refused while resolving or parsing
         }
         return ArgType::INTEGER;
     }
@@ -618,6 +623,10 @@ std::string NameAggregates(const Expression* expr, std::vector<const Aggregate*>
             (void)NameAggregates(ce->else_clause.get(), seen, names);
             return "";
         }
+        case ExprType::SUBQUERY:
+            // Aggregates inside its query belong to that query.
+            (void)NameAggregates(static_cast<const SubqueryExpr*>(expr)->lhs.get(), seen, names);
+            return "";
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -648,6 +657,9 @@ bool HasAggregate(const Expression* expr, bool distinct_only) {
             }
             return HasAggregate(ce->else_clause.get(), distinct_only);
         }
+        case ExprType::SUBQUERY:
+            // Aggregates inside its query belong to that query.
+            return HasAggregate(static_cast<const SubqueryExpr*>(expr)->lhs.get(), distinct_only);
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:

@@ -186,6 +186,9 @@ bool SameExpression(const Expression& a, const Expression& b) {
             }
             return SameChild(ac.else_clause.get(), bc.else_clause.get());
         }
+        case ExprType::SUBQUERY:
+            // Two subqueries are never one, even written alike: each runs its own query.
+            return false;
     }
     return false;
 }

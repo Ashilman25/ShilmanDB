@@ -120,6 +120,18 @@ inline std::string ExprText(const Expression* expr) {
             const auto* null_test = static_cast<const NullTest*>(expr);
             return "(" + ExprText(null_test->operand.get()) + (null_test->negated ? " IS NOT NULL)" : " IS NULL)");
         }
+        case ExprType::SUBQUERY: {
+            // The query itself isn't printed.
+            const auto* sub = static_cast<const SubqueryExpr*>(expr);
+            switch (sub->kind) {
+                case SubqueryExpr::Kind::SCALAR: return "SUBQUERY";
+                case SubqueryExpr::Kind::EXISTS: return "EXISTS SUBQUERY";
+                case SubqueryExpr::Kind::IN: return "(" + ExprText(sub->lhs.get()) + " IN SUBQUERY)";
+                case SubqueryExpr::Kind::ANY: return "(" + ExprText(sub->lhs.get()) + " " + OpText(sub->op) + " ANY SUBQUERY)";
+                case SubqueryExpr::Kind::ALL: return "(" + ExprText(sub->lhs.get()) + " " + OpText(sub->op) + " ALL SUBQUERY)";
+            }
+            return "SUBQUERY";
+        }
     }
     return "?";
 }

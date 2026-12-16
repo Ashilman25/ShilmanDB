@@ -780,6 +780,18 @@ TEST(ParallelExpressionTest, CompileErrorsUseTodaysText) {
     EXPECT_EQ(error(std::move(agg)), "Cannot evaluate AGGREGATE or STAR expression in this context");
     EXPECT_EQ(error(std::make_unique<StarExpr>()), "Cannot evaluate AGGREGATE or STAR expression in this context");
 
+    // The planner never hands over a subquery; one that reaches here is an internal error.
+    auto sub = std::make_unique<SubqueryExpr>();
+    sub->kind = SubqueryExpr::Kind::IN;
+    sub->lhs = Col("i", i);
+    EXPECT_EQ(error(Bin(Op::AND, Bin(Op::GT, Col("i", i), Int(1)), std::move(sub))), "the parallel executor can't run a subquery in an expression");
+    try {
+        (void)Compile(SubqueryExpr{}, t);
+        ADD_FAILURE() << "a subquery compiled";
+    } catch (const DatabaseException& e) {
+        EXPECT_EQ(e.State(), sqlstate::kInternalError);
+    }
+
     auto unbound = std::make_unique<ColumnRef>();
     unbound->column_name = "l_mystery";
     EXPECT_NE(error(std::move(unbound)).find("l_mystery"), std::string::npos);

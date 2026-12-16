@@ -156,6 +156,10 @@ void CollectTableIndices(const Expression* expr, const ScanColumns& ids, std::un
             CollectTableIndices(ce->else_clause.get(), ids, indices);
             return;
         }
+        case ExprType::SUBQUERY:
+            // Its query's columns are its own level's.
+            CollectTableIndices(static_cast<const SubqueryExpr*>(expr)->lhs.get(), ids, indices);
+            return;
         case ExprType::LITERAL:
         case ExprType::STAR:
             return;
@@ -207,6 +211,9 @@ public:
                 Add(ce->else_clause.get());
                 return;
             }
+            case ExprType::SUBQUERY:
+                Add(static_cast<const SubqueryExpr*>(expr)->lhs.get());
+                return;
         }
     }
 
@@ -562,6 +569,8 @@ auto FirstColumn(const Expression* expr, const std::function<bool(const ColumnRe
             }
             return first_of({ce->else_clause.get()});
         }
+        case ExprType::SUBQUERY:
+            return first_of({static_cast<const SubqueryExpr*>(expr)->lhs.get()});
         case ExprType::LITERAL:
         case ExprType::STAR:
             return nullptr;
@@ -660,6 +669,9 @@ void UseTableNames(Expression* expr, const ScanColumns& ids, int slot, const Sch
             UseTableNames(ce->else_clause.get(), ids, slot, table);
             return;
         }
+        case ExprType::SUBQUERY:
+            UseTableNames(static_cast<SubqueryExpr*>(expr)->lhs.get(), ids, slot, table);
+            return;
         case ExprType::LITERAL:
         case ExprType::STAR:
             return;
@@ -977,6 +989,8 @@ void ExtractAggregates(std::unique_ptr<Expression>& expr, AggregateOutputs& aggs
         ExtractAggregates(ce->else_clause, aggs, next_id);
         return;
     }
+    // A subquery's own aggregates belong to its query.
+    if (auto* sub = dynamic_cast<SubqueryExpr*>(expr.get())) ExtractAggregates(sub->lhs, aggs, next_id);
 }
 
 // Points each reference whose id is a key of `to` at the mapped id.
@@ -1011,6 +1025,9 @@ void RemapColumns(Expression* expr, const std::unordered_map<uint32_t, uint32_t>
             RemapColumns(ce->else_clause.get(), to);
             return;
         }
+        case ExprType::SUBQUERY:
+            RemapColumns(static_cast<SubqueryExpr*>(expr)->lhs.get(), to);
+            return;
         case ExprType::AGGREGATE:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -1056,6 +1073,9 @@ void ReadExpressionKeys(std::unique_ptr<Expression>& expr, const std::vector<Exp
             ReadExpressionKeys(ce->else_clause, keys);
             return;
         }
+        case ExprType::SUBQUERY:
+            ReadExpressionKeys(static_cast<SubqueryExpr*>(expr.get())->lhs, keys);
+            return;
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::AGGREGATE:
@@ -1366,6 +1386,8 @@ void CollectReads(const Expression* expr, ReadSet& reads) {
             CollectReads(ce->else_clause.get(), reads);
             return;
         }
+        case ExprType::SUBQUERY:
+            break;  // its query may read any column around it
     }
     reads.all = true;
 }
@@ -1425,6 +1447,51 @@ void CollectPlanReads(PlanNode* node, ReadSet& reads, std::vector<PlanNode*>& sc
             break;
     }
     for (auto& child : node->children) CollectPlanReads(child.get(), reads, scans);
+}
+
+// True when a subquery sits anywhere in expr, a subquery's left operand included.
+bool HoldsSubquery(const Expression* expr) {
+    if (expr == nullptr) return false;
+    switch (expr->type) {
+        case ExprType::SUBQUERY:
+            return true;
+        case ExprType::BINARY_OP: {
+            const auto* bin = static_cast<const BinaryOp*>(expr);
+            return HoldsSubquery(bin->left.get()) || HoldsSubquery(bin->right.get());
+        }
+        case ExprType::UNARY_OP:
+            return HoldsSubquery(static_cast<const UnaryOp*>(expr)->operand.get());
+        case ExprType::IS_NULL:
+            return HoldsSubquery(static_cast<const NullTest*>(expr)->operand.get());
+        case ExprType::AGGREGATE:
+            return HoldsSubquery(static_cast<const Aggregate*>(expr)->arg.get());
+        case ExprType::CASE: {
+            const auto* ce = static_cast<const CaseExpression*>(expr);
+            for (const auto& [cond, result] : ce->when_clauses) {
+                if (HoldsSubquery(cond.get()) || HoldsSubquery(result.get())) return true;
+            }
+            return HoldsSubquery(ce->else_clause.get());
+        }
+        case ExprType::COLUMN_REF:
+        case ExprType::LITERAL:
+        case ExprType::STAR:
+            return false;
+    }
+    return false;
+}
+
+// Subqueries in expressions aren't planned yet; they're refused once a level's names resolve.
+// FROM items are levels of their own, checked when they're planned.
+void RefuseSubqueries(const SelectStatement& stmt) {
+    std::vector<const Expression*> parts = {stmt.where_clause.get(), stmt.having.get()};
+    for (const SelectItem& item : stmt.select_list) parts.push_back(item.expr.get());
+    for (const JoinClause& join : stmt.joins) parts.push_back(join.on_condition.get());
+    for (const auto& expr : stmt.group_by) parts.push_back(expr.get());
+    for (const auto& expr : stmt.distinct_on) parts.push_back(expr.get());
+    for (const OrderByItem& item : stmt.order_by) parts.push_back(item.expr.get());
+    if (std::any_of(parts.begin(), parts.end(), HoldsSubquery)) {
+        throw DatabaseException(sqlstate::kFeatureNotSupported, "a subquery in an expression isn't supported yet");
+    }
 }
 
 }  // anonymous namespace
@@ -1532,6 +1599,11 @@ auto Planner::PlanSetOp(SetOp set_op, const CteScope& ctes, const std::vector<Sc
 
 auto Planner::PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const std::vector<ScopeItem>& outer) -> Planned {
     ResolveValues(rows, outer);
+    for (const auto& row : rows) {
+        if (std::any_of(row.begin(), row.end(), [](const auto& cell) { return HoldsSubquery(cell.get()); })) {
+            throw DatabaseException(sqlstate::kFeatureNotSupported, "a subquery in an expression isn't supported yet");
+        }
+    }
 
     // Column by column, as Postgres types them: a type, then strings read as it.
     const Schema none;
@@ -1712,6 +1784,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
         return item;
     };
     const std::vector<ScopeItem> scope = ResolveNames(stmt, make, next_id, outer);
+    RefuseSubqueries(stmt);
 
     ScanColumns ids;
     for (size_t i = 0; i < scope.size(); ++i) {

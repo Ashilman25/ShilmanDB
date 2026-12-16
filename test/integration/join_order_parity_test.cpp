@@ -99,6 +99,9 @@ void CheckBound(const Expression* expr, const Schema& schema, const std::string&
             CheckBound(c->else_clause.get(), schema, where, problems);
             break;
         }
+        case ExprType::SUBQUERY:
+            CheckBound(static_cast<const SubqueryExpr*>(expr)->lhs.get(), schema, where, problems);
+            break;
         case ExprType::LITERAL:
         case ExprType::STAR:
             break;

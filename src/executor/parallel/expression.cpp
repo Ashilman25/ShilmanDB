@@ -1942,6 +1942,9 @@ public:
                 const auto& test = static_cast<const NullTest&>(e);
                 return Fold(std::make_unique<NullTestNode>(Build(*test.operand), test.negated));
             }
+            case ExprType::SUBQUERY:
+                // The planner turns every subquery into a join first.
+                throw DatabaseException(sqlstate::kInternalError, "the parallel executor can't run a subquery in an expression");
             case ExprType::AGGREGATE:
             case ExprType::STAR:
                 break;
@@ -2216,6 +2219,11 @@ void Collect(const Expression& e, std::vector<uint32_t>& out) {
                 Collect(*result, out);
             }
             if (c.else_clause) Collect(*c.else_clause, out);
+            break;
+        }
+        case ExprType::SUBQUERY: {
+            const auto& sub = static_cast<const SubqueryExpr&>(e);
+            if (sub.lhs) Collect(*sub.lhs, out);
             break;
         }
         case ExprType::LITERAL:
