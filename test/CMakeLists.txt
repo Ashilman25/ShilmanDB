@@ -142,6 +142,8 @@ shilmandb_add_test(left_join_placement_test planner/left_join_placement_test.cpp
 target_compile_definitions(left_join_placement_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt")
 shilmandb_add_test(name_resolver_test planner/name_resolver_test.cpp)
 shilmandb_add_test(correlated_names_test planner/correlated_names_test.cpp)
+shilmandb_add_test(subquery_plan_test planner/subquery_plan_test.cpp)
+target_compile_definitions(subquery_plan_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}")
 shilmandb_add_test(using_natural_test planner/using_natural_test.cpp)
 shilmandb_add_test(outer_join_order_test planner/outer_join_order_test.cpp)
 target_include_directories(outer_join_order_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)

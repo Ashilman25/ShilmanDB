@@ -35,16 +35,26 @@ struct ScanColumns {
     // A FULL join's merged column: the left and right columns it reads, by id.
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> merged;
 
-    // Adds the slots column id reads: its own, or a merged column's two sides'.
+    // A subquery's column (its value, its mark, a filter's marker): the columns
+    // its join reads from the level, by id. Its join sits where those are.
+    std::unordered_map<uint32_t, std::vector<uint32_t>> via;
+
+    // Adds the slots column id reads: its own, a merged column's two sides', or
+    // what a subquery's join reads.
     void AddSlots(uint32_t id, std::unordered_set<int>& out) const {
         if (id < slot.size() && slot[id] >= 0) {
             out.insert(slot[id]);
             return;
         }
         const auto found = merged.find(id);
-        if (found == merged.end()) return;
-        AddSlots(found->second.first, out);
-        AddSlots(found->second.second, out);
+        if (found != merged.end()) {
+            AddSlots(found->second.first, out);
+            AddSlots(found->second.second, out);
+            return;
+        }
+        const auto through = via.find(id);
+        if (through == via.end()) return;
+        for (const uint32_t read : through->second) AddSlots(read, out);
     }
 };
 

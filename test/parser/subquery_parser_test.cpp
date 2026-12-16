@@ -427,17 +427,39 @@ protected:
     }
 };
 
-TEST_F(SubqueryDatabaseTest, ThePlannerRefusesSubqueriesUntilTheyArePlanned) {
+TEST_F(SubqueryDatabaseTest, UncorrelatedSubqueriesPlanCorrelatedOnesWait) {
+    // An uncorrelated subquery plans: the query then fails only on reading t, which holds nothing.
+    const std::string unloaded = "55000 table 't' was created but never loaded";
+    struct Case {
+        std::string sql;
+        std::string run;
+    };
+    const Case planned[] = {
+        {"SELECT (SELECT 1)", "no error"},
+        {"SELECT a FROM t WHERE a IN (SELECT b FROM t)", unloaded},
+        {"SELECT a FROM t WHERE NOT EXISTS (SELECT 1)", unloaded},
+        {"SELECT a FROM t WHERE a > ALL (SELECT b FROM t)", unloaded},
+        {"SELECT CASE WHEN a = (SELECT 1) THEN 1 END FROM t", unloaded},
+        {"SELECT a FROM t GROUP BY a HAVING count(*) > (SELECT 1)", unloaded},
+        {"SELECT a FROM t ORDER BY (SELECT 1)", unloaded},
+        {"SELECT * FROM t x JOIN t y ON x.a IN (SELECT 1)", unloaded},
+        {"SELECT * FROM (SELECT a FROM t WHERE EXISTS (SELECT 1)) x", unloaded},
+        {"SELECT 1 UNION SELECT (SELECT 2)", "no error"},
+        {"WITH c AS (SELECT (SELECT 1)) SELECT * FROM c", "no error"},
+        {"SELECT DISTINCT ON ((SELECT 1)) a FROM t", unloaded},
+    };
+    for (const Case& c : planned) {
+        EXPECT_EQ(Run(c.sql), c.run) << c.sql;
+        EXPECT_EQ(Explain(c.sql), "no error") << c.sql;
+    }
+
+    // A correlated one, a VALUES row's and a GROUP BY output's wait.
     const std::string refused = "0A000 " + kOldText;
-    for (const std::string sql : {"SELECT (SELECT 1)", "SELECT a FROM t WHERE a IN (SELECT b FROM t)", "SELECT a FROM t WHERE NOT EXISTS (SELECT 1)",
-                                  "SELECT a FROM t WHERE a > ALL (SELECT b FROM t)", "SELECT CASE WHEN a = (SELECT 1) THEN 1 END FROM t",
-                                  "SELECT a FROM t GROUP BY a HAVING count(*) > (SELECT 1)", "SELECT a FROM t ORDER BY (SELECT 1)",
-                                  "SELECT * FROM t x JOIN t y ON x.a IN (SELECT 1)", "SELECT * FROM (SELECT a FROM t WHERE EXISTS (SELECT 1)) x",
-                                  "VALUES ((SELECT 1))", "SELECT 1 UNION SELECT (SELECT 2)", "WITH c AS (SELECT (SELECT 1)) SELECT * FROM c",
-                                  "SELECT DISTINCT ON ((SELECT 1)) a FROM t"}) {
+    for (const std::string sql : {"SELECT a FROM t x WHERE EXISTS (SELECT 1 FROM t WHERE t.b = x.a)", "SELECT (SELECT x.a) FROM t x", "VALUES ((SELECT 1))"}) {
         EXPECT_EQ(Run(sql), refused) << sql;
         EXPECT_EQ(Explain(sql), refused) << sql;
     }
+    EXPECT_EQ(Run("SELECT (SELECT 1) AS s, count(*) FROM t GROUP BY s"), "0A000 a subquery in GROUP BY isn't supported yet");
 
     // Names resolve first: a bad name outside the subquery is reported before it.
     EXPECT_EQ(Run("SELECT a FROM t WHERE nope IN (SELECT 1)"), "42703 column \"nope\" does not exist");

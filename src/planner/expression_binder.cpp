@@ -25,6 +25,14 @@ void ConvertLiteral(const Expression* column_side, Expression* literal_side, con
 
 }  // namespace
 
+Schema PairSchema(const PlanNode& join, JoinType type) {
+    const bool left_only = type == JoinType::SEMI || type == JoinType::ANTI || type == JoinType::MARK;
+    if (!left_only || join.children.size() != 2) return join.output_schema;
+    std::vector<Column> columns = join.children[0]->output_schema.GetColumns();
+    for (const Column& c : join.children[1]->output_schema.GetColumns()) columns.push_back(c);
+    return Schema(std::move(columns));
+}
+
 void BindExpression(Expression* expr, const Schema& schema) {
     if (expr == nullptr) return;
 
@@ -98,12 +106,20 @@ void BindPlan(PlanNode* node) {
         case PlanNodeType::FILTER:
             BindExpression(static_cast<FilterPlanNode*>(node)->predicate.get(), *child_schema);
             break;
-        case PlanNodeType::HASH_JOIN:
-            BindExpression(static_cast<HashJoinPlanNode*>(node)->join_predicate.get(), node->output_schema);
+        case PlanNodeType::HASH_JOIN: {
+            auto* join = static_cast<HashJoinPlanNode*>(node);
+            const Schema pair = PairSchema(*node, join->join_type);
+            BindExpression(join->join_predicate.get(), pair);
+            BindExpression(join->mark_null_predicate.get(), pair);
             break;
-        case PlanNodeType::NESTED_LOOP_JOIN:
-            BindExpression(static_cast<NestedLoopJoinPlanNode*>(node)->predicate.get(), node->output_schema);
+        }
+        case PlanNodeType::NESTED_LOOP_JOIN: {
+            auto* join = static_cast<NestedLoopJoinPlanNode*>(node);
+            const Schema pair = PairSchema(*node, join->join_type);
+            BindExpression(join->predicate.get(), pair);
+            BindExpression(join->mark_null_predicate.get(), pair);
             break;
+        }
         case PlanNodeType::AGGREGATE: {
             auto* agg = static_cast<AggregatePlanNode*>(node);
             for (auto& e : agg->group_by_exprs) BindExpression(e.get(), *child_schema);

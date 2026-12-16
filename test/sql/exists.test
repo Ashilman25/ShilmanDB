@@ -1,0 +1,287 @@
+# EXISTS and NOT EXISTS over subqueries that read nothing from the query around
+# them: as a WHERE term a semi or anti join on one row of the subquery, elsewhere
+# a TRUE or FALSE mark. Its select list is never computed.
+
+# In WHERE
+
+query u EXISTS over an empty table
+SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM e)
+---- 1
+0
+
+query u NOT EXISTS over an empty table
+SELECT count(*) FROM t WHERE NOT EXISTS (SELECT 1 FROM e)
+---- 1
+12
+
+query u EXISTS over rows
+SELECT count(*) FROM t WHERE EXISTS (SELECT * FROM u WHERE qty > 10)
+---- 1
+12
+
+query u NOT EXISTS over rows
+SELECT count(*) FROM t WHERE NOT EXISTS (SELECT * FROM u WHERE qty > 10)
+---- 1
+0
+
+query u EXISTS with LIMIT 0 inside
+SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u LIMIT 0)
+---- 1
+0
+
+query u EXISTS with ORDER BY and a positive LIMIT inside
+SELECT count(*) FROM t WHERE EXISTS (SELECT k FROM u ORDER BY name LIMIT 3)
+---- 1
+12
+
+query u EXISTS with OFFSET past every row
+SELECT count(*) FROM t WHERE EXISTS (SELECT k FROM u ORDER BY id OFFSET 10)
+---- 1
+0
+
+query u EXISTS with OFFSET short of the last row
+SELECT count(*) FROM t WHERE EXISTS (SELECT k FROM u ORDER BY id OFFSET 9)
+---- 1
+12
+
+query u EXISTS of an aggregate is always true
+SELECT count(*) FROM t WHERE EXISTS (SELECT count(*) FROM e)
+---- 1
+12
+
+query u EXISTS with GROUP BY and a HAVING no group passes
+SELECT EXISTS (SELECT k FROM u GROUP BY k HAVING count(*) > 2) AS e
+---- 1
+0
+
+query u EXISTS with GROUP BY and a HAVING a group passes
+SELECT EXISTS (SELECT k FROM u GROUP BY k HAVING count(*) > 1) AS e
+---- 1
+1
+
+query u EXISTS of GROUP BY with no aggregate
+SELECT count(*) FROM t WHERE EXISTS (SELECT k FROM e GROUP BY k)
+---- 1
+0
+
+query u EXISTS over a UNION of nothing
+SELECT EXISTS (SELECT k FROM e UNION SELECT k FROM e) AS e
+---- 1
+0
+
+query u EXISTS over a VALUES list
+SELECT count(*) FROM t WHERE EXISTS (VALUES (1))
+---- 1
+12
+
+query u EXISTS over DISTINCT ON
+SELECT EXISTS (SELECT DISTINCT ON (k) k, name FROM u ORDER BY k, name) AS e
+---- 1
+1
+
+query u EXISTS with a WITH query inside
+SELECT EXISTS (WITH c AS (SELECT k FROM u) SELECT 1 FROM c WHERE k > 6) AS e
+---- 1
+1
+
+query u EXISTS reading a WITH query of its level
+WITH c AS (SELECT k FROM u WHERE qty > 10) SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM c)
+---- 1
+12
+
+query u NOT EXISTS beside a join
+SELECT t.id, u.id FROM t, u WHERE t.id = u.id AND NOT EXISTS (SELECT 1 FROM e)
+---- 2
+10|10
+1|1
+2|2
+3|3
+4|4
+5|5
+6|6
+7|7
+8|8
+9|9
+
+query u EXISTS beside a LEFT join
+SELECT t.id, u.id FROM t LEFT JOIN u ON u.id = t.k WHERE EXISTS (SELECT 1 FROM w WHERE s = 'x')
+---- 2
+10|5
+11|2
+12|4
+1|1
+2|1
+3|2
+4|2
+5|3
+6|\N
+7|3
+8|4
+9|\N
+
+query u NOT over NOT EXISTS
+SELECT count(*) FROM t WHERE NOT (NOT EXISTS (SELECT 1 FROM e))
+---- 1
+0
+
+query u OR of a term and EXISTS
+SELECT id FROM t WHERE k IS NULL OR EXISTS (SELECT 1 FROM w WHERE s = 'zz')
+---- 1
+6
+9
+
+query u OR of a term and NOT EXISTS
+SELECT id FROM t WHERE k = 1 OR NOT EXISTS (SELECT 1 FROM w WHERE s = 'x')
+---- 1
+1
+2
+
+query u EXISTS in an inner join's ON
+SELECT t.id, u.id FROM t JOIN u ON u.k = t.k AND EXISTS (SELECT 1 FROM w WHERE s = 'x')
+---- 2
+10|5
+11|2
+11|3
+12|10
+1|1
+1|7
+2|1
+2|7
+3|2
+3|3
+4|2
+4|3
+5|4
+5|8
+7|4
+7|8
+8|10
+
+query u NOT EXISTS in an inner join's ON
+SELECT t.id, u.id FROM t JOIN u ON u.k = t.k AND NOT EXISTS (SELECT 1 FROM w WHERE s = 'x')
+---- 2
+
+# Its select list
+
+query u SELECT NULL
+SELECT EXISTS (SELECT NULL) AS e
+---- 1
+1
+
+query u a select list that would divide by zero, no FROM
+SELECT EXISTS (SELECT 1 / 0) AS e
+---- 1
+1
+
+query u a select list that would divide by zero, with FROM
+SELECT EXISTS (SELECT 1 / (k - k) FROM u) AS e
+---- 1
+1
+
+query u any width
+SELECT EXISTS (SELECT 1, 2) AS e
+---- 1
+1
+
+# As values
+
+query u EXISTS in the select list
+SELECT id, EXISTS (SELECT 1 FROM w WHERE s = 'x') AS e FROM t
+---- 2
+10|1
+11|1
+12|1
+1|1
+2|1
+3|1
+4|1
+5|1
+6|1
+7|1
+8|1
+9|1
+
+query u NOT EXISTS in the select list
+SELECT id, NOT EXISTS (SELECT 1 FROM w WHERE s = 'x') AS e FROM t WHERE id < 4
+---- 2
+1|0
+2|0
+3|0
+
+query u EXISTS in a CASE
+SELECT id, CASE WHEN EXISTS (SELECT 1 FROM w WHERE s = 'q') THEN 'y' ELSE 'n' END AS e FROM t
+---- 2
+10|n
+11|n
+12|n
+1|n
+2|n
+3|n
+4|n
+5|n
+6|n
+7|n
+8|n
+9|n
+
+query u EXISTS in a grouped select list
+SELECT k, count(*), EXISTS (SELECT 1 FROM e) AS e FROM t GROUP BY k
+---- 3
+1|2|0
+2|3|0
+3|2|0
+4|2|0
+5|1|0
+\N|2|0
+
+# In HAVING
+
+query u EXISTS in HAVING
+SELECT k, count(*) FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM w WHERE s = 'x')
+---- 2
+1|2
+2|3
+3|2
+4|2
+5|1
+\N|2
+
+query u NOT EXISTS in HAVING
+SELECT k, count(*) FROM t GROUP BY k HAVING NOT EXISTS (SELECT 1 FROM w WHERE s = 'x')
+---- 2
+
+query u EXISTS beside an aggregate term in HAVING
+SELECT k FROM t GROUP BY k HAVING count(*) > 1 AND EXISTS (SELECT 1 FROM w WHERE s = 'x')
+---- 1
+1
+2
+3
+4
+\N
+
+query u EXISTS with DISTINCT around it
+SELECT DISTINCT k, EXISTS (SELECT 1 FROM w WHERE k = 5) AS e FROM t
+---- 2
+1|1
+2|1
+3|1
+4|1
+5|1
+\N|1
+
+query u EXISTS in ORDER BY
+SELECT id FROM t WHERE id < 4 ORDER BY EXISTS (SELECT 1 FROM e), id
+---- 1
+1
+2
+3
+
+# What the dropped select list would have refused
+
+error 42803 an ungrouped column in a dropped select list
+differs 12-later answers: EXISTS drops its select list and GROUP BY before they're checked
+SELECT count(*) FROM t WHERE EXISTS (SELECT k FROM u GROUP BY name)
+
+error 42883 a type error in a dropped select list
+differs 12-later answers: EXISTS drops its select list before it's typed
+SELECT id FROM t WHERE EXISTS (SELECT name + 1 FROM u)

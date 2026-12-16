@@ -1,0 +1,289 @@
+# Scalar subqueries that read nothing from the query around them: a join against
+# the subquery's rows that gives NULL when it has none and 21000 once an outer
+# row meets a second. Placed where what the term around it reads is.
+
+# One value
+
+query u no row is NULL
+SELECT (SELECT k FROM e) AS s
+---- 1
+\N
+
+query u one row
+SELECT (SELECT max(id) FROM u) AS s
+---- 1
+10
+
+error 21000 two rows
+SELECT (SELECT k FROM w) AS s
+
+error 42601 two columns
+SELECT (SELECT 1, 2) AS s
+
+query u a star of one column
+SELECT (SELECT * FROM (SELECT max(k) FROM u) x) AS s
+---- 1
+7
+
+error 42601 a star of two columns
+SELECT (SELECT * FROM w LIMIT 1) AS s
+
+query u DISTINCT inside
+SELECT (SELECT DISTINCT k FROM u WHERE k = 1) AS s
+---- 1
+1
+
+query u a UNION of one row
+SELECT (SELECT 1 UNION SELECT 1) AS s
+---- 1
+1
+
+error 21000 a UNION ALL of two rows
+SELECT (SELECT 1 UNION ALL SELECT 1) AS s
+
+query u arithmetic over no row
+SELECT 1 + (SELECT k FROM e) AS s
+---- 1
+\N
+
+query u subqueries on both sides of a comparison
+SELECT (SELECT 1) = (SELECT 1) AS s
+---- 1
+1
+
+query u nested
+SELECT (SELECT (SELECT max(k) FROM w) + max(qty) FROM u) AS s
+---- 1
+17
+
+error 22012 division by zero with no FROM
+SELECT (SELECT 1 / 0) AS s
+
+query u division by zero over no row
+SELECT (SELECT 1 / (k - k) FROM e) AS s
+---- 1
+\N
+
+query u counts with no FROM
+SELECT (SELECT count(*) FROM t WHERE k IS NULL) AS s, (SELECT count(*) FROM v WHERE k IS NULL) AS z
+---- 2
+2|3
+
+# In WHERE
+
+query u over an aggregate
+SELECT id FROM t WHERE k = (SELECT min(k) + 3 FROM u)
+---- 1
+12
+8
+
+error 21000 over two rows
+SELECT id FROM t WHERE k = (SELECT k FROM u)
+
+query u over two rows, but no outer row
+SELECT k FROM e WHERE k = (SELECT k FROM u)
+---- 1
+
+query u over two rows, every outer row dropped by an earlier term
+SELECT id FROM t WHERE id > 100 AND k = (SELECT k FROM u)
+---- 1
+
+query u over no row
+SELECT id FROM t WHERE k = (SELECT k FROM e)
+---- 1
+
+query u a term reading two tables
+SELECT t.id, u.id FROM t JOIN u ON u.k = t.k WHERE t.m + u.price > (SELECT max(price) FROM u)
+---- 2
+10|5
+8|10
+
+query u a term reading no column
+SELECT id FROM t WHERE (SELECT count(*) FROM w) = 6 AND id < 4
+---- 1
+1
+2
+3
+
+query u under a false term
+SELECT id FROM t WHERE false AND (SELECT 1 / 0) = 1
+---- 1
+
+query u under OR
+SELECT id FROM t WHERE id = 6 OR k > (SELECT avg(qty) FROM u)
+---- 1
+6
+
+query u over a padded table
+SELECT t.id, u.id FROM t LEFT JOIN u ON u.id = t.k WHERE u.qty < (SELECT avg(qty) FROM u)
+---- 2
+11|2
+12|4
+3|2
+4|2
+8|4
+
+query u in an inner join's ON
+SELECT t.id, u.id FROM t JOIN u ON u.k = t.k AND u.qty > (SELECT avg(qty) FROM u)
+---- 2
+10|5
+11|3
+12|10
+3|3
+4|3
+5|8
+7|8
+8|10
+
+# Grouped
+
+query u in HAVING
+SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > (SELECT count(*) FROM w WHERE k = 4)
+---- 2
+1|2
+2|3
+3|2
+4|2
+\N|2
+
+query u TPC-H Q11's shape: HAVING against a share of a total
+SELECT grp, sum(amt) FROM p GROUP BY grp HAVING sum(amt) > (SELECT sum(amt) * 0.15 FROM p)
+---- 2
+3|56.25
+4|71.25
+5|70.00
+
+query u in a grouped select list
+SELECT k, count(*), (SELECT max(qty) FROM u) AS m FROM t GROUP BY k
+---- 3
+1|2|12
+2|3|12
+3|2|12
+4|2|12
+5|1|12
+\N|2|12
+
+query u inside an aggregate
+SELECT sum((SELECT max(qty) FROM u)) FROM t
+---- 1
+144
+
+query u beside an aggregate with no GROUP BY
+SELECT count(*), (SELECT max(qty) FROM u) AS m FROM t WHERE k > 100
+---- 2
+0|12
+
+query u grouped by a subquery's output
+differs 12-later 0A000: a GROUP BY naming a subquery's output isn't built
+SELECT (SELECT max(k) FROM w) AS s, count(*) FROM t GROUP BY s
+---- 2
+5|12
+
+# Other places
+
+query o in ORDER BY
+SELECT id FROM t WHERE id < 6 ORDER BY (SELECT max(k) FROM u), id
+---- 1
+1
+2
+3
+4
+5
+
+query u in a CASE branch taken
+SELECT id, CASE WHEN id < 3 THEN (SELECT max(qty) FROM u) ELSE 0 END AS c FROM t
+---- 2
+10|0
+11|0
+12|0
+1|12
+2|12
+3|0
+4|0
+5|0
+6|0
+7|0
+8|0
+9|0
+
+query u two rows under a CASE branch never taken
+differs 12-later 21000: the SINGLE join sits below the CASE
+SELECT id, CASE WHEN id < 0 THEN (SELECT k FROM w) END AS c FROM t
+---- 2
+10|\N
+11|\N
+12|\N
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+
+query u in a set operation's branches
+SELECT (SELECT max(k) FROM u) UNION SELECT (SELECT min(k) FROM u)
+---- 1
+1
+7
+
+query u in a derived table
+SELECT s FROM (SELECT (SELECT max(qty) FROM u) AS s FROM t WHERE id < 3) x
+---- 1
+12
+12
+
+query u in a WITH query
+WITH c AS (SELECT (SELECT max(qty) FROM u) AS s) SELECT s FROM c
+---- 1
+12
+
+query u reading a WITH query of its level
+WITH c AS (SELECT k, qty FROM u) SELECT id FROM t WHERE k = (SELECT max(k) FROM c WHERE qty < 4)
+---- 1
+
+query u TPC-H Q15's shape: a WITH query read in FROM and in the subquery
+WITH rev AS (SELECT grp, sum(amt) AS total FROM p GROUP BY grp) SELECT grp, total FROM rev WHERE total = (SELECT max(total) FROM rev)
+---- 2
+4|71.25
+
+query u in a VALUES row
+differs 12-later 0A000: a subquery in a VALUES row isn't built
+VALUES ((SELECT max(id) FROM t), (SELECT min(name) FROM u))
+---- 2
+12|apple
+
+query u DISTINCT ON a subquery, ORDER BY the same subquery
+differs 12-later 42P10: two subqueries written alike are never one expression here
+SELECT DISTINCT ON ((SELECT 1)) k FROM t ORDER BY (SELECT 1), k
+---- 1
+1
+
+query u DISTINCT ON a subquery
+SELECT DISTINCT ON ((SELECT 1)) (SELECT 2) AS s FROM t
+---- 1
+2
+
+# A subquery's own rows
+
+query u dividing by zero on its rows, no outer row
+differs 12-later 22012: the subquery reads its rows before an outer row needs them
+SELECT (SELECT 1 / (k - k) FROM u) AS s FROM e
+---- 1
+
+query u dividing by zero on its rows, every outer row filtered first
+differs 12-later 22012: the subquery reads its rows before an outer row needs them
+SELECT id FROM t WHERE id > 100 AND k = (SELECT 1 / (qty - qty) FROM u)
+---- 1
+
+query u a constant error in its WHERE, under a false term
+differs 12-later 22012: the subquery is planned before the false term drops it
+SELECT id FROM t WHERE false AND k = (SELECT k FROM u WHERE 1 / 0 = 1)
+---- 1
+
+query u two rows in the select list, under LIMIT 0
+differs 12-later 21000: the select list's subquery joins below the sort and limit
+SELECT k, (SELECT k FROM w) AS z FROM t ORDER BY k LIMIT 0
+---- 2

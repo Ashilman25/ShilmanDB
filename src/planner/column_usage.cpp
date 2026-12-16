@@ -1,4 +1,5 @@
 #include "planner/column_usage.hpp"
+#include "planner/expression_binder.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -111,12 +112,20 @@ std::vector<uint32_t> ColumnsReadBy(const PlanNode& node) {
                 for (const auto& e : static_cast<const DistinctOnPlanNode&>(node).on_exprs) CollectColumns(e.get(), *child_schema, out);
             }
             break;
-        case PlanNodeType::HASH_JOIN:
-            CollectColumns(static_cast<const HashJoinPlanNode&>(node).join_predicate.get(), node.output_schema, out);
+        case PlanNodeType::HASH_JOIN: {
+            const auto& join = static_cast<const HashJoinPlanNode&>(node);
+            const Schema pair = PairSchema(node, join.join_type);
+            CollectColumns(join.join_predicate.get(), pair, out);
+            CollectColumns(join.mark_null_predicate.get(), pair, out);
             break;
-        case PlanNodeType::NESTED_LOOP_JOIN:
-            CollectColumns(static_cast<const NestedLoopJoinPlanNode&>(node).predicate.get(), node.output_schema, out);
+        }
+        case PlanNodeType::NESTED_LOOP_JOIN: {
+            const auto& join = static_cast<const NestedLoopJoinPlanNode&>(node);
+            const Schema pair = PairSchema(node, join.join_type);
+            CollectColumns(join.predicate.get(), pair, out);
+            CollectColumns(join.mark_null_predicate.get(), pair, out);
             break;
+        }
         case PlanNodeType::MATERIALIZE:
             // The buffer keeps every column of its definition.
             for (uint32_t c = 0; child_schema && c < child_schema->GetColumnCount(); ++c) out.push_back(c);
@@ -153,6 +162,7 @@ std::vector<Source> CheckReads(const PlanNode& node, std::vector<UnlistedRead>& 
 
     const size_t width = node.output_schema.GetColumnCount();
     std::vector<Source> sources(width);
+    std::vector<Source> pair;  // a join's predicate reads a pair
     switch (node.type) {
         case PlanNodeType::SEQ_SCAN:
         case PlanNodeType::INDEX_SCAN:
@@ -166,10 +176,17 @@ std::vector<Source> CheckReads(const PlanNode& node, std::vector<UnlistedRead>& 
             break;
         case PlanNodeType::HASH_JOIN:
         case PlanNodeType::NESTED_LOOP_JOIN:
-            // Left columns, then right, as BuildJoinSchema lays them out.
+            // Left columns, then right, as BuildJoinSchema lays them out. SEMI and ANTI
+            // hand up the left's alone, MARK the left's and its mark.
             if (below.size() == 2) {
-                sources = below[0];
-                sources.insert(sources.end(), below[1].begin(), below[1].end());
+                pair = below[0];
+                pair.insert(pair.end(), below[1].begin(), below[1].end());
+                const JoinType type = node.type == PlanNodeType::HASH_JOIN ? static_cast<const HashJoinPlanNode&>(node).join_type : static_cast<const NestedLoopJoinPlanNode&>(node).join_type;
+                if (type == JoinType::SEMI || type == JoinType::ANTI || type == JoinType::MARK) {
+                    std::copy(below[0].begin(), below[0].begin() + static_cast<std::ptrdiff_t>(std::min(width, below[0].size())), sources.begin());
+                } else {
+                    sources = pair;
+                }
             }
             break;
         case PlanNodeType::MATERIALIZE:
@@ -186,7 +203,7 @@ std::vector<Source> CheckReads(const PlanNode& node, std::vector<UnlistedRead>& 
 
     // Joins read their own combined row; the others read their child's.
     const bool is_join = node.type == PlanNodeType::HASH_JOIN || node.type == PlanNodeType::NESTED_LOOP_JOIN;
-    const std::vector<Source>* input = is_join ? &sources : (below.empty() ? nullptr : &below[0]);
+    const std::vector<Source>* input = is_join ? &pair : (below.empty() ? nullptr : &below[0]);
     if (input == nullptr) return sources;
 
     for (const uint32_t idx : ColumnsReadBy(node)) {

@@ -1,0 +1,254 @@
+# ANY, SOME and ALL over subqueries that read nothing from the query around them,
+# with Postgres's NULL rules: x over {1, 2, 2}, {1, 2, 2, NULL} and nothing, for x
+# in 0, 1, 2, 3 and NULL. = ANY is IN and <> ALL NOT IN; the rest read the
+# subquery's min, max and counts.
+
+# Each comparison as a value
+
+query u =
+SELECT x, x = ANY (SELECT k FROM w WHERE k < 3) AS a, x = ALL (SELECT k FROM w WHERE k < 3) AS b, x = ANY (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS c, x = ALL (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS d, x = ANY (SELECT k FROM e) AS e, x = ALL (SELECT k FROM e) AS f FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 7
+0|0|0|\N|0|0|1
+1|1|0|1|0|0|1
+2|1|0|1|0|0|1
+3|0|0|\N|0|0|1
+\N|\N|\N|\N|\N|0|1
+
+query u <>
+SELECT x, x <> ANY (SELECT k FROM w WHERE k < 3) AS a, x <> ALL (SELECT k FROM w WHERE k < 3) AS b, x <> ANY (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS c, x <> ALL (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS d, x <> ANY (SELECT k FROM e) AS e, x <> ALL (SELECT k FROM e) AS f FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 7
+0|1|1|1|\N|0|1
+1|1|0|1|0|0|1
+2|1|0|1|0|0|1
+3|1|1|1|\N|0|1
+\N|\N|\N|\N|\N|0|1
+
+query u <
+SELECT x, x < ANY (SELECT k FROM w WHERE k < 3) AS a, x < ALL (SELECT k FROM w WHERE k < 3) AS b, x < ANY (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS c, x < ALL (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS d, x < ANY (SELECT k FROM e) AS e, x < ALL (SELECT k FROM e) AS f FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 7
+0|1|1|1|\N|0|1
+1|1|0|1|0|0|1
+2|0|0|\N|0|0|1
+3|0|0|\N|0|0|1
+\N|\N|\N|\N|\N|0|1
+
+query u <=
+SELECT x, x <= ANY (SELECT k FROM w WHERE k < 3) AS a, x <= ALL (SELECT k FROM w WHERE k < 3) AS b, x <= ANY (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS c, x <= ALL (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS d, x <= ANY (SELECT k FROM e) AS e, x <= ALL (SELECT k FROM e) AS f FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 7
+0|1|1|1|\N|0|1
+1|1|1|1|\N|0|1
+2|1|0|1|0|0|1
+3|0|0|\N|0|0|1
+\N|\N|\N|\N|\N|0|1
+
+query u >
+SELECT x, x > ANY (SELECT k FROM w WHERE k < 3) AS a, x > ALL (SELECT k FROM w WHERE k < 3) AS b, x > ANY (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS c, x > ALL (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS d, x > ANY (SELECT k FROM e) AS e, x > ALL (SELECT k FROM e) AS f FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 7
+0|0|0|\N|0|0|1
+1|0|0|\N|0|0|1
+2|1|0|1|0|0|1
+3|1|1|1|\N|0|1
+\N|\N|\N|\N|\N|0|1
+
+query u >=
+SELECT x, x >= ANY (SELECT k FROM w WHERE k < 3) AS a, x >= ALL (SELECT k FROM w WHERE k < 3) AS b, x >= ANY (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS c, x >= ALL (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS d, x >= ANY (SELECT k FROM e) AS e, x >= ALL (SELECT k FROM e) AS f FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 7
+0|0|0|\N|0|0|1
+1|1|0|1|0|0|1
+2|1|1|1|\N|0|1
+3|1|1|1|\N|0|1
+\N|\N|\N|\N|\N|0|1
+
+query u != and SOME
+SELECT x, x != ALL (SELECT k FROM w WHERE k < 3) AS a, x = SOME (SELECT k FROM w WHERE k < 3) AS b, x > SOME (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS c FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 4
+0|1|0|\N
+1|0|1|\N
+2|0|1|1
+3|1|0|1
+\N|\N|\N|\N
+
+query u NOT over = ANY
+SELECT x, NOT (x = ANY (SELECT k FROM w WHERE k < 3 OR k IS NULL)) AS n FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 2
+0|\N
+1|0
+2|0
+3|\N
+\N|\N
+
+query u NOT over > ALL
+SELECT x, NOT (x > ALL (SELECT k FROM w WHERE k < 3 OR k IS NULL)) AS n FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 2
+0|1
+1|1
+2|1
+3|\N
+\N|\N
+
+# In WHERE
+
+query u > ANY
+SELECT id FROM t WHERE k > ANY (SELECT k FROM w)
+---- 1
+10
+11
+12
+3
+4
+5
+7
+8
+
+query u > ALL with a NULL in the subquery
+SELECT id FROM t WHERE k > ALL (SELECT k FROM w)
+---- 1
+
+query u > ALL with no NULL in the subquery
+SELECT id FROM t WHERE k > ALL (SELECT k FROM w WHERE k IS NOT NULL)
+---- 1
+
+query u NOT over < ANY
+SELECT id FROM t WHERE NOT (k < ANY (SELECT k FROM w WHERE k IS NOT NULL))
+---- 1
+10
+
+query u = ALL
+SELECT id FROM t WHERE k = ALL (SELECT k FROM w WHERE k = 2)
+---- 1
+11
+3
+4
+
+query u <> ANY
+SELECT id FROM t WHERE k <> ANY (SELECT k FROM w WHERE k = 2)
+---- 1
+1
+10
+12
+2
+5
+7
+8
+
+query u an ordering ALL over no row keeps NULLs too
+SELECT id, m FROM t WHERE m > ALL (SELECT price FROM u WHERE k = 99)
+---- 2
+10|1.50
+11|3.00
+12|-0.50
+1|1.50
+2|2.25
+3|3.00
+4|\N
+5|-1.25
+6|4.75
+7|0.00
+8|9.99
+9|\N
+
+query u = ANY vs IN, counted
+SELECT (SELECT count(*) FROM t WHERE k = ANY (SELECT k FROM v)) AS any_, (SELECT count(*) FROM t WHERE k IN (SELECT k FROM v)) AS in_
+---- 2
+9|9
+
+query u <> ALL vs NOT IN, counted
+SELECT (SELECT count(*) FROM t WHERE k <> ALL (SELECT k FROM w WHERE k IS NOT NULL)) AS all_, (SELECT count(*) FROM t WHERE k NOT IN (SELECT k FROM w WHERE k IS NOT NULL)) AS not_in, (SELECT count(*) FROM t WHERE k <> ALL (SELECT k FROM w)) AS all_null
+---- 3
+2|2|0
+
+query u text < ANY
+SELECT id FROM t WHERE name < ANY (SELECT name FROM u WHERE k = 1)
+---- 1
+1
+10
+11
+12
+
+query u numeric >= ALL
+SELECT id FROM t WHERE m >= ALL (SELECT price FROM u WHERE price < 3)
+---- 1
+11
+2
+3
+6
+8
+
+query u date < ANY
+SELECT id FROM t WHERE d < ANY (SELECT ship FROM u WHERE qty > 8)
+---- 1
+1
+11
+12
+2
+3
+4
+6
+7
+
+query u ANY over a UNION
+SELECT id FROM t WHERE k > ANY (SELECT k FROM w WHERE k = 4 UNION SELECT 3)
+---- 1
+10
+12
+8
+
+query u x an expression
+SELECT id FROM t WHERE k * 2 >= ALL (SELECT k FROM w WHERE k IS NOT NULL)
+---- 1
+10
+12
+5
+7
+8
+
+query u ANY beside a join
+SELECT t.id, u.id FROM t JOIN u ON t.id = u.id WHERE t.k + u.qty < ANY (SELECT qty FROM u WHERE qty > 8)
+---- 2
+10|10
+1|1
+2|2
+3|3
+4|4
+7|7
+
+query u ANY in an inner join's ON
+SELECT t.id, u.id FROM t JOIN u ON t.id = u.id AND u.qty > ALL (SELECT k FROM w WHERE k IS NOT NULL)
+---- 2
+10|10
+3|3
+5|5
+8|8
+
+query u ANY over two or more rows is no scalar
+SELECT 1 = ANY (SELECT k FROM v) AS a
+---- 1
+1
+
+# Grouped
+
+query u ALL in HAVING
+SELECT k FROM t GROUP BY k HAVING count(*) >= ALL (SELECT count(*) FROM t GROUP BY k)
+---- 1
+2
+
+query u ANY of a group key in the select list
+SELECT k, k > ANY (SELECT k FROM w) AS a FROM t GROUP BY k
+---- 2
+1|\N
+2|1
+3|1
+4|1
+5|1
+\N|\N
+
+query u ANY inside an aggregate
+SELECT sum(CASE WHEN k > ANY (SELECT k FROM w) THEN 1 ELSE 0 END) FROM t
+---- 1
+8
+
+error 42601 ANY with two columns
+SELECT 1 = ANY (SELECT 1, 2) AS a
+
+error 42883 = ANY of a number and text
+SELECT id FROM t WHERE id = ANY (SELECT name FROM u)

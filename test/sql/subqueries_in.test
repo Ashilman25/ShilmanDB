@@ -1,0 +1,548 @@
+# IN, NOT IN, = ANY and <> ALL over subqueries that read nothing from the query
+# around them. As a WHERE term a semi or anti join, NOT IN with Postgres's NULL
+# rules; as a value TRUE, FALSE or NULL.
+
+# In WHERE
+
+query u IN
+SELECT id FROM t WHERE k IN (SELECT k FROM u)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+7
+8
+
+query u NOT IN with no NULL in the subquery drops NULL keys outside
+SELECT id FROM t WHERE k NOT IN (SELECT k FROM u)
+---- 1
+
+query u NOT IN with a NULL in the subquery keeps nothing
+SELECT id FROM t WHERE k NOT IN (SELECT k FROM v)
+---- 1
+
+query u NOT IN with the NULL filtered out
+SELECT id FROM t WHERE k NOT IN (SELECT k FROM v WHERE k IS NOT NULL)
+---- 1
+10
+
+query u NOT IN over no row keeps every row, NULL keys too
+SELECT id, k FROM t WHERE k NOT IN (SELECT k FROM e)
+---- 2
+10|5
+11|2
+12|4
+1|1
+2|1
+3|2
+4|2
+5|3
+6|\N
+7|3
+8|4
+9|\N
+
+query u IN keeps each outer row once
+SELECT count(*) FROM t WHERE k IN (SELECT k FROM v)
+---- 1
+9
+
+query u integer IN bigint
+SELECT id FROM t WHERE id IN (SELECT b FROM t)
+---- 1
+12
+7
+
+query u numeric IN integer
+SELECT id FROM t WHERE m IN (SELECT qty FROM u)
+---- 1
+11
+3
+7
+
+query u text IN
+SELECT id FROM t WHERE name IN (SELECT name FROM u)
+---- 1
+1
+11
+2
+3
+7
+8
+
+query u date IN
+SELECT id FROM t WHERE d IN (SELECT ship FROM u)
+---- 1
+7
+
+query u IN with ORDER BY and LIMIT inside
+SELECT id FROM t WHERE k IN (SELECT k FROM u ORDER BY id LIMIT 2)
+---- 1
+1
+11
+2
+3
+4
+
+query u IN over a UNION
+SELECT id FROM t WHERE k IN (SELECT k FROM v UNION SELECT k FROM w)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+7
+8
+
+query u IN over an aggregate subquery
+SELECT id FROM t WHERE k IN (SELECT max(k) FROM u GROUP BY name)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+7
+8
+
+query u TPC-H Q18's shape: IN over groups that pass a HAVING
+SELECT grp, count(*) FROM p WHERE grp IN (SELECT grp FROM p GROUP BY grp HAVING sum(amt) > 60) GROUP BY grp
+---- 2
+4|7
+5|7
+
+query u TPC-H Q16's shape: NOT IN where neither side can be NULL
+SELECT id FROM u WHERE k NOT IN (SELECT id FROM u WHERE name LIKE '%an%')
+---- 1
+1
+10
+2
+3
+4
+6
+7
+8
+
+query u IN beside a join
+SELECT t.id, w.s FROM t, w WHERE t.k = w.k AND t.id IN (SELECT id FROM u WHERE qty > 4)
+---- 2
+10|e
+1|a
+3|b
+3|x
+8|\N
+
+query u NOT IN through a join
+SELECT t.id, u.id FROM t JOIN u ON t.id = u.id WHERE u.k NOT IN (SELECT k FROM w WHERE k IS NOT NULL)
+---- 2
+4|4
+6|6
+8|8
+9|9
+
+query u IN over a LEFT join's padded side
+SELECT t.id, u.name FROM t LEFT JOIN u ON u.id = t.k WHERE u.k IN (SELECT k FROM w)
+---- 2
+10|mango
+11|kiwi
+1|apple
+2|apple
+3|kiwi
+4|kiwi
+5|cherry
+7|cherry
+
+query u NOT IN over a LEFT join's padded side
+SELECT t.id FROM t LEFT JOIN u ON u.id = t.k + 5 WHERE u.k NOT IN (SELECT k FROM e)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+6
+7
+8
+9
+
+query u IN whose x isn't a column
+SELECT id FROM t WHERE k + 1 IN (SELECT k FROM w)
+---- 1
+1
+12
+2
+5
+7
+8
+
+query u NOT IN whose x isn't a column, a NULL in the subquery
+SELECT id FROM t WHERE k + 1 NOT IN (SELECT k FROM w)
+---- 1
+
+query u NOT IN whose x isn't a column, no NULL in the subquery
+SELECT id FROM t WHERE k + 1 NOT IN (SELECT k FROM w WHERE k IS NOT NULL)
+---- 1
+10
+11
+3
+4
+
+query u NOT over IN
+SELECT id FROM t WHERE NOT (k IN (SELECT k FROM w WHERE k IS NOT NULL))
+---- 1
+5
+7
+
+query u = ANY as IN
+SELECT id FROM t WHERE k = ANY (SELECT k FROM w)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+8
+
+query u <> ALL as NOT IN
+SELECT id FROM t WHERE k <> ALL (SELECT k FROM w WHERE k IS NOT NULL)
+---- 1
+5
+7
+
+query u <> ALL with a NULL in the subquery
+SELECT id FROM t WHERE k <> ALL (SELECT k FROM w)
+---- 1
+
+query u IN under OR
+SELECT id FROM t WHERE id = 6 OR k IN (SELECT k FROM w WHERE k > 3)
+---- 1
+10
+12
+6
+8
+
+query u NOT IN under OR
+SELECT id FROM t WHERE id = 6 OR k NOT IN (SELECT k FROM w WHERE k IS NOT NULL)
+---- 1
+5
+6
+7
+
+query u IN in an inner join's ON
+SELECT t.id, u.id FROM t JOIN u ON u.id = t.id AND t.k IN (SELECT k FROM w)
+---- 2
+10|10
+1|1
+2|2
+3|3
+4|4
+8|8
+
+query u IN with a scalar subquery on the left
+SELECT id FROM t WHERE (SELECT min(k) FROM u) IN (SELECT k FROM w) AND id < 3
+---- 1
+1
+2
+
+# Grouped
+
+query u IN in HAVING
+SELECT k, count(*) FROM t GROUP BY k HAVING k IN (SELECT k FROM u WHERE qty > 5)
+---- 2
+2|3
+3|2
+4|2
+5|1
+
+query u NOT IN in HAVING
+SELECT k, count(*) FROM t GROUP BY k HAVING k NOT IN (SELECT k FROM u WHERE qty > 5)
+---- 2
+1|2
+
+query u IN over an aggregate in HAVING
+SELECT k FROM t GROUP BY k HAVING count(*) IN (SELECT k FROM w)
+---- 1
+1
+3
+4
+5
+\N
+
+query u IN of a group key in the select list
+SELECT k, k IN (SELECT k FROM w) AS i FROM t GROUP BY k
+---- 2
+1|1
+2|1
+3|\N
+4|1
+5|1
+\N|\N
+
+# As values
+
+query u IN and NOT IN over a subquery holding a NULL
+SELECT x, x IN (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS i, x NOT IN (SELECT k FROM w WHERE k < 3 OR k IS NULL) AS n FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 3
+0|\N|\N
+1|1|0
+2|1|0
+3|\N|\N
+\N|\N|\N
+
+query u IN and NOT IN over no row
+SELECT x, x IN (SELECT k FROM e) AS i, x NOT IN (SELECT k FROM e) AS n FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 3
+0|0|1
+1|0|1
+2|0|1
+3|0|1
+\N|0|1
+
+query u IN and NOT IN over only NULL
+SELECT x, x IN (SELECT k FROM w WHERE k IS NULL) AS i, x NOT IN (SELECT k FROM w WHERE k IS NULL) AS n FROM (VALUES (0), (1), (2), (3), (NULL)) AS xs (x)
+---- 3
+0|\N|\N
+1|\N|\N
+2|\N|\N
+3|\N|\N
+\N|\N|\N
+
+query u IN in the select list
+SELECT id, k, k IN (SELECT k FROM w) AS in_w FROM t
+---- 3
+10|5|1
+11|2|1
+12|4|1
+1|1|1
+2|1|1
+3|2|1
+4|2|1
+5|3|\N
+6|\N|\N
+7|3|\N
+8|4|1
+9|\N|\N
+
+query u IN whose x isn't a column, in the select list
+SELECT id, k * 2 IN (SELECT k FROM w) AS i FROM t
+---- 2
+10|\N
+11|1
+12|\N
+1|1
+2|1
+3|1
+4|1
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+
+query u IN under CASE
+SELECT id, CASE WHEN k IN (SELECT k FROM u) THEN 'y' ELSE 'n' END AS c FROM t
+---- 2
+10|y
+11|y
+12|y
+1|y
+2|y
+3|y
+4|y
+5|y
+6|n
+7|y
+8|y
+9|n
+
+query u NULL IN
+SELECT NULL IN (SELECT k FROM w WHERE k IS NOT NULL) AS s
+---- 1
+\N
+
+query u a constant IN, no FROM
+SELECT 1 IN (SELECT k FROM w) AS a, 3 IN (SELECT k FROM w) AS b, 3 NOT IN (SELECT k FROM w WHERE k IS NOT NULL) AS c
+---- 3
+1|\N|1
+
+query u IN inside an aggregate
+SELECT sum(CASE WHEN k IN (SELECT k FROM w) THEN 1 ELSE 0 END) FROM t
+---- 1
+8
+
+query o IN in ORDER BY
+SELECT id FROM t WHERE id < 6 ORDER BY k IN (SELECT k FROM w WHERE k <> 1), id
+---- 1
+1
+2
+5
+3
+4
+
+error 42601 IN with two columns
+SELECT id FROM t WHERE k IN (SELECT k, name FROM u)
+
+error 42883 IN of a number and text
+SELECT id FROM t WHERE k IN (SELECT name FROM u)
+
+# With other joins
+
+query u IN and NOT IN on different tables
+SELECT t.id, u.id FROM t JOIN u ON t.id = u.id WHERE t.k IN (SELECT k FROM w) AND u.qty NOT IN (SELECT k FROM w WHERE k IS NOT NULL)
+---- 2
+10|10
+2|2
+3|3
+8|8
+
+query u IN over a FULL join's side
+SELECT v.k AS vk, w.k AS wk FROM v FULL JOIN w ON v.k = w.k WHERE v.k IN (SELECT k FROM u)
+---- 2
+1|1
+1|1
+2|2
+2|2
+2|2
+2|2
+2|2
+2|2
+3|\N
+4|4
+
+query u NOT IN over a FULL join's side, a NULL kept by an empty subquery
+SELECT v.k AS vk, w.s AS ws FROM v FULL JOIN w ON v.k = w.k WHERE w.k NOT IN (SELECT k FROM e)
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+2|x
+2|x
+2|x
+3|\N
+4|\N
+\N|\N
+\N|\N
+\N|\N
+\N|\N
+\N|e
+
+query u IN in an inner ON inside a FULL join's left side
+SELECT t.id, v.s FROM t JOIN u ON t.id = u.id AND u.k IN (SELECT k FROM w WHERE k > 1) FULL JOIN v ON v.k = t.k
+---- 2
+10|\N
+2|a
+2|a
+3|b
+3|b
+3|b
+5|c
+\N|\N
+\N|\N
+\N|\N
+\N|d
+
+query u IN on a table joined after a LEFT join
+SELECT t.id, u.id, w.s FROM t LEFT JOIN u ON u.id = t.k JOIN w ON w.k = t.k WHERE w.k IN (SELECT k FROM v)
+---- 3
+11|2|b
+11|2|x
+12|4|\N
+1|1|a
+2|1|a
+3|2|b
+3|2|x
+4|2|b
+4|2|x
+8|4|\N
+
+query u IN under OR over two tables
+SELECT t.id, u.id FROM t JOIN u ON t.id = u.id WHERE t.k = 1 OR u.k IN (SELECT k FROM w WHERE k > 3)
+---- 2
+10|10
+1|1
+2|2
+5|5
+
+query u IN nested in IN
+SELECT id FROM t WHERE k IN (SELECT k FROM u WHERE id IN (SELECT k FROM w WHERE k IS NOT NULL))
+---- 1
+1
+10
+11
+2
+3
+4
+5
+7
+
+query u NOT IN nested in IN
+SELECT id FROM t WHERE k IN (SELECT k FROM u WHERE id NOT IN (SELECT k FROM w WHERE k IS NOT NULL))
+---- 1
+1
+11
+12
+2
+3
+4
+5
+7
+8
+
+query u IN over seven tables
+SELECT count(*) FROM t a, t b, t c, t d, t f, t g, t h WHERE a.id = b.id AND b.id = c.id AND c.id = d.id AND d.id = f.id AND f.id = g.id AND g.id = h.id AND a.k IN (SELECT k FROM w)
+---- 1
+8
+
+query u IN of an aggregate in the select list
+SELECT k, count(*) IN (SELECT k FROM w) AS i FROM t GROUP BY k
+---- 2
+1|1
+2|\N
+3|1
+4|1
+5|1
+\N|1
+
+query u IN over a subquery dividing by zero on its rows, no outer row
+differs 12-later 22012: the subquery reads its rows before an outer row needs them
+SELECT k FROM e WHERE k IN (SELECT 1 / (k - k) FROM u)
+---- 1
+
+# A set operation inside, one branch a scalar subquery
+
+query u a date
+SELECT id FROM t WHERE d IN (SELECT (SELECT d FROM t WHERE id = 2) UNION SELECT ship FROM u WHERE id = 7)
+---- 1
+2
+7
+
+query u text beside a string literal
+SELECT id FROM t WHERE name IN (SELECT (SELECT name FROM u WHERE id = 1) UNION SELECT 'fig')
+---- 1
+1
+11
+7
+
+query u a number in arithmetic
+SELECT id FROM t WHERE m IN (SELECT (SELECT max(price) FROM u WHERE price < 2) + 1 UNION SELECT 9.99)
+---- 1
+8

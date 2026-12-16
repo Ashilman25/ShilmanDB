@@ -21,6 +21,7 @@ namespace shilmandb {
 namespace {
 
 const std::string kInterim = "0A000 a subquery in an expression isn't supported yet";
+const std::string kPlans = "plans";
 const std::string kTwoLevels = "0A000 a reference two or more query levels out isn't supported yet";
 const std::string kOuterAggregate = "0A000 an aggregate of outer columns inside a subquery isn't supported yet";
 
@@ -86,6 +87,8 @@ protected:
         options.threads = 1;
         const std::string executed = error([&] { (void)db_->ExecuteSQL(sql, options); });
         const std::string explained = error([&] { (void)db_->ExplainJoinOrder(sql); });
+        // A query that plans fails only when it reads a table, which holds nothing.
+        if (explained == "no error" && (executed == "no error" || executed.rfind("55000 ", 0) == 0)) return kPlans;
         EXPECT_EQ(executed, explained) << sql;
         return executed;
     }
@@ -191,12 +194,12 @@ TEST_F(CorrelatedNamesTest, InnerNameWins) {
     EXPECT_EQ(own[0].ref->outer_level, 0u);
     EXPECT_NE(own[0].ref->column_id, OuterId(0, "id"));
 
-    // Through the planner each resolves, then waits for subqueries to be planned.
+    // Through the planner each resolves; a correlated one waits to be planned.
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE name = 'kiwi' AND u.k = t.k)"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = k)"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u t WHERE t.id = 10)"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = k)"), kPlans);
+    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u t WHERE t.id = 10)"), kPlans);
     // An enclosing level's ambiguity doesn't matter when the subquery has the name.
-    EXPECT_EQ(ErrorOf("SELECT 1 FROM v, w WHERE EXISTS (SELECT 1 FROM u WHERE k = 1)"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT 1 FROM v, w WHERE EXISTS (SELECT 1 FROM u WHERE k = 1)"), kPlans);
 }
 
 TEST_F(CorrelatedNamesTest, OuterOnlyNameBindsOuter) {
@@ -208,7 +211,7 @@ TEST_F(CorrelatedNamesTest, OuterOnlyNameBindsOuter) {
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.qty = b)"), kInterim);
 
     // Through a join's merged column, a set operation's branch, a VALUES list and a join inside.
-    EXPECT_EQ(ErrorOf("SELECT count(*) FROM v JOIN w USING (k) WHERE EXISTS (SELECT 1 FROM u WHERE u.k = k)"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT count(*) FROM v JOIN w USING (k) WHERE EXISTS (SELECT 1 FROM u WHERE u.k = k)"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT count(*) FROM v JOIN w USING (k) WHERE EXISTS (SELECT 1 FROM one WHERE one.x = k)"), kInterim);
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE k IN (SELECT k FROM u WHERE u.id = t.id UNION SELECT 1)"), kInterim);
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE k IN (VALUES (t.k))"), kInterim);
@@ -282,10 +285,10 @@ TEST_F(CorrelatedNamesTest, CorrelatedTermIsNeverFolded) {
     EXPECT_FALSE(FoldConstant(out).has_value());
     EXPECT_FALSE(FoldConstant(*scalar->body->select->select_list[0].expr).has_value());
 
-    // An uncorrelated subquery isn't folded here either: its value comes from running it.
+    // An uncorrelated subquery isn't folded here either: its value comes from running it, as a join.
     auto plain = Resolve("SELECT 1 FROM t WHERE (SELECT 1) = 1");
     EXPECT_FALSE(FoldConstant(*plain->body->select->where_clause).has_value());
-    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE (SELECT 1) = 1"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE (SELECT 1) = 1"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE false AND EXISTS (SELECT 1 FROM u WHERE t.k = 1)"), kInterim);
 }
 
@@ -358,7 +361,7 @@ TEST_F(CorrelatedNamesTest, OuterAggregateRefused) {
     // An aggregate reading the subquery's own columns, or none, is the subquery's.
     EXPECT_EQ(ErrorOf("SELECT t.id, (SELECT max(t.k + u.k) FROM u) AS s FROM t"), kInterim);
     EXPECT_EQ(ErrorOf("SELECT (SELECT count(*) FROM u WHERE u.k = t.k) FROM t"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT (SELECT max(1) FROM u) FROM t"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT (SELECT max(1) FROM u) FROM t"), kPlans);
 }
 
 TEST_F(CorrelatedNamesTest, LimitWithOuterColumnIsNotAVariable) {
@@ -386,8 +389,8 @@ TEST_F(CorrelatedNamesTest, ColumnCountErrors) {
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k NOT IN (SELECT k, name FROM u)"), too_many);
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k > ALL (SELECT 1, 2 UNION SELECT 3, 4)"), too_many);
     // One column, or EXISTS of any width, is fine.
-    EXPECT_EQ(ErrorOf("SELECT (SELECT * FROM one) AS s"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT EXISTS (SELECT 1, 2) AS e"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT (SELECT * FROM one) AS s"), kPlans);
+    EXPECT_EQ(ErrorOf("SELECT EXISTS (SELECT 1, 2) AS e"), kPlans);
     // The subquery's own errors come before its width.
     EXPECT_EQ(ErrorOf("SELECT (SELECT 1, 2 FROM u WHERE zz = 1)"), "42703 column \"zz\" does not exist");
 }
@@ -408,17 +411,17 @@ TEST_F(CorrelatedNamesTest, TypeMismatchIs42883) {
     EXPECT_EQ(ErrorOf("SELECT k IN (SELECT 'a' UNION SELECT 'b') FROM t"), mismatch("integer = text"));
     // A scalar subquery on the left is typed by its output.
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE (SELECT name FROM u LIMIT 1) IN (SELECT k FROM v)"), mismatch("character varying = integer"));
-    EXPECT_EQ(ErrorOf("SELECT (SELECT max(k) FROM u) IN (SELECT k FROM w)"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT (SELECT max(k) FROM u) IN (SELECT k FROM w)"), kPlans);
     // A full join's merged column is its left column's kind.
     EXPECT_EQ(ErrorOf("SELECT k IN (SELECT name FROM u) FROM v FULL JOIN w USING (k)"), mismatch("integer = character varying"));
     // Its own errors and its width come first.
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE k IN (SELECT 1, 2) AND nope = 1"), "42601 subquery has too many columns");
     // Numbers meet numbers, text text and dates dates.
-    EXPECT_EQ(ErrorOf("SELECT f IN (SELECT qty FROM u) FROM t"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT m IN (SELECT f FROM t) FROM t"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT name IN (SELECT s FROM v) FROM t"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT d IN (SELECT ship FROM u) FROM t"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT b = ANY (SELECT price FROM u) FROM t"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT f IN (SELECT qty FROM u) FROM t"), kPlans);
+    EXPECT_EQ(ErrorOf("SELECT m IN (SELECT f FROM t) FROM t"), kPlans);
+    EXPECT_EQ(ErrorOf("SELECT name IN (SELECT s FROM v) FROM t"), kPlans);
+    EXPECT_EQ(ErrorOf("SELECT d IN (SELECT ship FROM u) FROM t"), kPlans);
+    EXPECT_EQ(ErrorOf("SELECT b = ANY (SELECT price FROM u) FROM t"), kPlans);
 }
 
 TEST_F(CorrelatedNamesTest, ErrorsInPostgresOrder) {

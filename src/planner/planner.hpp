@@ -151,6 +151,10 @@ private:
     // names could reach, and the statement as resolved.
     [[nodiscard]] auto NamesOnly(SelectStatement stmt, const std::vector<ScopeItem>& scope, const EnclosingLevels& enclosing) -> Planned;
 
+    // A copy of expr with each scalar subquery a column of its output's type, added to
+    // columns: a names-only pass types an output over them as the plan would.
+    [[nodiscard]] auto TypedCopy(const Expression* expr, std::vector<Column>& columns) -> std::unique_ptr<Expression>;
+
     // Lists on every scan the columns its plan reads (read_columns).
     void AssignReadColumns(PlanNode* root) const;
 
@@ -175,6 +179,10 @@ private:
     bool rows_wrapper_{false};   // the next SELECT only orders or pages a set operation or VALUES list
     // Type names, by column id, that buffer readers and folded FROMs take from their sources.
     std::unordered_map<uint32_t, std::string> source_type_names_;
+    // Each subquery of a level being planned, as written, until the level plans it.
+    std::unordered_map<const SubqueryExpr*, std::unique_ptr<QueryStatement>> written_subqueries_;
+    // What each subquery a level resolved outputs, for a names-only pass to type it by.
+    std::unordered_map<const SubqueryExpr*, SubqueryOutput> subquery_outputs_;
 };
 
 }  // namespace shilmandb
