@@ -110,12 +110,17 @@ private:
     struct Planned {
         std::unique_ptr<PlanNode> root;
         double rows{0.0};
+        std::unique_ptr<QueryStatement> resolved;  // names only: the query as resolved, handed back
     };
 
     // A query level's body, with ORDER BY and paging over VALUES or set operations.
     // outer: enclosing levels' items, known to names but out of reach.
     // report: this level fills the join report.
     [[nodiscard]] auto PlanBody(QueryStatement query, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned;
+
+    // ORDER BY and paging over a set operation or VALUES list, as SELECT * over its rows.
+    // Names only, they go back into query once resolved.
+    [[nodiscard]] auto PlanRows(QueryStatement& query, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned;
 
     // One SELECT; each FROM slot is a table's scan or a planned subtree.
     [[nodiscard]] auto PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned;
@@ -125,7 +130,7 @@ private:
     [[nodiscard]] auto PlanSetOp(SetOp set_op, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned;
 
     // A VALUES list: rows of constants, one type per column.
-    [[nodiscard]] auto PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const std::vector<ScopeItem>& outer) -> Planned;
+    [[nodiscard]] auto PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned;
 
     // A query with a WITH list: each WITH query resolved in order, then the body,
     // under one Materialize per WITH query computed once.
@@ -137,6 +142,14 @@ private:
     // A WITH query's own query, planned in its own scope. With resolve_only,
     // values it would compute at plan time raise nothing.
     [[nodiscard]] auto PlanCteQuery(const CteDef& def, bool resolve_only) -> Planned;
+
+    // Resolves the names in a subquery's query, given what the level it sits in shows it
+    // and that level's own enclosing levels, and says what it outputs.
+    [[nodiscard]] auto ResolveSubquery(SubqueryExpr& subquery, const std::vector<ScopeItem>& level, const CteScope& ctes, const EnclosingLevels& enclosing) -> SubqueryOutput;
+
+    // A SELECT whose names alone were wanted: its outputs typed over every column its
+    // names could reach, and the statement as resolved.
+    [[nodiscard]] auto NamesOnly(SelectStatement stmt, const std::vector<ScopeItem>& scope, const EnclosingLevels& enclosing) -> Planned;
 
     // Lists on every scan the columns its plan reads (read_columns).
     void AssignReadColumns(PlanNode* root) const;
@@ -157,6 +170,9 @@ private:
     std::vector<const PlanNode*> scan_nodes_;
     uint32_t next_id_{1};  // the next Column::id; one counter for every level of a plan
     int resolving_{0};     // above 0 while planning a WITH query only to check its names
+    int names_only_{0};    // above 0 while resolving a subquery's names: each level stops once they resolve
+    EnclosingLevels enclosing_;  // the query levels around the one being planned, innermost first
+    bool rows_wrapper_{false};   // the next SELECT only orders or pages a set operation or VALUES list
     // Type names, by column id, that buffer readers and folded FROMs take from their sources.
     std::unordered_map<uint32_t, std::string> source_type_names_;
 };

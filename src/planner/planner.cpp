@@ -10,6 +10,7 @@
 #include "planner/name_resolver.hpp"
 #include "planner/row_counts.hpp"
 #include "planner/constant_folder.hpp"
+#include "planner/scan_columns.hpp"
 #include "planner/type_unify.hpp"
 #include "common/exception.hpp"
 #include "types/value.hpp"
@@ -40,6 +41,7 @@ struct CteDef {
     const CommonTableExpr* cte{nullptr};  // its name, column list and query, never planned itself
     const CteScope* scope{nullptr};       // what its own query sees
     std::vector<ScopeItem> outer;         // enclosing levels' items, known but out of reach
+    EnclosingLevels enclosing;            // the query levels around its own, its WITH's level first
     size_t uses{0};                       // FROM items naming it, counted as Postgres counts them
     bool materialized{false};             // computed once into a buffer
     Schema columns;                       // its columns, renamed by its column list
@@ -68,70 +70,20 @@ bool CteScope::IsFuture(const std::string& name) const {
     return false;
 }
 
-namespace {
-
-
-auto SplitConjuncts(std::unique_ptr<Expression> expr) -> std::vector<std::unique_ptr<Expression>> {
-    std::vector<std::unique_ptr<Expression>> result;
-    if (!expr) return result;
-
-    auto* bin = dynamic_cast<BinaryOp*>(expr.get());
-    if (bin && bin->op == BinaryOp::Op::AND) {
-        auto left_parts = SplitConjuncts(std::move(bin->left));
-        auto right_parts = SplitConjuncts(std::move(bin->right));
-
-        for (auto& p : left_parts) result.push_back(std::move(p));
-        for (auto& p : right_parts) result.push_back(std::move(p));
-    } else {
-        result.push_back(std::move(expr));
-    }
-    return result;
-}
-
-
-// Where each FROM item's column ids point: their slot and their column in its table.
-struct ScanColumns {
-    std::vector<int> slot{-1};       // by id; -1 for id 0, other levels' columns and ones the planner made
-    std::vector<uint32_t> column{0};  // by id: the column's index in its slot
-
-    // Notes that column id is column c of slot s.
-    void Add(uint32_t id, int s, uint32_t c) {
-        if (id >= slot.size()) {
-            slot.resize(id + 1, -1);
-            column.resize(id + 1, 0);
-        }
-        slot[id] = s;
-        column[id] = c;
-    }
-
-    // The slot a resolved column reads from, or -1.
-    [[nodiscard]] int SlotOf(const ColumnRef& col) const {
-        return col.column_id < slot.size() ? slot[col.column_id] : -1;
-    }
-
-    // A FULL join's merged column: the left and right columns it reads, by id.
-    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> merged;
-
-    // Adds the slots column id reads: its own, or a merged column's two sides'.
-    void AddSlots(uint32_t id, std::unordered_set<int>& out) const {
-        if (id < slot.size() && slot[id] >= 0) {
-            out.insert(slot[id]);
-            return;
-        }
-        const auto found = merged.find(id);
-        if (found == merged.end()) return;
-        AddSlots(found->second.first, out);
-        AddSlots(found->second.second, out);
-    }
-};
-
-// Adds the slot of every column in expr, CASE branches included.
+// Each column adds its slot, or kOutsideLevel when it's an enclosing query's. A subquery
+// adds kOutsideLevel for its result, plus the slot of each column of this level it reads.
 void CollectTableIndices(const Expression* expr, const ScanColumns& ids, std::unordered_set<int>& indices) {
     if (!expr) return;
     switch (expr->type) {
-        case ExprType::COLUMN_REF:
-            ids.AddSlots(static_cast<const ColumnRef*>(expr)->column_id, indices);
+        case ExprType::COLUMN_REF: {
+            const auto* col = static_cast<const ColumnRef*>(expr);
+            if (col->outer_level > 0) {
+                indices.insert(kOutsideLevel);
+            } else {
+                ids.AddSlots(col->column_id, indices);
+            }
             return;
+        }
         case ExprType::BINARY_OP: {
             const auto* bin = static_cast<const BinaryOp*>(expr);
             CollectTableIndices(bin->left.get(), ids, indices);
@@ -157,14 +109,57 @@ void CollectTableIndices(const Expression* expr, const ScanColumns& ids, std::un
             return;
         }
         case ExprType::SUBQUERY:
-            // Its query's columns are its own level's.
-            CollectTableIndices(static_cast<const SubqueryExpr*>(expr)->lhs.get(), ids, indices);
+            // Inside, a column reaching out exactly as many levels as it sits in is this level's.
+            indices.insert(kOutsideLevel);
+            ForEachColumnRef(*expr, [&](const ColumnRef& col, uint32_t depth) {
+                if (col.outer_level == depth) ids.AddSlots(col.column_id, indices);
+                if (col.outer_level > depth) indices.insert(kOutsideLevel);
+            });
             return;
         case ExprType::LITERAL:
         case ExprType::STAR:
             return;
     }
 }
+
+namespace {
+
+// Puts a value in a slot for a scope, and the old one back however the scope ends.
+template <typename T>
+class ScopedValue {
+public:
+    ScopedValue(T& slot, T value) : slot_(slot), old_(std::exchange(slot, std::move(value))) {}
+    ~ScopedValue() { slot_ = std::move(old_); }
+    ScopedValue(const ScopedValue&) = delete;
+    ScopedValue& operator=(const ScopedValue&) = delete;
+
+private:
+    T& slot_;
+    T old_;
+};
+
+// What a FROM item's query or a WITH query sees in place of the level it sits in:
+// none of that level's items, though the levels around it count on.
+const std::vector<ScopeItem> kNoItems;
+
+
+auto SplitConjuncts(std::unique_ptr<Expression> expr) -> std::vector<std::unique_ptr<Expression>> {
+    std::vector<std::unique_ptr<Expression>> result;
+    if (!expr) return result;
+
+    auto* bin = dynamic_cast<BinaryOp*>(expr.get());
+    if (bin && bin->op == BinaryOp::Op::AND) {
+        auto left_parts = SplitConjuncts(std::move(bin->left));
+        auto right_parts = SplitConjuncts(std::move(bin->right));
+
+        for (auto& p : left_parts) result.push_back(std::move(p));
+        for (auto& p : right_parts) result.push_back(std::move(p));
+    } else {
+        result.push_back(std::move(expr));
+    }
+    return result;
+}
+
 
 // Per table slot, the columns the statement reads, by id; a star reads every column.
 class StatementReads {
@@ -212,7 +207,8 @@ public:
                 return;
             }
             case ExprType::SUBQUERY:
-                Add(static_cast<const SubqueryExpr*>(expr)->lhs.get());
+                // Its own columns' ids belong to no slot here; this level's ones it reads do.
+                ForEachColumnRef(*expr, [&](const ColumnRef& col, uint32_t) { AddColumn(col); });
                 return;
         }
     }
@@ -569,8 +565,14 @@ auto FirstColumn(const Expression* expr, const std::function<bool(const ColumnRe
             }
             return first_of({ce->else_clause.get()});
         }
-        case ExprType::SUBQUERY:
-            return first_of({static_cast<const SubqueryExpr*>(expr)->lhs.get()});
+        case ExprType::SUBQUERY: {
+            // Every column inside counts: its own query's, this level's it reads, and any outer one.
+            const ColumnRef* found = nullptr;
+            ForEachColumnRef(*expr, [&](const ColumnRef& col, uint32_t) {
+                if (found == nullptr && pick(col)) found = &col;
+            });
+            return found;
+        }
         case ExprType::LITERAL:
         case ExprType::STAR:
             return nullptr;
@@ -1449,49 +1451,109 @@ void CollectPlanReads(PlanNode* node, ReadSet& reads, std::vector<PlanNode*>& sc
     for (auto& child : node->children) CollectPlanReads(child.get(), reads, scans);
 }
 
-// True when a subquery sits anywhere in expr, a subquery's left operand included.
-bool HoldsSubquery(const Expression* expr) {
-    if (expr == nullptr) return false;
-    switch (expr->type) {
-        case ExprType::SUBQUERY:
-            return true;
-        case ExprType::BINARY_OP: {
-            const auto* bin = static_cast<const BinaryOp*>(expr);
-            return HoldsSubquery(bin->left.get()) || HoldsSubquery(bin->right.get());
-        }
-        case ExprType::UNARY_OP:
-            return HoldsSubquery(static_cast<const UnaryOp*>(expr)->operand.get());
-        case ExprType::IS_NULL:
-            return HoldsSubquery(static_cast<const NullTest*>(expr)->operand.get());
-        case ExprType::AGGREGATE:
-            return HoldsSubquery(static_cast<const Aggregate*>(expr)->arg.get());
-        case ExprType::CASE: {
-            const auto* ce = static_cast<const CaseExpression*>(expr);
-            for (const auto& [cond, result] : ce->when_clauses) {
-                if (HoldsSubquery(cond.get()) || HoldsSubquery(result.get())) return true;
-            }
-            return HoldsSubquery(ce->else_clause.get());
-        }
-        case ExprType::COLUMN_REF:
-        case ExprType::LITERAL:
-        case ExprType::STAR:
-            return false;
-    }
-    return false;
-}
-
-// Subqueries in expressions aren't planned yet; they're refused once a level's names resolve.
-// FROM items are levels of their own, checked when they're planned.
-void RefuseSubqueries(const SelectStatement& stmt) {
+// Every expression a SELECT's own level holds; FROM items are levels of their own.
+std::vector<const Expression*> LevelExpressions(const SelectStatement& stmt) {
     std::vector<const Expression*> parts = {stmt.where_clause.get(), stmt.having.get()};
     for (const SelectItem& item : stmt.select_list) parts.push_back(item.expr.get());
     for (const JoinClause& join : stmt.joins) parts.push_back(join.on_condition.get());
     for (const auto& expr : stmt.group_by) parts.push_back(expr.get());
     for (const auto& expr : stmt.distinct_on) parts.push_back(expr.get());
     for (const OrderByItem& item : stmt.order_by) parts.push_back(item.expr.get());
+    return parts;
+}
+
+// Subqueries in expressions aren't planned yet; they're refused once a level's names resolve.
+// FROM items are levels of their own, checked when they're planned.
+void RefuseSubqueries(const SelectStatement& stmt) {
+    const std::vector<const Expression*> parts = LevelExpressions(stmt);
     if (std::any_of(parts.begin(), parts.end(), HoldsSubquery)) {
         throw DatabaseException(sqlstate::kFeatureNotSupported, "a subquery in an expression isn't supported yet");
     }
+}
+
+// True when a query's first output may be a subquery's value, as far as its own levels show.
+bool FirstOutputHoldsSubquery(const QueryStatement& query) {
+    const QueryBody& body = *query.body;
+    switch (body.kind) {
+        case QueryBody::Kind::SELECT:
+            return !body.select->select_list.empty() && HoldsSubquery(body.select->select_list.front().expr.get());
+        case QueryBody::Kind::VALUES:
+            return std::any_of(body.values.begin(), body.values.end(), [](const auto& row) { return !row.empty() && HoldsSubquery(row.front().get()); });
+        case QueryBody::Kind::SET_OP:
+            return FirstOutputHoldsSubquery(*body.set_op.left) || FirstOutputHoldsSubquery(*body.set_op.right);
+    }
+    return false;
+}
+
+// Postgres's 42803 for a subquery of a grouped level that reads a column of this level
+// that isn't a group key. Such a subquery works on the group rows: in the select list,
+// ORDER BY or DISTINCT ON outside an aggregate's argument, or in HAVING.
+void CheckSubqueriesGrouped(const SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
+    bool grouped = !stmt.group_by.empty() || stmt.having != nullptr;
+    for (const SelectItem& item : stmt.select_list) grouped = grouped || HasAggregate(item.expr.get());
+    for (const OrderByItem& item : stmt.order_by) grouped = grouped || HasAggregate(item.expr.get());
+    if (!grouped) return;
+
+    // A key that is a plain column, named, by position or by alias.
+    std::unordered_set<uint32_t> keys;
+    for (size_t i = 0; i < stmt.group_by.size(); ++i) {
+        const auto& output = i < stmt.group_by_output.size() ? stmt.group_by_output[i] : std::nullopt;
+        const Expression* key = output ? stmt.select_list[*output].expr.get() : stmt.group_by[i].get();
+        if (key != nullptr && key->type == ExprType::COLUMN_REF) keys.insert(static_cast<const ColumnRef*>(key)->column_id);
+    }
+    const auto ungrouped = [&](const ColumnRef& col) {
+        std::string name = col.table_name ? *col.table_name + "." + col.column_name : col.column_name;
+        for (const ScopeItem& item : scope) {
+            for (const Column& column : item.columns.GetColumns()) {
+                if (column.id == col.column_id) name = item.range_name + "." + column.name;
+            }
+        }
+        throw DatabaseException(sqlstate::kGroupingError, "subquery uses ungrouped column \"" + name + "\" from outer query");
+    };
+    // Columns of this level its subqueries read; an aggregate's argument is row level.
+    std::function<void(const Expression*)> check = [&](const Expression* expr) {
+        if (expr == nullptr) return;
+        switch (expr->type) {
+            case ExprType::SUBQUERY:
+                ForEachColumnRef(*expr, [&](const ColumnRef& col, uint32_t depth) {
+                    if (depth > 0 && col.outer_level == depth && keys.find(col.column_id) == keys.end()) ungrouped(col);
+                });
+                return;
+            case ExprType::BINARY_OP: {
+                const auto* bin = static_cast<const BinaryOp*>(expr);
+                check(bin->left.get());
+                check(bin->right.get());
+                return;
+            }
+            case ExprType::UNARY_OP:
+                check(static_cast<const UnaryOp*>(expr)->operand.get());
+                return;
+            case ExprType::IS_NULL:
+                check(static_cast<const NullTest*>(expr)->operand.get());
+                return;
+            case ExprType::CASE: {
+                const auto* ce = static_cast<const CaseExpression*>(expr);
+                for (const auto& [cond, result] : ce->when_clauses) {
+                    check(cond.get());
+                    check(result.get());
+                }
+                check(ce->else_clause.get());
+                return;
+            }
+            case ExprType::AGGREGATE:
+            case ExprType::COLUMN_REF:
+            case ExprType::LITERAL:
+            case ExprType::STAR:
+                return;
+        }
+    };
+    // In Postgres's order: the select list, then ORDER BY and DISTINCT ON, then HAVING.
+    for (const SelectItem& item : stmt.select_list) check(item.expr.get());
+    for (const OrderByItem& item : stmt.order_by) {
+        if (!item.output) check(item.expr.get());
+    }
+    for (const auto& expr : stmt.distinct_on) check(expr.get());
+    check(stmt.having.get());
 }
 
 }  // anonymous namespace
@@ -1532,14 +1594,27 @@ auto Planner::PlanBody(QueryStatement query, const CteScope& ctes, const std::ve
     if (!query.with.empty()) return PlanWith(std::move(query), ctes, outer, report);
 
     QueryBody& body = *query.body;
-    if (body.kind == QueryBody::Kind::SELECT) return PlanSelect(std::move(*body.select), ctes, outer, report);
+    Planned planned;
     const bool set_op = body.kind == QueryBody::Kind::SET_OP;
-    if (query.order_by.empty() && !query.limit && !query.offset) {
-        return set_op ? PlanSetOp(std::move(body.set_op), ctes, outer) : PlanValues(std::move(body.values), outer);
+    if (body.kind == QueryBody::Kind::SELECT) {
+        planned = PlanSelect(std::move(*body.select), ctes, outer, report);
+    } else if (query.order_by.empty() && !query.limit && !query.offset) {
+        planned = set_op ? PlanSetOp(std::move(body.set_op), ctes, outer) : PlanValues(std::move(body.values), ctes, outer);
+    } else {
+        planned = PlanRows(query, ctes, outer);
     }
+    if (!planned.resolved) return planned;
 
+    // Only names were wanted: the query goes back as resolved.
+    query.body = std::move(planned.resolved->body);
+    planned.resolved = std::make_unique<QueryStatement>(std::move(query));
+    return planned;
+}
+
+auto Planner::PlanRows(QueryStatement& query, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned {
     // ORDER BY and paging read the rows as SELECT * over them would.
     // Over a set operation ORDER BY names outputs only. No join to report.
+    const bool set_op = query.body->kind == QueryBody::Kind::SET_OP;
     auto rows = std::make_unique<QueryStatement>();
     rows->body = std::move(query.body);
     TableRef item;
@@ -1556,7 +1631,18 @@ auto Planner::PlanBody(QueryStatement query, const CteScope& ctes, const std::ve
     stmt.fetch = query.fetch;
     stmt.offset = std::move(query.offset);
     stmt.order_by_outputs_only = set_op;
-    return PlanSelect(std::move(stmt), ctes, outer, false);
+    // The rows are this query's own level, not one inside it.
+    rows_wrapper_ = true;
+    Planned planned = PlanSelect(std::move(stmt), ctes, outer, false);
+    if (planned.resolved) {
+        // Names only: ORDER BY and paging go back to the query, the rows' body to the resolved one.
+        SelectStatement& wrapper = *planned.resolved->body->select;
+        query.order_by = std::move(wrapper.order_by);
+        query.limit = std::move(wrapper.limit);
+        query.offset = std::move(wrapper.offset);
+        planned.resolved->body = std::move(wrapper.from_clause.front().query->body);
+    }
+    return planned;
 }
 
 auto Planner::PlanSetOp(SetOp set_op, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned {
@@ -1594,19 +1680,39 @@ auto Planner::PlanSetOp(SetOp set_op, const CteScope& ctes, const std::vector<Sc
     auto node = std::make_unique<SetOpPlanNode>(Schema(std::move(columns)), set_op.kind, set_op.all);
     node->children.push_back(std::move(left.root));
     node->children.push_back(std::move(right.root));
-    return Planned{std::move(node), rows};
+    Planned planned{std::move(node), rows, nullptr};
+    if (left.resolved) {
+        // Names only: the branches go back as resolved.
+        set_op.left = std::move(left.resolved);
+        set_op.right = std::move(right.resolved);
+        planned.resolved = std::make_unique<QueryStatement>();
+        planned.resolved->body = std::make_unique<QueryBody>();
+        planned.resolved->body->kind = QueryBody::Kind::SET_OP;
+        planned.resolved->body->set_op = std::move(set_op);
+    }
+    return planned;
 }
 
-auto Planner::PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const std::vector<ScopeItem>& outer) -> Planned {
-    ResolveValues(rows, outer);
+auto Planner::PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned {
+    // A subquery in a row sees an enclosing level with nothing in it, the VALUES list's own.
+    const EnclosingLevels enclosing = enclosing_;
+    const PlanSubquery plan_subquery = [&](SubqueryExpr& sub, const std::vector<ScopeItem>& level) { return ResolveSubquery(sub, level, ctes, enclosing); };
+    ResolveValues(rows, outer, enclosing, plan_subquery);
     for (const auto& row : rows) {
-        if (std::any_of(row.begin(), row.end(), [](const auto& cell) { return HoldsSubquery(cell.get()); })) {
+        if (names_only_ == 0 && std::any_of(row.begin(), row.end(), [](const auto& cell) { return HoldsSubquery(cell.get()); })) {
             throw DatabaseException(sqlstate::kFeatureNotSupported, "a subquery in an expression isn't supported yet");
         }
     }
 
     // Column by column, as Postgres types them: a type, then strings read as it.
-    const Schema none;
+    // An enclosing query's column is typed as it is there.
+    std::vector<Column> reachable;
+    for (const auto* level : enclosing) {
+        for (const ScopeItem& item : *level) {
+            for (const Column& column : item.columns.GetColumns()) reachable.push_back(column);
+        }
+    }
+    const Schema none(std::move(reachable));
     const size_t width = rows.empty() ? 0 : rows.front().size();
     std::vector<Column> columns;
     for (size_t c = 0; c < width; ++c) {
@@ -1624,12 +1730,22 @@ auto Planner::PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> r
 
     auto values = std::make_unique<ValuesPlanNode>(Schema(std::move(columns)));
     const auto count = static_cast<double>(rows.size());
-    values->rows = std::move(rows);
-    return Planned{std::move(values), count};
+    Planned planned{nullptr, count, nullptr};
+    if (names_only_ > 0) {
+        // Names only: the rows go back as resolved.
+        planned.resolved = std::make_unique<QueryStatement>();
+        planned.resolved->body = std::make_unique<QueryBody>();
+        planned.resolved->body->kind = QueryBody::Kind::VALUES;
+        planned.resolved->body->values = std::move(rows);
+    } else {
+        values->rows = std::move(rows);
+    }
+    planned.root = std::move(values);
+    return planned;
 }
 
 auto Planner::PlanWith(QueryStatement query, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned {
-    const std::vector<CommonTableExpr> with = std::move(query.with);
+    std::vector<CommonTableExpr> with = std::move(query.with);
     query.with.clear();
     // Postgres checks the names before it reads any query.
     for (size_t i = 0; i < with.size(); ++i) {
@@ -1647,6 +1763,9 @@ auto Planner::PlanWith(QueryStatement query, const CteScope& ctes, const std::ve
         defs[i].cte = &with[i];
         defs[i].scope = &scopes[i];
         defs[i].outer = outer;
+        // A WITH query is a level of its own: its WITH's level shows it nothing.
+        defs[i].enclosing = {&kNoItems};
+        defs[i].enclosing.insert(defs[i].enclosing.end(), enclosing_.begin(), enclosing_.end());
     }
     for (size_t i = 0; i < n; ++i) CountUses(*with[i].query, defs, i, {});
     CountUses(query, defs, n, {});
@@ -1685,6 +1804,8 @@ auto Planner::PlanWith(QueryStatement query, const CteScope& ctes, const std::ve
         node->children.push_back(std::move(body.root));
         body.root = std::move(node);
     }
+    // Names only: the WITH list goes back with the resolved body, its queries as written.
+    if (body.resolved) body.resolved->with = std::move(with);
     return body;
 }
 
@@ -1698,6 +1819,7 @@ auto Planner::PlanCteQuery(const CteDef& def, bool resolve_only) -> Planned {
         }
     } resolving{resolving_, resolve_only};
     if (resolve_only) ++resolving_;
+    const ScopedValue<EnclosingLevels> levels(enclosing_, def.enclosing);
     return PlanBody(std::move(*def.cte->query->Clone()), *def.scope, def.outer, false);
 }
 
@@ -1716,10 +1838,80 @@ auto Planner::PlanCteReference(CteDef& def) -> Planned {
     return Planned{std::move(scan), def.rows};
 }
 
+auto Planner::ResolveSubquery(SubqueryExpr& subquery, const std::vector<ScopeItem>& level, const CteScope& ctes, const EnclosingLevels& enclosing) -> SubqueryOutput {
+    EnclosingLevels levels{&level};
+    levels.insert(levels.end(), enclosing.begin(), enclosing.end());
+    const ScopedValue<EnclosingLevels> around(enclosing_, std::move(levels));
+    // Nothing is planned: each level stops once its names resolve, and computes nothing.
+    const ScopedValue<int> names(names_only_, names_only_ + 1);
+    const ScopedValue<int> resolving(resolving_, resolving_ + 1);
+    Planned planned = PlanBody(std::move(*subquery.query), ctes, {}, false);
+    if (!planned.resolved) throw DatabaseException(sqlstate::kInternalError, "a subquery's names weren't handed back");
+    subquery.query = std::move(planned.resolved);
+
+    SubqueryOutput out;
+    const Schema& outputs = planned.root->output_schema;
+    out.columns = outputs.GetColumnCount();
+    if (out.columns > 0) {
+        out.type = outputs.GetColumn(0).type;
+        out.type_name = SetOpTypeName(*planned.root, 0, source_type_names_);
+        out.typed = !FirstOutputHoldsSubquery(*subquery.query);
+    }
+    return out;
+}
+
+auto Planner::NamesOnly(SelectStatement stmt, const std::vector<ScopeItem>& scope, const EnclosingLevels& enclosing) -> Planned {
+    // Every column a name here could reach, with Postgres's name for its type.
+    std::vector<Column> reachable;
+    std::unordered_set<uint32_t> seen;
+    const auto add = [&](const std::vector<ScopeItem>& items) {
+        for (const ScopeItem& item : items) {
+            const auto& columns = item.columns.GetColumns();
+            for (size_t c = 0; c < columns.size(); ++c) {
+                if (!seen.insert(columns[c].id).second) continue;
+                reachable.push_back(columns[c]);
+                if (c < item.type_names.size()) source_type_names_[columns[c].id] = item.type_names[c];
+            }
+            // A FULL join's merged columns are new ones.
+            for (const MergedColumn& m : item.merged) {
+                if (!seen.insert(m.id).second) continue;
+                reachable.emplace_back(m.name, m.type, true);
+                reachable.back().id = m.id;
+                source_type_names_[m.id] = m.type_name;
+            }
+        }
+    };
+    add(scope);
+    for (const auto* level : enclosing) add(*level);
+    auto input = std::make_unique<ValuesPlanNode>(Schema(std::move(reachable)));
+
+    // Each output typed as the plan would type it; the statement itself goes back.
+    const std::vector<std::string> names = OutputNames(stmt.select_list);
+    std::vector<Column> columns;
+    std::vector<std::unique_ptr<Expression>> exprs;
+    for (size_t i = 0; i < stmt.select_list.size(); ++i) {
+        const Expression& expr = *stmt.select_list[i].expr;
+        columns.emplace_back(names[i], ResolveExprType(&expr, input->output_schema), MayBeNull(expr, input->output_schema));
+        columns.back().id = next_id_++;
+        exprs.push_back(expr.Clone());
+    }
+    auto outputs = std::make_unique<ProjectionPlanNode>(Schema(std::move(columns)), std::move(exprs));
+    outputs->children.push_back(std::move(input));
+
+    Planned planned{std::move(outputs), 1.0, std::make_unique<QueryStatement>()};
+    planned.resolved->body = std::make_unique<QueryBody>();
+    planned.resolved->body->select = std::make_unique<SelectStatement>(std::move(stmt));
+    return planned;
+}
+
 auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned {
+    // A SELECT only ordering or paging other rows reads them as its own level.
+    const bool rows_wrapper = std::exchange(rows_wrapper_, false);
     if (stmt.select_list.empty()) {
         throw DatabaseException(sqlstate::kFeatureNotSupported, "Empty select list");
     }
+    // The levels around this one, as they stand while it's planned.
+    const EnclosingLevels enclosing = enclosing_;
 
     // FROM slots: the comma items, then each JOIN's table. Each is a table's
     // scan or a planned subtree (a subquery or VALUES list), made as Postgres reaches it.
@@ -1734,8 +1926,11 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     // Every FROM item's columns get ids, and every name resolves to one of them.
     // The ids stay on scans' and subtrees' schemas, so binding finds the right column.
     uint32_t& next_id = next_id_;
-    // A USING or NATURAL join's type error names each column's type as Postgres does.
+    // A USING or NATURAL join's type error names each column's type as Postgres does,
+    // and so does a subquery's when its operand or output is a column of this level.
     const bool merges = std::any_of(stmt.joins.begin(), stmt.joins.end(), [](const JoinClause& join) { return join.natural || !join.using_columns.empty(); });
+    const std::vector<const Expression*> level_exprs = LevelExpressions(stmt);
+    const bool type_names = merges || names_only_ > 0 || std::any_of(level_exprs.begin(), level_exprs.end(), HoldsSubquery);
     const MakeScopeItem make = [&](size_t slot, const std::vector<ScopeItem>& made) {
         TableRef& ref = slot < commas ? stmt.from_clause[slot] : stmt.joins[slot - commas].right_table;
         ScopeItem item;
@@ -1765,15 +1960,20 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
 
         } else {
             // The subquery sees none of this level's items, only knows those before it.
+            // It is a level of its own, unless it's the rows this SELECT orders or pages.
             std::vector<ScopeItem> known = outer;
             known.insert(known.end(), made.begin(), made.end());
+            EnclosingLevels levels = enclosing;
+            if (!rows_wrapper) levels.insert(levels.begin(), &kNoItems);
+            const ScopedValue<EnclosingLevels> around(enclosing_, std::move(levels));
             subtrees[slot] = PlanBody(std::move(*ref.query), ctes, known, false);
+            if (subtrees[slot].resolved) ref.query = std::move(subtrees[slot].resolved);
             columns = subtrees[slot].root->output_schema.GetColumns();
             item.unnamed = !ref.alias;
             item.range_name = ref.alias.value_or("unnamed_subquery");
             slot_names[slot] = ref.alias.value_or("subquery");
         }
-        if (merges) {
+        if (type_names) {
             for (uint32_t c = 0; c < columns.size(); ++c) {
                 item.type_names.push_back(table_infos[slot] != nullptr ? TableTypeName(columns[c]) : SetOpTypeName(*subtrees[slot].root, c, source_type_names_));
             }
@@ -1783,7 +1983,11 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
         item.columns = Schema(std::move(columns));
         return item;
     };
-    const std::vector<ScopeItem> scope = ResolveNames(stmt, make, next_id, outer);
+    // A subquery's query resolves where Postgres reads it, this level its innermost enclosing one.
+    const PlanSubquery plan_subquery = [&](SubqueryExpr& sub, const std::vector<ScopeItem>& level) { return ResolveSubquery(sub, level, ctes, enclosing); };
+    const std::vector<ScopeItem> scope = ResolveNames(stmt, make, next_id, outer, enclosing, plan_subquery);
+    CheckSubqueriesGrouped(stmt, scope);
+    if (names_only_ > 0) return NamesOnly(std::move(stmt), scope, enclosing);
     RefuseSubqueries(stmt);
 
     ScanColumns ids;

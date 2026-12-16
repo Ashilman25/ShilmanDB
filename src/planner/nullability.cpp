@@ -13,7 +13,8 @@ bool ColumnMayBeNull(const ColumnRef& col, const Schema& input) {
         const bool match = col.column_id != 0 ? column.id == col.column_id : column.name == col.column_name;
         if (match) return column.nullable;
     }
-    return false;  // an unknown name never runs
+    // An enclosing query's column this input doesn't hold may be NULL; an unknown name never runs.
+    return col.outer_level > 0;
 }
 
 }  // namespace

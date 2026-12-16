@@ -25,7 +25,134 @@ std::vector<OrderByItem> CloneOrderBy(const std::vector<OrderByItem>& items) {
     return out;
 }
 
+using RefVisitor = std::function<void(const ColumnRef&, uint32_t depth)>;
+
+void VisitRefs(const Expression* expr, const RefVisitor& visit, uint32_t depth);
+
+// Every expression a query level holds, and each level inside it, a set operation's branches at its depth.
+void VisitQueryRefs(const QueryStatement& query, const RefVisitor& visit, uint32_t depth) {
+    for (const auto& cte : query.with) {
+        if (cte.query) VisitQueryRefs(*cte.query, visit, depth + 1);
+    }
+    const auto item = [&](const TableRef& ref) {
+        if (ref.query) VisitQueryRefs(*ref.query, visit, depth + 1);
+    };
+    const auto order = [&](const std::vector<OrderByItem>& items) {
+        for (const auto& o : items) VisitRefs(o.expr.get(), visit, depth);
+    };
+    if (query.body) {
+        const QueryBody& body = *query.body;
+        switch (body.kind) {
+            case QueryBody::Kind::SELECT: {
+                const SelectStatement& s = *body.select;
+                for (const auto& e : s.distinct_on) VisitRefs(e.get(), visit, depth);
+                for (const auto& i : s.select_list) VisitRefs(i.expr.get(), visit, depth);
+                for (const auto& ref : s.from_clause) item(ref);
+                for (const auto& join : s.joins) {
+                    item(join.right_table);
+                    VisitRefs(join.on_condition.get(), visit, depth);
+                }
+                VisitRefs(s.where_clause.get(), visit, depth);
+                for (const auto& e : s.group_by) VisitRefs(e.get(), visit, depth);
+                VisitRefs(s.having.get(), visit, depth);
+                order(s.order_by);
+                VisitRefs(s.limit.get(), visit, depth);
+                VisitRefs(s.offset.get(), visit, depth);
+                break;
+            }
+            case QueryBody::Kind::VALUES:
+                for (const auto& row : body.values) {
+                    for (const auto& cell : row) VisitRefs(cell.get(), visit, depth);
+                }
+                break;
+            case QueryBody::Kind::SET_OP:
+                if (body.set_op.left) VisitQueryRefs(*body.set_op.left, visit, depth);
+                if (body.set_op.right) VisitQueryRefs(*body.set_op.right, visit, depth);
+                break;
+        }
+    }
+    order(query.order_by);
+    VisitRefs(query.limit.get(), visit, depth);
+    VisitRefs(query.offset.get(), visit, depth);
+}
+
+void VisitRefs(const Expression* expr, const RefVisitor& visit, uint32_t depth) {
+    if (expr == nullptr) return;
+    switch (expr->type) {
+        case ExprType::COLUMN_REF:
+            visit(static_cast<const ColumnRef&>(*expr), depth);
+            return;
+        case ExprType::BINARY_OP: {
+            const auto& bin = static_cast<const BinaryOp&>(*expr);
+            VisitRefs(bin.left.get(), visit, depth);
+            VisitRefs(bin.right.get(), visit, depth);
+            return;
+        }
+        case ExprType::UNARY_OP:
+            VisitRefs(static_cast<const UnaryOp&>(*expr).operand.get(), visit, depth);
+            return;
+        case ExprType::IS_NULL:
+            VisitRefs(static_cast<const NullTest&>(*expr).operand.get(), visit, depth);
+            return;
+        case ExprType::AGGREGATE:
+            VisitRefs(static_cast<const Aggregate&>(*expr).arg.get(), visit, depth);
+            return;
+        case ExprType::CASE: {
+            const auto& c = static_cast<const CaseExpression&>(*expr);
+            for (const auto& [cond, result] : c.when_clauses) {
+                VisitRefs(cond.get(), visit, depth);
+                VisitRefs(result.get(), visit, depth);
+            }
+            VisitRefs(c.else_clause.get(), visit, depth);
+            return;
+        }
+        case ExprType::SUBQUERY: {
+            const auto& sub = static_cast<const SubqueryExpr&>(*expr);
+            VisitRefs(sub.lhs.get(), visit, depth);
+            if (sub.query) VisitQueryRefs(*sub.query, visit, depth + 1);
+            return;
+        }
+        case ExprType::LITERAL:
+        case ExprType::STAR:
+            return;
+    }
+}
+
 }  // namespace
+
+void ForEachColumnRef(const Expression& expr, const std::function<void(const ColumnRef&, uint32_t depth)>& visit) {
+    VisitRefs(&expr, visit, 0);
+}
+
+bool HoldsSubquery(const Expression* expr) {
+    if (expr == nullptr) return false;
+    switch (expr->type) {
+        case ExprType::SUBQUERY:
+            return true;
+        case ExprType::BINARY_OP: {
+            const auto* bin = static_cast<const BinaryOp*>(expr);
+            return HoldsSubquery(bin->left.get()) || HoldsSubquery(bin->right.get());
+        }
+        case ExprType::UNARY_OP:
+            return HoldsSubquery(static_cast<const UnaryOp*>(expr)->operand.get());
+        case ExprType::IS_NULL:
+            return HoldsSubquery(static_cast<const NullTest*>(expr)->operand.get());
+        case ExprType::AGGREGATE:
+            return HoldsSubquery(static_cast<const Aggregate*>(expr)->arg.get());
+        case ExprType::CASE: {
+            const auto* ce = static_cast<const CaseExpression*>(expr);
+            for (const auto& [cond, result] : ce->when_clauses) {
+                if (HoldsSubquery(cond.get()) || HoldsSubquery(result.get())) return true;
+            }
+            return HoldsSubquery(ce->else_clause.get());
+        }
+        case ExprType::COLUMN_REF:
+        case ExprType::LITERAL:
+        case ExprType::STAR:
+            return false;
+    }
+    return false;
+}
 
 const char* SetOpName(SetOpKind kind) {
     switch (kind) {

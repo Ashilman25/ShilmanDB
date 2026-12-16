@@ -11,6 +11,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 namespace shilmandb {
@@ -56,8 +57,13 @@ constexpr const char* kAggregateInLimit = "aggregate functions are not allowed i
 constexpr const char* kAggregateInOffset = "aggregate functions are not allowed in OFFSET";
 constexpr const char* kAggregateInValues = "aggregate functions are not allowed in VALUES";
 
-// A LIMIT or OFFSET argument's type as Postgres sees it: UNKNOWN for a NULL
-// or string literal, which becomes a bigint; TEXT for a CASE of only those.
+// Refusals for what a subquery's names may not do yet.
+constexpr const char* kTwoLevelsOut = "a reference two or more query levels out isn't supported yet";
+constexpr const char* kOuterAggregate = "an aggregate of outer columns inside a subquery isn't supported yet";
+
+// A LIMIT or OFFSET argument's type, or a subquery's left operand's, as Postgres
+// sees it: UNKNOWN for a NULL or string literal, which becomes a bigint in a count;
+// TEXT for a CASE of only those.
 // The numbers come first, narrowest first.
 enum class ArgType { UNKNOWN, INTEGER, BIGINT, NUMERIC, DOUBLE, BOOLEAN, VARCHAR, TEXT, DATE, TIMESTAMP };
 
@@ -129,10 +135,88 @@ ListConstant ReadListConstant(const Expression* expr) {
     return {ListConstant::Kind::NON_INTEGER, 0};
 }
 
+// The kinds of value Postgres has = between: a USING pair, or a subquery's operand
+// and output, must be one kind.
+enum class ValueKind { kNumber, kDate, kText };
+
+// A NULL column is text, as Postgres types an untyped one.
+ValueKind KindOf(TypeId type) {
+    switch (type) {
+        case TypeId::INTEGER:
+        case TypeId::BIGINT:
+        case TypeId::DECIMAL: return ValueKind::kNumber;
+        case TypeId::DATE: return ValueKind::kDate;
+        case TypeId::VARCHAR:
+        case TypeId::INVALID: break;
+    }
+    return ValueKind::kText;
+}
+
+// A boolean is a number to queries; a timestamp is text.
+ValueKind KindOf(ArgType type) {
+    if (type == ArgType::DATE) return ValueKind::kDate;
+    if (IsNumberLike(type) || type == ArgType::BOOLEAN) return ValueKind::kNumber;
+    return ValueKind::kText;
+}
+
+// How Postgres writes a comparison in its messages.
+const char* OperatorSign(BinaryOp::Op op) {
+    switch (op) {
+        case BinaryOp::Op::NEQ: return "<>";
+        case BinaryOp::Op::LT: return "<";
+        case BinaryOp::Op::GT: return ">";
+        case BinaryOp::Op::LTE: return "<=";
+        case BinaryOp::Op::GTE: return ">=";
+        default: return "=";
+    }
+}
+
+// What bare names reach in an enclosing level: the columns of its items in reach,
+// each column a USING or NATURAL join merged seen once, as the merged one.
+std::vector<NameColumn> LevelColumns(const std::vector<ScopeItem>& level) {
+    std::vector<const MergedColumn*> merges;
+    for (const ScopeItem& item : level) {
+        if (item.out_of_reach) continue;
+        for (const MergedColumn& m : item.merged) merges.push_back(&m);
+    }
+    const auto merged_side = [&](uint32_t id) {
+        return std::any_of(merges.begin(), merges.end(), [&](const MergedColumn* m) { return m->left_id == id || m->right_id == id; });
+    };
+    std::vector<NameColumn> out;
+    for (const ScopeItem& item : level) {
+        if (item.out_of_reach) continue;
+        for (const NameColumn& column : ItemColumns(item)) {
+            if (!merged_side(column.id)) out.push_back(column);
+        }
+    }
+    // A merge a later join merged again is seen only as that later one.
+    for (size_t i = 0; i < merges.size(); ++i) {
+        const auto later = merges.begin() + static_cast<std::ptrdiff_t>(i) + 1;
+        if (std::any_of(later, merges.end(), [&](const MergedColumn* m) { return m->left_id == merges[i]->id; })) continue;
+        out.push_back(NameColumn{merges[i]->name, merges[i]->id, merges[i]->type, merges[i]->type_name});
+    }
+    return out;
+}
+
+// True when expr reads columns and every one it reads itself is an enclosing query's.
+bool ReadsOnlyOuterColumns(const Expression* expr) {
+    if (expr == nullptr) return false;
+    bool any = false;
+    bool own = false;
+    ForEachColumnRef(*expr, [&](const ColumnRef& col, uint32_t depth) {
+        if (depth > 0) return;
+        any = true;
+        own = own || col.outer_level == 0;
+    });
+    return any && !own;
+}
+
 class Resolver {
 public:
-    // outer: enclosing queries' items, which a name can find but never reach.
-    Resolver(const std::vector<ScopeItem>& scope, const std::vector<ScopeItem>& outer) : scope_(scope), outer_(outer) {}
+    // outer: items a FROM item can name but never reach. enclosing: the levels around
+    // a subquery, innermost first. plan_subquery resolves a subquery's own query.
+    Resolver(const std::vector<ScopeItem>& scope, const std::vector<ScopeItem>& outer, const EnclosingLevels& enclosing, const PlanSubquery& plan_subquery)
+        : scope_(scope), outer_(outer), enclosing_(enclosing), plan_subquery_(plan_subquery) {}
 
     // Resolves every name in expr. An aggregate where no_aggregate is set is refused with it.
     void Expr(Expression* expr, const Reach& reach, const char* no_aggregate = nullptr) const {
@@ -153,11 +237,15 @@ public:
             case ExprType::IS_NULL:
                 Expr(static_cast<NullTest*>(expr)->operand.get(), reach, no_aggregate);
                 return;
-            case ExprType::AGGREGATE:
+            case ExprType::AGGREGATE: {
                 // The argument first, as Postgres does: a bad name in it is reported first.
-                Expr(static_cast<Aggregate*>(expr)->arg.get(), reach, no_aggregate != nullptr ? no_aggregate : kNestedAggregate);
+                auto* agg = static_cast<Aggregate*>(expr);
+                Expr(agg->arg.get(), reach, no_aggregate != nullptr ? no_aggregate : kNestedAggregate);
+                // Reading only enclosing columns, it belongs to an enclosing query.
+                if (ReadsOnlyOuterColumns(agg->arg.get())) throw DatabaseException(sqlstate::kFeatureNotSupported, kOuterAggregate);
                 if (no_aggregate != nullptr) throw DatabaseException(sqlstate::kGroupingError, no_aggregate);
                 return;
+            }
             case ExprType::CASE: {
                 auto* c = static_cast<CaseExpression*>(expr);
                 for (auto& [cond, result] : c->when_clauses) {
@@ -171,13 +259,20 @@ public:
                 // A whole row isn't a value yet; its qualifier must still name an item.
                 const auto& star = static_cast<const StarExpr&>(*expr);
                 if (!star.table) return;
-                (void)VisibleNamed(*star.table, reach);
+                (void)Locate(*star.table, reach);
                 throw DatabaseException(sqlstate::kFeatureNotSupported, *star.table + ".* inside an expression isn't supported yet");
             }
-            case ExprType::SUBQUERY:
-                // Only the left operand reads this level; the query's names are its own.
-                Expr(static_cast<SubqueryExpr*>(expr)->lhs.get(), reach, no_aggregate);
+            case ExprType::SUBQUERY: {
+                // As Postgres reads one: its query, then the left operand, then the two together.
+                auto* sub = static_cast<SubqueryExpr*>(expr);
+                std::optional<SubqueryOutput> out;
+                if (plan_subquery_) out = plan_subquery_(*sub, LevelView(reach));
+                Expr(sub->lhs.get(), reach, no_aggregate);
+                if (!out) return;
+                CheckSubquery(*sub, *out);
+                outputs_[sub] = *out;
                 return;
+            }
             case ExprType::LITERAL:
                 return;
         }
@@ -200,13 +295,21 @@ public:
     }
 
     // A star's columns as resolved references: what bare names reach, or the one item t.* names.
+    // An enclosing query's item gives its columns as that level's.
     [[nodiscard]] std::vector<std::unique_ptr<Expression>> Star(const StarExpr& star, const Reach& reach) const {
-        const std::vector<NameColumn> columns = star.table ? ItemColumns(scope_[VisibleNamed(*star.table, reach)]) : reach.columns;
+        std::vector<NameColumn> columns = reach.columns;
+        uint32_t level = 0;
+        if (star.table) {
+            const Located at = Locate(*star.table, reach);
+            columns = ItemColumns(*at.item);
+            level = at.level;
+        }
         std::vector<std::unique_ptr<Expression>> out;
         for (const NameColumn& column : columns) {
             auto ref = std::make_unique<ColumnRef>();
             ref->column_name = column.name;
             ref->column_id = column.id;
+            SetLevel(*ref, level);
             out.push_back(std::move(ref));
         }
         return out;
@@ -217,9 +320,12 @@ private:
     // An operator no type pair has is Postgres's 42883.
     [[nodiscard]] ArgType TypeOf(const Expression& expr, bool& reads_column) const {
         switch (expr.type) {
-            case ExprType::COLUMN_REF:
-                reads_column = true;
-                return ColumnArgType(static_cast<const ColumnRef&>(expr).column_id);
+            case ExprType::COLUMN_REF: {
+                // An enclosing query's column is a value here, never a variable.
+                const auto& col = static_cast<const ColumnRef&>(expr);
+                reads_column = reads_column || col.outer_level == 0;
+                return ColumnArgType(col.column_id);
+            }
             case ExprType::LITERAL: {
                 const auto& lit = static_cast<const Literal&>(expr);
                 if (lit.IsTrueOrFalse()) return ArgType::BOOLEAN;
@@ -268,18 +374,31 @@ private:
                 if (c.else_clause) take(*c.else_clause);
                 return type == ArgType::UNKNOWN ? ArgType::TEXT : type;
             }
-            case ExprType::AGGREGATE:
+            case ExprType::AGGREGATE: {
+                // As Postgres types them: count a bigint, sum a step wider, avg numeric.
+                const auto& agg = static_cast<const Aggregate&>(expr);
+                if (agg.func == Aggregate::Func::COUNT || agg.func == Aggregate::Func::SUM_COUNTS || agg.arg == nullptr) return ArgType::BIGINT;
+                const ArgType arg = TypeOf(*agg.arg, reads_column);
+                if (agg.func == Aggregate::Func::SUM) return arg == ArgType::INTEGER ? ArgType::BIGINT : arg == ArgType::BIGINT ? ArgType::NUMERIC : arg;
+                if (agg.func == Aggregate::Func::AVG) return arg == ArgType::DOUBLE ? ArgType::DOUBLE : ArgType::NUMERIC;
+                return arg;
+            }
             case ExprType::STAR:
             case ExprType::SUBQUERY:
-                break;  // refused while resolving or parsing
+                break;  // refused in a count, never typed as an operand here
         }
         return ArgType::INTEGER;
     }
 
     // The type Postgres would give the scope column with this plan id.
     [[nodiscard]] ArgType ColumnArgType(uint32_t id) const {
-        for (const ScopeItem& item : scope_) {
-            for (const Column& column : item.columns.GetColumns()) {
+        std::vector<const ScopeItem*> items;
+        for (const ScopeItem& item : scope_) items.push_back(&item);
+        for (const auto* level : enclosing_) {
+            for (const ScopeItem& item : *level) items.push_back(&item);
+        }
+        for (const ScopeItem* item : items) {
+            for (const Column& column : item->columns.GetColumns()) {
                 if (column.id != id) continue;
                 switch (column.storage_type.id) {
                     case ColumnTypeId::BOOLEAN: return ArgType::BOOLEAN;
@@ -296,56 +415,139 @@ private:
             }
         }
         // A FULL join's merged column is the left's kind of value.
-        for (const ScopeItem& item : scope_) {
-            for (const MergedColumn& merged : item.merged) {
+        for (const ScopeItem* item : items) {
+            for (const MergedColumn& merged : item->merged) {
                 if (merged.id == id && merged.left_id != id) return ColumnArgType(merged.left_id);
             }
         }
         throw DatabaseException(sqlstate::kInternalError, "name resolution lost column " + std::to_string(id));
     }
 
-    // Points col at the one column it names, or throws Postgres's error.
+    // Points col at the one column it names, or throws Postgres's error. A name this
+    // level lacks is looked for in each enclosing level, innermost first.
     void ResolveColumn(ColumnRef& col, const Reach& reach) const {
         const std::string& name = col.column_name;
         if (col.table_name) {
-            const ScopeItem& item = scope_[VisibleNamed(*col.table_name, reach)];
+            const Located at = Locate(*col.table_name, reach);
             int matches = 0;
-            for (const auto& column : item.columns.GetColumns()) {
+            for (const auto& column : at.item->columns.GetColumns()) {
                 if (column.name != name) continue;
                 ++matches;
                 col.column_id = column.id;
             }
             if (matches == 0) throw DatabaseException(sqlstate::kUndefinedColumn, "column " + *col.table_name + "." + name + " does not exist");
             if (matches > 1) throw DatabaseException(sqlstate::kAmbiguousColumn, "column reference \"" + name + "\" is ambiguous");
+            SetLevel(col, at.level);
             return;
         }
 
-        int matches = 0;
-        for (const NameColumn& column : reach.columns) {
-            if (column.name != name) continue;
-            ++matches;
-            col.column_id = column.id;
+        if (BindBare(col, reach.columns, 0)) return;
+        for (size_t l = 0; l < enclosing_.size(); ++l) {
+            if (BindBare(col, LevelColumns(*enclosing_[l]), static_cast<uint32_t>(l + 1))) return;
         }
-        if (matches == 0) throw DatabaseException(sqlstate::kUndefinedColumn, "column \"" + name + "\" does not exist");
-        if (matches > 1) throw DatabaseException(sqlstate::kAmbiguousColumn, "column reference \"" + name + "\" is ambiguous");
+        throw DatabaseException(sqlstate::kUndefinedColumn, "column \"" + name + "\" does not exist");
     }
 
-    // The visible item named q. One reached under that name or table but out
-    // of reach, an enclosing query's too, is an invalid reference; else q is missing.
-    [[nodiscard]] size_t VisibleNamed(const std::string& q, const Reach& reach) const {
+    // Binds a bare name to the one column of that name among columns; false when none has it.
+    bool BindBare(ColumnRef& col, const std::vector<NameColumn>& columns, uint32_t level) const {
+        int matches = 0;
+        uint32_t id = 0;
+        for (const NameColumn& column : columns) {
+            if (column.name != col.column_name) continue;
+            ++matches;
+            id = column.id;
+        }
+        if (matches == 0) return false;
+        if (matches > 1) throw DatabaseException(sqlstate::kAmbiguousColumn, "column reference \"" + col.column_name + "\" is ambiguous");
+        col.column_id = id;
+        SetLevel(col, level);
+        return true;
+    }
+
+    // Marks how many levels out col's column lives; two or more is refused for now.
+    static void SetLevel(ColumnRef& col, uint32_t level) {
+        if (level >= 2) throw DatabaseException(sqlstate::kFeatureNotSupported, kTwoLevelsOut);
+        col.outer_level = level;
+    }
+
+    // A FROM item a qualifier reaches, and how many levels out it is.
+    struct Located {
+        const ScopeItem* item;
+        uint32_t level;
+    };
+
+    // The item q names: a visible one of this level, else of the nearest enclosing
+    // level. One known by that name or table but out of reach, at any level, is an
+    // invalid reference; else q is missing.
+    [[nodiscard]] Located Locate(const std::string& q, const Reach& reach) const {
         for (size_t i : reach.visible) {
-            if (!scope_[i].unnamed && scope_[i].range_name == q) return i;
+            if (!scope_[i].unnamed && scope_[i].range_name == q) return {&scope_[i], 0};
+        }
+        for (size_t l = 0; l < enclosing_.size(); ++l) {
+            for (const ScopeItem& item : *enclosing_[l]) {
+                if (!item.unnamed && !item.out_of_reach && item.range_name == q) return {&item, static_cast<uint32_t>(l + 1)};
+            }
         }
         const auto known = [&](const ScopeItem& item) { return item.range_name == q || item.table_name == q; };
         const auto reached = scope_.begin() + static_cast<std::ptrdiff_t>(reach.known);
-        if (std::any_of(scope_.begin(), reached, known) || std::any_of(outer_.begin(), outer_.end(), known)) {
-            throw DatabaseException(sqlstate::kUndefinedTable, "invalid reference to FROM-clause entry for table \"" + q + "\"");
-        }
+        bool is_known = std::any_of(scope_.begin(), reached, known) || std::any_of(outer_.begin(), outer_.end(), known);
+        for (const auto* level : enclosing_) is_known = is_known || std::any_of(level->begin(), level->end(), known);
+        if (is_known) throw DatabaseException(sqlstate::kUndefinedTable, "invalid reference to FROM-clause entry for table \"" + q + "\"");
         throw DatabaseException(sqlstate::kUndefinedTable, "missing FROM-clause entry for table \"" + q + "\"");
+    }
+
+    // What a subquery here sees of this level: the items reached so far, those it
+    // can't reach marked so, then the ones a FROM item only knows.
+    [[nodiscard]] std::vector<ScopeItem> LevelView(const Reach& reach) const {
+        std::vector<ScopeItem> level;
+        for (size_t i = 0; i < reach.known; ++i) {
+            level.push_back(scope_[i]);
+            level.back().out_of_reach = std::find(reach.visible.begin(), reach.visible.end(), i) == reach.visible.end();
+        }
+        for (const ScopeItem& item : outer_) {
+            level.push_back(item);
+            level.back().out_of_reach = true;
+        }
+        return level;
+    }
+
+    // Postgres's checks once a subquery and its left operand resolve: its width,
+    // then whether = (or its operator) exists between the two.
+    void CheckSubquery(const SubqueryExpr& sub, const SubqueryOutput& out) const {
+        if (sub.kind == SubqueryExpr::Kind::EXISTS) return;
+        if (sub.kind == SubqueryExpr::Kind::SCALAR) {
+            if (out.columns != 1) throw DatabaseException(sqlstate::kSyntaxError, "subquery must return only one column");
+            return;
+        }
+        if (out.columns > 1) throw DatabaseException(sqlstate::kSyntaxError, "subquery has too many columns");
+        if (!out.typed || sub.lhs == nullptr) return;
+
+        // The left operand: a scalar subquery's output, else typed as Postgres types it.
+        // One holding a subquery elsewhere is checked when it's planned.
+        std::string left_name;
+        ValueKind left_kind = ValueKind::kText;
+        const auto found = outputs_.find(sub.lhs.get());
+        if (found != outputs_.end() && found->second.typed) {
+            left_name = found->second.type_name;
+            left_kind = KindOf(found->second.type);
+        } else if (HoldsSubquery(sub.lhs.get())) {
+            return;
+        } else {
+            bool reads_column = false;
+            const ArgType left = TypeOf(*sub.lhs, reads_column);
+            if (left == ArgType::UNKNOWN) return;
+            left_name = TypeName(left);
+            left_kind = KindOf(left);
+        }
+        if (left_kind == KindOf(out.type)) return;
+        throw DatabaseException(sqlstate::kUndefinedFunction, "operator does not exist: " + left_name + " " + OperatorSign(sub.op) + " " + out.type_name);
     }
 
     const std::vector<ScopeItem>& scope_;
     const std::vector<ScopeItem>& outer_;
+    const EnclosingLevels& enclosing_;
+    const PlanSubquery& plan_subquery_;
+    mutable std::unordered_map<const Expression*, SubqueryOutput> outputs_;  // each subquery's outputs, once it resolves
 };
 
 // Throws when item `added` has the range name of one in `existing`.
@@ -357,22 +559,6 @@ void CheckNewName(const std::vector<ScopeItem>& scope, const std::vector<size_t>
             throw DatabaseException(sqlstate::kDuplicateAlias, "table name \"" + scope[added].range_name + "\" specified more than once");
         }
     }
-}
-
-// The kinds of value Postgres has = between: a USING pair must be one kind.
-enum class ValueKind { kNumber, kDate, kText };
-
-// A NULL column is text, as Postgres types an untyped one.
-ValueKind KindOf(TypeId type) {
-    switch (type) {
-        case TypeId::INTEGER:
-        case TypeId::BIGINT:
-        case TypeId::DECIMAL: return ValueKind::kNumber;
-        case TypeId::DATE: return ValueKind::kDate;
-        case TypeId::VARCHAR:
-        case TypeId::INVALID: break;
-    }
-    return ValueKind::kText;
 }
 
 // The one column on a side with this name, or Postgres's error for that side.
@@ -716,11 +902,12 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
     (void)ResolveNames(stmt, [&](size_t slot, const std::vector<ScopeItem>&) { return scope[slot]; }, next_id);
 }
 
-std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, uint32_t& next_id, const std::vector<ScopeItem>& outer) {
+std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, uint32_t& next_id, const std::vector<ScopeItem>& outer,
+                                    const EnclosingLevels& enclosing, const PlanSubquery& plan_subquery) {
     const size_t commas = stmt.from_clause.size();
     std::vector<ScopeItem> scope;
     scope.reserve(commas + stmt.joins.size());
-    const Resolver resolver(scope, outer);
+    const Resolver resolver(scope, outer, enclosing, plan_subquery);
     const auto add = [&](size_t slot) { scope.push_back(make(slot, scope)); };
 
     // Comma items, each made then checked against those before it.
@@ -856,9 +1043,10 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
     return scope;
 }
 
-void ResolveValues(std::vector<std::vector<std::unique_ptr<Expression>>>& rows, const std::vector<ScopeItem>& outer) {
+void ResolveValues(std::vector<std::vector<std::unique_ptr<Expression>>>& rows, const std::vector<ScopeItem>& outer, const EnclosingLevels& enclosing,
+                   const PlanSubquery& plan_subquery) {
     const std::vector<ScopeItem> none;
-    const Resolver resolver(none, outer);
+    const Resolver resolver(none, outer, enclosing, plan_subquery);
     for (auto& row : rows) {
         for (auto& cell : row) resolver.Expr(cell.get(), Reach{}, kAggregateInValues);
         if (row.size() != rows.front().size()) throw DatabaseException(sqlstate::kSyntaxError, "VALUES lists must all be the same length");

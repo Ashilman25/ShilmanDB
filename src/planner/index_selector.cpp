@@ -184,11 +184,15 @@ std::vector<IndexCandidate> MatchIndexes(const std::string& table_name, const Sc
     return out;
 }
 
-// Column names an expression reads.
+// Column names an expression reads, this level's only: a subquery's reads of it count.
 void CollectNames(const Expression* expr, std::unordered_set<std::string>& names) {
     if (!expr) return;
     if (const auto* col = dynamic_cast<const ColumnRef*>(expr)) {
-        names.insert(col->column_name);
+        if (col->outer_level == 0) names.insert(col->column_name);
+    } else if (const auto* sub = dynamic_cast<const SubqueryExpr*>(expr)) {
+        ForEachColumnRef(*sub, [&](const ColumnRef& ref, uint32_t depth) {
+            if (ref.outer_level == depth) names.insert(ref.column_name);
+        });
     } else if (const auto* bin = dynamic_cast<const BinaryOp*>(expr)) {
         CollectNames(bin->left.get(), names);
         CollectNames(bin->right.get(), names);

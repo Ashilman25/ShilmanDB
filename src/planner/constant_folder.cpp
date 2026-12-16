@@ -403,6 +403,10 @@ Value ToValue(const Folded& f) {
 }  // namespace
 
 std::optional<Value> FoldConstant(const Expression& expr) {
+    // An enclosing query's column, or a subquery, has a value only a running query knows.
+    bool outer = false;
+    ForEachColumnRef(expr, [&](const ColumnRef& col, uint32_t) { outer = outer || col.outer_level > 0; });
+    if (outer || HoldsSubquery(&expr)) return std::nullopt;
     const Maybe folded = Fold(expr);
     if (!folded) return std::nullopt;
     return ToValue(*folded);

@@ -1,5 +1,7 @@
 #pragma once
 #include "types/value.hpp"
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 #include <memory>
@@ -27,6 +29,7 @@ struct ColumnRef : Expression {
     std::string column_name;
     std::optional<uint32_t> bound_index;  // position in the schema this ref is read from; empty if unbound
     uint32_t column_id{0};                // the plan column it reads (Column::id); 0 when not resolved
+    uint32_t outer_level{0};              // query levels out the column lives; 0 is this level
     ColumnRef() : Expression(ExprType::COLUMN_REF) {}
 
     [[nodiscard]] std::unique_ptr<Expression> Clone() const override {
@@ -34,6 +37,7 @@ struct ColumnRef : Expression {
         c->table_name = table_name;
         c->column_name = column_name;
         c->column_id = column_id;
+        c->outer_level = outer_level;
         return c;
     }
 };
@@ -304,6 +308,14 @@ struct SubqueryExpr : Expression {
 
     [[nodiscard]] std::unique_ptr<Expression> Clone() const override;
 };
+
+// Calls visit on every column reference in expr, those in its subqueries' queries
+// included, with how many query levels inside expr each one sits (0: expr's own).
+// A FROM item's query and a WITH query are a level deeper; a set operation's branches aren't.
+void ForEachColumnRef(const Expression& expr, const std::function<void(const ColumnRef&, uint32_t depth)>& visit);
+
+// True when a subquery sits anywhere in expr, a subquery's left operand included.
+[[nodiscard]] bool HoldsSubquery(const Expression* expr);
 
 
 } //namespace shilmandb

@@ -28,7 +28,22 @@ struct ScopeItem {
     bool unnamed{false};                    // a subquery with no alias: no qualifier reaches it
     std::vector<std::string> type_names;    // Postgres's name for each column's type; empty: by its type
     std::vector<MergedColumn> merged;       // on a USING or NATURAL join's right item, what it merges
+    bool out_of_reach{false};               // in an enclosing level: known by name, but no name reaches it
 };
+
+// The items each enclosing query level shows a subquery's names, innermost first.
+using EnclosingLevels = std::vector<const std::vector<ScopeItem>*>;
+
+// What name resolution needs from a subquery once its query's names resolve.
+struct SubqueryOutput {
+    uint32_t columns{0};            // how many columns its query gives
+    TypeId type{TypeId::INVALID};   // the first one's type
+    std::string type_name;          // and Postgres's name for it
+    bool typed{true};               // false when a nested subquery gives it: then it isn't checked here
+};
+
+// Resolves a subquery's query, given what the level it sits in shows it, and tells about its outputs.
+using PlanSubquery = std::function<SubqueryOutput(SubqueryExpr& subquery, const std::vector<ScopeItem>& level)>;
 
 // Makes FROM slot `slot`'s scope item, given the items made before it.
 using MakeScopeItem = std::function<ScopeItem(size_t slot, const std::vector<ScopeItem>& made)>;
@@ -39,14 +54,21 @@ using MakeScopeItem = std::function<ScopeItem(size_t slot, const std::vector<Sco
 void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope);
 
 // The same, making each FROM item as Postgres reaches it, so its errors come in
-// Postgres's order. outer: enclosing queries' items, known but out of reach.
-// A USING or NATURAL join's ON becomes its merged pairs' equalities; a FULL
-// join's merged columns take new ids from next_id.
-std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, uint32_t& next_id, const std::vector<ScopeItem>& outer = {});
+// Postgres's order. outer: a FROM item's siblings and their enclosing items, known
+// but out of reach. A USING or NATURAL join's ON becomes its merged pairs'
+// equalities; a FULL join's merged columns take new ids from next_id.
+// enclosing: the levels a subquery's names may reach, innermost first; a name this
+// level lacks is looked for level by level outward, and records how far out it is.
+// plan_subquery resolves each subquery where Postgres reads it: its query, then
+// its left operand, then the two checked together. Without it a subquery's query
+// is left as it is.
+std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, uint32_t& next_id, const std::vector<ScopeItem>& outer = {},
+                                    const EnclosingLevels& enclosing = {}, const PlanSubquery& plan_subquery = {});
 
 // Resolves a VALUES list's rows in order, each against no FROM item, and checks
 // each row's length once it's read, as Postgres does.
-void ResolveValues(std::vector<std::vector<std::unique_ptr<Expression>>>& rows, const std::vector<ScopeItem>& outer);
+void ResolveValues(std::vector<std::vector<std::unique_ptr<Expression>>>& rows, const std::vector<ScopeItem>& outer, const EnclosingLevels& enclosing = {},
+                   const PlanSubquery& plan_subquery = {});
 
 // An unaliased select item's output name: count_star, sum_<col>, a column's name, or expr.
 [[nodiscard]] std::string DeriveColumnName(const Expression* expr);
