@@ -18,6 +18,8 @@ namespace shilmandb {
 class LearnedJoinOptimizer;
 #endif
 
+struct PulledTerms;
+
 // Who picked the join order. LEARNED_REJECTED means the model ran but its order wasn't used.
 // WRITTEN: a query keeping an outer join over more than six tables keeps its written order.
 enum class JoinOrderSource { SINGLE_TABLE, CLASSICAL, LEARNED, LEARNED_REJECTED, FORCED, WRITTEN };
@@ -183,6 +185,10 @@ private:
     std::unordered_map<const SubqueryExpr*, std::unique_ptr<QueryStatement>> written_subqueries_;
     // What each subquery a level resolved outputs, for a names-only pass to type it by.
     std::unordered_map<const SubqueryExpr*, SubqueryOutput> subquery_outputs_;
+    // What each subquery of a level being planned saw of that level, for a correlated one to see again.
+    std::unordered_map<const SubqueryExpr*, std::vector<ScopeItem>> subquery_levels_;
+    // A correlated subquery's terms reading out: the next SELECT planned pulls them here.
+    PulledTerms* pull_{nullptr};
 };
 
 }  // namespace shilmandb

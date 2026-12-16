@@ -1,0 +1,1010 @@
+# Subqueries that read the query around them through top-level equalities of their
+# WHERE or inner ONs: a semi, anti, mark or single join on those keys, the other
+# terms reading out its residual, and an aggregate a table grouped by the keys,
+# whose counts read 0 for a key no group matched.
+
+# EXISTS and NOT EXISTS
+
+query u EXISTS on a key
+SELECT id FROM t WHERE EXISTS (SELECT * FROM u WHERE u.k = t.k)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+7
+8
+
+query u NOT EXISTS keeps NULL keys
+SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k)
+---- 1
+6
+9
+
+query u NOT EXISTS over nullable keys on both sides
+SELECT k, s FROM v WHERE NOT EXISTS (SELECT 1 FROM w WHERE w.k = v.k)
+---- 2
+3|c
+\N|\N
+\N|\N
+\N|d
+
+query u EXISTS and NOT EXISTS with a residual, as TPC-H Q21
+SELECT u1.id FROM u u1 WHERE EXISTS (SELECT 1 FROM u u2 WHERE u2.k = u1.k AND u2.id <> u1.id) AND NOT EXISTS (SELECT 1 FROM u u3 WHERE u3.k = u1.k AND u3.id <> u1.id AND u3.qty > u1.qty)
+---- 1
+1
+3
+8
+
+query u EXISTS with a term reading only the outer row
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.id > 5)
+---- 1
+10
+11
+12
+7
+8
+
+query u NOT EXISTS with a term reading only the outer row
+SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.k = 1)
+---- 1
+10
+11
+12
+3
+4
+5
+6
+7
+8
+9
+
+query u EXISTS with IS NULL on the outer row
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.k IS NULL)
+---- 1
+
+query u EXISTS keyed in an inner ON inside
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u JOIN w ON w.k = u.k AND u.k = t.k)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+8
+
+query u EXISTS on two keys
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND u.name = t.name)
+---- 1
+1
+2
+3
+7
+8
+
+query u EXISTS over a GROUP BY with HAVING
+SELECT id FROM t WHERE EXISTS (SELECT u.qty FROM u WHERE u.k = t.k GROUP BY u.qty HAVING count(*) > 0 AND u.qty > 4)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+7
+8
+
+query u EXISTS with a positive LIMIT
+SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k LIMIT 1)
+---- 1
+6
+9
+
+query u EXISTS whose select list alone reads out
+SELECT count(*) FROM t WHERE EXISTS (SELECT t.k FROM e)
+---- 1
+0
+
+query u EXISTS in the select list
+SELECT id, EXISTS (SELECT 1 FROM w WHERE w.k = t.k) AS e FROM t
+---- 2
+10|1
+11|1
+12|1
+1|1
+2|1
+3|1
+4|1
+5|0
+6|0
+7|0
+8|1
+9|0
+
+query u EXISTS in a CASE
+SELECT id, CASE WHEN EXISTS (SELECT 1 FROM w WHERE w.k = t.k AND w.s = 'x') THEN 'y' ELSE 'n' END AS e FROM t
+---- 2
+10|n
+11|y
+12|n
+1|n
+2|n
+3|y
+4|y
+5|n
+6|n
+7|n
+8|n
+9|n
+
+query u EXISTS under an OR
+SELECT id FROM t WHERE t.k IS NULL OR EXISTS (SELECT 1 FROM w WHERE w.k = t.k)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+6
+8
+9
+
+query u NOT over EXISTS under an OR
+SELECT id FROM t WHERE t.id = 1 OR NOT EXISTS (SELECT 1 FROM w WHERE w.k = t.k)
+---- 1
+1
+5
+6
+7
+9
+
+query u EXISTS in an inner ON
+SELECT t.id, u.id FROM t JOIN u ON u.k = t.k AND EXISTS (SELECT 1 FROM w WHERE w.k = u.k AND w.s = 'x')
+---- 2
+11|2
+11|3
+3|2
+3|3
+4|2
+4|3
+
+query u EXISTS reading a LEFT join's nullable side
+SELECT t.id, u.id FROM t LEFT JOIN u ON t.k = u.k WHERE EXISTS (SELECT 1 FROM w WHERE w.k = u.k)
+---- 2
+10|5
+11|2
+11|3
+12|10
+1|1
+1|7
+2|1
+2|7
+3|2
+3|3
+4|2
+4|3
+8|10
+
+query u EXISTS reading two tables of the FROM
+SELECT t.id, w.s FROM t, w WHERE t.k = w.k AND EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND u.name = w.s)
+---- 2
+
+query u EXISTS in HAVING on a group key
+SELECT k, count(*) FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND u.qty > 7)
+---- 2
+2|3
+3|2
+5|1
+
+query u EXISTS with LIMIT 0 inside
+differs 12e 0A000: a correlated subquery with LIMIT isn't built
+SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k LIMIT 0)
+---- 1
+0
+
+query u EXISTS over a count is always true
+differs 12d 0A000: an aggregate under EXISTS waits for the domain join
+SELECT count(*) FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k = t.k)
+---- 1
+12
+
+query u EXISTS over a count with HAVING
+differs 12d 0A000: an aggregate under EXISTS waits for the domain join
+SELECT id FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k = t.k HAVING count(*) > 1)
+---- 1
+1
+11
+2
+3
+4
+5
+7
+
+query u EXISTS correlated through an OR
+differs 12d 0A000: a correlated OR waits for the domain join
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k OR u.name = t.name)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+7
+8
+
+query u EXISTS with no key
+differs 12d 0A000: a subquery with no key waits for the domain join
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.k = 1)
+---- 1
+1
+2
+
+query u EXISTS reaching two levels out
+differs 12-later 0A000: a reference two or more query levels out isn't built
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM w WHERE w.k = t.k AND w.s = 'b'))
+---- 1
+11
+3
+4
+
+# Joins inside the subquery
+
+query u EXISTS keyed in an inner ON under a later RIGHT join
+differs 12d 0A000: an ON a later RIGHT or FULL join pads waits for the domain join
+SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+6
+7
+8
+9
+
+query u NOT EXISTS keyed in an inner ON under a later RIGHT join
+differs 12d 0A000: an ON a later RIGHT or FULL join pads waits for the domain join
+SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k)
+---- 1
+
+query u a count keyed in an inner ON under a later RIGHT join
+differs 12d 0A000: an ON a later RIGHT or FULL join pads waits for the domain join
+SELECT t.id, (SELECT count(*) FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k) AS c FROM t
+---- 2
+10|11
+11|20
+12|11
+1|20
+2|20
+3|20
+4|20
+5|20
+6|6
+7|20
+8|11
+9|6
+
+query u a count keyed in an inner ON under a later FULL join
+differs 12d 0A000: an ON a later RIGHT or FULL join pads waits for the domain join
+SELECT t.id, (SELECT count(*) FROM v JOIN u ON u.k = t.k FULL JOIN w ON w.k = v.k) AS c FROM t
+---- 2
+10|15
+11|28
+12|15
+1|28
+2|28
+3|28
+4|28
+5|28
+6|6
+7|28
+8|15
+9|6
+
+query u a count keyed beside a join key, under a later FULL join
+differs 12d 0A000: an ON a later RIGHT or FULL join pads waits for the domain join
+SELECT t.id, (SELECT count(*) FROM u JOIN v ON v.k = u.k AND u.id = t.id FULL JOIN w ON w.s = v.s) AS c FROM t
+---- 2
+10|7
+11|6
+12|6
+1|7
+2|8
+3|8
+4|7
+5|6
+6|6
+7|7
+8|7
+9|6
+
+query u EXISTS keyed in a LEFT join's own ON
+differs 12d 0A000: an outer join's ON reading out waits for the domain join
+SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v LEFT JOIN u ON u.k = t.k)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+6
+7
+8
+9
+
+query u EXISTS keyed in an inner ON under a later LEFT join
+SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k LEFT JOIN w ON w.k = v.k)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+7
+8
+
+query u a count keyed in an inner ON under a later LEFT join
+SELECT t.id, (SELECT count(*) FROM v JOIN u ON u.k = t.k AND u.k = v.k LEFT JOIN w ON w.k = v.k) AS c FROM t
+---- 2
+10|0
+11|12
+12|1
+1|4
+2|4
+3|12
+4|12
+5|2
+6|0
+7|2
+8|1
+9|0
+
+query u EXISTS keyed in an inner ON after a FULL join
+SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v FULL JOIN w ON w.k = v.k JOIN u ON u.k = t.k AND u.k = w.k)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+8
+
+query u keys on both sides of a keyless FULL join make it inner
+SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v FULL JOIN w ON true WHERE v.k = t.k AND w.k = t.k)
+---- 1
+1
+11
+12
+2
+3
+4
+8
+
+query u keys on both sides of a FULL join over an expression
+SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v FULL JOIN w ON v.k + 0 = w.k WHERE v.k = t.k AND w.k = t.k)
+---- 1
+1
+11
+12
+2
+3
+4
+8
+
+query u a key on one side of a LEFT join's padded table makes it inner
+SELECT t.id, (SELECT count(*) FROM v LEFT JOIN w ON w.k = v.k WHERE w.k = t.k) AS c FROM t
+---- 2
+10|0
+11|6
+12|1
+1|2
+2|2
+3|6
+4|6
+5|0
+6|0
+7|0
+8|1
+9|0
+
+# IN, NOT IN, = ANY and <> ALL
+
+query u IN on a key
+SELECT id FROM t WHERE name IN (SELECT u.name FROM u WHERE u.k = t.k)
+---- 1
+1
+2
+3
+7
+8
+
+query u NOT IN on a key
+SELECT id FROM t WHERE name NOT IN (SELECT u.name FROM u WHERE u.k = t.k)
+---- 1
+10
+11
+12
+5
+6
+9
+
+query u NOT IN: a group holding a NULL, an empty group, a NULL x
+SELECT v.k, v.s FROM v WHERE v.s NOT IN (SELECT w.s FROM w WHERE w.k = v.k)
+---- 2
+3|c
+\N|\N
+\N|\N
+\N|d
+
+query u NOT IN keyed on the other column
+SELECT v.k, v.s FROM v WHERE v.k NOT IN (SELECT w.k FROM w WHERE w.s = v.s)
+---- 2
+3|c
+4|\N
+\N|\N
+\N|\N
+\N|d
+
+query u <> ALL equals NOT IN
+SELECT v.k, v.s FROM v WHERE v.s <> ALL (SELECT w.s FROM w WHERE w.k = v.k)
+---- 2
+3|c
+\N|\N
+\N|\N
+\N|d
+
+query u = ANY equals IN
+SELECT v.k, v.s FROM v WHERE v.s = ANY (SELECT w.s FROM w WHERE w.k = v.k)
+---- 2
+1|a
+1|a
+2|b
+2|b
+2|b
+
+query u IN with a residual
+SELECT id FROM t WHERE name IN (SELECT u.name FROM u WHERE u.k = t.k AND u.qty > 4)
+---- 1
+1
+3
+7
+8
+
+query u NOT IN with a residual
+SELECT id FROM t WHERE name NOT IN (SELECT u.name FROM u WHERE u.k = t.k AND u.qty > 4)
+---- 1
+10
+11
+12
+2
+5
+6
+9
+
+query u IN as a value
+SELECT v.k, v.s, v.s IN (SELECT w.s FROM w WHERE w.k = v.k) AS i FROM v
+---- 3
+1|a|1
+1|a|1
+2|b|1
+2|b|1
+2|b|1
+3|c|0
+4|\N|\N
+\N|\N|0
+\N|\N|0
+\N|d|0
+
+query u NOT IN as a value
+SELECT v.k, v.s, v.s NOT IN (SELECT w.s FROM w WHERE w.k = v.k) AS i FROM v
+---- 3
+1|a|0
+1|a|0
+2|b|0
+2|b|0
+2|b|0
+3|c|1
+4|\N|\N
+\N|\N|1
+\N|\N|1
+\N|d|1
+
+query u IN as a value with a NULL x and a group
+SELECT t.id, t.name IN (SELECT u.name FROM u WHERE u.k = t.k) AS i FROM t
+---- 2
+10|0
+11|0
+12|0
+1|1
+2|1
+3|1
+4|\N
+5|0
+6|0
+7|1
+8|1
+9|0
+
+query u IN under an OR
+SELECT id FROM t WHERE id = 6 OR name IN (SELECT u.name FROM u WHERE u.k = t.k)
+---- 1
+1
+2
+3
+6
+7
+8
+
+query u IN in HAVING on a group key
+SELECT k FROM t GROUP BY k HAVING k IN (SELECT u.k FROM u WHERE u.k = t.k AND u.qty > 5)
+---- 1
+2
+3
+4
+5
+
+query u IN of an expression
+SELECT id FROM t WHERE id + 1 IN (SELECT u.id FROM u WHERE u.k = t.k)
+---- 1
+7
+
+# Scalar subqueries
+
+query u an aggregate in WHERE, as TPC-H Q17
+SELECT t.id, t.m FROM t WHERE t.m < (SELECT 0.5 * avg(u.price) FROM u WHERE u.k = t.k)
+---- 2
+10|1.50
+12|-0.50
+1|1.50
+2|2.25
+5|-1.25
+7|0.00
+
+query u count over no matching rows is 0
+SELECT t.id, t.k, (SELECT count(*) FROM u WHERE u.k = t.k) AS c FROM t
+---- 3
+10|5|1
+11|2|2
+12|4|1
+1|1|2
+2|1|2
+3|2|2
+4|2|2
+5|3|2
+6|\N|0
+7|3|2
+8|4|1
+9|\N|0
+
+query u avg over no matching rows is NULL
+SELECT t.id, t.k, (SELECT avg(qty) FROM u WHERE u.k = t.k) AS a FROM t
+---- 3
+10|5|12.0000000000000000
+11|2|5.5000000000000000
+12|4|6.0000000000000000
+1|1|4.5000000000000000
+2|1|4.5000000000000000
+3|2|5.5000000000000000
+4|2|5.5000000000000000
+5|3|5.0000000000000000
+6|\N|\N
+7|3|5.0000000000000000
+8|4|6.0000000000000000
+9|\N|\N
+
+query u count = 0 in WHERE
+SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.k = t.k) = 0
+---- 1
+6
+9
+
+query u count + 1 over no matching rows
+SELECT t.id, (SELECT count(*) + 1 FROM u WHERE u.k = t.k) AS c FROM t WHERE t.id IN (5, 6, 8)
+---- 2
+5|3
+6|1
+8|2
+
+query u count of a column times 10
+SELECT t.id, (SELECT count(u.qty) * 10 FROM u WHERE u.k = t.k) AS c FROM t
+---- 2
+10|10
+11|20
+12|10
+1|20
+2|20
+3|20
+4|20
+5|20
+6|0
+7|20
+8|10
+9|0
+
+query u count with GROUP BY inside: no group, NULL
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.k) AS c FROM t WHERE t.id IN (1, 6, 8)
+---- 2
+1|2
+6|\N
+8|1
+
+query u HAVING count = 0 inside
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k HAVING count(*) = 0) AS c FROM t
+---- 2
+10|\N
+11|\N
+12|\N
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+6|0
+7|\N
+8|\N
+9|0
+
+query u HAVING over an aggregate inside, compared in WHERE
+SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.k = t.k HAVING count(*) > 1) = 2
+---- 1
+1
+11
+2
+3
+4
+5
+7
+
+query u two aggregates over two keys
+SELECT t.id, (SELECT max(qty) - min(qty) FROM u WHERE u.k = t.k AND u.name = t.name) AS r FROM t
+---- 2
+10|\N
+11|\N
+12|\N
+1|0
+2|0
+3|0
+4|\N
+5|\N
+6|\N
+7|0
+8|0
+9|\N
+
+query u an aggregate inside an aggregate's argument
+SELECT sum((SELECT max(qty) FROM u WHERE u.k = t.k)) AS s FROM t
+---- 1
+76
+
+query u an aggregate in a grouped query, on the group key
+SELECT k, (SELECT count(*) FROM u WHERE u.k = t.k) AS c FROM t GROUP BY k
+---- 2
+1|2
+2|2
+3|2
+4|1
+5|1
+\N|0
+
+query u an aggregate in HAVING
+SELECT k FROM t GROUP BY k HAVING count(*) = (SELECT count(*) FROM u WHERE u.k = t.k)
+---- 1
+1
+3
+5
+
+query o an aggregate in ORDER BY
+SELECT id, k FROM t ORDER BY (SELECT max(u.qty) FROM u WHERE u.k = t.k) NULLS FIRST, id
+---- 2
+6|\N
+9|\N
+1|1
+2|1
+8|4
+12|4
+3|2
+4|2
+11|2
+5|3
+7|3
+10|5
+
+query u no aggregate, keys with one match
+SELECT t.id, (SELECT u.id FROM u WHERE u.k = t.k) AS i FROM t WHERE t.k IN (4, 5)
+---- 2
+10|5
+12|10
+8|10
+
+error 21000 no aggregate, a key with two matches
+SELECT t.id, (SELECT u.id FROM u WHERE u.k = t.k) AS i FROM t
+
+query u no aggregate, rows dropped first by an earlier term
+SELECT t.id FROM t WHERE t.k >= 4 AND (SELECT u.id FROM u WHERE u.k = t.k) > 0
+---- 1
+10
+12
+8
+
+query u no aggregate, a residual picks one row
+SELECT t.id, (SELECT u.name FROM u WHERE u.k = t.k AND u.qty > 4) AS n FROM t
+---- 2
+10|mango
+11|cherry
+12|grape
+1|apple
+2|apple
+3|cherry
+4|cherry
+5|fig
+6|\N
+7|fig
+8|grape
+9|\N
+
+query u no aggregate, DISTINCT inside
+SELECT t.id, (SELECT DISTINCT u.k * 0 FROM u WHERE u.k = t.k) AS z FROM t
+---- 2
+10|0
+11|0
+12|0
+1|0
+2|0
+3|0
+4|0
+5|0
+6|\N
+7|0
+8|0
+9|\N
+
+error 21000 GROUP BY inside, two groups for a key
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.qty) AS c FROM t
+
+query u no aggregate, guarded by CASE
+differs 12-later 21000: the SINGLE join sits below the CASE
+SELECT t.id, CASE WHEN t.k >= 4 THEN (SELECT u.id FROM u WHERE u.k = t.k) END AS c FROM t
+---- 2
+10|5
+11|\N
+12|10
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+6|\N
+7|\N
+8|10
+9|\N
+
+query u an outer column only in the select list
+differs 12d 0A000: a select list reading out waits for the domain join
+SELECT t.id, (SELECT t.name FROM w WHERE w.k = 1) AS n FROM t
+---- 2
+10|
+11|apple
+12|Apple
+1|apple
+2|banana
+3|cherry
+4|\N
+5|date
+6|elder
+7|fig
+8|grape
+9|\N
+
+query u ORDER BY and LIMIT inside
+differs 12e 0A000: a correlated subquery with LIMIT isn't built
+SELECT t.id, (SELECT u.name FROM u WHERE u.k = t.k ORDER BY u.id DESC LIMIT 1) AS n FROM t
+---- 2
+10|mango
+11|cherry
+12|grape
+1|banana
+2|banana
+3|cherry
+4|cherry
+5|fig
+6|\N
+7|fig
+8|grape
+9|\N
+
+query u an aggregate with a residual reading out
+differs 12d 0A000: a correlated term beside an aggregate waits for the domain join
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k AND u.qty > t.id) AS c FROM t
+---- 2
+10|1
+11|0
+12|0
+1|2
+2|2
+3|1
+4|1
+5|1
+6|0
+7|1
+8|0
+9|0
+
+query u two levels out
+differs 12-later 0A000: a reference two or more query levels out isn't built
+SELECT t.id, (SELECT count(*) FROM u WHERE u.qty > (SELECT count(*) FROM w WHERE w.k = t.k)) AS c FROM t
+---- 2
+10|8
+11|7
+12|8
+1|8
+2|8
+3|7
+4|7
+5|9
+6|9
+7|9
+8|8
+9|9
+
+# ANY and ALL
+
+query u > ALL over a group, vacuous over none
+SELECT id, m FROM t WHERE t.m > ALL (SELECT u.price FROM u WHERE u.k = t.k)
+---- 2
+6|4.75
+8|9.99
+9|\N
+
+query u < ANY over a group
+SELECT id FROM t WHERE t.m * 2 < ANY (SELECT u.price FROM u WHERE u.k = t.k)
+---- 1
+1
+10
+11
+12
+2
+3
+5
+7
+
+query u ANY and ALL as values
+SELECT t.id, t.k < ANY (SELECT u.qty FROM u WHERE u.k = t.k) AS a, t.k >= ALL (SELECT u.qty FROM u WHERE u.k = t.k) AS b FROM t
+---- 3
+10|1|0
+11|1|0
+12|1|0
+1|1|0
+2|1|0
+3|1|0
+4|1|0
+5|1|0
+6|0|1
+7|1|0
+8|1|0
+9|0|1
+
+query u ANY and ALL over a group with a NULL
+SELECT v.k, v.s, v.s < ANY (SELECT w.s FROM w WHERE w.k = v.k) AS a, v.s >= ALL (SELECT w.s FROM w WHERE w.k = v.k) AS b FROM v
+---- 4
+1|a|0|1
+1|a|0|1
+2|b|1|0
+2|b|1|0
+2|b|1|0
+3|c|0|1
+4|\N|\N|\N
+\N|\N|0|1
+\N|\N|0|1
+\N|d|0|1
+
+query u = ALL and <> ANY over a group
+SELECT t.id, t.k = ALL (SELECT u.k FROM u WHERE u.k = t.k) AS a, t.name <> ANY (SELECT u.name FROM u WHERE u.k = t.k) AS b FROM t
+---- 3
+10|1|1
+11|1|1
+12|1|1
+1|1|1
+2|1|1
+3|1|1
+4|1|\N
+5|1|1
+6|1|0
+7|1|1
+8|1|0
+9|1|0
+
+query u ANY over an empty group
+SELECT t.id, t.k = ANY (SELECT u.k FROM u WHERE u.id = t.k AND u.qty > 100) AS a, t.k = ALL (SELECT u.k FROM u WHERE u.id = t.k AND u.qty > 100) AS b FROM t
+---- 3
+10|0|1
+11|0|1
+12|0|1
+1|0|1
+2|0|1
+3|0|1
+4|0|1
+5|0|1
+6|0|1
+7|0|1
+8|0|1
+9|0|1
+
+query u ANY with an outer side that is an expression
+differs 12d 0A000: a correlation that isn't column = column waits for the domain join
+SELECT t.id, t.k = ANY (SELECT u.k FROM u WHERE u.id = t.id + 100) AS a FROM t WHERE t.id IN (1, 9)
+---- 2
+1|0
+9|0
+
+query u ALL in HAVING, uncorrelated
+SELECT k FROM t GROUP BY k HAVING count(*) >= ALL (SELECT count(*) FROM t GROUP BY k)
+---- 1
+2
+
+# Shapes refused until later
+
+query u OFFSET inside
+differs 12e 0A000: a correlated subquery with OFFSET isn't built
+SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id OFFSET 0)
+---- 1
+1
+3
+
+query u FETCH inside
+differs 12e 0A000: a correlated subquery with FETCH isn't built
+SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id FETCH FIRST 1 ROWS ONLY)
+---- 1
+1
+3
+
+query u DISTINCT ON inside
+differs 12e 0A000: a correlated subquery with DISTINCT ON isn't built
+SELECT id FROM t WHERE k IN (SELECT DISTINCT ON (u.k) u.k FROM u WHERE u.id = t.id)
+---- 1
+1
+3
+
+query u UNION inside
+differs 12e 0A000: a correlated subquery with UNION isn't built
+SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id UNION SELECT 1)
+---- 1
+1
+2
+3
+
+query u INTERSECT inside
+differs 12e 0A000: a correlated subquery with INTERSECT isn't built
+SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id INTERSECT SELECT 1)
+---- 1
+1
+
+query u EXCEPT inside
+differs 12e 0A000: a correlated subquery with EXCEPT isn't built
+SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id EXCEPT SELECT 1)
+---- 1
+3

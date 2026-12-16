@@ -16,6 +16,7 @@
 #include "common/sql_state.hpp"
 #include "engine/database.hpp"
 #include "executor/parallel/hash_join.hpp"
+#include "executor/parallel/memory_budget.hpp"
 #include "parser/parser.hpp"
 #include "planner/join_graph.hpp"
 #include "planner/join_order_optimizer.hpp"
@@ -137,6 +138,16 @@ protected:
         Load("partsupp", Schema({Column("ps_partkey", TypeId::INTEGER), Column("ps_suppkey", TypeId::INTEGER)}), "1|1\n1|2\n2|3\n3|1\n4|4\n");
         Load("supplier", Schema({Column("s_suppkey", TypeId::INTEGER), Column("s_comment", ColumnType::Varchar(40))}),
              "1|fine\n2|Customer Complaints\n3|fine\n4|more Customer Complaints here\n");
+
+        // Small tables shaped like TPC-H's, for the correlated queries.
+        Load("q_orders", ints({"o_orderkey", "o_flag"}), "1|1\n2|1\n3|0\n4|1\n5|1\n");
+        Load("q_line", ints({"l_orderkey", "l_partkey", "l_suppkey", "l_quantity", "l_commit", "l_receipt"}),
+             "1|1|1|10|5|6\n1|2|2|20|5|4\n2|1|1|5|5|5\n2|1|3|30|5|9\n3|2|2|1|5|7\n4|3|1|8|5|4\n\\N|1|2|3|5|6\n1|1|3|4|5|8\n");
+        Load("q_part", Schema({Column("p_partkey", TypeId::INTEGER), Column("p_brand", ColumnType::Varchar(10))}), "1|B1\n2|B1\n3|B2\n4|B1\n");
+        Load("q_ps", ints({"ps_partkey", "ps_suppkey", "ps_availqty", "ps_supplycost"}), "1|1|10|5\n1|3|100|7\n2|2|5|3\n2|1|50|4\n3|1|20|2\n4|2|1|9\n1|2|1|5\n");
+        Load("q_supp", ints({"s_suppkey", "s_nationkey"}), "1|1\n2|2\n3|1\n");
+        Load("q_nation", ints({"n_nationkey", "n_regionkey"}), "1|1\n2|2\n");
+        Load("q_region", Schema({Column("r_regionkey", TypeId::INTEGER), Column("r_name", ColumnType::Varchar(4))}), "1|EU\n2|US\n");
     }
 
     static void TearDownTestSuite() {
@@ -174,6 +185,25 @@ protected:
             const LoadCapScope cap(2);
             EXPECT_EQ(Rows(sql, spilled), rows) << "building side " << side << ", loads capped: " << sql;
         }
+        return rows;
+    }
+
+    // The rows at 18 threads with only the workers' floors and nothing kept on them:
+    // every breaker must spill, and the answer must not move.
+    static std::vector<std::string> Squeezed(const std::string& sql) {
+        parallel::SetKeptFloorBytesForTest(0);
+        QueryOptions squeezed;
+        squeezed.threads = 18;
+        squeezed.memory_limit = 18 * parallel::kWorkerMinimumBytes;
+        std::vector<std::string> rows;
+        try {
+            rows = Rows(sql, squeezed);
+        } catch (...) {
+            parallel::SetKeptFloorBytesForTest(parallel::kKeptFloorBytes);
+            throw;
+        }
+        parallel::SetKeptFloorBytesForTest(parallel::kKeptFloorBytes);
+        EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u) << "squeezed but nothing spilled: " << sql;
         return rows;
     }
 
@@ -219,8 +249,8 @@ TEST_F(SubqueryPlanTest, UncorrelatedScalarIsASingleNestedLoop) {
     EXPECT_EQ(EveryWay("SELECT id FROM t WHERE k = (SELECT max(k) FROM u)"), std::vector<std::string>{});
     EXPECT_EQ(EveryWay("SELECT id FROM t WHERE k = (SELECT min(k) + 1 FROM u)"), Sorted({"11", "3", "4"}));
 
-    // A correlated subquery keeps waiting.
-    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k)"), "0A000 a subquery in an expression isn't supported yet");
+    // A subquery correlated other than by equalities keeps waiting.
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k OR u.name = t.name)"), "0A000 a subquery in an expression isn't supported yet");
 }
 
 TEST_F(SubqueryPlanTest, ScalarSitsInsideItsOnlySlot) {
@@ -475,6 +505,233 @@ TEST_F(SubqueryPlanTest, Q15ReadsTheBufferTwice) {
     EXPECT_EQ(Count(planned.dump, "Materialize"), 1u) << planned.dump;
     EXPECT_EQ(Count(planned.dump, "CteScan"), 2u) << planned.dump;
     EXPECT_EQ(EveryWay(sql), Sorted({"4"}));
+}
+
+// Subqueries correlated by equalities: the keys become a hash join's, the other
+// correlated terms its residual, and an aggregate a table grouped by the keys.
+namespace {
+
+const std::string k21000 = "21000 more than one row returned by a subquery used as an expression";
+const std::string kWaits = "0A000 a subquery in an expression isn't supported yet";
+
+}  // namespace
+
+TEST_F(SubqueryPlanTest, CorrelatedExistsIsASemiJoin) {
+    const std::string q4 = "SELECT o_orderkey FROM q_orders WHERE o_flag = 1 AND EXISTS (SELECT * FROM q_line WHERE l_orderkey = o_orderkey AND l_commit < l_receipt)";
+    const Planned planned = PlanFor(q4);
+    EXPECT_NE(planned.dump.find("HashJoin SEMI"), std::string::npos) << planned.dump;
+    ASSERT_EQ(planned.info.tables.size(), 2u);
+    EXPECT_EQ(planned.info.tables[1], "subquery");
+    EXPECT_EQ(planned.info.source, JoinOrderSource::CLASSICAL);
+    ASSERT_EQ(planned.rules.special.size(), 1u);
+    EXPECT_EQ(planned.rules.special[0].slot, 1);
+    EXPECT_EQ(planned.rules.special[0].needs, std::vector<int>{0});
+    EXPECT_EQ(EveryWay(q4), Sorted({"1", "2"}));
+
+    // NULL keys never match: NOT EXISTS keeps them (probes 3.1, 3.2, 3.19).
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE EXISTS (SELECT * FROM u WHERE u.k = t.k)"), Sorted({"1", "2", "3", "4", "5", "7", "8", "10", "11", "12"}));
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k)"), Sorted({"6", "9"}));
+    EXPECT_EQ(EveryWay("SELECT k, s FROM v WHERE NOT EXISTS (SELECT 1 FROM w WHERE w.k = v.k)"), Sorted({"3|c", "NULL|d", "NULL|NULL", "NULL|NULL"}));
+
+    // As a value it is a mark on the keys (probes 3.9, 3.11, 3.12), and in an inner ON a term (3.17).
+    EXPECT_NE(PlanFor("SELECT id, EXISTS (SELECT 1 FROM w WHERE w.k = t.k) AS e FROM t").dump.find("HashJoin MARK"), std::string::npos);
+    EXPECT_EQ(EveryWay("SELECT id, EXISTS (SELECT 1 FROM w WHERE w.k = t.k) AS e FROM t"),
+              Sorted({"1|1", "2|1", "3|1", "4|1", "5|0", "6|0", "7|0", "8|1", "9|0", "10|1", "11|1", "12|1"}));
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE t.k IS NULL OR EXISTS (SELECT 1 FROM w WHERE w.k = t.k)"), Sorted({"1", "2", "3", "4", "6", "8", "9", "10", "11", "12"}));
+    EXPECT_EQ(EveryWay("SELECT id, CASE WHEN EXISTS (SELECT 1 FROM w WHERE w.k = t.k AND w.s = 'x') THEN 'y' ELSE 'n' END AS e FROM t WHERE id < 5"), Sorted({"1|n", "2|n", "3|y", "4|y"}));
+    EXPECT_EQ(EveryWay("SELECT t.id, u.id FROM t JOIN u ON u.k = t.k AND EXISTS (SELECT 1 FROM w WHERE w.k = u.k AND w.s = 'x')"), Sorted({"3|2", "3|3", "4|2", "4|3", "11|2", "11|3"}));
+
+    // An outer column only in the select list is dropped with it (probe 3.18).
+    EXPECT_EQ(EveryWay("SELECT count(*) FROM t WHERE EXISTS (SELECT t.k FROM e)"), Sorted({"0"}));
+    // A positive LIMIT goes with it too.
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k LIMIT 1)"), Sorted({"6", "9"}));
+}
+
+TEST_F(SubqueryPlanTest, Q21SemiAndAntiWithResidual) {
+    const std::string q21 =
+        "SELECT l1.l_orderkey, l1.l_suppkey FROM q_line l1 WHERE l1.l_receipt > l1.l_commit "
+        "AND EXISTS (SELECT * FROM q_line l2 WHERE l2.l_orderkey = l1.l_orderkey AND l2.l_suppkey <> l1.l_suppkey) "
+        "AND NOT EXISTS (SELECT * FROM q_line l3 WHERE l3.l_orderkey = l1.l_orderkey AND l3.l_suppkey <> l1.l_suppkey AND l3.l_receipt > l3.l_commit)";
+    const Planned planned = PlanFor(q21);
+    EXPECT_NE(planned.dump.find("HashJoin SEMI"), std::string::npos) << planned.dump;
+    EXPECT_NE(planned.dump.find("HashJoin ANTI"), std::string::npos) << planned.dump;
+    EXPECT_EQ(Count(planned.dump, "<>"), 2u) << planned.dump;
+    EXPECT_EQ(planned.info.tables, (std::vector<std::string>{"q_line", "subquery", "subquery"}));
+    EXPECT_EQ(EveryWay(q21), Sorted({"2|3"}));
+
+    // Probe 3.10 over the fixtures.
+    EXPECT_EQ(EveryWay("SELECT u1.id FROM u u1 WHERE EXISTS (SELECT 1 FROM u u2 WHERE u2.k = u1.k AND u2.id <> u1.id) "
+                       "AND NOT EXISTS (SELECT 1 FROM u u3 WHERE u3.k = u1.k AND u3.id <> u1.id AND u3.qty > u1.qty)"),
+              Sorted({"1", "3", "8"}));
+}
+
+TEST_F(SubqueryPlanTest, Q17DerivedTableBecomesInner) {
+    const std::string q17 = "SELECT sum(l_quantity) FROM q_line, q_part WHERE p_partkey = l_partkey AND p_brand = 'B1' AND l_quantity < (SELECT 0.5 * avg(l_quantity) FROM q_line WHERE l_partkey = p_partkey)";
+    const Planned planned = PlanFor(q17);
+    // A strict term over the value makes the derived table's join inner.
+    EXPECT_EQ(planned.dump.find("SINGLE"), std::string::npos) << planned.dump;
+    EXPECT_EQ(Count(planned.dump, "Aggregate"), 2u) << planned.dump;
+    EXPECT_EQ(EveryWay(q17), Sorted({"13.0"}));
+    EXPECT_EQ(Squeezed(q17), Sorted({"13.0"}));
+    EXPECT_EQ(EveryWay("SELECT l_orderkey, l_partkey, l_quantity FROM q_line, q_part WHERE p_partkey = l_partkey AND p_brand = 'B1' AND l_quantity < (SELECT 0.5 * avg(l_quantity) FROM q_line WHERE l_partkey = p_partkey)"),
+              Sorted({"NULL|1|3", "1|1|4", "2|1|5", "3|2|1"}));
+
+    // Probe 1.23 over the fixtures.
+    EXPECT_EQ(EveryWay("SELECT t.id, t.m FROM t WHERE t.m < (SELECT 0.5 * avg(u.price) FROM u WHERE u.k = t.k)"), Sorted({"1|1.5", "2|2.25", "5|-1.25", "7|0.0", "10|1.5", "12|-0.5"}));
+}
+
+TEST_F(SubqueryPlanTest, Q20TwoKeysInsideNestedIn) {
+    const std::string q20 =
+        "SELECT s_suppkey FROM q_supp WHERE s_suppkey IN (SELECT ps_suppkey FROM q_ps WHERE ps_partkey IN (SELECT p_partkey FROM q_part WHERE p_brand = 'B1') "
+        "AND ps_availqty > (SELECT 0.5 * sum(l_quantity) FROM q_line WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey))";
+    const Planned planned = PlanFor(q20);
+    EXPECT_EQ(planned.dump.find("SINGLE"), std::string::npos) << planned.dump;
+    EXPECT_NE(planned.dump.find("HashJoin SEMI"), std::string::npos) << planned.dump;
+    EXPECT_EQ(EveryWay(q20), Sorted({"1", "3"}));
+    EXPECT_EQ(Squeezed(q20), Sorted({"1", "3"}));
+}
+
+TEST_F(SubqueryPlanTest, Q2FourTableJoinInside) {
+    const std::string q2 =
+        "SELECT p_partkey, s_suppkey FROM q_part, q_supp, q_ps, q_nation, q_region WHERE p_partkey = ps_partkey AND s_suppkey = ps_suppkey "
+        "AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey AND r_name = 'EU' AND ps_supplycost = (SELECT min(ps_supplycost) FROM q_ps, q_supp, q_nation, q_region "
+        "WHERE p_partkey = ps_partkey AND s_suppkey = ps_suppkey AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey AND r_name = 'EU')";
+    const Planned planned = PlanFor(q2);
+    EXPECT_EQ(planned.dump.find("SINGLE"), std::string::npos) << planned.dump;
+    EXPECT_EQ(Count(planned.dump, "Aggregate"), 1u) << planned.dump;
+    EXPECT_EQ(planned.info.tables.size(), 5u);
+    EXPECT_EQ(EveryWay(q2), Sorted({"1|1", "2|1", "3|1"}));
+}
+
+TEST_F(SubqueryPlanTest, CountBug) {
+    // count(*) over no matching rows is 0, NULL keys included; avg is NULL (probes 1.28, 1.29).
+    const std::string counts = "SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k) AS c FROM t";
+    const std::vector<std::string> expected = Sorted({"1|2", "2|2", "3|2", "4|2", "5|2", "6|0", "7|2", "8|1", "9|0", "10|1", "11|2", "12|1"});
+    EXPECT_EQ(EveryWay(counts), expected);
+    EXPECT_EQ(Squeezed(counts), expected);
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT avg(qty) FROM u WHERE u.k = t.k) AS a FROM t WHERE t.id IN (1, 6, 9)"), Sorted({"1|4.5", "6|NULL", "9|NULL"}));
+    // In WHERE it is not strict, so the join stays outer (1.30); count(*) + 1 is 1 (1.31).
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.k = t.k) = 0"), Sorted({"6", "9"}));
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT count(*) + 1 FROM u WHERE u.k = t.k) FROM t WHERE t.id IN (5, 6, 8)"), Sorted({"5|3", "6|1", "8|2"}));
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT count(u.qty) * 10 FROM u WHERE u.k = t.k) FROM t WHERE t.id IN (5, 6)"), Sorted({"5|20", "6|0"}));
+    // With GROUP BY inside, no group is no row: NULL (1.32).
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.k) FROM t WHERE t.id IN (1, 6, 8)"), Sorted({"1|2", "6|NULL", "8|1"}));
+    // HAVING reads the counts the same way: 0 for unmatched keys, NULL for matched ones.
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k HAVING count(*) = 0) FROM t WHERE t.id IN (1, 6, 9)"), Sorted({"1|NULL", "6|0", "9|0"}));
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t WHERE (SELECT count(*) FROM u WHERE u.k = t.k HAVING count(*) > 1) = 2"), Sorted({"1", "2", "3", "4", "5", "7", "11"}));
+    // A distinct count, and HAVING with no aggregate at all: one group per outer row either way.
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT count(DISTINCT u.qty) FROM u WHERE u.k = t.k) FROM t WHERE t.id IN (1, 6)"), Sorted({"1|2", "6|0"}));
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT 1 FROM u WHERE u.k = t.k HAVING true) FROM t WHERE t.id IN (1, 6)"), Sorted({"1|1", "6|1"}));
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT 1 FROM u WHERE u.k = t.k HAVING 1 = 0) FROM t WHERE t.id IN (1, 6)"), Sorted({"1|NULL", "6|NULL"}));
+    // A column outside the aggregates is ungrouped, as Postgres says.
+    EXPECT_EQ(ErrorOf("SELECT (SELECT u.qty + count(*) FROM u WHERE u.k = t.k) FROM t"), "42803 column \"u.qty\" must appear in the GROUP BY clause or be used in an aggregate function");
+    // Inside an aggregate's argument, row by row (1.40).
+    EXPECT_EQ(EveryWay("SELECT sum((SELECT max(qty) FROM u WHERE u.k = t.k)) FROM t"), Sorted({"76.0"}));
+}
+
+TEST_F(SubqueryPlanTest, DecorrelatedScalarOverNonUniqueKeyRaises21000) {
+    EXPECT_NE(PlanFor("SELECT t.id, (SELECT u.id FROM u WHERE u.k = t.k) FROM t").dump.find("HashJoin SINGLE"), std::string::npos);
+    EXPECT_EQ(ErrorOf("SELECT t.id, (SELECT u.id FROM u WHERE u.k = t.k) FROM t"), k21000);
+    for (const int threads : {1, 18}) {
+        QueryOptions options;
+        options.threads = static_cast<unsigned>(threads);
+        options.spill_everything = threads == 18;
+        try {
+            (void)db_->ExecuteSQL("SELECT t.id, (SELECT u.id FROM u WHERE u.k = t.k) FROM t", options);
+            ADD_FAILURE() << "no 21000 at " << threads << " threads";
+        } catch (const DatabaseException& e) {
+            EXPECT_EQ(e.State(), sqlstate::kCardinalityViolation);
+        }
+    }
+    // Only keys with one match reach it, or rows an earlier term drops first (1.25, 1.27).
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT u.id FROM u WHERE u.k = t.k) FROM t WHERE t.k IN (4, 5)"), Sorted({"8|10", "10|5", "12|10"}));
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t WHERE t.k >= 4 AND (SELECT u.id FROM u WHERE u.k = t.k) > 0"), Sorted({"8", "10", "12"}));
+    // A residual picks the one row; NULL keys get NULL.
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT u.name FROM u WHERE u.k = t.k AND u.qty > 4) FROM t WHERE t.id IN (1, 3, 6)"), Sorted({"1|apple", "3|cherry", "6|NULL"}));
+    EXPECT_EQ(Squeezed("SELECT t.id, (SELECT u.name FROM u WHERE u.k = t.k AND u.qty > 4) FROM t WHERE t.id IN (1, 3, 6)"), Sorted({"1|apple", "3|cherry", "6|NULL"}));
+    // With GROUP BY inside, two groups for a key raise too.
+    EXPECT_EQ(ErrorOf("SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.qty) FROM t"), k21000);
+}
+
+TEST_F(SubqueryPlanTest, CorrelatedNotInWithNulls) {
+    // Probes 2.12 and 2.21.
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE name IN (SELECT u.name FROM u WHERE u.k = t.k)"), Sorted({"1", "2", "3", "7", "8"}));
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE name NOT IN (SELECT u.name FROM u WHERE u.k = t.k)"), Sorted({"5", "6", "9", "10", "11", "12"}));
+    // A group holding a NULL keeps nothing it doesn't match; an empty group keeps every row, NULL x included.
+    EXPECT_EQ(EveryWay("SELECT v.k, v.s FROM v WHERE v.s NOT IN (SELECT w.s FROM w WHERE w.k = v.k)"), Sorted({"3|c", "NULL|NULL", "NULL|NULL", "NULL|d"}));
+    EXPECT_EQ(EveryWay("SELECT v.k, v.s FROM v WHERE v.k NOT IN (SELECT w.k FROM w WHERE w.s = v.s)"), Sorted({"3|c", "NULL|NULL", "NULL|NULL", "4|NULL", "NULL|d"}));
+    EXPECT_EQ(EveryWay("SELECT v.k, v.s FROM v WHERE v.s <> ALL (SELECT w.s FROM w WHERE w.k = v.k)"), Sorted({"3|c", "NULL|NULL", "NULL|NULL", "NULL|d"}));
+    // As values: TRUE, FALSE or NULL by the same rules.
+    EXPECT_EQ(EveryWay("SELECT v.k, v.s, v.s IN (SELECT w.s FROM w WHERE w.k = v.k) FROM v"),
+              Sorted({"1|a|1", "1|a|1", "2|b|1", "2|b|1", "2|b|1", "3|c|0", "NULL|NULL|0", "NULL|NULL|0", "4|NULL|NULL", "NULL|d|0"}));
+    EXPECT_EQ(EveryWay("SELECT v.k, v.s, v.s NOT IN (SELECT w.s FROM w WHERE w.k = v.k) FROM v"),
+              Sorted({"1|a|0", "1|a|0", "2|b|0", "2|b|0", "2|b|0", "3|c|1", "NULL|NULL|1", "NULL|NULL|1", "4|NULL|NULL", "NULL|d|1"}));
+    EXPECT_EQ(EveryWay("SELECT t.id, t.name IN (SELECT u.name FROM u WHERE u.k = t.k) FROM t WHERE t.id IN (3, 4, 5)"), Sorted({"3|1", "4|NULL", "5|0"}));
+}
+
+TEST_F(SubqueryPlanTest, CorrelatedAnyAll) {
+    // Probes 4.14, 4.15 and 4.20: the counts of a key with no group read 0.
+    EXPECT_EQ(EveryWay("SELECT id, m FROM t WHERE t.m > ALL (SELECT u.price FROM u WHERE u.k = t.k)"), Sorted({"6|4.75", "8|9.99", "9|NULL"}));
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE t.m * 2 < ANY (SELECT u.price FROM u WHERE u.k = t.k)"), Sorted({"1", "2", "3", "5", "7", "10", "11", "12"}));
+    EXPECT_EQ(EveryWay("SELECT t.id, t.k = ANY (SELECT u.k FROM u WHERE u.id = t.k AND u.qty > 100) AS a, t.k = ALL (SELECT u.k FROM u WHERE u.id = t.k AND u.qty > 100) AS b FROM t WHERE t.id IN (1, 9)"),
+              Sorted({"1|0|1", "9|0|1"}));
+    EXPECT_EQ(EveryWay("SELECT t.id, t.k < ANY (SELECT u.qty FROM u WHERE u.k = t.k) AS a, t.k >= ALL (SELECT u.qty FROM u WHERE u.k = t.k) AS b FROM t WHERE t.id IN (1, 4, 6, 10)"),
+              Sorted({"1|1|0", "4|1|0", "6|0|1", "10|1|0"}));
+    // An outer side that is an expression is no key: the domain join, not yet (probe 4.20).
+    EXPECT_EQ(ErrorOf("SELECT t.id, t.k = ANY (SELECT u.k FROM u WHERE u.id = t.id + 100) AS a FROM t"), kWaits);
+}
+
+TEST_F(SubqueryPlanTest, CorrelatedPureOuterTerm) {
+    // A term reading only the outer row stays a condition of the join, never a constant.
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.id > 5)"), Sorted({"7", "8", "10", "11", "12"}));
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.k IS NULL)"), std::vector<std::string>{});
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.k = 1)"), Sorted({"3", "4", "5", "6", "7", "8", "9", "10", "11", "12"}));
+    // No key, a CASE or a select list reading out: the domain join, not yet.
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.k = 1)"), kWaits);
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND CASE WHEN t.k = 1 THEN true END)"), kWaits);
+    EXPECT_EQ(ErrorOf("SELECT id, (SELECT t.k + 1) FROM t"), kWaits);
+}
+
+TEST_F(SubqueryPlanTest, CorrelatedRefusals) {
+    const auto text = [](const std::string& what) { return "0A000 a correlated subquery with " + what + " isn't supported yet"; };
+    EXPECT_EQ(ErrorOf("SELECT t.id, (SELECT u.name FROM u WHERE u.k = t.k ORDER BY u.id DESC LIMIT 1) FROM t"), text("LIMIT"));
+    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k LIMIT 0)"), text("LIMIT"));
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id OFFSET 1)"), text("OFFSET"));
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id FETCH FIRST 1 ROWS ONLY)"), text("FETCH"));
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k IN (SELECT DISTINCT ON (u.k) u.k FROM u WHERE u.id = t.id)"), text("DISTINCT ON"));
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id UNION SELECT 1)"), text("UNION"));
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id INTERSECT SELECT 1)"), text("INTERSECT"));
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id EXCEPT SELECT 1)"), text("EXCEPT"));
+    // These come before a subquery still waiting for the domain join.
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.k = 1) AND k IN (SELECT u.k FROM u WHERE u.id = t.id LIMIT 1)"), text("LIMIT"));
+    // An inner join's ON under a later RIGHT or FULL join filters rows that join pads,
+    // so its correlated terms can't leave it: the domain join, not yet.
+    EXPECT_EQ(ErrorOf("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k)"), kWaits);
+    EXPECT_EQ(ErrorOf("SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k)"), kWaits);
+    EXPECT_EQ(ErrorOf("SELECT t.id, (SELECT count(*) FROM v JOIN u ON u.k = t.k FULL JOIN w ON w.k = v.k) FROM t"), kWaits);
+    EXPECT_EQ(ErrorOf("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v LEFT JOIN u ON u.k = t.k)"), kWaits);
+    // Under a later LEFT join it can, and an inner join after a FULL one too.
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k LEFT JOIN w ON w.k = v.k)"), Sorted({"1", "2", "3", "4", "5", "7", "8", "10", "11", "12"}));
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v FULL JOIN w ON w.k = v.k JOIN u ON u.k = t.k AND u.k = w.k)"), Sorted({"1", "2", "3", "4", "8", "10", "11", "12"}));
+    // A pulled key is strict on its own column, so a keyless FULL join inside turns inner.
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v FULL JOIN w ON true WHERE v.k = t.k AND w.k = t.k)"), Sorted({"1", "2", "3", "4", "8", "11", "12"}));
+    // Shapes that need the domain join: an aggregate under EXISTS, an OR, two levels out.
+    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k = t.k)"), kWaits);
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k OR u.name = t.name)"), kWaits);
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.k = t.k AND u.qty > t.id) > 1"), kWaits);
+}
+
+TEST_F(SubqueryPlanTest, GroupLevelSubqueryAboveTheAggregate) {
+    const std::string sql = "SELECT k, (SELECT count(*) FROM u WHERE u.k = t.k) AS c FROM t GROUP BY k";
+    const std::vector<DumpLine> lines = NodeLines(PlanFor(sql).dump);
+    const int join = FindNode(lines, "HashJoin SINGLE");
+    ASSERT_GE(join, 0) << PlanFor(sql).dump;
+    // The outer query's aggregate sits under the join, on its left.
+    const int below = FindNode(lines, "Aggregate");
+    ASSERT_GT(below, join);
+    EXPECT_EQ(lines[static_cast<size_t>(below)].depth, lines[static_cast<size_t>(join)].depth + 1);
+    EXPECT_EQ(EveryWay(sql), Sorted({"1|2", "2|2", "3|2", "4|1", "5|1", "NULL|0"}));
+    EXPECT_EQ(EveryWay("SELECT k FROM t GROUP BY k HAVING count(*) = (SELECT count(*) FROM u WHERE u.k = t.k)"), Sorted({"1", "3", "5"}));
 }
 
 }  // namespace shilmandb

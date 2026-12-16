@@ -250,7 +250,6 @@ SELECT l.k, l.one_, r.k AS rk, r.two_ FROM (SELECT k, 1 AS one_ FROM v) l FULL J
 \N|\N|\N|2
 
 query u LEFT JOIN then WHERE NOT EXISTS on the nullable side
-differs 12d 0A000: subqueries aren't planned yet
 SELECT t.id FROM t LEFT JOIN u ON t.k = u.k WHERE NOT EXISTS (SELECT 1 FROM w WHERE w.k = u.k)
 ---- 1
 5

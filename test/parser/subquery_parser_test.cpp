@@ -453,9 +453,12 @@ TEST_F(SubqueryDatabaseTest, UncorrelatedSubqueriesPlanCorrelatedOnesWait) {
         EXPECT_EQ(Explain(c.sql), "no error") << c.sql;
     }
 
-    // A correlated one, a VALUES row's and a GROUP BY output's wait.
+    // So does one correlated by an equality.
+    EXPECT_EQ(Run("SELECT a FROM t x WHERE EXISTS (SELECT 1 FROM t WHERE t.b = x.a)"), unloaded);
+
+    // One correlated any other way, a VALUES row's and a GROUP BY output's wait.
     const std::string refused = "0A000 " + kOldText;
-    for (const std::string sql : {"SELECT a FROM t x WHERE EXISTS (SELECT 1 FROM t WHERE t.b = x.a)", "SELECT (SELECT x.a) FROM t x", "VALUES ((SELECT 1))"}) {
+    for (const std::string sql : {"SELECT a FROM t x WHERE EXISTS (SELECT 1 FROM t WHERE t.b > x.a)", "SELECT (SELECT x.a) FROM t x", "VALUES ((SELECT 1))"}) {
         EXPECT_EQ(Run(sql), refused) << sql;
         EXPECT_EQ(Explain(sql), refused) << sql;
     }

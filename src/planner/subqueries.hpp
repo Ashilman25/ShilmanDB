@@ -5,11 +5,33 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace shilmandb {
+
+// How a correlated subquery's own level reads the query around it, when it does so
+// only through top-level AND terms of its WHERE and inner ONs (the pulled terms).
+// PLAIN: no aggregate; GROUPED: a GROUP BY; AGGREGATED: aggregates over one group.
+enum class CorrelatedShape { PLAIN, GROUPED, AGGREGATED };
+
+// What a correlated subquery's level hands its join: the pulled terms over the extra
+// outputs it gives for the columns they read. Asked with a shape, filled as it plans.
+struct PulledTerms {
+    CorrelatedShape shape{CorrelatedShape::PLAIN};
+    std::vector<std::unique_ptr<Expression>> keys;      // outer column = inner output, one each side
+    std::vector<std::unique_ptr<Expression>> residual;  // the other pulled terms
+    std::vector<uint32_t> inner_ids;                    // the inner columns they read, now outputs from first_output on
+    size_t first_output{0};
+    // AGGREGATED: the select item and HAVING over the outputs after the keys, one per
+    // aggregate (a placeholder id each until the plan's outputs are known).
+    std::unique_ptr<Expression> value;
+    std::unique_ptr<Expression> having;
+    std::vector<uint32_t> placeholders;
+    std::vector<bool> counts;  // per aggregate: a count, 0 when no group matched
+};
 
 // One subquery of a query level as the join that computes it: the subquery is
 // the right child, the rows reading it the left.
@@ -24,6 +46,7 @@ struct SubqueryJoin {
     double rows{0.0};                          // the subquery's row estimate
     int slot{-1};                              // a keyed SEMI or ANTI from WHERE: its slot in the join search
     bool attached{false};
+    bool derived{false};                       // a correlated aggregate's table grouped by its keys: INNER once a WHERE term is strict on it
 };
 
 // A query level's subqueries, each now a join, and the columns the level reads them by.
@@ -43,10 +66,40 @@ struct SubqueryPlan {
 };
 
 // Plans a subquery's query as written; with exists, only whether it has a row matters.
-using PlanSubqueryQuery = std::function<SubqueryPlan(const SubqueryExpr& subquery, bool exists)>;
+// With pulled, the subquery is correlated: its level pulls its correlated terms out into it.
+using PlanSubqueryQuery = std::function<SubqueryPlan(const SubqueryExpr& subquery, bool exists, PulledTerms* pulled)>;
 
 // True when the subquery reads a column from outside its own query.
 [[nodiscard]] bool IsCorrelated(const SubqueryExpr& subquery);
+
+// What planning a correlated subquery needs: its shape, or why it can't be planned yet.
+struct Correlation {
+    bool correlated{false};
+    CorrelatedShape shape{CorrelatedShape::PLAIN};
+    std::string refusal;  // empty when it plans
+    bool by_equalities{true};  // false: it waits for the domain join (refusal is the general text)
+};
+
+// Reads a resolved subquery: correlated by equalities, or refused. EXISTS is read
+// as planned, its select list and a positive LIMIT dropped.
+[[nodiscard]] Correlation CorrelationOf(const SubqueryExpr& subquery);
+
+// True when expr, sitting at a subquery's own level, reads the level around it.
+[[nodiscard]] bool ReadsOuter(const Expression& expr);
+
+// True when join j's ON may give up its terms reading out: an inner or CROSS join with
+// no RIGHT or FULL join written after it, which would pad the rows that ON filters.
+[[nodiscard]] bool PullsFromOn(const SelectStatement& select, size_t j);
+
+// True for `inner column = outer column`, either way round, at a subquery's own level.
+[[nodiscard]] bool IsCorrelationKey(const Expression& term);
+
+// Marks every outer column in a pulled term as the asking level's own.
+void BringOut(Expression& term);
+
+// Points a pulled level's extra outputs and aggregate placeholders at the plan's
+// output columns, once its outputs are known.
+void FinishPull(PulledTerms& pulled, const Schema& outputs);
 
 // Calls visit on each subquery in expr at its own level: inside left operands, never
 // inside a subquery's query.
@@ -71,7 +124,8 @@ void SimplifyExistsQuery(QueryStatement& query);
 [[nodiscard]] std::unique_ptr<PlanNode> MakeSubqueryJoinNode(std::unique_ptr<PlanNode> left, std::unique_ptr<PlanNode> right, SubqueryJoin& join, double est_left, double est_right);
 
 // Puts join j above left, after the joins its condition reads. Each join goes in once.
-[[nodiscard]] std::unique_ptr<PlanNode> AttachSubqueryJoin(std::unique_ptr<PlanNode> left, LevelSubqueries& subs, size_t j);
+// est_left: the rows left is estimated to hand up, -1 when unknown.
+[[nodiscard]] std::unique_ptr<PlanNode> AttachSubqueryJoin(std::unique_ptr<PlanNode> left, LevelSubqueries& subs, size_t j, double est_left = -1.0);
 
 // For a FROM that reads nothing: every join over its rows not yet placed would meet
 // no row, so none runs. Marks them placed; returns the columns they'd give, NULL.
@@ -79,6 +133,6 @@ void SimplifyExistsQuery(QueryStatement& query);
 
 // Filters left by terms: first by those reading no subquery, then, above the joins the
 // rest read, by the rest. A filter join's marker is the join, so it filters nothing more.
-[[nodiscard]] std::unique_ptr<PlanNode> FilterWithSubqueries(std::unique_ptr<PlanNode> left, LevelSubqueries& subs, std::vector<std::unique_ptr<Expression>> terms);
+[[nodiscard]] std::unique_ptr<PlanNode> FilterWithSubqueries(std::unique_ptr<PlanNode> left, LevelSubqueries& subs, std::vector<std::unique_ptr<Expression>> terms, double est_left = -1.0);
 
 }  // namespace shilmandb

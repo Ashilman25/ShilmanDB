@@ -194,8 +194,8 @@ TEST_F(CorrelatedNamesTest, InnerNameWins) {
     EXPECT_EQ(own[0].ref->outer_level, 0u);
     EXPECT_NE(own[0].ref->column_id, OuterId(0, "id"));
 
-    // Through the planner each resolves; a correlated one waits to be planned.
-    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE name = 'kiwi' AND u.k = t.k)"), kInterim);
+    // Through the planner each resolves and plans.
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE name = 'kiwi' AND u.k = t.k)"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = k)"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u t WHERE t.id = 10)"), kPlans);
     // An enclosing level's ambiguity doesn't matter when the subquery has the name.
@@ -208,18 +208,18 @@ TEST_F(CorrelatedNamesTest, OuterOnlyNameBindsOuter) {
     ASSERT_EQ(refs.size(), 2u);
     EXPECT_EQ(refs[1].ref->column_id, OuterId(0, "b"));
     EXPECT_EQ(refs[1].ref->outer_level, 1u);
-    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.qty = b)"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.qty = b)"), kPlans);
 
     // Through a join's merged column, a set operation's branch, a VALUES list and a join inside.
     EXPECT_EQ(ErrorOf("SELECT count(*) FROM v JOIN w USING (k) WHERE EXISTS (SELECT 1 FROM u WHERE u.k = k)"), kPlans);
-    EXPECT_EQ(ErrorOf("SELECT count(*) FROM v JOIN w USING (k) WHERE EXISTS (SELECT 1 FROM one WHERE one.x = k)"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE k IN (SELECT k FROM u WHERE u.id = t.id UNION SELECT 1)"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT count(*) FROM v JOIN w USING (k) WHERE EXISTS (SELECT 1 FROM one WHERE one.x = k)"), kPlans);
+    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE k IN (SELECT k FROM u WHERE u.id = t.id UNION SELECT 1)"), "0A000 a correlated subquery with UNION isn't supported yet");
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE k IN (VALUES (t.k))"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u x JOIN v ON v.k = t.k)"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT t.* FROM u)"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u x JOIN v ON v.k = t.k)"), kPlans);
+    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT t.* FROM u)"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT (SELECT t.k + 1) FROM t"), kInterim);
     // A WITH query read inside a subquery resolves at its own level.
-    EXPECT_EQ(ErrorOf("WITH q AS (SELECT k FROM u WHERE qty > 5) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM q WHERE q.k = t.k)"), kInterim);
+    EXPECT_EQ(ErrorOf("WITH q AS (SELECT k FROM u WHERE qty > 5) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM q WHERE q.k = t.k)"), kPlans);
 }
 
 TEST_F(CorrelatedNamesTest, ShadowedAliasIs42703) {
@@ -249,7 +249,7 @@ TEST_F(CorrelatedNamesTest, OnSubqueryFollowsOnScope) {
     EXPECT_EQ(ErrorOf("SELECT count(*) FROM t JOIN u ON EXISTS (SELECT 1 FROM w WHERE w.k = v.k) JOIN v ON true"), "42P01 missing FROM-clause entry for table \"v\"");
     EXPECT_EQ(ErrorOf("SELECT count(*) FROM w, t JOIN u ON u.k = t.k AND EXISTS (SELECT 1 FROM v WHERE v.k = w.k)"),
               "42P01 invalid reference to FROM-clause entry for table \"w\"");
-    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t a JOIN u ON EXISTS (SELECT 1 FROM v WHERE v.k = a.k)"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t a JOIN u ON EXISTS (SELECT 1 FROM v WHERE v.k = a.k)"), kPlans);
 }
 
 TEST_F(CorrelatedNamesTest, TwoLevelsOutRefused) {
@@ -258,7 +258,7 @@ TEST_F(CorrelatedNamesTest, TwoLevelsOutRefused) {
     EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM (SELECT t.k) x)"), kTwoLevels);
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (WITH c AS (SELECT t.k) SELECT 1 FROM c)"), kTwoLevels);
     // One level out from each subquery is fine.
-    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM v WHERE v.k = u.k))"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM v WHERE v.k = u.k))"), kPlans);
     // A derived table still can't see its siblings.
     EXPECT_EQ(ErrorOf("SELECT t.id FROM t, (SELECT count(*) FROM u WHERE u.k = t.k) s"), "42P01 invalid reference to FROM-clause entry for table \"t\"");
 }
@@ -343,10 +343,10 @@ TEST_F(CorrelatedNamesTest, UngroupedOuterColumn) {
     EXPECT_EQ(ErrorOf("SELECT k, (SELECT t.id FROM one) FROM t GROUP BY k HAVING nope = 1"), "42703 column \"nope\" does not exist");
 
     // Group keys, by name, position or alias, and anything at row level, are fine.
-    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.k = t.k)"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.k = t.k)"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT t.k AS kk, (SELECT t.k) FROM t GROUP BY kk"), kInterim);
     EXPECT_EQ(ErrorOf("SELECT k FROM t GROUP BY 1 HAVING (SELECT t.k) > 0 ORDER BY 1"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT k, (SELECT count(*) FROM u WHERE u.k = t.k) FROM t GROUP BY k ORDER BY 1"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT k, (SELECT count(*) FROM u WHERE u.k = t.k) FROM t GROUP BY k ORDER BY 1"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT k, sum((SELECT t.id)) FROM t GROUP BY k"), kInterim);
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE (SELECT t.k) IS NULL GROUP BY k"), kInterim);
     EXPECT_EQ(ErrorOf("SELECT k, (SELECT t.id FROM one) FROM t"), kInterim);
@@ -360,7 +360,7 @@ TEST_F(CorrelatedNamesTest, OuterAggregateRefused) {
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE max(t.k) > 1)"), kOuterAggregate);
     // An aggregate reading the subquery's own columns, or none, is the subquery's.
     EXPECT_EQ(ErrorOf("SELECT t.id, (SELECT max(t.k + u.k) FROM u) AS s FROM t"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT (SELECT count(*) FROM u WHERE u.k = t.k) FROM t"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT (SELECT count(*) FROM u WHERE u.k = t.k) FROM t"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT (SELECT max(1) FROM u) FROM t"), kPlans);
 }
 
@@ -370,8 +370,8 @@ TEST_F(CorrelatedNamesTest, LimitWithOuterColumnIsNotAVariable) {
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u LIMIT u.k)"), "42P10 argument of LIMIT must not contain variables");
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u OFFSET u.k)"), "42P10 argument of OFFSET must not contain variables");
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u LIMIT t.name)"), "42804 argument of LIMIT must be type bigint, not type character varying");
-    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u LIMIT t.k)"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u LIMIT 1 OFFSET t.k)"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u LIMIT t.k)"), "0A000 a correlated subquery with LIMIT isn't supported yet");
+    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u LIMIT 1 OFFSET t.k)"), "0A000 a correlated subquery with LIMIT isn't supported yet");
     EXPECT_EQ(ErrorOf("SELECT id FROM t LIMIT id"), "42P10 argument of LIMIT must not contain variables");
     // A subquery in the outer LIMIT is the parser's refusal.
     EXPECT_EQ(ErrorOf("SELECT id FROM t ORDER BY id LIMIT (SELECT t.id)"), "0A000 Parse error at line 1, column 36: a subquery in LIMIT isn't supported yet");
