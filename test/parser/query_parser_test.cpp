@@ -696,8 +696,8 @@ TEST(QueryParserTest, ParseRefusesWhatOneSelectCantHold) {
     EXPECT_EQ(stmt->joins[0].right_table.kind, TableRefKind::DERIVED);
 }
 
-// Parse() refuses the shapes one SELECT can't hold, each with 0A000 and its exact text;
-// the frozen reference planner refuses the rest.
+// Parse() refuses what the frozen reference planner can't plan, each with 0A000 and
+// its exact text; that planner refuses the rest.
 TEST(QueryParserTest, ParseRefusesShapesTheReferenceCannotPlan) {
     const std::pair<std::string, std::string> cases[] = {
         {"WITH c AS (SELECT a FROM t) SELECT a FROM c", "0A000 WITH isn't supported yet"},

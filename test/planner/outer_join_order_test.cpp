@@ -174,9 +174,13 @@ TEST(OuterJoinStrictnessTest, StrictnessFollowsTheTable) {
         {"b.y > 1 OR b.y IS NULL", false, false},
         {"NOT (b.y > 1)", false, true},                      // NOT x: NullWhenNull(x)
         {"NOT (b.y > 1 OR a.x = 2)", false, false},
+        {"NOT (b.y > 1 AND a.x = 2)", false, false},         // a padded row gives NOT (NULL AND FALSE), true
+        {"NOT (b.y > 1 AND b.y < 5)", false, false},         // strict in fact; I read NOT over AND as never strict
         {"NOT (b.y IS NULL)", false, false},
-        {"b.y IS NULL", false, false},                       // IS [NOT] NULL
-        {"b.y IS NOT NULL", false, false},
+        {"b.y IS NULL", false, false},                       // IS NULL: never strict
+        {"b.y IS NOT NULL", false, true},                    // IS NOT NULL: strict when its operand is NULL with b
+        {"a.x IS NOT NULL", false, false},
+        {"(b.y + a.x) IS NOT NULL", false, true},
         {"CASE WHEN b.y > 1 THEN 1 ELSE 0 END", false, false},  // CASE
         {"CASE WHEN b.y > 1 THEN 1 ELSE 0 END = 1", false, false},
         {"1", false, false},                                  // literals
@@ -226,6 +230,19 @@ TEST_F(OuterJoinOrderTest, StrictWhereMakesLeftInner) {
     EXPECT_FALSE(HasOuterJoin(p.plan)) << p.plan;
     EXPECT_TRUE(p.rules.special.empty());
     EXPECT_EQ(Rows(sql), (std::vector<std::string>{"10|101", "20|200"}));
+}
+
+TEST_F(OuterJoinOrderTest, IsNotNullMakesOuterJoinsInner) {
+    const std::string sql = "SELECT a.x, b.y FROM a LEFT JOIN b ON a.k = b.k WHERE b.y IS NOT NULL";
+    const Planned p = PlanFor(sql);
+    EXPECT_FALSE(HasOuterJoin(p.plan)) << p.plan;
+    EXPECT_TRUE(p.rules.special.empty());
+    EXPECT_EQ(Rows(sql), (std::vector<std::string>{"10|100", "10|101", "20|200"}));
+
+    // On both sides of a FULL join with no key: an inner join, so it runs.
+    const std::string full = "SELECT count(*) FROM a FULL JOIN b ON true WHERE a.k IS NOT NULL AND b.k IS NOT NULL";
+    EXPECT_FALSE(HasOuterJoin(PlanFor(full).plan));
+    EXPECT_EQ(Rows(full), (std::vector<std::string>{"12"}));
 }
 
 TEST_F(OuterJoinOrderTest, IsNullKeepsLeft) {
@@ -320,6 +337,8 @@ TEST_F(OuterJoinOrderTest, NonStrictTermPinsItsSlotAfter) {
     EXPECT_EQ(p.rules.after, (std::vector<std::pair<int, int>>{{1, 2}}));
     EXPECT_EQ(p.info.order, (std::vector<int>{0, 1, 2}));
     EXPECT_FALSE(IsValidOrder({0, 2, 1}, p.rules));
+    EXPECT_EQ(Rows(sql), Rows(sql, Forced({0, 1, 2})));
+    EXPECT_EQ(Rows(sql), (std::vector<std::string>{"70"}));
 
     // Without the term the small table joins before sc.
     const Planned free = PlanFor("SELECT count(*) FROM sa LEFT JOIN sc ON sa.k = sc.k JOIN sb ON sa.k = sb.k");
@@ -481,6 +500,9 @@ TEST_F(OuterJoinOrderTest, EveryChosenOrderIsValid) {
         EXPECT_EQ(Rows(sql), Rows(sql, Forced(written))) << sql;
     }
     std::cout << kQueries << " queries: " << outer_left << " keep an outer join, " << reordered << " run in another order than written\n";
+    // Most keep an outer join, and many of those run in another order.
+    EXPECT_GT(outer_left, kQueries / 2);
+    EXPECT_GT(reordered, kQueries / 4);
 }
 
 TEST_F(OuterJoinOrderTest, InnerOnOrFactorsLikeWhere) {

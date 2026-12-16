@@ -99,7 +99,7 @@ cmake --build build-debug --target parallel_sql_file_test
 cd build-debug && ctest --output-on-failure -R ParallelSqlFileTest
 ```
 
-There is one test per file and setting: `OneThread`, `EighteenThreads`, and `Spilled` (18 threads with every breaker spilling everything), named like `Files/ParallelSqlFileTest.MatchesPostgres/errors_Spilled`. The fixtures are one row group each, so a scan runs on one worker at any thread count; spilling reaches the merges.
+There is one test per file and setting: `OneThread`, `EighteenThreads`, `Spilled` (18 threads with every breaker spilling everything), and `BuildLeftCapped` / `BuildRightCapped` (spilled, every hash join building its left or right child, its loads capped at 2 build rows so splits and chunked pieces run), named like `Files/ParallelSqlFileTest.MatchesPostgres/errors_Spilled`. The fixtures are one row group each, so a scan runs on one worker at any thread count; spilling reaches the merges.
 
 **A new or removed `.test` file** is picked up by the next `cmake --build`: `test/CMakeLists.txt` lists the files with `file(GLOB_RECURSE ... CONFIGURE_DEPENDS)`, so the build re-runs CMake on its own and rebuilds the test. **Editing a file** needs no build at all, since the test reads it when it runs.
 

@@ -307,6 +307,7 @@ TEST_F(LeftJoinPlacementTest, LaterJoinsReadingAnEarlierNullableTable) {
     const PlanNode* i_b = ParentOf(*i.plan, i.scans[1]);
     ASSERT_NE(i_b, nullptr);
     EXPECT_EQ(TypeOf(*i_b), JoinType::LEFT);
+    EXPECT_EQ(PredicateOf(*i_b), "(a.a_k@2 = b.b_k@4)");
     const PlanNode* i_above = ParentOf(*i.plan, i_b);
     ASSERT_NE(i_above, nullptr);
     ASSERT_EQ(i_above->type, PlanNodeType::FILTER);

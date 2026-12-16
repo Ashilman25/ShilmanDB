@@ -2,6 +2,7 @@
 #include <string>
 #include <unistd.h>
 #include "planner/planner.hpp"
+#include "planner/join_graph.hpp"
 #include "parser/parser.hpp"
 #include "catalog/catalog.hpp"
 #include "buffer/buffer_pool_manager.hpp"
@@ -999,6 +1000,12 @@ TEST_F(PlannerTest, DatabasePlannerPlansLeftJoin) {
         const JoinOrderInfo info = db.ExplainJoinOrder(sql);
         EXPECT_EQ(info.source, JoinOrderSource::CLASSICAL) << sql;
         EXPECT_EQ(info.order.size(), written.size()) << sql;
+        // The chosen order keeps the LEFT join; with two tables only the written one does.
+        Planner planner = db.MakePlanner(QueryOptions{});
+        (void)planner.PlanQuery(std::move(*Parser(sql).ParseQuery()), CteScope{});
+        EXPECT_EQ(planner.GetJoinOrderInfo().order, info.order) << sql;
+        EXPECT_TRUE(IsValidOrder(info.order, planner.GetOrderRules())) << sql;
+        if (written.size() == 2) EXPECT_EQ(info.order, written) << sql;
 
         // The frozen reference never meets one; the executor runs it.
         EXPECT_EQ(ErrorOf([&] { (void)reference::Plan(db, sql); }), refused) << sql;
@@ -1380,7 +1387,7 @@ TEST_F(PlannerTest, LeftJoinOrderIsSearched) {
         const auto info = plan_info(sql);
         EXPECT_EQ(info.source, JoinOrderSource::CLASSICAL) << sql;
         ASSERT_EQ(info.order.size(), 3u) << sql;
-        EXPECT_NE(info.order[0], left_slot) << sql;
+        ASSERT_NE(info.order[0], left_slot) << sql;
         EXPECT_TRUE(info.model_order.empty()) << sql;
         const auto left_step = static_cast<size_t>(std::find(info.order.begin(), info.order.end(), left_slot) - info.order.begin());
         ASSERT_EQ(info.est_step_rows.size(), 3u) << sql;
@@ -1442,7 +1449,7 @@ TEST_F(PlannerTest, TieMarkSumsEveryJoinedTable) {
         ASSERT_EQ(top.est_left_rows, static_cast<double>(t.c_rows)) << t.c_rows << ": the estimates should tie";
         ASSERT_EQ(top.est_right_rows, static_cast<double>(t.c_rows));
         EXPECT_EQ(top.tie_builds_left, t.marked) << t.c_rows;
-        EXPECT_FALSE(joins[1]->tie_builds_left) << "a and b don't tie";
+        EXPECT_FALSE(joins[1]->tie_builds_left) << "the first join isn't marked: a and b don't tie in the first case, and tie at 48 in the second, which isn't under 48";
     }
 
     // A derived table on the left ties c's 64 rows, but its base rows sit under a subtree.

@@ -417,6 +417,7 @@ WrittenJoins WriteJoins(const std::vector<LevelJoin>& joins, size_t commas) {
     for (size_t i = 0; i < before_chain; ++i) earlier.push_back(static_cast<int>(i));
     // With a barrier, the comma items before the chain join after it.
     w.order = barrier ? chain : earlier;
+    w.order.insert(w.order.end(), barrier ? earlier.begin() : chain.begin(), barrier ? earlier.end() : chain.end());
 
     w.position.assign(slots, 0);
     for (size_t k = 0; k < w.order.size(); ++k) {

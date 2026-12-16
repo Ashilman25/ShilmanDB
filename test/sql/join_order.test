@@ -250,7 +250,7 @@ SELECT l.k, l.one_, r.k AS rk, r.two_ FROM (SELECT k, 1 AS one_ FROM v) l FULL J
 \N|\N|\N|2
 
 query u LEFT JOIN then WHERE NOT EXISTS on the nullable side
-differs 12-later 42601: EXISTS isn't read yet
+differs 12d 42601: EXISTS isn't read yet
 SELECT t.id FROM t LEFT JOIN u ON t.k = u.k WHERE NOT EXISTS (SELECT 1 FROM w WHERE w.k = u.k)
 ---- 1
 5
@@ -325,6 +325,173 @@ SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE NOT (u.qty > 4)
 4|3
 5|1
 7|1
+
+query u NOT over an AND with one strict branch keeps the LEFT join
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE NOT (u.qty > 4 AND t.id = 99)
+---- 2
+10|12
+11|3
+11|8
+12|6
+1|4
+1|5
+2|4
+2|5
+3|3
+3|8
+4|3
+4|8
+5|1
+5|9
+6|\N
+7|1
+7|9
+8|6
+9|\N
+
+query u NOT over an OR of a strict and a non-strict branch keeps it
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE NOT (u.qty IS NOT NULL OR t.id = 9)
+---- 2
+6|\N
+
+query u IS NOT NULL on the nullable side makes it inner
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE u.qty IS NOT NULL
+---- 2
+10|12
+11|3
+11|8
+12|6
+1|4
+1|5
+2|4
+2|5
+3|3
+3|8
+4|3
+4|8
+5|1
+5|9
+7|1
+7|9
+8|6
+
+query u IS NOT NULL on the preserved side keeps it
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE t.name IS NOT NULL
+---- 2
+10|12
+11|3
+11|8
+12|6
+1|4
+1|5
+2|4
+2|5
+3|3
+3|8
+5|1
+5|9
+6|\N
+7|1
+7|9
+8|6
+
+query u IS NOT NULL over arithmetic reading the nullable side makes it inner
+SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE (u.qty + t.id) IS NOT NULL
+---- 2
+10|12
+11|3
+11|8
+12|6
+1|4
+1|5
+2|4
+2|5
+3|3
+3|8
+4|3
+4|8
+5|1
+5|9
+7|1
+7|9
+8|6
+
+query u IS NOT NULL on the left of a FULL join makes it LEFT
+SELECT t.id, u.id AS uid FROM t FULL JOIN u ON t.k = u.k WHERE t.id IS NOT NULL
+---- 2
+10|5
+11|2
+11|3
+12|10
+1|1
+1|7
+2|1
+2|7
+3|2
+3|3
+4|2
+4|3
+5|4
+5|8
+6|\N
+7|4
+7|8
+8|10
+9|\N
+
+query u IS NOT NULL on the right of a FULL join makes it RIGHT
+SELECT t.id, u.id AS uid FROM t FULL JOIN u ON t.k = u.k WHERE u.id IS NOT NULL
+---- 2
+10|5
+11|2
+11|3
+12|10
+1|1
+1|7
+2|1
+2|7
+3|2
+3|3
+4|2
+4|3
+5|4
+5|8
+7|4
+7|8
+8|10
+\N|6
+\N|9
+
+query u IS NOT NULL on both sides of a FULL join makes it inner
+SELECT t.id, u.id AS uid FROM t FULL JOIN u ON t.k = u.k WHERE t.id IS NOT NULL AND u.id IS NOT NULL
+---- 2
+10|5
+11|2
+11|3
+12|10
+1|1
+1|7
+2|1
+2|7
+3|2
+3|3
+4|2
+4|3
+5|4
+5|8
+7|4
+7|8
+8|10
+
+query u a FULL join with no key made inner by IS NOT NULL on both sides runs
+SELECT count(*), count(v.k), count(w.k) FROM v FULL JOIN w ON true WHERE v.s IS NOT NULL AND w.s IS NOT NULL
+---- 3
+28|24|28
+
+query u a FULL join with no key made LEFT by IS NOT NULL on its left runs
+SELECT count(*), count(v.k), count(w.k) FROM v FULL JOIN w ON true WHERE v.s IS NOT NULL
+---- 3
+42|36|35
 
 query u arithmetic over the nullable side is strict
 SELECT t.id, u.qty FROM t LEFT JOIN u ON t.k = u.k WHERE u.qty + t.id > 10

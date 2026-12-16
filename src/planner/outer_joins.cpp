@@ -47,11 +47,15 @@ bool IsStrictFor(const Expression& term, const InSide& in_side) {
         }
         case ExprType::COLUMN_REF:
             return NullWhenNull(term, in_side);
+        case ExprType::IS_NULL: {
+            // x IS NOT NULL is false when x is NULL; x IS NULL is true then.
+            const auto& t = static_cast<const NullTest&>(term);
+            return t.negated && t.operand && NullWhenNull(*t.operand, in_side);
+        }
         case ExprType::LITERAL:
         case ExprType::AGGREGATE:
         case ExprType::STAR:
         case ExprType::CASE:
-        case ExprType::IS_NULL:
             return false;
     }
     return false;
