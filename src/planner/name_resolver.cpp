@@ -179,9 +179,11 @@ std::vector<NameColumn> LevelColumns(const std::vector<ScopeItem>& level) {
         if (item.out_of_reach) continue;
         for (const MergedColumn& m : item.merged) merges.push_back(&m);
     }
+
     const auto merged_side = [&](uint32_t id) {
         return std::any_of(merges.begin(), merges.end(), [&](const MergedColumn* m) { return m->left_id == id || m->right_id == id; });
     };
+
     std::vector<NameColumn> out;
     for (const ScopeItem& item : level) {
         if (item.out_of_reach) continue;
@@ -189,6 +191,7 @@ std::vector<NameColumn> LevelColumns(const std::vector<ScopeItem>& level) {
             if (!merged_side(column.id)) out.push_back(column);
         }
     }
+
     // A merge a later join merged again is seen only as that later one.
     for (size_t i = 0; i < merges.size(); ++i) {
         const auto later = merges.begin() + static_cast<std::ptrdiff_t>(i) + 1;
@@ -208,6 +211,7 @@ bool ReadsOnlyOuterColumns(const Expression* expr) {
         any = true;
         own = own || col.outer_level == 0;
     });
+
     return any && !own;
 }
 
@@ -304,6 +308,7 @@ public:
             columns = ItemColumns(*at.item);
             level = at.level;
         }
+        
         std::vector<std::unique_ptr<Expression>> out;
         for (const NameColumn& column : columns) {
             auto ref = std::make_unique<ColumnRef>();

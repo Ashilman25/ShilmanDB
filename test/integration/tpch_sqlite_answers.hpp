@@ -1,6 +1,6 @@
 #pragma once
-// SQLite's answers to the 8 TPC-H queries at SF=0.01, committed under
-// test/integration/data/, and the rule a parallel result is checked by.
+// SQLite's answers to TPC-H's queries at SF=0.01 (the benchmark's 8 and the nine with
+// subqueries), committed under test/integration/data/, and the rule a parallel result is checked by.
 // Shared by every test that checks TPC-H answers.
 
 #include "engine/database.hpp"
@@ -139,6 +139,25 @@ struct TpchColumns {
     if (tag == "Q19") return TpchColumns{{kDec}, {}};
     if (tag == "Q13_inner") return TpchColumns{{kBig, kBig}, {}};  // Q13's inner LEFT join, outside the 8
     if (tag == "Q13") return TpchColumns{{kBig, kBig}, {}};        // Q13 itself, outside the 8 too
+    // The nine with subqueries (tpch::SubqueryQueries()).
+    if (tag == "Q2") return TpchColumns{{kDec, kText, kText, kBig, kText, kText, kText, kText}, {}};
+    if (tag == "Q4") return TpchColumns{{kText, kBig}, {}};
+    if (tag == "Q11") return TpchColumns{{kBig, kDec}, {}};
+    if (tag == "Q15") return TpchColumns{{kBig, kText, kText, kText, kDec}, {}};
+    if (tag == "Q16") return TpchColumns{{kText, kText, kInt, kBig}, {}};
+    if (tag == "Q17") return TpchColumns{{kDec}, {0}};  // a sum divided by 7.0, not money
+    if (tag == "Q18") return TpchColumns{{kText, kBig, kBig, kDate, kDec, kDec}, {}};
+    if (tag == "Q20") return TpchColumns{{kText, kText}, {}};
+    if (tag == "Q21") return TpchColumns{{kText, kBig}, {}};
+    return std::nullopt;
+}
+
+// The TPC-H query with this tag: the benchmark's 8, then the nine with subqueries.
+[[nodiscard]] inline std::optional<tpch::Query> FindTpchQuery(const std::string& tag) {
+    if (auto query = tpch::FindQuery(tag)) return query;
+    for (auto& query : tpch::SubqueryQueries()) {
+        if (query.tag == tag) return std::move(query);
+    }
     return std::nullopt;
 }
 
@@ -318,7 +337,7 @@ struct AnswerCell {
 // A missing answer file, another tag or another column type is a difference too.
 [[nodiscard]] inline std::string SqliteAnswerDifference(const std::string& tag, const QueryResult& got,
                                                         const std::string& dir = TPCH_SQLITE_ANSWERS_DIR) {
-    const auto query = tpch::FindQuery(tag);
+    const auto query = FindTpchQuery(tag);
     const auto columns = FindTpchColumns(tag);
     if (!query || !columns) return "no TPC-H query " + tag;
     CsvTable want;

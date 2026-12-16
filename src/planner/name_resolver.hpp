@@ -62,13 +62,11 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope);
 // plan_subquery resolves each subquery where Postgres reads it: its query, then
 // its left operand, then the two checked together. Without it a subquery's query
 // is left as it is.
-std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, uint32_t& next_id, const std::vector<ScopeItem>& outer = {},
-                                    const EnclosingLevels& enclosing = {}, const PlanSubquery& plan_subquery = {});
+std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, uint32_t& next_id, const std::vector<ScopeItem>& outer = {}, const EnclosingLevels& enclosing = {}, const PlanSubquery& plan_subquery = {});
 
 // Resolves a VALUES list's rows in order, each against no FROM item, and checks
 // each row's length once it's read, as Postgres does.
-void ResolveValues(std::vector<std::vector<std::unique_ptr<Expression>>>& rows, const std::vector<ScopeItem>& outer, const EnclosingLevels& enclosing = {},
-                   const PlanSubquery& plan_subquery = {});
+void ResolveValues(std::vector<std::vector<std::unique_ptr<Expression>>>& rows, const std::vector<ScopeItem>& outer, const EnclosingLevels& enclosing = {}, const PlanSubquery& plan_subquery = {});
 
 // An unaliased select item's output name: count_star, sum_<col>, a column's name, or expr.
 [[nodiscard]] std::string DeriveColumnName(const Expression* expr);

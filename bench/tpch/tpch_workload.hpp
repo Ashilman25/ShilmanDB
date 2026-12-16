@@ -119,6 +119,17 @@ namespace shilmandb::tpch {
     });
 }
 
+// partsupp, which only the tests load: the benchmark's 8 queries never read it.
+[[nodiscard]] inline Schema PartsuppSchema() {
+    return MoneyAsNumeric({
+        {"ps_partkey", TypeId::BIGINT},
+        {"ps_suppkey", TypeId::BIGINT},
+        {"ps_availqty", TypeId::INTEGER},
+        {"ps_supplycost", TypeId::DECIMAL},
+        {"ps_comment", TypeId::VARCHAR},
+    });
+}
+
 // Tables
 
 struct TableDesc {
@@ -138,6 +149,12 @@ struct TableDesc {
         {"orders", OrdersSchema(), "orders.tbl"},
         {"lineitem", LineitemSchema(), "lineitem.tbl"},
     };
+}
+
+// The eighth table, kept out of TableDescs() so the benchmark loads exactly what it did.
+// Tests that run TPC-H's subquery queries load it beside the 7.
+[[nodiscard]] inline auto PartsuppDesc() -> TableDesc {
+    return {"partsupp", PartsuppSchema(), "partsupp.tbl"};
 }
 
 //  Indexes (table, index_name, column)
@@ -281,6 +298,310 @@ struct Query {
     auto it = std::find_if(queries.begin(), queries.end(), [&](const Query& q) { return q.tag == tag; });
     if (it == queries.end()) return std::nullopt;
     return std::move(*it);
+}
+
+// TPC-H's nine queries with subqueries, in DuckDB's text with TPC-H's qualification
+// parameters and dates written DATE 'x'. Tests only: they read partsupp, and the
+// benchmark's Queries() and FindQuery() don't list them. test/sql/tpch_subqueries.test
+// holds the same texts.
+[[nodiscard]] inline auto SubqueryQueries() -> std::vector<Query> {
+    return {
+        {"Q2 (Minimum Cost Supplier)", "Q2",
+         R"(SELECT
+    s_acctbal,
+    s_name,
+    n_name,
+    p_partkey,
+    p_mfgr,
+    s_address,
+    s_phone,
+    s_comment
+FROM
+    part,
+    supplier,
+    partsupp,
+    nation,
+    region
+WHERE
+    p_partkey = ps_partkey
+    AND s_suppkey = ps_suppkey
+    AND p_size = 15
+    AND p_type LIKE '%BRASS'
+    AND s_nationkey = n_nationkey
+    AND n_regionkey = r_regionkey
+    AND r_name = 'EUROPE'
+    AND ps_supplycost = (
+        SELECT
+            min(ps_supplycost)
+        FROM
+            partsupp,
+            supplier,
+            nation,
+            region
+        WHERE
+            p_partkey = ps_partkey
+            AND s_suppkey = ps_suppkey
+            AND s_nationkey = n_nationkey
+            AND n_regionkey = r_regionkey
+            AND r_name = 'EUROPE')
+ORDER BY
+    s_acctbal DESC,
+    n_name,
+    s_name,
+    p_partkey
+LIMIT 100;)",
+         "s_acctbal,s_name,n_name,p_partkey,p_mfgr,s_address,s_phone,s_comment"},
+
+        {"Q4 (Order Priority Checking)", "Q4",
+         R"(SELECT
+    o_orderpriority,
+    count(*) AS order_count
+FROM
+    orders
+WHERE
+    o_orderdate >= DATE '1993-07-01'
+    AND o_orderdate < DATE '1993-10-01'
+    AND EXISTS (
+        SELECT
+            *
+        FROM
+            lineitem
+        WHERE
+            l_orderkey = o_orderkey
+            AND l_commitdate < l_receiptdate)
+GROUP BY
+    o_orderpriority
+ORDER BY
+    o_orderpriority;)",
+         "o_orderpriority,order_count"},
+
+        {"Q11 (Important Stock Identification)", "Q11",
+         R"(SELECT
+    ps_partkey,
+    sum(ps_supplycost * ps_availqty) AS value
+FROM
+    partsupp,
+    supplier,
+    nation
+WHERE
+    ps_suppkey = s_suppkey
+    AND s_nationkey = n_nationkey
+    AND n_name = 'GERMANY'
+GROUP BY
+    ps_partkey
+HAVING
+    sum(ps_supplycost * ps_availqty) > (
+        SELECT
+            sum(ps_supplycost * ps_availqty) * 0.0001000000
+        FROM
+            partsupp,
+            supplier,
+            nation
+        WHERE
+            ps_suppkey = s_suppkey
+            AND s_nationkey = n_nationkey
+            AND n_name = 'GERMANY')
+ORDER BY
+    value DESC;)",
+         "ps_partkey,value"},
+
+        {"Q15 (Top Supplier)", "Q15",
+         R"(WITH revenue AS (
+    SELECT
+        l_suppkey AS supplier_no,
+        sum(l_extendedprice * (1 - l_discount)) AS total_revenue
+    FROM
+        lineitem
+    WHERE
+        l_shipdate >= DATE '1996-01-01'
+      AND l_shipdate < DATE '1996-04-01'
+    GROUP BY
+        supplier_no
+)
+SELECT
+    s_suppkey,
+    s_name,
+    s_address,
+    s_phone,
+    total_revenue
+FROM
+    supplier,
+    revenue
+WHERE
+    s_suppkey = supplier_no
+    AND total_revenue = (
+        SELECT
+            max(total_revenue)
+        FROM revenue)
+ORDER BY
+    s_suppkey;)",
+         "s_suppkey,s_name,s_address,s_phone,total_revenue"},
+
+        {"Q16 (Parts/Supplier Relationship)", "Q16",
+         R"(SELECT
+    p_brand,
+    p_type,
+    p_size,
+    count(DISTINCT ps_suppkey) AS supplier_cnt
+FROM
+    partsupp,
+    part
+WHERE
+    p_partkey = ps_partkey
+    AND p_brand <> 'Brand#45'
+    AND p_type NOT LIKE 'MEDIUM POLISHED%'
+    AND p_size IN (49, 14, 23, 45, 19, 3, 36, 9)
+    AND ps_suppkey NOT IN (
+        SELECT
+            s_suppkey
+        FROM
+            supplier
+        WHERE
+            s_comment LIKE '%Customer%Complaints%')
+GROUP BY
+    p_brand,
+    p_type,
+    p_size
+ORDER BY
+    supplier_cnt DESC,
+    p_brand,
+    p_type,
+    p_size;)",
+         "p_brand,p_type,p_size,supplier_cnt"},
+
+        {"Q17 (Small-Quantity-Order Revenue)", "Q17",
+         R"(SELECT
+    sum(l_extendedprice) / 7.0 AS avg_yearly
+FROM
+    lineitem,
+    part
+WHERE
+    p_partkey = l_partkey
+    AND p_brand = 'Brand#23'
+    AND p_container = 'MED BOX'
+    AND l_quantity < (
+        SELECT
+            0.2 * avg(l_quantity)
+        FROM
+            lineitem
+        WHERE
+            l_partkey = p_partkey);)",
+         "avg_yearly"},
+
+        {"Q18 (Large Volume Customer)", "Q18",
+         R"(SELECT
+    c_name,
+    c_custkey,
+    o_orderkey,
+    o_orderdate,
+    o_totalprice,
+    sum(l_quantity)
+FROM
+    customer,
+    orders,
+    lineitem
+WHERE
+    o_orderkey IN (
+        SELECT
+            l_orderkey
+        FROM
+            lineitem
+        GROUP BY
+            l_orderkey
+        HAVING
+            sum(l_quantity) > 300)
+    AND c_custkey = o_custkey
+    AND o_orderkey = l_orderkey
+GROUP BY
+    c_name,
+    c_custkey,
+    o_orderkey,
+    o_orderdate,
+    o_totalprice
+ORDER BY
+    o_totalprice DESC,
+    o_orderdate
+LIMIT 100;)",
+         "c_name,c_custkey,o_orderkey,o_orderdate,o_totalprice,sum_quantity"},
+
+        {"Q20 (Potential Part Promotion)", "Q20",
+         R"(SELECT
+    s_name,
+    s_address
+FROM
+    supplier,
+    nation
+WHERE
+    s_suppkey IN (
+        SELECT
+            ps_suppkey
+        FROM
+            partsupp
+        WHERE
+            ps_partkey IN (
+                SELECT
+                    p_partkey
+                FROM
+                    part
+                WHERE
+                    p_name LIKE 'forest%')
+                AND ps_availqty > (
+                    SELECT
+                        0.5 * sum(l_quantity)
+                    FROM
+                        lineitem
+                    WHERE
+                        l_partkey = ps_partkey
+                        AND l_suppkey = ps_suppkey
+                        AND l_shipdate >= DATE '1994-01-01'
+                        AND l_shipdate < DATE '1995-01-01'))
+            AND s_nationkey = n_nationkey
+            AND n_name = 'CANADA'
+        ORDER BY
+            s_name;)",
+         "s_name,s_address"},
+
+        {"Q21 (Suppliers Who Kept Orders Waiting)", "Q21",
+         R"(SELECT
+    s_name,
+    count(*) AS numwait
+FROM
+    supplier,
+    lineitem l1,
+    orders,
+    nation
+WHERE
+    s_suppkey = l1.l_suppkey
+    AND o_orderkey = l1.l_orderkey
+    AND o_orderstatus = 'F'
+    AND l1.l_receiptdate > l1.l_commitdate
+    AND EXISTS (
+        SELECT
+            *
+        FROM
+            lineitem l2
+        WHERE
+            l2.l_orderkey = l1.l_orderkey
+            AND l2.l_suppkey <> l1.l_suppkey)
+    AND NOT EXISTS (
+        SELECT
+            *
+        FROM
+            lineitem l3
+        WHERE
+            l3.l_orderkey = l1.l_orderkey
+            AND l3.l_suppkey <> l1.l_suppkey
+            AND l3.l_receiptdate > l3.l_commitdate)
+    AND s_nationkey = n_nationkey
+    AND n_name = 'SAUDI ARABIA'
+GROUP BY
+    s_name
+ORDER BY
+    numwait DESC,
+    s_name
+LIMIT 100;)",
+         "s_name,numwait"},
+    };
 }
 
 //  Loading and comparing

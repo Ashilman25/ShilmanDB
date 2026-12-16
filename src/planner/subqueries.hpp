@@ -29,6 +29,7 @@ struct PulledTerms {
     std::vector<std::unique_ptr<Expression>> residual;  // the other pulled terms
     std::vector<uint32_t> inner_ids;                    // the inner columns they read, now outputs from first_output on
     size_t first_output{0};
+    
     // AGGREGATED: the select item and HAVING over the outputs after the keys, one per
     // aggregate (a placeholder id each until the plan's outputs are known).
     std::unique_ptr<Expression> value;

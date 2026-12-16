@@ -161,6 +161,7 @@ bool Parser::AtSubqueryStart() {
             if (token.type == TokenType::LPAREN) ++depth;
             if (token.type == TokenType::RPAREN) --depth;
         }
+        
         switch (token.type) {
             case TokenType::UNION:
             case TokenType::INTERSECT:

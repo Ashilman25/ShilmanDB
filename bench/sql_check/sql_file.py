@@ -15,8 +15,8 @@ DIFFERS_LINE = re.compile(r"differs ([0-9A-Za-z.-]+ ([0-9A-Z]{5}|answers): \S(?:
 SEPARATOR_LINE = re.compile(r"---- (0|[1-9][0-9]*)")
 TABLES_LINE = re.compile(r"tables (\S+)")
 # The tables a file's blocks run over: test/sql/fixtures/ (when a file names none),
-# or SF=0.01's TPC-H tables.
-TABLE_SETS = ("fixtures", "tpch_sf0.01")
+# SF=0.01's 7 TPC-H tables the benchmark loads, or all 8 with partsupp.
+TABLE_SETS = ("fixtures", "tpch_sf0.01", "tpch_sf0.01_all")
 
 Row = List[Optional[str]]
 

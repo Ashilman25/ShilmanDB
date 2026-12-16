@@ -7,6 +7,8 @@ Queries with Postgres 17's answers, recorded from a real server and committed. `
 - `<topic>.test`: hand-written cases, one topic a file (`errors.test`: errors a query can reach). The join files: `using_natural.test` (`JOIN ... USING` and `NATURAL JOIN`: merged columns and their errors), `outer_joins.test` (`RIGHT`, `FULL` and `CROSS` joins, chains, and the keyless joins still refused) and `join_order.test` (outer joins simplified by strict terms and reordered: answers that move under a wrong order).
 - `generated/<topic>.test`: seeded cases from `bench/sql_check/generate.py`, recorded like any file.
 - `tpch_q13.test`: TPC-H Q13 in its own text and its inner query, over SF=0.01's TPC-H tables (below).
+- `tpch_subqueries.test`: TPC-H's nine queries with subqueries (Q2, Q4, Q11, Q15, Q16, Q17, Q18, Q20, Q21), labelled by tag, over all 8 TPC-H tables. `tpch::SubqueryQueries()` holds the same texts (a test checks it), and `bench/tpch/record_tpch_answers.py` reads them from here to record SQLite's answers for `ParallelTpchSubqueryTest`.
+- `tpch_q17_check.test`: Q17's arithmetic over SF=0.01's 7 tables, with parameters some lines pass (`Brand#44` / `WRAP CAN`, and grouped by container), since with its own parameters no line passes at this scale and Q17 answers one NULL.
 - `fixtures/`: the tables every case runs over unless its file names others, in the NULL oracle's formats. `schemas.txt` has one line per column (`<table>|<column>|<TYPE>|<nullable 0/1>`); `<table>.tbl` has one line per row, `|` after every field, `\N` for NULL.
 
 ## The fixtures
@@ -24,10 +26,10 @@ Six tables, at most 40 rows each, so each is one row group.
 
 ## TPC-H's tables
 
-A file with the line `tables tpch_sf0.01` before its first block runs over TPC-H's 7 tables at SF=0.01 (`region`, `nation`, `part`, `supplier`, `customer`, `orders`, `lineitem`; no `partsupp`) from `bench/tpch_data/sf0.01/` instead of the fixtures; make them with `bash bench/tpch/generate_tpch_data.sh`. Each is one row group too (`lineitem` has 60,175 rows).
+A file with the line `tables tpch_sf0.01` before its first block runs over TPC-H's 7 tables at SF=0.01 (`region`, `nation`, `part`, `supplier`, `customer`, `orders`, `lineitem`; no `partsupp`) from `bench/tpch_data/sf0.01/` instead of the fixtures; make them with `bash bench/tpch/generate_tpch_data.sh`. Each is one row group too (`lineitem` has 60,175 rows). `tables tpch_sf0.01_all` is the same 7 and `partsupp` (8,000 rows), which the benchmark never loads (`tpch::PartsuppDesc()` sits beside `TableDescs()`, not in it); TPC-H's subquery queries need it.
 
-- **ShilmanDB** loads them through its own loader with `bench/tpch/tpch_workload.hpp`'s schemas, as the TPC-H tests do. Without the data the file's runs skip (CI has it).
-- **Postgres** gets them in their own pair of scratch databases (`sql_check_<pid>_tpch` and `sql_check_<pid>_tpch_reversed`) with the Postgres baseline's types (`bench/tpch/baseline_common.py`'s `typed_schema`: `INTEGER` keys, `NUMERIC(15,2)` money, `DATE` dates, `VARCHAR` text), every column NOT NULL as in ShilmanDB. The recorder stops when the data isn't there, and the reversed-order check reverses every TPC-H table's rows too.
+- **ShilmanDB** loads them through its own loader with `bench/tpch/tpch_workload.hpp`'s schemas, as the TPC-H tests do, each set into its own database. Without the data the file's runs skip (CI has it).
+- **Postgres** gets them in their own pair of scratch databases (`sql_check_<pid>_tpch` and `sql_check_<pid>_tpch_reversed`; `..._tpch_all` for the 8) with the Postgres baseline's types (`bench/tpch/baseline_common.py`'s `typed_schema` for the 7: `INTEGER` keys, `NUMERIC(15,2)` money, `DATE` dates, `VARCHAR` text; and `partsupp` alike: `INTEGER` keys and quantity, `NUMERIC(15,2)` cost, `VARCHAR` comment), every column NOT NULL as in ShilmanDB. The recorder stops when the data isn't there, and the reversed-order check reverses every TPC-H table's rows too.
 
 A new table set goes in three places: `TABLE_SETS` in `bench/sql_check/sql_file.py`; `DATABASE_SUFFIX` and `read_tables` in `bench/sql_check/record_postgres.py`; and a constant beside `kFixtureTables` / `kTpchTables` in `sql_test_file.hpp`, named in `ReadSqlTestFile`'s check and loaded by `ParallelSqlFileTest`.
 
@@ -57,7 +59,7 @@ differs 12a answers: NUMERIC division by zero gives infinity
 SELECT m / 0 FROM t
 ```
 
-- **`tables <name>`**, before the first block (comments and blank lines may come first), names the tables the file runs over: `fixtures` (the default, also when the line is left out) or `tpch_sf0.01`. A file has at most one.
+- **`tables <name>`**, before the first block (comments and blank lines may come first), names the tables the file runs over: `fixtures` (the default, also when the line is left out), `tpch_sf0.01` or `tpch_sf0.01_all`. A file has at most one.
 - **`query o`** compares rows in order (the SQL needs an `ORDER BY` at its outermost level, not only inside brackets); **`query u`** compares them as a multiset.
 - **`error <SQLSTATE>`** means Postgres refuses the query with that code, so ShilmanDB must fail with it too. The message isn't compared.
 - **A label** after the flags names the case in messages.
@@ -90,7 +92,7 @@ Anything else fails and says what changed, such as `now answers; the mark pins 0
    The recorder loads `fixtures/` (or a file's named tables) into a scratch database (`sql_check_<pid>`, C collation), fills every query block's column count and rows and checks every error block's code. If Postgres refuses a block marked `query`, answers a block marked `error`, or refuses with another code, it stops and names the block; it never changes a block's kind. It then reruns every ordered, paged or `DISTINCT ON` block over the fixtures loaded in reverse row order into a second database (`sql_check_<pid>_reversed`, hash aggregates off), and stops when the answer moves: `Stopped: <file>:<line> (<title>): the answer changes when the tables' rows come in reverse order, so its ORDER BY isn't a total order` (or `so its LIMIT or OFFSET picks rows the query doesn't fix`, or `so its DISTINCT ON keeps rows the query doesn't fix`), or `Stopped: <file>:<line> (<title>): over the tables in reverse row order Postgres gave no answer (<error>)` (the `(<title>)` only when the block has one). With no files it records every `test/sql/**/*.test`. `--check` records into temporary copies and must print `0 differences`.
 3. Run the test (below). Where ShilmanDB differs on purpose, add a `differs` line with the step that closes it and the outcome the test reports for it today. **Never edit a recorded answer to match ShilmanDB.**
 
-Seeded files: `.venv/bin/python bench/sql_check/generate.py --topic <name> --seed <n> --count <n>` writes `generated/<name>.test` (`--out` writes elsewhere); then record it as above. The topics are `names` (qualified and aliased names, self-joins), `shapes` (one-query shapes: positions, `DISTINCT`, paging, `HAVING` and the like) and `queries` (set operations, derived tables, `WITH` and `VALUES`). Don't edit a generated file by hand.
+Seeded files: `.venv/bin/python bench/sql_check/generate.py --topic <name> --seed <n> --count <n>` writes `generated/<name>.test` (`--out` writes elsewhere); then record it as above. The topics are `names` (qualified and aliased names, self-joins), `shapes` (one-query shapes: positions, `DISTINCT`, paging, `HAVING` and the like), `queries` (set operations, derived tables, `WITH` and `VALUES`), `subqueries` (`EXISTS`, `IN`, `NOT IN`, scalar, `ANY` and `ALL` subqueries, uncorrelated and correlated, in `WHERE`, an inner join's `ON`, the select list and `HAVING`) and `outer_joins` (chains of 3 to 6 items joined by inner, `LEFT`, `RIGHT`, `FULL` and `CROSS` joins, `ON` or `USING`, after comma items, with `WHERE` terms of mixed strictness). Don't edit a generated file by hand; a `differs` mark is the one line added to one, and the generated files hold none today.
 
 ## Running
 

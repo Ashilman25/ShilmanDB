@@ -17,13 +17,17 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SQL_DIR = REPO / "test" / "sql"
 FIXTURES = SQL_DIR / "fixtures"
-TPCH_DIR = REPO / "bench" / "tpch_data" / "sf0.01"  # for files whose tables line names tpch_sf0.01
+TPCH_DIR = REPO / "bench" / "tpch_data" / "sf0.01"  # for files whose tables line names tpch_sf0.01 or tpch_sf0.01_all
 ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
 PAGING = re.compile(r"\b(LIMIT|OFFSET|FETCH)\b", re.IGNORECASE)
 DISTINCT_ON = re.compile(r"\bDISTINCT\s+ON\b", re.IGNORECASE)
 STRING = re.compile(r"'(?:[^']|'')*'")
 # Hash aggregates off in the reversed database, so a tie behind GROUP BY can move.
 NO_HASH_AGGREGATES = "SELECT set_config('enable_hashagg', 'off', false)"
+# TPC-H's Q20 runs a correlated sum over lineitem per partsupp row, and with no
+# indexes Postgres takes about 22 s on it at SF=0.01, past the 20 s default.
+# So files over TPC-H's tables get two minutes a statement, in both databases.
+TPCH_STATEMENT_TIMEOUT = "SELECT set_config('statement_timeout', '120s', false)"
 
 Run = Callable[[str], Tuple[List[int], List[List[Optional[str]]]]]
 
@@ -47,8 +51,13 @@ tpch_common = _load("baseline_common", REPO / "bench" / "tpch" / "baseline_commo
 
 # The Postgres baseline's TPC-H types, as schemas.txt spells them.
 TPCH_TYPES = {"INTEGER": "INTEGER", "DECIMAL(15,2)": "NUMERIC(15,2)", "DATE": "DATE", "VARCHAR": "VARCHAR"}
+# partsupp, which the benchmark never loads, in the same types: integer keys, money as NUMERIC(15,2).
+PARTSUPP_COLUMNS = [("ps_partkey", "INTEGER"), ("ps_suppkey", "INTEGER"), ("ps_availqty", "INTEGER"),
+                    ("ps_supplycost", "NUMERIC(15,2)"), ("ps_comment", "VARCHAR")]
 # Each table set's scratch database names start sql_check_<pid> and end with this.
-DATABASE_SUFFIX = {"fixtures": "", "tpch_sf0.01": "_tpch"}
+DATABASE_SUFFIX = {"fixtures": "", "tpch_sf0.01": "_tpch", "tpch_sf0.01_all": "_tpch_all"}
+# Settings each table set's two databases get before any block runs.
+SESSION_SETTINGS = {"fixtures": [], "tpch_sf0.01": [TPCH_STATEMENT_TIMEOUT], "tpch_sf0.01_all": [TPCH_STATEMENT_TIMEOUT]}
 
 
 class Stop(Exception):
@@ -90,14 +99,19 @@ def read_fixtures(directory: Path = FIXTURES) -> List:
 
 # TPC-H's tables in directory as null_check tables: the Postgres baseline's
 # types, NOT NULL as the engine's schemas are, and every .tbl row as text.
-def read_tpch_tables(directory: Path) -> List:
+# The benchmark's 7, then partsupp when asked.
+def read_tpch_tables(directory: Path, with_partsupp: bool = False) -> List:
+    typed = {name: [(column, TPCH_TYPES[kind]) for column, kind in tpch_common.typed_schema(name)] for name in tpch_common.TABLE_LOAD_ORDER}
+    if with_partsupp:
+        typed["partsupp"] = PARTSUPP_COLUMNS
+
     out = []
-    for name in tpch_common.TABLE_LOAD_ORDER:
+    for name, schema in typed.items():
         path = Path(directory) / f"{name}.tbl"
         if not path.exists():
             raise Stop(f"{shown(path)} isn't there; make TPC-H's SF=0.01 data with: bash bench/tpch/generate_tpch_data.sh")
 
-        columns = [nc.cases.Column(column, TPCH_TYPES[kind], False) for column, kind in tpch_common.typed_schema(name)]
+        columns = [nc.cases.Column(column, kind, False) for column, kind in schema]
         rows = []
         for number, line in enumerate(tpch_common.stripped_lines(path), 1):
             fields = tuple(line.split("|"))
@@ -113,7 +127,9 @@ def read_tpch_tables(directory: Path) -> List:
 
 # The tables a set names, as null_check tables.
 def read_tables(name: str) -> List:
-    return read_tpch_tables(TPCH_DIR) if name == "tpch_sf0.01" else read_fixtures()
+    if name in ("tpch_sf0.01", "tpch_sf0.01_all"):
+        return read_tpch_tables(TPCH_DIR, with_partsupp=name == "tpch_sf0.01_all")
+    return read_fixtures()
 
 
 # The fixtures with every table's rows in reverse order.
@@ -246,6 +262,9 @@ def record(port: int, files: Sequence[Path]) -> List[Tuple[Path, List]]:
         tables = read_tables(name)
         database = f"sql_check_{os.getpid()}{DATABASE_SUFFIX[name]}"
         with nc.scratch_runner(port, database, tables) as run, nc.scratch_runner(port, f"{database}_reversed", reversed_fixtures(tables)) as reversed_run:
+            for setting in SESSION_SETTINGS[name]:
+                run(setting)
+                reversed_run(setting)
             reversed_run(NO_HASH_AGGREGATES)
             for i, (path, items) in enumerate(read):
                 if sql_file.tables_of(items) == name:

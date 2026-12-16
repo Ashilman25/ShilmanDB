@@ -250,6 +250,10 @@ target_compile_definitions(parallel_sql_file_test PRIVATE SQL_TEST_DIR="${SQL_TE
 shilmandb_add_test(parallel_left_join_tpch_test integration/parallel_left_join_tpch_test.cpp)
 target_include_directories(parallel_left_join_tpch_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 target_compile_definitions(parallel_left_join_tpch_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}")
+shilmandb_add_test(parallel_tpch_subquery_test integration/parallel_tpch_subquery_test.cpp)
+target_include_directories(parallel_tpch_subquery_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
+target_compile_definitions(parallel_tpch_subquery_test PRIVATE TPCH_SQLITE_ANSWERS_DIR="${TPCH_SQLITE_ANSWERS_DIR}" SQL_TEST_DIR="${SQL_TEST_DIR}"
+                           SQL_TPCH_DIR="${CMAKE_SOURCE_DIR}/bench/tpch_data/sf0.01")
 shilmandb_add_test(eviction_sim_test integration/eviction_sim_test.cpp)
 target_include_directories(eviction_sim_test PRIVATE ${CMAKE_SOURCE_DIR}/bench)
 if(APPLE)

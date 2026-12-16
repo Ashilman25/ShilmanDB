@@ -1189,8 +1189,7 @@ struct ProbeLocal : LocalState {
     StringArena stream_arena;
     size_t stream_rows{0};
 
-    ProbeLocal(VType key_type, KeyForm form, bool null_safe, size_t columns)
-        : key_values(key_type), keys(form, null_safe), probe_rows(kBatchSize), build_rows(kBatchSize), diverted_rows(columns), part_of(kBatchSize), order(kBatchSize) {}
+    ProbeLocal(VType key_type, KeyForm form, bool null_safe, size_t columns) : key_values(key_type), keys(form, null_safe), probe_rows(kBatchSize), build_rows(kBatchSize), diverted_rows(columns), part_of(kBatchSize), order(kBatchSize) {}
 };
 
 // Pairs probe rows with matching build rows, up to a batch per call. Rows of
@@ -2094,6 +2093,7 @@ private:
                 return null == NullKey(probe, i) && (null || equal(g, i));
             });
         };
+        
         switch (rule_.form) {
             case KeyForm::I64: return walk([&](uint32_t g, uint32_t i) { return built.i64[g] == probe.i64[i]; });
             case KeyForm::I128: return walk([&](uint32_t g, uint32_t i) { return built.i128[g] == probe.i128[i]; });

@@ -34,12 +34,15 @@ void VisitQueryRefs(const QueryStatement& query, const RefVisitor& visit, uint32
     for (const auto& cte : query.with) {
         if (cte.query) VisitQueryRefs(*cte.query, visit, depth + 1);
     }
+
     const auto item = [&](const TableRef& ref) {
         if (ref.query) VisitQueryRefs(*ref.query, visit, depth + 1);
     };
+
     const auto order = [&](const std::vector<OrderByItem>& items) {
         for (const auto& o : items) VisitRefs(o.expr.get(), visit, depth);
     };
+
     if (query.body) {
         const QueryBody& body = *query.body;
         switch (body.kind) {
@@ -71,6 +74,7 @@ void VisitQueryRefs(const QueryStatement& query, const RefVisitor& visit, uint32
                 break;
         }
     }
+    
     order(query.order_by);
     VisitRefs(query.limit.get(), visit, depth);
     VisitRefs(query.offset.get(), visit, depth);

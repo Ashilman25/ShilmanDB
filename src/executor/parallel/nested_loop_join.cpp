@@ -238,6 +238,7 @@ private:
             // Every pair passes.
             for (uint32_t k = 0; k < active; ++k) l.matched[in.sel[k]] = kPassedFlag;
         }
+
         const size_t lefts = spec_.left_slots.size();
         for (size_t next = 0; active > 0 && spec_.predicate != nullptr && next < right;) {
             const auto block = static_cast<uint32_t>(std::min<size_t>(std::max(1u, kBatchSize / active), right - next));
@@ -248,6 +249,7 @@ private:
                     l.right_rows[b * active + k] = static_cast<uint32_t>(next + b);
                 }
             }
+
             ShapeBatch(l.pairs, spec_.types);
             l.pairs.Reset(n);
             for (size_t s = 0; s < lefts; ++s) Gather(in.slots[spec_.left_slots[s]], l.left_rows.data(), n, l.pairs.slots[s]);
@@ -267,11 +269,13 @@ private:
             }
             next += block;
         }
+
         const bool want = spec_.mode == JoinMode::SEMI;
         uint32_t m = 0;
         for (uint32_t k = 0; k < active; ++k) {
             if (mark || (l.matched[in.sel[k]] != 0) == want) l.left_rows[m++] = in.sel[k];
         }
+
         out.Reset(m);
         for (size_t s = 0; s < lefts && m > 0; ++s) Gather(in.slots[spec_.left_slots[s]], l.left_rows.data(), m, out.slots[s]);
         if (mark) WriteMarks(out, l, m, lefts);
@@ -287,6 +291,7 @@ private:
             spec_.mark_null->Select(l.pairs, l.mark_sel, l.scratch);
             for (uint32_t i = 0; i < l.mark_sel.Size(); ++i) l.matched[l.left_rows[l.mark_sel[i]]] |= kMaybeFlag;
         }
+        
         if (null_aware_) {
             l.mark_sel = l.pairs.sel;
             spec_.predicate->SelectFalse(l.pairs, l.mark_sel, l.scratch);
@@ -296,6 +301,7 @@ private:
                 if (l.is_false[i] == 0) l.matched[l.left_rows[i]] |= kMaybeFlag;
             }
         }
+        
         spec_.predicate->Select(l.pairs, l.pairs.sel, l.scratch);
         for (uint32_t i = 0; i < l.pairs.Active(); ++i) l.matched[l.left_rows[l.pairs.sel[i]]] |= kPassedFlag;
     }
