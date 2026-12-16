@@ -213,13 +213,11 @@ SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k LIMIT 0)
 0
 
 query u EXISTS over a count is always true
-differs 12d 0A000: an aggregate under EXISTS waits for the domain join
 SELECT count(*) FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k = t.k)
 ---- 1
 12
 
 query u EXISTS over a count with HAVING
-differs 12d 0A000: an aggregate under EXISTS waits for the domain join
 SELECT id FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k = t.k HAVING count(*) > 1)
 ---- 1
 1
@@ -231,7 +229,6 @@ SELECT id FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k = t.k HAVING cou
 7
 
 query u EXISTS correlated through an OR
-differs 12d 0A000: a correlated OR waits for the domain join
 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k OR u.name = t.name)
 ---- 1
 1
@@ -246,7 +243,6 @@ SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k OR u.name = t.nam
 8
 
 query u EXISTS with no key
-differs 12d 0A000: a subquery with no key waits for the domain join
 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.k = 1)
 ---- 1
 1
@@ -263,7 +259,6 @@ SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND EXISTS (SELEC
 # Joins inside the subquery
 
 query u EXISTS keyed in an inner ON under a later RIGHT join
-differs 12d 0A000: an ON a later RIGHT or FULL join pads waits for the domain join
 SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k)
 ---- 1
 1
@@ -280,12 +275,10 @@ SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k RIGHT JOIN 
 9
 
 query u NOT EXISTS keyed in an inner ON under a later RIGHT join
-differs 12d 0A000: an ON a later RIGHT or FULL join pads waits for the domain join
 SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k)
 ---- 1
 
 query u a count keyed in an inner ON under a later RIGHT join
-differs 12d 0A000: an ON a later RIGHT or FULL join pads waits for the domain join
 SELECT t.id, (SELECT count(*) FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k) AS c FROM t
 ---- 2
 10|11
@@ -302,7 +295,6 @@ SELECT t.id, (SELECT count(*) FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v
 9|6
 
 query u a count keyed in an inner ON under a later FULL join
-differs 12d 0A000: an ON a later RIGHT or FULL join pads waits for the domain join
 SELECT t.id, (SELECT count(*) FROM v JOIN u ON u.k = t.k FULL JOIN w ON w.k = v.k) AS c FROM t
 ---- 2
 10|15
@@ -319,7 +311,6 @@ SELECT t.id, (SELECT count(*) FROM v JOIN u ON u.k = t.k FULL JOIN w ON w.k = v.
 9|6
 
 query u a count keyed beside a join key, under a later FULL join
-differs 12d 0A000: an ON a later RIGHT or FULL join pads waits for the domain join
 SELECT t.id, (SELECT count(*) FROM u JOIN v ON v.k = u.k AND u.id = t.id FULL JOIN w ON w.s = v.s) AS c FROM t
 ---- 2
 10|7
@@ -336,7 +327,6 @@ SELECT t.id, (SELECT count(*) FROM u JOIN v ON v.k = u.k AND u.id = t.id FULL JO
 9|6
 
 query u EXISTS keyed in a LEFT join's own ON
-differs 12d 0A000: an outer join's ON reading out waits for the domain join
 SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v LEFT JOIN u ON u.k = t.k)
 ---- 1
 1
@@ -804,7 +794,6 @@ SELECT t.id, CASE WHEN t.k >= 4 THEN (SELECT u.id FROM u WHERE u.k = t.k) END AS
 9|\N
 
 query u an outer column only in the select list
-differs 12d 0A000: a select list reading out waits for the domain join
 SELECT t.id, (SELECT t.name FROM w WHERE w.k = 1) AS n FROM t
 ---- 2
 10|
@@ -838,7 +827,6 @@ SELECT t.id, (SELECT u.name FROM u WHERE u.k = t.k ORDER BY u.id DESC LIMIT 1) A
 9|\N
 
 query u an aggregate with a residual reading out
-differs 12d 0A000: a correlated term beside an aggregate waits for the domain join
 SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k AND u.qty > t.id) AS c FROM t
 ---- 2
 10|1
@@ -955,7 +943,6 @@ SELECT t.id, t.k = ANY (SELECT u.k FROM u WHERE u.id = t.k AND u.qty > 100) AS a
 9|0|1
 
 query u ANY with an outer side that is an expression
-differs 12d 0A000: a correlation that isn't column = column waits for the domain join
 SELECT t.id, t.k = ANY (SELECT u.k FROM u WHERE u.id = t.id + 100) AS a FROM t WHERE t.id IN (1, 9)
 ---- 2
 1|0
@@ -1008,3 +995,819 @@ differs 12e 0A000: a correlated subquery with EXCEPT isn't built
 SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id EXCEPT SELECT 1)
 ---- 1
 3
+
+# The domain join: any other correlation. The query's rows go into a buffer once,
+# the subquery runs over their distinct outer values, and its answer joins back on
+# them with NULL matching NULL.
+
+query u a running total by an inequality
+SELECT a.k, (SELECT sum(b.k) FROM w b WHERE b.k <= a.k) AS s FROM w a
+---- 2
+1|1
+2|5
+2|5
+4|9
+5|14
+\N|\N
+
+query u a running total over u
+SELECT a.id, (SELECT sum(b.qty) FROM u b WHERE b.id <= a.id) AS s FROM u a
+---- 2
+10|50
+1|5
+2|8
+3|16
+4|17
+5|29
+6|29
+7|33
+8|42
+9|44
+
+query u a count by an inequality, NULL outer values give 0
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k < t.k) AS c FROM t
+---- 2
+10|7
+11|2
+12|6
+1|0
+2|0
+3|2
+4|2
+5|4
+6|0
+7|4
+8|6
+9|0
+
+query u count plus one by an inequality
+SELECT t.id, (SELECT count(*) + 1 FROM u WHERE u.k > t.k) AS c FROM t
+---- 2
+10|3
+11|7
+12|4
+1|9
+2|9
+3|7
+4|7
+5|5
+6|1
+7|5
+8|4
+9|1
+
+query u avg by an inequality over no row is NULL
+SELECT t.id, (SELECT avg(u.qty) FROM u WHERE u.k > t.k) AS a FROM t
+---- 2
+10|1.00000000000000000000
+11|5.0000000000000000
+12|4.6666666666666667
+1|5.1250000000000000
+2|5.1250000000000000
+3|5.0000000000000000
+4|5.0000000000000000
+5|5.0000000000000000
+6|\N
+7|5.0000000000000000
+8|4.6666666666666667
+9|\N
+
+query u count with GROUP BY inside: no group gives NULL
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k >= t.k AND u.k <= t.k GROUP BY u.k) AS c FROM t
+---- 2
+10|1
+11|2
+12|1
+1|2
+2|2
+3|2
+4|2
+5|2
+6|\N
+7|2
+8|1
+9|\N
+
+error 21000 GROUP BY inside, several groups for an outer row
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k > t.k GROUP BY u.k) AS c FROM t
+
+query u HAVING count = 0 inside: 0 unmatched, NULL matched
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k < t.k HAVING count(*) = 0) AS c FROM t
+---- 2
+10|\N
+11|\N
+12|\N
+1|0
+2|0
+3|\N
+4|\N
+5|\N
+6|0
+7|\N
+8|\N
+9|0
+
+query u count = 0 in WHERE by an inequality
+SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.k < t.k) = 0
+---- 1
+1
+2
+6
+9
+
+query u HAVING reading out beside a key
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k HAVING count(*) > t.id - 3) AS c FROM t
+---- 2
+10|\N
+11|\N
+12|\N
+1|2
+2|2
+3|2
+4|2
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+
+query u HAVING reading out in a grouped EXISTS
+SELECT t.id FROM t WHERE EXISTS (SELECT u.k FROM u GROUP BY u.k HAVING count(*) > t.id / 4)
+---- 1
+1
+2
+3
+4
+5
+6
+7
+
+query u the outer query's HAVING reads a domain subquery
+SELECT k, count(*) FROM t GROUP BY k HAVING count(*) >= (SELECT count(*) FROM u WHERE u.k > t.k)
+---- 2
+\N|2
+
+query u a group key read by an inequality
+SELECT k, (SELECT count(*) FROM u WHERE u.k < t.k) AS c FROM t GROUP BY k
+---- 2
+1|0
+2|2
+3|4
+4|6
+5|7
+\N|0
+
+query u inside an aggregate's argument
+SELECT t.k, sum((SELECT count(*) FROM u WHERE u.k < t.k)) AS s FROM t GROUP BY t.k
+---- 2
+1|0
+2|6
+3|8
+4|12
+5|7
+\N|0
+
+query u NOT EXISTS correlated through an OR
+SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k OR u.name = t.name)
+---- 1
+6
+9
+
+query u EXISTS through an OR as a value
+SELECT id, EXISTS (SELECT 1 FROM u WHERE u.k = t.k OR u.name = t.name) AS e FROM t
+---- 2
+10|1
+11|1
+12|1
+1|1
+2|1
+3|1
+4|1
+5|1
+6|0
+7|1
+8|1
+9|0
+
+query u a count over two outer columns, NULLs among them
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k OR u.name = t.name) AS c FROM t
+---- 2
+10|1
+11|3
+12|1
+1|2
+2|2
+3|2
+4|2
+5|2
+6|0
+7|2
+8|1
+9|0
+
+query u an outer value only in the select list, no FROM
+SELECT t.id, (SELECT t.k + 1) AS c FROM t
+---- 2
+10|6
+11|3
+12|5
+1|2
+2|2
+3|3
+4|3
+5|4
+6|\N
+7|4
+8|5
+9|\N
+
+error 21000 an outer value only in the select list over two rows
+SELECT t.id, (SELECT t.k FROM v) AS c FROM t
+
+query u the select list reads out beside a key
+SELECT t.id, (SELECT u.qty + t.id FROM u WHERE u.k = t.k AND u.name = 'kiwi') AS c FROM t
+---- 2
+10|\N
+11|14
+12|\N
+1|\N
+2|\N
+3|6
+4|7
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+
+query u DISTINCT inside by an inequality
+SELECT t.id, (SELECT DISTINCT u.k FROM u WHERE u.k > t.k AND u.k < t.k + 2) AS c FROM t
+---- 2
+10|6
+11|3
+12|5
+1|2
+2|2
+3|3
+4|3
+5|4
+6|\N
+7|4
+8|5
+9|\N
+
+query u IN by an inequality
+SELECT t.id FROM t WHERE t.k IN (SELECT u.k FROM u WHERE u.qty > t.id)
+---- 1
+1
+10
+2
+3
+4
+5
+7
+
+query u NOT IN by an inequality, NULLs inside
+SELECT t.id FROM t WHERE t.k NOT IN (SELECT v.k FROM v WHERE v.s <> t.name OR v.s IS NULL)
+---- 1
+
+query u NOT IN by an inequality, an empty group keeps every row
+SELECT t.id FROM t WHERE t.k NOT IN (SELECT v.k FROM v WHERE v.k > t.id)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+6
+7
+8
+9
+
+query u IN as a value by an inequality
+SELECT t.id, t.k IN (SELECT v.k FROM v WHERE v.k < t.id) AS i FROM t
+---- 2
+10|0
+11|1
+12|1
+1|0
+2|1
+3|1
+4|1
+5|1
+6|\N
+7|1
+8|1
+9|\N
+
+query u NOT IN as a value by an inequality
+SELECT t.id, t.k NOT IN (SELECT v.k FROM v WHERE v.k < t.id) AS i FROM t
+---- 2
+10|1
+11|0
+12|0
+1|1
+2|0
+3|0
+4|0
+5|0
+6|\N
+7|0
+8|0
+9|\N
+
+query u ALL by an inequality
+SELECT t.id, t.k > ALL (SELECT u.k FROM u WHERE u.id < t.id) AS a FROM t
+---- 2
+10|0
+11|0
+12|0
+1|1
+2|0
+3|0
+4|0
+5|0
+6|\N
+7|0
+8|0
+9|\N
+
+query u ANY by an inequality
+SELECT t.id, t.k < ANY (SELECT u.k FROM u WHERE u.id > t.id) AS a FROM t
+---- 2
+10|0
+11|0
+12|0
+1|1
+2|1
+3|1
+4|1
+5|1
+6|\N
+7|1
+8|1
+9|\N
+
+query u IN over a count
+SELECT t.id FROM t WHERE t.k IN (SELECT count(*) FROM u WHERE u.k < t.k)
+---- 1
+11
+3
+4
+
+query u ALL over a max with HAVING
+SELECT t.id, t.id > ALL (SELECT max(u.qty) FROM u WHERE u.k < t.k HAVING count(*) > 2) AS a FROM t
+---- 2
+10|1
+11|1
+12|1
+1|1
+2|1
+3|1
+4|1
+5|0
+6|1
+7|0
+8|0
+9|1
+
+query u ANY over a count, an empty set
+SELECT t.id, t.k = ANY (SELECT count(*) FROM u WHERE u.k < t.k HAVING count(*) > 4) AS a FROM t
+---- 2
+10|0
+11|0
+12|0
+1|0
+2|0
+3|0
+4|0
+5|0
+6|0
+7|0
+8|0
+9|0
+
+query u a correlated CASE
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND CASE WHEN t.k = 1 THEN 1 END = 1)
+---- 1
+1
+2
+
+query u two domain subqueries at one level
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k < t.k) AS a, (SELECT max(u.qty) FROM u WHERE u.k > t.k) AS b FROM t
+---- 3
+10|7|2
+11|2|12
+12|6|12
+1|0|12
+2|0|12
+3|2|12
+4|2|12
+5|4|12
+6|0|\N
+7|4|12
+8|6|12
+9|0|\N
+
+query u over a join, reading both tables
+SELECT t.id, v.s FROM t JOIN v ON v.k = t.k WHERE EXISTS (SELECT 1 FROM u WHERE u.k > v.k OR u.name = t.name)
+---- 2
+11|b
+11|b
+11|b
+12|\N
+1|a
+1|a
+2|a
+2|a
+3|b
+3|b
+3|b
+4|b
+4|b
+4|b
+5|c
+7|c
+8|\N
+
+query u reading a LEFT join's nullable side
+SELECT t.id, w.s, (SELECT count(*) FROM u WHERE u.k < w.k) AS c FROM t LEFT JOIN w ON w.k = t.k
+---- 3
+10|e|7
+11|b|2
+11|x|2
+12|\N|6
+1|a|0
+2|a|0
+3|b|2
+3|x|2
+4|b|2
+4|x|2
+5|\N|0
+6|\N|0
+7|\N|0
+8|\N|6
+9|\N|0
+
+query u a WITH body
+SELECT t.id FROM t WHERE EXISTS (WITH c AS (SELECT k FROM u WHERE qty > 5) SELECT 1 FROM c WHERE c.k = t.k)
+---- 1
+10
+11
+12
+3
+4
+5
+7
+8
+
+query u a WITH body read twice
+SELECT t.id FROM t WHERE EXISTS (WITH c AS (SELECT k FROM u WHERE qty > 5) SELECT 1 FROM c x, c y WHERE x.k = t.k AND y.k = x.k)
+---- 1
+10
+11
+12
+3
+4
+5
+7
+8
+
+query u a domain subquery inside a domain subquery
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k < t.k AND EXISTS (SELECT 1 FROM w WHERE w.k > u.k OR w.s = u.name)) AS c FROM t
+---- 2
+10|7
+11|2
+12|6
+1|0
+2|0
+3|2
+4|2
+5|4
+6|0
+7|4
+8|6
+9|0
+
+query u a FROM folded away runs none
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k < t.k) AS c FROM t WHERE false
+---- 2
+
+query u a decimal and a date read out
+SELECT t.id, (SELECT count(*) FROM u WHERE u.price < t.m OR u.ship < t.d) AS c FROM t
+---- 2
+10|10
+11|5
+12|6
+1|2
+2|5
+3|5
+4|2
+5|0
+6|5
+7|6
+8|10
+9|0
+
+query u a key whose outer side is an expression, in WHERE
+SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k + 1)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+7
+8
+
+query u under a RIGHT join inside, an inequality
+SELECT t.id, (SELECT count(*) FROM v RIGHT JOIN w ON w.k = v.k AND v.k < t.k) AS c FROM t
+---- 2
+10|11
+11|7
+12|11
+1|6
+2|6
+3|7
+4|7
+5|11
+6|6
+7|11
+8|11
+9|6
+
+query u under a FULL join inside, an inequality
+SELECT t.id, (SELECT count(*) FROM v FULL JOIN w ON w.k = v.k WHERE v.k IS NULL OR v.k > t.k) AS c FROM t
+---- 2
+10|5
+11|7
+12|5
+1|13
+2|13
+3|7
+4|7
+5|6
+6|5
+7|6
+8|5
+9|5
+
+query u a LEFT join's ON reading out by an inequality
+SELECT t.id, (SELECT count(u.id) FROM v LEFT JOIN u ON u.k = v.k AND u.qty > t.id) AS c FROM t
+---- 2
+10|0
+11|0
+12|0
+1|12
+2|12
+3|9
+4|7
+5|5
+6|4
+7|4
+8|1
+9|0
+
+query u over the big table p
+SELECT p.grp, count(*) FROM p WHERE p.amt > (SELECT avg(q.amt) FROM p q WHERE q.grp <> p.grp AND q.dt < p.dt) GROUP BY p.grp
+---- 2
+2|2
+3|4
+4|5
+5|4
+6|1
+
+query u in an inner join's ON
+SELECT t.id, v.s FROM t JOIN v ON v.k = t.k AND EXISTS (SELECT 1 FROM u WHERE u.k > v.k AND u.qty > t.id)
+---- 2
+11|b
+11|b
+11|b
+1|a
+1|a
+2|a
+2|a
+3|b
+3|b
+3|b
+4|b
+4|b
+4|b
+5|c
+7|c
+8|\N
+
+query u reading a FULL join's merged column
+SELECT k, (SELECT count(*) FROM u WHERE u.k < k) AS c FROM v FULL JOIN w USING (k)
+---- 2
+1|0
+1|0
+2|0
+2|0
+2|0
+2|0
+2|0
+2|0
+3|0
+4|0
+5|0
+\N|0
+\N|0
+\N|0
+\N|0
+
+query u above a LEFT join, reading its padded side
+SELECT t.id, w.s FROM t LEFT JOIN w ON w.k = t.k WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k > w.k)
+---- 2
+5|\N
+6|\N
+7|\N
+9|\N
+
+query u ORDER BY an aggregate inside
+SELECT t.id, (SELECT 1 FROM u WHERE u.k < t.k ORDER BY count(*)) AS c FROM t
+---- 2
+10|1
+11|1
+12|1
+1|1
+2|1
+3|1
+4|1
+5|1
+6|1
+7|1
+8|1
+9|1
+
+query u NOT IN over an expression x
+SELECT t.id FROM t WHERE t.k + 1 NOT IN (SELECT u.k FROM u WHERE u.qty < t.id)
+---- 1
+1
+12
+2
+5
+8
+
+query u IN in the outer query's HAVING
+SELECT k FROM t GROUP BY k HAVING count(*) IN (SELECT count(*) FROM u WHERE u.k <= t.k)
+---- 1
+1
+
+query u two outer columns in an inequality and a sum
+SELECT t.id, (SELECT sum(u.qty * t.id) FROM u WHERE u.k BETWEEN t.k AND t.id) AS s FROM t
+---- 2
+10|140
+11|451
+12|240
+1|9
+2|40
+3|63
+4|108
+5|140
+6|\N
+7|210
+8|160
+9|\N
+
+query u a keyless RIGHT join of one item inside
+differs 12-later 0A000: inside a domain subquery a RIGHT join of one item needs a key
+SELECT t.id, (SELECT count(*) FROM v RIGHT JOIN w ON v.k < w.k AND v.k > t.k) AS c FROM t
+---- 2
+10|6
+11|7
+12|6
+1|13
+2|13
+3|7
+4|7
+5|6
+6|6
+7|6
+8|6
+9|6
+
+query u NOT IN over a LEFT join's padded side, an empty set for its NULL
+SELECT t.id, w.s FROM t LEFT JOIN w ON w.k = t.k WHERE w.k NOT IN (SELECT u.k FROM u WHERE u.qty > w.k)
+---- 2
+5|\N
+6|\N
+7|\N
+9|\N
+
+query u EXISTS under an OR inside, reading only a LEFT join's padded side
+SELECT t.id, w.s FROM t LEFT JOIN w ON w.k = t.k WHERE EXISTS (SELECT 1 FROM u WHERE u.id = 1 OR u.k > w.k)
+---- 2
+10|e
+11|b
+11|x
+12|\N
+1|a
+2|a
+3|b
+3|x
+4|b
+4|x
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+
+query u a FULL join with both sides read
+SELECT t.id, w.k, (SELECT count(*) FROM u WHERE u.k < t.k OR u.k < w.k) AS c FROM t FULL JOIN w ON w.k = t.k
+---- 3
+10|5|7
+11|2|2
+11|2|2
+12|4|6
+1|1|0
+2|1|0
+3|2|2
+3|2|2
+4|2|2
+4|2|2
+5|\N|4
+6|\N|0
+7|\N|4
+8|4|6
+9|\N|0
+\N|\N|0
+
+query u NOT EXISTS reading a RIGHT join's padded left
+SELECT t.id, w.k FROM t RIGHT JOIN w ON w.k = t.k WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k > t.k)
+---- 2
+\N|\N
+
+query u an inner ON reading a nullable table
+SELECT t.id, v.s FROM t LEFT JOIN v ON v.k = t.k JOIN w ON w.k = t.k AND NOT EXISTS (SELECT 1 FROM u WHERE u.k < v.k)
+---- 2
+10|\N
+1|a
+1|a
+2|a
+2|a
+
+query u one-group IN over a count
+SELECT t.id FROM t WHERE t.id IN (SELECT count(*) FROM u WHERE u.k > t.k)
+---- 1
+
+query u one-group ALL with HAVING, under a CASE
+SELECT t.id, CASE WHEN t.id > ALL (SELECT count(*) FROM u WHERE u.k > t.k HAVING count(*) > 2) THEN 1 ELSE 0 END AS c FROM t
+---- 2
+10|1
+11|1
+12|1
+1|0
+2|0
+3|0
+4|0
+5|1
+6|1
+7|1
+8|1
+9|1
+
+query u one-group EXISTS with HAVING false where nothing matched
+SELECT t.id FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k > t.k HAVING count(*) > 0)
+---- 1
+1
+10
+11
+12
+2
+3
+4
+5
+7
+8
+
+query u a self-join comparing two domain counts
+SELECT a.id, b.id FROM t a JOIN t b ON a.k = b.k WHERE (SELECT count(*) FROM u WHERE u.k > a.k) > (SELECT count(*) FROM u WHERE u.k > b.id)
+---- 2
+10|10
+11|11
+11|3
+11|4
+12|12
+12|8
+1|2
+2|2
+3|11
+3|3
+3|4
+4|11
+4|3
+4|4
+5|5
+5|7
+7|5
+7|7
+8|12
+8|8

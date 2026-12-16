@@ -335,14 +335,16 @@ void CollectConjuncts(const Expression* expr, std::vector<const Expression*>& ou
 
 // Turns outer joins inner, or a FULL join one-sided, when a term above them drops
 // every row they pad. Terms above a join: WHERE's and later inner joins' ON terms.
-void SimplifyOuterJoins(std::vector<LevelJoin>& joins, size_t commas, const Expression* where, const ScanColumns& ids) {
+// A domain's slot (domain) is on no side: a RIGHT or FULL join hands its values up
+// for the rows it pads too, so a term on them drops none of those rows.
+void SimplifyOuterJoins(std::vector<LevelJoin>& joins, size_t commas, const Expression* where, const ScanColumns& ids, int domain = -1) {
     std::vector<const Expression*> where_terms;
     CollectConjuncts(where, where_terms);
     // Slots first .. end - 1 as one side; a column of any other slot isn't on it.
-    const auto side = [&ids](size_t first, size_t end) -> InSide {
-        return [&ids, first, end](const ColumnRef& col) {
+    const auto side = [&ids, domain](size_t first, size_t end) -> InSide {
+        return [&ids, first, end, domain](const ColumnRef& col) {
             const int s = ids.SlotOf(col);
-            return s >= 0 && static_cast<size_t>(s) >= first && static_cast<size_t>(s) < end;
+            return s >= 0 && s != domain && static_cast<size_t>(s) >= first && static_cast<size_t>(s) < end;
         };
     };
 
@@ -539,6 +541,44 @@ std::unique_ptr<PlanNode> AddMergedColumns(std::unique_ptr<PlanNode> join, const
         exprs.push_back(std::move(pick));
     }
 
+    auto projection = std::make_unique<ProjectionPlanNode>(Schema(std::move(columns)), std::move(exprs));
+    projection->children.push_back(std::move(join));
+    return projection;
+}
+
+// Each domain value (left, right) of a RIGHT or FULL join over the domain, as one column
+// with the left's id: the right's value, or under FULL the left's unless it's NULL.
+// Every other column of the join passes through.
+std::unique_ptr<PlanNode> KeepDomainValues(std::unique_ptr<PlanNode> join, const std::vector<std::pair<Column, Column>>& sides, bool full) {
+    const auto is_side = [&](uint32_t id) { return std::any_of(sides.begin(), sides.end(), [id](const auto& s) { return s.first.id == id || s.second.id == id; }); };
+    const auto ref = [](const Column& c) {
+        auto col = std::make_unique<ColumnRef>();
+        col->column_name = c.name;
+        col->column_id = c.id;
+        return col;
+    };
+    std::vector<Column> columns;
+    std::vector<std::unique_ptr<Expression>> exprs;
+    for (const Column& c : join->output_schema.GetColumns()) {
+        if (is_side(c.id)) continue;
+        columns.push_back(c);
+        exprs.push_back(ref(c));
+    }
+    for (const auto& [left, right] : sides) {
+        columns.push_back(left);
+        columns.back().nullable = true;
+        if (!full) {
+            exprs.push_back(ref(right));
+            continue;
+        }
+        auto known = std::make_unique<NullTest>();
+        known->operand = ref(left);
+        known->negated = true;
+        auto pick = std::make_unique<CaseExpression>();
+        pick->when_clauses.emplace_back(std::move(known), ref(left));
+        pick->else_clause = ref(right);
+        exprs.push_back(std::move(pick));
+    }
     auto projection = std::make_unique<ProjectionPlanNode>(Schema(std::move(columns)), std::move(exprs));
     projection->children.push_back(std::move(join));
     return projection;
@@ -1555,6 +1595,205 @@ void PullCorrelatedTerms(SelectStatement& stmt, PulledTerms& pulled, const ScanC
     }
 }
 
+// A column the level around a subquery has, with Postgres's name for its type.
+struct OuterColumn {
+    Column column;
+    std::string type_name;
+};
+
+// The columns of the level around a subquery its own level reads, each once, in the
+// order they're read; their types as that level has them.
+std::vector<OuterColumn> DomainColumns(const SelectStatement& stmt, const std::vector<ScopeItem>& around) {
+    std::vector<OuterColumn> out;
+    const auto find = [&](uint32_t id) {
+        for (const ScopeItem& item : around) {
+            const auto& columns = item.columns.GetColumns();
+            for (size_t c = 0; c < columns.size(); ++c) {
+                if (columns[c].id == id) return OuterColumn{columns[c], c < item.type_names.size() ? item.type_names[c] : PostgresTypeName(columns[c].type)};
+            }
+            for (const MergedColumn& m : item.merged) {
+                if (m.id != id) continue;
+                Column column(m.name, m.type != TypeId::INVALID ? m.type : TypeId::VARCHAR, true);
+                column.id = m.id;
+                return OuterColumn{std::move(column), m.type_name};
+            }
+        }
+        throw DatabaseException(sqlstate::kInternalError, "a correlated column isn't in the level around its subquery");
+    };
+    for (const Expression* part : LevelExpressions(stmt)) {
+        if (part == nullptr) continue;
+        ForEachColumnRef(*part, [&](const ColumnRef& col, uint32_t depth) {
+            if (depth != 0 || col.outer_level != 1) return;
+            if (std::none_of(out.begin(), out.end(), [&](const OuterColumn& c) { return c.column.id == col.column_id; })) out.push_back(find(col.column_id));
+        });
+    }
+    return out;
+}
+
+// The distinct outer values: a keys-only aggregate, NULLs one group, over a reader of
+// the domain buffer. The reader gets every column of the rows in the buffer once
+// they're known; for now it has only the outer columns, which may be NULL anywhere.
+std::unique_ptr<PlanNode> DomainValues(const std::vector<OuterColumn>& outer, uint32_t buffer, uint32_t& next_id) {
+    std::vector<Column> read;
+    for (const OuterColumn& c : outer) {
+        read.push_back(c.column);
+        read.back().id = next_id++;
+        read.back().nullable = true;
+    }
+    std::vector<Column> values = read;
+    std::vector<std::unique_ptr<Expression>> keys;
+    for (Column& c : values) {
+        keys.push_back(ReferTo(c.name, c.id));
+        c.id = next_id++;
+    }
+    auto scan = std::make_unique<CteScanPlanNode>(Schema(std::move(read)), kDomainName);
+    scan->buffer_id = buffer;
+    auto aggregate = std::make_unique<AggregatePlanNode>(Schema(std::move(values)));
+    aggregate->group_by_exprs = std::move(keys);
+    aggregate->children.push_back(std::move(scan));
+    return aggregate;
+}
+
+// Calls visit on every column of expr at its own level, left operands included.
+void ForEachLevelColumn(Expression* expr, const std::function<void(ColumnRef&)>& visit) {
+    if (expr == nullptr) return;
+    switch (expr->type) {
+        case ExprType::COLUMN_REF:
+            visit(static_cast<ColumnRef&>(*expr));
+            return;
+        case ExprType::BINARY_OP: {
+            auto* bin = static_cast<BinaryOp*>(expr);
+            ForEachLevelColumn(bin->left.get(), visit);
+            ForEachLevelColumn(bin->right.get(), visit);
+            return;
+        }
+        case ExprType::UNARY_OP:
+            ForEachLevelColumn(static_cast<UnaryOp*>(expr)->operand.get(), visit);
+            return;
+        case ExprType::IS_NULL:
+            ForEachLevelColumn(static_cast<NullTest*>(expr)->operand.get(), visit);
+            return;
+        case ExprType::AGGREGATE:
+            ForEachLevelColumn(static_cast<Aggregate*>(expr)->arg.get(), visit);
+            return;
+        case ExprType::CASE: {
+            auto* ce = static_cast<CaseExpression*>(expr);
+            for (auto& [cond, result] : ce->when_clauses) {
+                ForEachLevelColumn(cond.get(), visit);
+                ForEachLevelColumn(result.get(), visit);
+            }
+            ForEachLevelColumn(ce->else_clause.get(), visit);
+            return;
+        }
+        case ExprType::SUBQUERY:
+            ForEachLevelColumn(static_cast<SubqueryExpr*>(expr)->lhs.get(), visit);
+            return;
+        case ExprType::LITERAL:
+        case ExprType::STAR:
+            return;
+    }
+}
+
+// A correlated subquery's level joined to its domain: each outer column it reads reads
+// the domain's instead, and the domain's columns become outputs at the end, each keyed
+// outer column = domain column. An aggregate's level is grouped by them; its value and
+// HAVING go to the asking level over the aggregates, still reading the outer columns.
+void JoinDomain(SelectStatement& stmt, PulledTerms& pulled, const std::vector<OuterColumn>& outer, const Schema& domain, const ScanColumns& ids,
+                const std::vector<ScopeItem>& scope, uint32_t& next_id) {
+    if (outer.empty()) throw DatabaseException(sqlstate::kInternalError, "a domain join reads no outer column");
+    std::unordered_map<uint32_t, uint32_t> to;
+    for (size_t k = 0; k < outer.size(); ++k) {
+        const Column& value = domain.GetColumn(static_cast<uint32_t>(k));
+        to.emplace(outer[k].column.id, value.id);
+        auto eq = std::make_unique<BinaryOp>();
+        eq->op = BinaryOp::Op::EQ;
+        eq->left = ReferTo(outer[k].column.name, outer[k].column.id);
+        eq->right = ReferTo(value.name, value.id);
+        pulled.keys.push_back(std::move(eq));
+        pulled.inner_ids.push_back(value.id);
+    }
+    // Without LIMIT, the order of a subquery's rows changes nothing.
+    stmt.order_by.clear();
+    const auto domain_refs = [&](std::vector<std::unique_ptr<Expression>>& into) {
+        for (const Column& c : domain.GetColumns()) into.push_back(ReferTo(c.name, c.id));
+    };
+    const auto add_outputs = [&] {
+        std::vector<std::unique_ptr<Expression>> refs;
+        domain_refs(refs);
+        for (auto& ref : refs) {
+            stmt.select_list.emplace_back();
+            stmt.select_list.back().expr = std::move(ref);
+        }
+    };
+
+    if (pulled.shape != CorrelatedShape::AGGREGATED) {
+        pulled.first_output = stmt.select_list.size();
+        add_outputs();
+        if (pulled.shape == CorrelatedShape::GROUPED) {
+            stmt.group_by_output.resize(stmt.group_by.size());
+            domain_refs(stmt.group_by);
+            stmt.group_by_output.resize(stmt.group_by.size());
+        }
+    } else {
+        // Each aggregate of the value and HAVING becomes a placeholder; what reads a FROM
+        // column outside them is ungrouped, as Postgres says. EXISTS reads no value, but
+        // each of its outputs is checked the same.
+        AggregateOutputs aggs;
+        std::unique_ptr<Expression> value = std::move(stmt.select_list[0].expr);
+        ExtractAggregates(value, aggs, next_id);
+        CheckGrouped(value.get(), ids, scope);
+        for (size_t i = 1; i < stmt.select_list.size(); ++i) {
+            ExtractAggregates(stmt.select_list[i].expr, aggs, next_id);
+            CheckGrouped(stmt.select_list[i].expr.get(), ids, scope);
+        }
+        ExtractAggregates(stmt.having, aggs, next_id);
+        CheckGrouped(stmt.having.get(), ids, scope);
+        // The asking level reads them, so their outer columns are its own.
+        const auto own = [](ColumnRef& col) {
+            if (col.outer_level == 1) col.outer_level = 0;
+        };
+        ForEachLevelColumn(value.get(), own);
+        ForEachLevelColumn(stmt.having.get(), own);
+        pulled.value = std::move(value);
+        pulled.having = std::move(stmt.having);
+        pulled.placeholders = aggs.ids;
+        pulled.first_output = 0;
+
+        stmt.select_list.clear();
+        stmt.group_by.clear();
+        stmt.group_by_output.clear();
+        stmt.distinct = false;
+        add_outputs();
+        domain_refs(stmt.group_by);
+        stmt.group_by_output.resize(stmt.group_by.size());
+        for (size_t i = 0; i < aggs.funcs.size(); ++i) {
+            auto agg = std::make_unique<Aggregate>();
+            agg->func = aggs.funcs[i];
+            agg->arg = std::move(aggs.exprs[i]);
+            agg->distinct = aggs.distinct.size() > i && aggs.distinct[i];
+            pulled.counts.push_back(agg->func == Aggregate::Func::COUNT);
+            stmt.select_list.emplace_back();
+            stmt.select_list.back().expr = std::move(agg);
+            stmt.select_list.back().alias = aggs.names[i];
+        }
+    }
+
+    // Everything left at this level reads the domain's columns.
+    const auto read_domain = [&](ColumnRef& col) {
+        if (col.outer_level != 1) return;
+        const auto found = to.find(col.column_id);
+        if (found == to.end()) throw DatabaseException(sqlstate::kInternalError, "a correlated column has no domain column");
+        col.column_id = found->second;
+        col.outer_level = 0;
+    };
+    ForEachLevelColumn(stmt.where_clause.get(), read_domain);
+    ForEachLevelColumn(stmt.having.get(), read_domain);
+    for (SelectItem& item : stmt.select_list) ForEachLevelColumn(item.expr.get(), read_domain);
+    for (JoinClause& join : stmt.joins) ForEachLevelColumn(join.on_condition.get(), read_domain);
+    for (auto& key : stmt.group_by) ForEachLevelColumn(key.get(), read_domain);
+    for (auto& key : stmt.distinct_on) ForEachLevelColumn(key.get(), read_domain);
+}
+
 // The AND-separated terms of expr, in order, left in place.
 std::vector<const Expression*> AndTerms(const Expression* expr) {
     if (expr == nullptr) return {};
@@ -1900,6 +2139,8 @@ auto Planner::PlanWith(QueryStatement query, const CteScope& ctes, const std::ve
     }
     for (size_t i = 0; i < n; ++i) CountUses(*with[i].query, defs, i, {});
     CountUses(query, defs, n, {});
+    // A correlated subquery's request is for the body, not a WITH query read first.
+    PulledTerms* const pull = std::exchange(pull_, nullptr);
 
     // Each query's names resolve in order, as Postgres reads them, before the body's.
     // Used once (or NOT MATERIALIZED) it is planned in place at each reference;
@@ -1921,6 +2162,7 @@ auto Planner::PlanWith(QueryStatement query, const CteScope& ctes, const std::ve
         }
     }
 
+    pull_ = pull;
     Planned body = PlanBody(std::move(query), scopes[n], outer, report);
 
     // Each buffer a reference planned wraps the body, the first outermost,
@@ -2120,8 +2362,8 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
 
     // FROM slots: the comma items, then each JOIN's table. Each is a table's
     // scan or a planned subtree (a subquery or VALUES list), made as Postgres reaches it.
-    const size_t commas = stmt.from_clause.size();
-    const size_t slot_count = commas + stmt.joins.size();
+    size_t commas = stmt.from_clause.size();
+    size_t slot_count = commas + stmt.joins.size();
     std::vector<TableRef> tables(slot_count);                // per slot, a table's name for its scan; empty for a subtree
     std::vector<TableInfo*> table_infos(slot_count, nullptr);  // a table's catalog entry; null for a subtree
     std::vector<Planned> subtrees(slot_count);
@@ -2190,10 +2432,48 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     };
     // A subquery's query resolves where Postgres reads it, this level its innermost enclosing one.
     const PlanSubquery plan_subquery = [&](SubqueryExpr& sub, const std::vector<ScopeItem>& level) { return ResolveSubquery(sub, level, ctes, enclosing); };
-    const std::vector<ScopeItem> scope = ResolveNames(stmt, make, next_id, outer, enclosing, plan_subquery);
+    std::vector<ScopeItem> scope = ResolveNames(stmt, make, next_id, outer, enclosing, plan_subquery);
     CheckSubqueriesGrouped(stmt, scope);
     if (names_only_ > 0) return NamesOnly(std::move(stmt), scope, enclosing);
     RefuseCorrelatedSubqueries(stmt);
+
+    // A subquery correlated any other way joins the distinct outer values it reads (its
+    // domain) as a FROM item no name reaches: first in the chain of joins, so a join's
+    // ON can read it, else the last comma item. Its outer columns then read the domain's.
+    int domain_slot = -1;
+    std::vector<OuterColumn> domain_outer;
+    Schema domain_columns;
+    if (pull != nullptr && pull->domain) {
+        pull->buffer_id = next_id++;
+        domain_outer = DomainColumns(stmt, enclosing.empty() ? std::vector<ScopeItem>{} : *enclosing.front());
+        Planned values{DomainValues(domain_outer, pull->buffer_id, next_id), std::max(1.0, pull->domain_rows), nullptr};
+        domain_columns = values.root->output_schema;
+        ScopeItem item;
+        item.range_name = kDomainName;
+        item.unnamed = true;
+        item.columns = domain_columns;
+        for (uint32_t c = 0; c < domain_columns.GetColumnCount(); ++c) {
+            source_type_names_[domain_columns.GetColumn(c).id] = domain_outer[c].type_name;
+            if (type_names) item.type_names.push_back(domain_outer[c].type_name);
+        }
+        domain_slot = static_cast<int>(commas);
+        const auto at = static_cast<std::ptrdiff_t>(commas);
+        tables.insert(tables.begin() + at, TableRef{});
+        table_infos.insert(table_infos.begin() + at, nullptr);
+        subtrees.insert(subtrees.begin() + at, std::move(values));
+        slot_names.insert(slot_names.begin() + at, "domain");
+        renamed.insert(renamed.begin() + at, false);
+        scope.insert(scope.begin() + at, std::move(item));
+        if (stmt.joins.empty()) {
+            stmt.from_clause.emplace_back();
+            ++commas;
+        } else {
+            JoinClause cross;
+            cross.join_type = JoinType::CROSS;
+            stmt.joins.insert(stmt.joins.begin(), std::move(cross));
+        }
+        ++slot_count;
+    }
 
     ScanColumns ids;
     for (size_t i = 0; i < scope.size(); ++i) {
@@ -2206,7 +2486,11 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
             if (IsFullMerge(m)) ids.merged[m.id] = {m.left_id, m.right_id};
         }
     }
-    if (pull != nullptr) PullCorrelatedTerms(stmt, *pull, ids, scope, next_id);
+    if (pull != nullptr && pull->domain) {
+        JoinDomain(stmt, *pull, domain_outer, domain_columns, ids, scope, next_id);
+    } else if (pull != nullptr) {
+        PullCorrelatedTerms(stmt, *pull, ids, scope, next_id);
+    }
 
     // HAVING groups the query as Postgres does, even with no aggregate; so does an
     // aggregate in the select list, ORDER BY or a DISTINCT ON key (which sorts too).
@@ -2233,6 +2517,23 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
             std::unique_ptr<QueryStatement> query = std::move(found->second);
             written_subqueries_.erase(found);
             if (exists) SimplifyExistsQuery(*query);
+            // Through the domain join: as many outer values as the columns it reads have.
+            if (pulled != nullptr && pulled->domain) {
+                double values = 1.0;
+                std::unordered_set<uint32_t> seen_ids;
+                ForEachColumnRef(sub, [&](const ColumnRef& col, uint32_t depth) {
+                    if (depth == 0 || col.outer_level != depth || !seen_ids.insert(col.column_id).second) return;
+                    const int slot = ids.SlotOf(col);
+                    const TableInfo* table = slot >= 0 ? table_infos[static_cast<size_t>(slot)] : nullptr;
+                    if (table == nullptr) {
+                        values *= slot >= 0 ? std::max(1.0, subtrees[static_cast<size_t>(slot)].rows) : 10.0;
+                        return;
+                    }
+                    const auto found = table->stats.distinct_counts.find(table->schema.GetColumn(ids.column[col.column_id]).name);
+                    values *= static_cast<double>(found != table->stats.distinct_counts.end() ? found->second : table->stats.row_count);
+                });
+                pulled->domain_rows = std::max(1.0, values);
+            }
             // A level of its own, as a FROM item's query is; correlated, it sees this
             // level as it did when its names resolved, and hands back what reads it.
             EnclosingLevels levels{pulled != nullptr ? &seen->second : &kNoItems};
@@ -2272,14 +2573,14 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     }
     // A correlated subquery's pulled terms still filter its rows, as WHERE terms would.
     std::unique_ptr<Expression> pulled_where;
-    if (pull != nullptr && (!pull->keys.empty() || !pull->residual.empty())) {
+    if (pull != nullptr && !pull->domain && (!pull->keys.empty() || !pull->residual.empty())) {
         std::vector<std::unique_ptr<Expression>> terms;
         if (stmt.where_clause) terms.push_back(stmt.where_clause->Clone());
         for (const auto& term : pull->keys) terms.push_back(term->Clone());
         for (const auto& term : pull->residual) terms.push_back(term->Clone());
         pulled_where = CombinePredicates(terms);
     }
-    SimplifyOuterJoins(level_joins, commas, pulled_where ? pulled_where.get() : stmt.where_clause.get(), ids);
+    SimplifyOuterJoins(level_joins, commas, pulled_where ? pulled_where.get() : stmt.where_clause.get(), ids, domain_slot);
     WrittenJoins written = WriteJoins(level_joins, commas);
     // A subquery's slot is written last, joined by its SEMI or ANTI join.
     for (size_t s = slot_count; s < tables.size(); ++s) {
@@ -2874,9 +3175,47 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
                 auto& terms = outer_terms[static_cast<size_t>(new_idx)];
                 const auto keys_end = std::stable_partition(terms.begin(), terms.end(), [&](const auto& term) { return is_key(term.get(), new_idx); });
                 const bool has_key = keys_end != terms.begin();
-                auto match = CombinePredicates(terms);
                 const bool pads_left = step == JoinType::RIGHT || step == JoinType::FULL;
                 const bool pads_right = step == JoinType::LEFT || step == JoinType::FULL;
+                // A RIGHT or FULL join would pad the domain's values on the left. So its
+                // right side meets every outer value too, rows match only within one,
+                // and the value comes from whichever side has it.
+                const bool pads_domain = pads_left && domain_slot >= 0 && joined(domain_slot);
+                double est_new = info.est_scan_rows[static_cast<size_t>(new_idx)];
+                std::vector<std::pair<Column, Column>> domain_sides;
+                if (pads_domain) {
+                    auto values = DomainValues(domain_outer, pull->buffer_id, next_id);
+                    for (uint32_t c = 0; c < domain_columns.GetColumnCount(); ++c) {
+                        const Column& left_value = domain_columns.GetColumn(c);
+                        const Column& right_value = values->output_schema.GetColumn(c);
+                        domain_sides.emplace_back(left_value, right_value);
+                        auto eq = std::make_unique<BinaryOp>();
+                        eq->op = BinaryOp::Op::EQ;
+                        eq->left = ReferTo(left_value.name, left_value.id);
+                        eq->right = ReferTo(right_value.name, right_value.id);
+                        auto both = std::make_unique<BinaryOp>();
+                        both->op = BinaryOp::Op::AND;
+                        auto left_null = std::make_unique<NullTest>();
+                        left_null->operand = ReferTo(left_value.name, left_value.id);
+                        auto right_null = std::make_unique<NullTest>();
+                        right_null->operand = ReferTo(right_value.name, right_value.id);
+                        both->left = std::move(left_null);
+                        both->right = std::move(right_null);
+                        auto same = std::make_unique<BinaryOp>();
+                        same->op = BinaryOp::Op::OR;
+                        same->left = std::move(eq);
+                        same->right = std::move(both);
+                        terms.push_back(std::move(same));
+                    }
+                    auto crossed = std::make_unique<NestedLoopJoinPlanNode>(BuildJoinSchema(scans[new_idx]->output_schema, values->output_schema), nullptr);
+                    crossed->est_left_rows = est_new;
+                    crossed->est_right_rows = std::max(1.0, pull->domain_rows);
+                    crossed->children.push_back(std::move(scans[new_idx]));
+                    crossed->children.push_back(std::move(values));
+                    scans[new_idx] = std::move(crossed);
+                    est_new *= std::max(1.0, pull->domain_rows);
+                }
+                auto match = CombinePredicates(terms);
                 auto join_schema = BuildJoinSchema(current->output_schema, scans[new_idx]->output_schema, pads_right, pads_left);
 
                 std::unique_ptr<PlanNode> join_node;
@@ -2884,7 +3223,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
                     auto hash_join = std::make_unique<HashJoinPlanNode>(std::move(join_schema), std::move(match));
                     hash_join->join_type = step;
                     hash_join->est_left_rows = info.est_step_rows[k - 1];
-                    hash_join->est_right_rows = info.est_scan_rows[static_cast<size_t>(new_idx)];
+                    hash_join->est_right_rows = est_new;
                     hash_join->tie_builds_left = tie_builds_left(k, hash_join->est_left_rows, hash_join->est_right_rows);
                     join_node = std::move(hash_join);
                 } else {
@@ -2905,6 +3244,9 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
                     for (const MergedColumn& m : merged) source_type_names_[m.id] = m.type_name;
                     current = AddMergedColumns(std::move(current), merged);
                 }
+                // Above it, the domain's values keep their ids: the right side's under a
+                // RIGHT join, under a FULL one the left's unless it was padded.
+                if (pads_domain) current = KeepDomainValues(std::move(current), domain_sides, step == JoinType::FULL);
 
                 // WHERE terms and inner ONs reading a padded table filter above the join,
                 // once every table they read is in.

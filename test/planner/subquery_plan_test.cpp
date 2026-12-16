@@ -249,8 +249,8 @@ TEST_F(SubqueryPlanTest, UncorrelatedScalarIsASingleNestedLoop) {
     EXPECT_EQ(EveryWay("SELECT id FROM t WHERE k = (SELECT max(k) FROM u)"), std::vector<std::string>{});
     EXPECT_EQ(EveryWay("SELECT id FROM t WHERE k = (SELECT min(k) + 1 FROM u)"), Sorted({"11", "3", "4"}));
 
-    // A subquery correlated other than by equalities keeps waiting.
-    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k OR u.name = t.name)"), "0A000 a subquery in an expression isn't supported yet");
+    // A correlated VALUES list has no FROM for the domain to join: it keeps waiting.
+    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k IN (VALUES (t.k))"), "0A000 a subquery in an expression isn't supported yet");
 }
 
 TEST_F(SubqueryPlanTest, ScalarSitsInsideItsOnlySlot) {
@@ -512,7 +512,6 @@ TEST_F(SubqueryPlanTest, Q15ReadsTheBufferTwice) {
 namespace {
 
 const std::string k21000 = "21000 more than one row returned by a subquery used as an expression";
-const std::string kWaits = "0A000 a subquery in an expression isn't supported yet";
 
 }  // namespace
 
@@ -677,8 +676,8 @@ TEST_F(SubqueryPlanTest, CorrelatedAnyAll) {
               Sorted({"1|0|1", "9|0|1"}));
     EXPECT_EQ(EveryWay("SELECT t.id, t.k < ANY (SELECT u.qty FROM u WHERE u.k = t.k) AS a, t.k >= ALL (SELECT u.qty FROM u WHERE u.k = t.k) AS b FROM t WHERE t.id IN (1, 4, 6, 10)"),
               Sorted({"1|1|0", "4|1|0", "6|0|1", "10|1|0"}));
-    // An outer side that is an expression is no key: the domain join, not yet (probe 4.20).
-    EXPECT_EQ(ErrorOf("SELECT t.id, t.k = ANY (SELECT u.k FROM u WHERE u.id = t.id + 100) AS a FROM t"), kWaits);
+    // An outer side that is an expression is no key: the domain join (probe 4.20).
+    EXPECT_EQ(EveryWay("SELECT t.id, t.k = ANY (SELECT u.k FROM u WHERE u.id = t.id + 100) AS a FROM t WHERE t.id IN (1, 9)"), Sorted({"1|0", "9|0"}));
 }
 
 TEST_F(SubqueryPlanTest, CorrelatedPureOuterTerm) {
@@ -686,10 +685,10 @@ TEST_F(SubqueryPlanTest, CorrelatedPureOuterTerm) {
     EXPECT_EQ(EveryWay("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.id > 5)"), Sorted({"7", "8", "10", "11", "12"}));
     EXPECT_EQ(EveryWay("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.k IS NULL)"), std::vector<std::string>{});
     EXPECT_EQ(EveryWay("SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.k = 1)"), Sorted({"3", "4", "5", "6", "7", "8", "9", "10", "11", "12"}));
-    // No key, a CASE or a select list reading out: the domain join, not yet.
-    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.k = 1)"), kWaits);
-    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND CASE WHEN t.k = 1 THEN true END)"), kWaits);
-    EXPECT_EQ(ErrorOf("SELECT id, (SELECT t.k + 1) FROM t"), kWaits);
+    // No key, a CASE or a select list reading out: the domain join, still never a constant.
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.k = 1)"), Sorted({"1", "2"}));
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND CASE WHEN t.k = 1 THEN true END)"), Sorted({"1", "2"}));
+    EXPECT_EQ(EveryWay("SELECT id, (SELECT t.k + 1) FROM t"), Sorted({"1|2", "2|2", "3|3", "4|3", "5|4", "6|NULL", "7|4", "8|5", "9|NULL", "10|6", "11|3", "12|5"}));
 }
 
 TEST_F(SubqueryPlanTest, CorrelatedRefusals) {
@@ -702,23 +701,61 @@ TEST_F(SubqueryPlanTest, CorrelatedRefusals) {
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id UNION SELECT 1)"), text("UNION"));
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id INTERSECT SELECT 1)"), text("INTERSECT"));
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE k IN (SELECT u.k FROM u WHERE u.id = t.id EXCEPT SELECT 1)"), text("EXCEPT"));
-    // These come before a subquery still waiting for the domain join.
+    // These come before every other subquery of the level.
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.k = 1) AND k IN (SELECT u.k FROM u WHERE u.id = t.id LIMIT 1)"), text("LIMIT"));
     // An inner join's ON under a later RIGHT or FULL join filters rows that join pads,
-    // so its correlated terms can't leave it: the domain join, not yet.
-    EXPECT_EQ(ErrorOf("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k)"), kWaits);
-    EXPECT_EQ(ErrorOf("SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k)"), kWaits);
-    EXPECT_EQ(ErrorOf("SELECT t.id, (SELECT count(*) FROM v JOIN u ON u.k = t.k FULL JOIN w ON w.k = v.k) FROM t"), kWaits);
-    EXPECT_EQ(ErrorOf("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v LEFT JOIN u ON u.k = t.k)"), kWaits);
+    // so its correlated terms can't leave it: the domain join, which hands the outer
+    // values through those joins on both sides.
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k)"), Sorted({"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"}));
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k)"), std::vector<std::string>{});
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT count(*) FROM v JOIN u ON u.k = t.k FULL JOIN w ON w.k = v.k) FROM t"),
+              Sorted({"1|28", "2|28", "3|28", "4|28", "5|28", "6|6", "7|28", "8|15", "9|6", "10|15", "11|28", "12|15"}));
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v LEFT JOIN u ON u.k = t.k)"), Sorted({"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"}));
     // Under a later LEFT join it can, and an inner join after a FULL one too.
     EXPECT_EQ(EveryWay("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v JOIN u ON u.k = t.k LEFT JOIN w ON w.k = v.k)"), Sorted({"1", "2", "3", "4", "5", "7", "8", "10", "11", "12"}));
     EXPECT_EQ(EveryWay("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v FULL JOIN w ON w.k = v.k JOIN u ON u.k = t.k AND u.k = w.k)"), Sorted({"1", "2", "3", "4", "8", "10", "11", "12"}));
     // A pulled key is strict on its own column, so a keyless FULL join inside turns inner.
     EXPECT_EQ(EveryWay("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM v FULL JOIN w ON true WHERE v.k = t.k AND w.k = t.k)"), Sorted({"1", "2", "3", "4", "8", "11", "12"}));
-    // Shapes that need the domain join: an aggregate under EXISTS, an OR, two levels out.
-    EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k = t.k)"), kWaits);
-    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k OR u.name = t.name)"), kWaits);
-    EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.k = t.k AND u.qty > t.id) > 1"), kWaits);
+    // Shapes through the domain join: an aggregate under EXISTS, an OR, a residual beside a count.
+    EXPECT_EQ(EveryWay("SELECT count(*) FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k = t.k)"), Sorted({"12"}));
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k OR u.name = t.name)"), Sorted({"1", "2", "3", "4", "5", "7", "8", "10", "11", "12"}));
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.k = t.k AND u.qty > t.id) > 1"), Sorted({"1", "2"}));
+}
+
+// Correlated other than by equalities: the FROM's rows go into a buffer, the join
+// back reads it as the outer rows, and the subquery's plan reads it for the distinct
+// outer values it joins with, all under one Materialize.
+TEST_F(SubqueryPlanTest, DomainJoinShape) {
+    const std::string sql = "SELECT t.id, (SELECT count(*) FROM u WHERE u.k < t.k) AS c FROM t";
+    const Planned planned = PlanFor(sql);
+    const std::vector<DumpLine> lines = NodeLines(planned.dump);
+    const int buffer = FindNode(lines, "Materialize *domain*");
+    ASSERT_GE(buffer, 0) << planned.dump;
+    const int depth = lines[static_cast<size_t>(buffer)].depth;
+    // Its first child is the FROM's rows; its second the join back, NULL-safe on the outer values.
+    ASSERT_GT(lines.size(), static_cast<size_t>(buffer) + 1);
+    EXPECT_EQ(lines[static_cast<size_t>(buffer) + 1].text, "SeqScan t") << planned.dump;
+    const int back = FindNode(lines, "HashJoin SINGLE null_safe");
+    ASSERT_GT(back, buffer) << planned.dump;
+    EXPECT_EQ(lines[static_cast<size_t>(back)].depth, depth + 1) << planned.dump;
+    // The outer rows are the buffer's first reader, right below the join back.
+    EXPECT_EQ(lines[static_cast<size_t>(back) + 1].text, "CteScan *domain*") << planned.dump;
+    EXPECT_EQ(lines[static_cast<size_t>(back) + 1].depth, depth + 2) << planned.dump;
+    // The other reads it for the distinct outer values: a keys-only aggregate over it.
+    EXPECT_EQ(Count(planned.dump, "CteScan *domain*"), 2u) << planned.dump;
+    const int values = FindNode(lines, "Aggregate");
+    ASSERT_GT(values, back) << planned.dump;
+    EXPECT_EQ(Count(planned.dump, "(u.k@2 < t.k@0)"), 1u) << planned.dump;
+    EXPECT_EQ(EveryWay(sql), Sorted({"1|0", "2|0", "3|2", "4|2", "5|4", "6|0", "7|4", "8|6", "9|0", "10|7", "11|2", "12|6"}));
+
+    // EXISTS under an OR is a mark; two such subqueries stack, each over the one below.
+    const Planned marked = PlanFor("SELECT id, EXISTS (SELECT 1 FROM u WHERE u.k = t.k OR u.name = t.name) AS e FROM t");
+    EXPECT_NE(marked.dump.find("HashJoin MARK null_safe"), std::string::npos) << marked.dump;
+    const Planned two = PlanFor("SELECT t.id, (SELECT count(*) FROM u WHERE u.k < t.k) AS a, (SELECT max(u.qty) FROM u WHERE u.k > t.k) AS b FROM t");
+    EXPECT_EQ(Count(two.dump, "Materialize *domain*"), 2u) << two.dump;
+    EXPECT_EQ(Count(two.dump, "CteScan *domain*"), 4u) << two.dump;
+    // Outside the join search: the report names only the FROM's tables.
+    EXPECT_EQ(two.info.tables, (std::vector<std::string>{"t"}));
 }
 
 TEST_F(SubqueryPlanTest, GroupLevelSubqueryAboveTheAggregate) {

@@ -12,6 +12,10 @@
 
 namespace shilmandb {
 
+// The domain join's buffer: the name its Materialize and readers share. No name a
+// query writes can hold the stars, so it never meets a WITH query's.
+inline constexpr const char* kDomainName = "*domain*";
+
 // How a correlated subquery's own level reads the query around it, when it does so
 // only through top-level AND terms of its WHERE and inner ONs (the pulled terms).
 // PLAIN: no aggregate; GROUPED: a GROUP BY; AGGREGATED: aggregates over one group.
@@ -31,6 +35,13 @@ struct PulledTerms {
     std::unique_ptr<Expression> having;
     std::vector<uint32_t> placeholders;
     std::vector<bool> counts;  // per aggregate: a count, 0 when no group matched
+
+    // Correlated any other way: the subquery's level joins the distinct outer values
+    // (the domain) in as a FROM item, and the keys are outer column = domain column.
+    bool domain{false};
+    bool exists{false};        // asked for by EXISTS: only whether it has a row matters
+    double domain_rows{1.0};   // how many outer values, as the asking level estimates them
+    uint32_t buffer_id{0};     // the buffer the asking level's rows go into, set by the subquery's level
 };
 
 // One subquery of a query level as the join that computes it: the subquery is
@@ -47,6 +58,8 @@ struct SubqueryJoin {
     int slot{-1};                              // a keyed SEMI or ANTI from WHERE: its slot in the join search
     bool attached{false};
     bool derived{false};                       // a correlated aggregate's table grouped by its keys: INNER once a WHERE term is strict on it
+    uint32_t domain{0};                        // a domain join's buffer; 0 for any other join
+    size_t domain_keys{0};                     // a domain join's keys, the first terms of on
 };
 
 // A query level's subqueries, each now a join, and the columns the level reads them by.
@@ -77,11 +90,12 @@ struct Correlation {
     bool correlated{false};
     CorrelatedShape shape{CorrelatedShape::PLAIN};
     std::string refusal;  // empty when it plans
-    bool by_equalities{true};  // false: it waits for the domain join (refusal is the general text)
+    bool by_equalities{true};  // false: it needs the domain join
+    bool domain{false};        // planned through the domain join
 };
 
-// Reads a resolved subquery: correlated by equalities, or refused. EXISTS is read
-// as planned, its select list and a positive LIMIT dropped.
+// Reads a resolved subquery: correlated by equalities, through the domain join, or
+// refused. EXISTS is read as planned, its select list and a positive LIMIT dropped.
 [[nodiscard]] Correlation CorrelationOf(const SubqueryExpr& subquery);
 
 // True when expr, sitting at a subquery's own level, reads the level around it.
@@ -124,6 +138,7 @@ void SimplifyExistsQuery(QueryStatement& query);
 [[nodiscard]] std::unique_ptr<PlanNode> MakeSubqueryJoinNode(std::unique_ptr<PlanNode> left, std::unique_ptr<PlanNode> right, SubqueryJoin& join, double est_left, double est_right);
 
 // Puts join j above left, after the joins its condition reads. Each join goes in once.
+// A domain join puts left's rows into its buffer and joins back to them there.
 // est_left: the rows left is estimated to hand up, -1 when unknown.
 [[nodiscard]] std::unique_ptr<PlanNode> AttachSubqueryJoin(std::unique_ptr<PlanNode> left, LevelSubqueries& subs, size_t j, double est_left = -1.0);
 

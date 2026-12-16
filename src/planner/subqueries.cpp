@@ -6,6 +6,7 @@
 #include "planner/outer_joins.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <string>
 #include <utility>
 
@@ -58,6 +59,18 @@ std::unique_ptr<Expression> ZeroWhenNull(std::unique_ptr<Expression> count) {
     out->when_clauses.emplace_back(IsNull(count->Clone()), Int(0));
     out->else_clause = std::move(count);
     return out;
+}
+
+// l = r OR (l IS NULL AND r IS NULL): NULL matches NULL, as a NULL-safe key does.
+std::unique_ptr<Expression> NullSafe(std::unique_ptr<Expression> eq) {
+    auto& bin = static_cast<BinaryOp&>(*eq);
+    auto both = Binary(Op::AND, IsNull(bin.left->Clone()), IsNull(bin.right->Clone()));
+    return Binary(Op::OR, std::move(eq), std::move(both));
+}
+
+// A domain join's keys: the first is its NULL-safe hash key, the others match NULL with NULL.
+void NullSafeKeys(std::vector<std::unique_ptr<Expression>>& keys) {
+    for (size_t i = 1; i < keys.size(); ++i) keys[i] = NullSafe(std::move(keys[i]));
 }
 
 // The AND-separated terms of expr, in order.
@@ -235,6 +248,69 @@ std::unique_ptr<PlanNode> AttachReads(std::unique_ptr<PlanNode> left, LevelSubqu
     return left;
 }
 
+// The outer column a domain key reads: `outer = value`, or that inside its NULL-safe OR.
+uint32_t DomainKeyColumn(const Expression& term) {
+    const Expression* eq = &term;
+    const auto* bin = dynamic_cast<const BinaryOp*>(eq);
+    if (bin != nullptr && bin->op == Op::OR) bin = dynamic_cast<const BinaryOp*>(bin->left.get());
+    const auto* col = bin != nullptr && bin->op == Op::EQ ? dynamic_cast<const ColumnRef*>(bin->left.get()) : nullptr;
+    if (col == nullptr) throw DatabaseException(sqlstate::kInternalError, "a domain join's key isn't a column");
+    return col->column_id;
+}
+
+// Every reader of buffer `id` under node.
+void BufferReaders(PlanNode& node, uint32_t id, std::vector<CteScanPlanNode*>& out) {
+    if (node.type == PlanNodeType::CTE_SCAN && static_cast<CteScanPlanNode&>(node).buffer_id == id) out.push_back(static_cast<CteScanPlanNode*>(&node));
+    for (auto& child : node.children) BufferReaders(*child, id, out);
+}
+
+// left is F: whatever rows the term's placement put the join over, a slot's scan, a join
+// step or the level's last filter. That is right only because a term reading a slot an
+// outer join pads is placed above that join, so F holds the padded rows too.
+// left's rows go into the domain buffer once. The subquery's plan read the buffer for
+// the distinct outer values before its rows were known: each such reader now takes
+// every column of left, its own outer-value columns where the keys' outer columns sit.
+// Another reader hands the rows back, and joins the subquery's answer on those columns.
+std::unique_ptr<PlanNode> AttachDomainJoin(std::unique_ptr<PlanNode> left, SubqueryJoin& join, double est_left) {
+    const Schema rows = left->output_schema;
+    std::vector<std::unique_ptr<Expression>> terms;
+    Split(std::move(join.on), terms);
+    std::vector<uint32_t> at;  // where each key's outer column sits in rows
+    for (size_t k = 0; k < join.domain_keys; ++k) {
+        const uint32_t id = DomainKeyColumn(*terms.at(k));
+        uint32_t c = 0;
+        while (c < rows.GetColumnCount() && rows.GetColumn(c).id != id) ++c;
+        if (c == rows.GetColumnCount()) throw DatabaseException(sqlstate::kInternalError, "a domain join's outer column isn't in the rows it reads");
+        if (std::find(at.begin(), at.end(), c) != at.end()) throw DatabaseException(sqlstate::kInternalError, "a domain join reads one column for two keys");
+        at.push_back(c);
+    }
+    join.on = Combine(std::move(terms));
+
+    std::vector<CteScanPlanNode*> readers;
+    BufferReaders(*join.plan, join.domain, readers);
+    for (CteScanPlanNode* reader : readers) {
+        std::vector<Column> columns = rows.GetColumns();
+        for (size_t k = 0; k < at.size(); ++k) {
+            columns[at[k]] = reader->output_schema.GetColumn(static_cast<uint32_t>(k));
+            columns[at[k]].nullable = true;
+        }
+        reader->output_schema = Schema(std::move(columns));
+    }
+
+#ifndef NDEBUG
+    // The outer rows keep F's ids, so none may also be one of the subquery's outputs.
+    for (const Column& c : join.plan->output_schema.GetColumns()) assert(!HoldsId(rows, c.id) && "a domain join's outer rows share an id with the subquery's outputs");
+#endif
+    auto outer = std::make_unique<CteScanPlanNode>(rows, kDomainName);
+    outer->buffer_id = join.domain;
+    auto back = MakeSubqueryJoinNode(std::move(outer), std::move(join.plan), join, est_left, join.rows);
+    auto buffer = std::make_unique<MaterializePlanNode>(back->output_schema, kDomainName);
+    buffer->buffer_id = join.domain;
+    buffer->children.push_back(std::move(left));
+    buffer->children.push_back(std::move(back));
+    return buffer;
+}
+
 // Makes each subquery of a level a join, as RewriteSubqueries says.
 class Rewriter {
 public:
@@ -317,6 +393,9 @@ private:
         const bool in = sub.kind == Kind::IN || (sub.kind == Kind::ANY && sub.op == Op::EQ);
         const bool not_in = sub.kind == Kind::ALL && sub.op == Op::NEQ;
         if (!exists && !in && !not_in) return false;
+        // One group per outer row through the domain: its answer is a value, filtered as one.
+        const Correlation correlation = CorrelationOf(sub);
+        if (correlation.domain && correlation.shape == CorrelatedShape::AGGREGATED) return false;
 
         Value(sub.lhs, group_level);
         SubqueryJoin join;
@@ -352,6 +431,8 @@ private:
 
     // A subquery as a value: a scalar, a mark, or the CASE an ordering ANY or ALL reads.
     std::unique_ptr<Expression> AsValue(SubqueryExpr& sub, bool group_level) {
+        const Correlation correlation = CorrelationOf(sub);
+        if (correlation.domain && correlation.shape == CorrelatedShape::AGGREGATED) return OneGroupValue(sub, group_level);
         SubqueryJoin join;
         join.group_level = group_level;
         const bool quantified = (sub.kind == Kind::ANY && sub.op != Op::EQ) || (sub.kind == Kind::ALL && sub.op != Op::NEQ);
@@ -419,6 +500,7 @@ private:
             eq.right = Ref(columns.back().name, columns.back().id);
             on.push_back(std::move(key));
         }
+        if (pulled.domain) NullSafeKeys(on);
         const size_t key_count = columns.size();
         columns.emplace_back("min_" + s.name, s.type, true);
         columns.emplace_back("max_" + s.name, s.type, true);
@@ -479,11 +561,78 @@ private:
         if (!correlation.correlated) return false;
         if (!correlation.refusal.empty()) throw DatabaseException(sqlstate::kFeatureNotSupported, correlation.refusal);
         pulled.shape = correlation.shape;
+        pulled.domain = correlation.domain;
+        pulled.exists = exists;
         SubqueryPlan planned = plan_(sub, exists, &pulled);
         join.rows = planned.rows;
         join.plan = std::move(planned.root);
         FinishPull(pulled, join.plan->output_schema);
+        if (pulled.domain) {
+            join.domain = pulled.buffer_id;
+            join.domain_keys = pulled.keys.size();
+        }
         return true;
+    }
+
+    // The keys a join takes from its pulled terms; a domain join's made NULL-safe.
+    static std::vector<std::unique_ptr<Expression>> TakeKeys(PulledTerms& pulled) {
+        std::vector<std::unique_ptr<Expression>> keys = std::move(pulled.keys);
+        if (pulled.domain) NullSafeKeys(keys);
+        return keys;
+    }
+
+    // A subquery whose level is one group per outer row, through the domain: its row,
+    // when HAVING keeps it, is the aggregates of a table grouped by the outer values,
+    // joined on them, counts reading 0 where no group matched. Each kind reads that row:
+    //   scalar: CASE WHEN having THEN value END; EXISTS: having; x op ANY / ALL / IN:
+    //   CASE WHEN having THEN x op value ELSE <ANY: 0, ALL: 1> END.
+    std::unique_ptr<Expression> OneGroupValue(SubqueryExpr& sub, bool group_level) {
+        SubqueryJoin join;
+        join.group_level = group_level;
+        join.type = JoinType::SINGLE;
+        join.derived = true;
+        PulledTerms pulled;
+        PlanCorrelated(sub, sub.kind == Kind::EXISTS, join, pulled);
+        join.on = Combine(TakeKeys(pulled));
+        const std::vector<uint32_t> reads = OuterReads(join);
+        const Schema& outputs = join.plan->output_schema;
+        const size_t first = pulled.inner_ids.size();
+        if (first == outputs.GetColumnCount()) {
+            // No aggregate: the value reads nothing of the join.
+            join.result = next_id_++;
+            Add(std::move(join), reads);
+        } else {
+            join.result = outputs.GetColumn(static_cast<uint32_t>(first)).id;
+            const size_t index = Add(std::move(join), reads);
+            for (size_t c = first + 1; c < outputs.GetColumnCount(); ++c) {
+                const uint32_t id = out_.joins[index].plan->output_schema.GetColumn(static_cast<uint32_t>(c)).id;
+                out_.join_of[id] = index;
+                ids_.via[id] = reads;
+            }
+        }
+
+        std::unique_ptr<Expression> value = std::move(pulled.value);
+        std::unique_ptr<Expression> having = std::move(pulled.having);
+        const auto guarded = [&](std::unique_ptr<Expression> then, std::unique_ptr<Expression> otherwise) {
+            if (!having) return then;
+            auto out = std::make_unique<CaseExpression>();
+            out->when_clauses.emplace_back(std::move(having), std::move(then));
+            out->else_clause = std::move(otherwise);
+            return std::unique_ptr<Expression>(std::move(out));
+        };
+        switch (sub.kind) {
+            case Kind::SCALAR:
+                return guarded(std::move(value), nullptr);
+            case Kind::EXISTS:
+                return guarded(Int(1), Int(0));
+            case Kind::IN:
+                return guarded(Binary(Op::EQ, std::move(sub.lhs), std::move(value)), Int(0));
+            case Kind::ANY:
+                return guarded(Binary(sub.op, std::move(sub.lhs), std::move(value)), Int(0));
+            case Kind::ALL:
+                return guarded(Binary(sub.op, std::move(sub.lhs), std::move(value)), Int(1));
+        }
+        throw DatabaseException(sqlstate::kInternalError, "a subquery has no kind");
     }
 
     // [NOT] EXISTS, [NOT] IN as a whole term, correlated: a SEMI or ANTI join on the
@@ -491,12 +640,13 @@ private:
     bool CorrelatedFilter(std::unique_ptr<Expression>& term, SubqueryExpr& sub, SubqueryJoin join, PulledTerms pulled, bool slots) {
         const bool exists = sub.kind == Kind::EXISTS;
         // Every key's outer column, and x, a FROM slot's column: a slot of the search.
-        bool slot = slots;
+        // A domain join sits outside the search.
+        bool slot = slots && !pulled.domain;
         for (const auto& key : pulled.keys) {
             const auto& outer = static_cast<const ColumnRef&>(*static_cast<const BinaryOp&>(*key).left);
             slot = slot && ids_.SlotOf(outer) >= 0;
         }
-        std::vector<std::unique_ptr<Expression>> on = std::move(pulled.keys);
+        std::vector<std::unique_ptr<Expression>> on = TakeKeys(pulled);
         if (!exists) {
             const auto* x = dynamic_cast<const ColumnRef*>(sub.lhs.get());
             slot = slot && x != nullptr && x->outer_level == 0 && ids_.SlotOf(*x) >= 0;
@@ -531,7 +681,7 @@ private:
     // A correlated subquery as a value: a SINGLE join on the keys for a scalar (over a
     // table grouped by the keys when it aggregates), a MARK for EXISTS and IN.
     std::unique_ptr<Expression> CorrelatedValue(SubqueryExpr& sub, SubqueryJoin join, PulledTerms pulled) {
-        std::vector<std::unique_ptr<Expression>> on = std::move(pulled.keys);
+        std::vector<std::unique_ptr<Expression>> on = TakeKeys(pulled);
         if (sub.kind == Kind::SCALAR) {
             join.type = JoinType::SINGLE;
             if (pulled.shape == CorrelatedShape::AGGREGATED) {
@@ -585,8 +735,9 @@ private:
         // x IN (S) over a key's group: TRUE on a match; NULL when a pair of the group
         // has x or s NULL; else FALSE. x <> ALL (S) is NOT (x IN (S)).
         const bool not_in = sub.kind == Kind::ALL;
+        // A domain join's first key is its hash key: every pair already meets it.
         std::vector<std::unique_ptr<Expression>> maybe;
-        for (const auto& key : on) maybe.push_back(key->Clone());
+        for (size_t i = pulled.domain ? 1 : 0; i < on.size(); ++i) maybe.push_back(on[i]->Clone());
         for (const auto& rest : pulled.residual) maybe.push_back(rest->Clone());
         auto key = KeyOf(std::move(sub.lhs), *join.plan);
         const auto& eq = static_cast<const BinaryOp&>(*key);
@@ -768,6 +919,11 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
         out.by_equalities = false;
         return out;
     };
+    const auto domain = [&] {
+        out.domain = true;
+        out.by_equalities = false;
+        return out;
+    };
     const auto paging = [&](const Expression* limit, bool fetch, const Expression* offset) -> const char* {
         if (limit != nullptr && !fetch) return "LIMIT";
         if (offset != nullptr) return "OFFSET";
@@ -782,11 +938,24 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
         if (!select.distinct_on.empty()) return refuse("DISTINCT ON");
     }
     if (body.kind == QueryBody::Kind::SET_OP) return refuse(SetOpName(body.set_op.kind));
-    if (body.kind != QueryBody::Kind::SELECT || !query->with.empty() || !query->order_by.empty()) return waits();
+    // A VALUES list has no FROM for the domain to join.
+    if (body.kind != QueryBody::Kind::SELECT || !query->order_by.empty()) return waits();
     const SelectStatement& select = *body.select;
 
-    // Only top-level AND terms of WHERE and inner ONs may read out, with no OR, CASE
-    // or subquery in them; at least one is a key.
+    const auto any_aggregate = [](const auto& items, const auto& expr_of) { return std::any_of(items.begin(), items.end(), [&](const auto& item) { return HasAggregate(expr_of(item)); }); };
+    const bool aggregates = select.having != nullptr || any_aggregate(select.select_list, [](const SelectItem& item) { return item.expr.get(); }) ||
+                            any_aggregate(select.order_by, [](const OrderByItem& item) { return item.expr.get(); });
+    out.shape = !select.group_by.empty() ? CorrelatedShape::GROUPED : aggregates ? CorrelatedShape::AGGREGATED : CorrelatedShape::PLAIN;
+    // One group's value and HAVING are worked out in the asking level, which can't plan a subquery inside them.
+    if (out.shape == CorrelatedShape::AGGREGATED) {
+        bool nested = HoldsSubquery(select.having.get());
+        for (const SelectItem& item : select.select_list) nested = nested || HoldsSubquery(item.expr.get());
+        if (nested) return waits();
+    }
+    if (!query->with.empty()) return domain();
+
+    // By equalities: only top-level AND terms of WHERE and inner ONs read out, with no
+    // OR, CASE or subquery in them, and at least one is a key. Any other way, the domain join.
     std::vector<const Expression*> pulled;
     const auto pull = [&](const Expression* expr) {
         std::vector<const Expression*> terms;
@@ -801,7 +970,7 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
         if (PullsFromOn(select, j)) {
             pull(on.get());
         } else if (on && ReadsOuter(*on)) {
-            return waits();
+            return domain();
         }
     }
     const auto reads = [](const Expression* expr) { return expr != nullptr && ReadsOuter(*expr); };
@@ -809,18 +978,15 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
     for (const SelectItem& item : select.select_list) elsewhere = elsewhere || reads(item.expr.get());
     for (const auto& key : select.group_by) elsewhere = elsewhere || reads(key.get());
     for (const OrderByItem& item : select.order_by) elsewhere = elsewhere || reads(item.expr.get()) || HasAggregate(item.expr.get());
-    if (elsewhere) return waits();
+    if (elsewhere) return domain();
 
     bool keyed = false;
     bool residual = false;
     for (const Expression* term : pulled) {
-        if (HoldsSubquery(term) || HoldsOrOrCase(term)) return waits();
+        if (HoldsSubquery(term) || HoldsOrOrCase(term)) return domain();
         (IsCorrelationKey(*term) ? keyed : residual) = true;
     }
-    if (!keyed) return waits();
-
-    const bool aggregates = select.having != nullptr || std::any_of(select.select_list.begin(), select.select_list.end(), [](const SelectItem& item) { return HasAggregate(item.expr.get()); });
-    out.shape = !select.group_by.empty() ? CorrelatedShape::GROUPED : aggregates ? CorrelatedShape::AGGREGATED : CorrelatedShape::PLAIN;
+    if (!keyed) return domain();
 
     // Its kind decides what a residual or an aggregate allows.
     const bool scalar = subquery.kind == Kind::SCALAR;
@@ -828,17 +994,15 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
     switch (out.shape) {
         case CorrelatedShape::PLAIN:
             // A residual reads columns DISTINCT would group by; an ANY or ALL aggregates over its rows.
-            if (residual && ((scalar && select.distinct) || quantified)) return waits();
+            if (residual && ((scalar && select.distinct) || quantified)) return domain();
             break;
         case CorrelatedShape::GROUPED:
-            if (residual) return waits();
+            if (residual) return domain();
             break;
-        case CorrelatedShape::AGGREGATED: {
+        case CorrelatedShape::AGGREGATED:
             // One group per outer row, empty or not: only a scalar's value reads it as a table grouped by the keys.
-            const bool plain_value = select.select_list.size() == 1 && !HoldsSubquery(select.select_list[0].expr.get()) && !HoldsSubquery(select.having.get());
-            if (!scalar || residual || !plain_value) return waits();
+            if (!scalar || residual) return domain();
             break;
-        }
     }
     return out;
 }
@@ -953,6 +1117,7 @@ std::unique_ptr<PlanNode> MakeSubqueryJoinNode(std::unique_ptr<PlanNode> left, s
         auto h = std::make_unique<HashJoinPlanNode>(std::move(schema), std::move(join.on));
         h->join_type = join.type;
         h->null_aware = join.null_aware && nulls;
+        h->null_safe_key = join.domain != 0;
         h->est_left_rows = est_left;
         h->est_right_rows = est_right;
         return h;
@@ -1026,6 +1191,7 @@ std::unique_ptr<PlanNode> AttachSubqueryJoin(std::unique_ptr<PlanNode> left, Lev
     if (join.attached) return left;
     join.attached = true;
     if (join.on) left = AttachReads(std::move(left), subs, join.on.get(), est_left);
+    if (join.domain != 0) return AttachDomainJoin(std::move(left), join, est_left);
     // A grouped table's join may build either side, so it takes the rows reaching it.
     return MakeSubqueryJoinNode(std::move(left), std::move(join.plan), join, join.derived ? est_left : -1.0, join.rows);
 }

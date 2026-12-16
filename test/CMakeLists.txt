@@ -193,6 +193,8 @@ shilmandb_add_test(parallel_set_op_test executor/parallel/parallel_set_op_test.c
 shilmandb_add_test(parallel_outer_join_test executor/parallel/parallel_outer_join_test.cpp)
 shilmandb_add_test(parallel_semi_join_test executor/parallel/parallel_semi_join_test.cpp)
 shilmandb_add_test(parallel_mark_join_test executor/parallel/parallel_mark_join_test.cpp)
+shilmandb_add_test(parallel_domain_join_test executor/parallel/parallel_domain_join_test.cpp)
+target_compile_definitions(parallel_domain_join_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}")
 
 # Integration tests
 shilmandb_add_test(end_to_end_test integration/end_to_end_test.cpp)

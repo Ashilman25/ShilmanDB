@@ -427,7 +427,7 @@ protected:
     }
 };
 
-TEST_F(SubqueryDatabaseTest, UncorrelatedSubqueriesPlanCorrelatedOnesWait) {
+TEST_F(SubqueryDatabaseTest, SubqueriesPlanAVALUESListWaits) {
     // An uncorrelated subquery plans: the query then fails only on reading t, which holds nothing.
     const std::string unloaded = "55000 table 't' was created but never loaded";
     struct Case {
@@ -453,12 +453,16 @@ TEST_F(SubqueryDatabaseTest, UncorrelatedSubqueriesPlanCorrelatedOnesWait) {
         EXPECT_EQ(Explain(c.sql), "no error") << c.sql;
     }
 
-    // So does one correlated by an equality.
-    EXPECT_EQ(Run("SELECT a FROM t x WHERE EXISTS (SELECT 1 FROM t WHERE t.b = x.a)"), unloaded);
+    // So does one correlated by an equality, and one correlated any other way.
+    for (const std::string sql : {"SELECT a FROM t x WHERE EXISTS (SELECT 1 FROM t WHERE t.b = x.a)", "SELECT a FROM t x WHERE EXISTS (SELECT 1 FROM t WHERE t.b > x.a)",
+                                  "SELECT (SELECT x.a) FROM t x"}) {
+        EXPECT_EQ(Run(sql), unloaded) << sql;
+        EXPECT_EQ(Explain(sql), "no error") << sql;
+    }
 
-    // One correlated any other way, a VALUES row's and a GROUP BY output's wait.
+    // A VALUES row's subquery, a correlated VALUES list and a GROUP BY output's wait.
     const std::string refused = "0A000 " + kOldText;
-    for (const std::string sql : {"SELECT a FROM t x WHERE EXISTS (SELECT 1 FROM t WHERE t.b > x.a)", "SELECT (SELECT x.a) FROM t x", "VALUES ((SELECT 1))"}) {
+    for (const std::string sql : {"VALUES ((SELECT 1))", "SELECT a FROM t x WHERE a IN (VALUES (x.a))"}) {
         EXPECT_EQ(Run(sql), refused) << sql;
         EXPECT_EQ(Explain(sql), refused) << sql;
     }

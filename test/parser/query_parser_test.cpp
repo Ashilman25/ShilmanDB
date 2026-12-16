@@ -780,8 +780,8 @@ TEST_F(QueryShapesDatabaseTest, TheDatabaseRefusesShapesItCantPlanYet) {
         EXPECT_EQ(Explain(sql), error) << sql;
     }
 
-    // A subquery parses; the planner refuses one correlated other than by equalities once names resolve.
-    const std::string subquery = "SELECT a FROM t x WHERE a IN (SELECT a FROM t WHERE t.a > x.a)";
+    // A subquery parses; the planner refuses a correlated VALUES list once names resolve.
+    const std::string subquery = "SELECT a FROM t x WHERE a IN (VALUES (x.a))";
     EXPECT_EQ(Run(subquery), "0A000 a subquery in an expression isn't supported yet");
     EXPECT_EQ(Explain(subquery), "0A000 a subquery in an expression isn't supported yet");
 }

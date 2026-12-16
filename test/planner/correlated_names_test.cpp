@@ -217,7 +217,7 @@ TEST_F(CorrelatedNamesTest, OuterOnlyNameBindsOuter) {
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE k IN (VALUES (t.k))"), kInterim);
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u x JOIN v ON v.k = t.k)"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT count(*) FROM t WHERE EXISTS (SELECT t.* FROM u)"), kPlans);
-    EXPECT_EQ(ErrorOf("SELECT (SELECT t.k + 1) FROM t"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT (SELECT t.k + 1) FROM t"), kPlans);
     // A WITH query read inside a subquery resolves at its own level.
     EXPECT_EQ(ErrorOf("WITH q AS (SELECT k FROM u WHERE qty > 5) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM q WHERE q.k = t.k)"), kPlans);
 }
@@ -242,7 +242,7 @@ TEST_F(CorrelatedNamesTest, AmbiguousInsideOneLevel) {
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM v, w WHERE k = 1)"), "42702 column reference \"k\" is ambiguous");
     // Found only one level out, and ambiguous there.
     EXPECT_EQ(ErrorOf("SELECT 1 FROM v, w WHERE EXISTS (SELECT 1 FROM u WHERE s = 'a')"), "42702 column reference \"s\" is ambiguous");
-    EXPECT_EQ(ErrorOf("SELECT 1 FROM t, w WHERE EXISTS (SELECT 1 FROM u WHERE s = 'a')"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT 1 FROM t, w WHERE EXISTS (SELECT 1 FROM u WHERE s = 'a')"), kPlans);
 }
 
 TEST_F(CorrelatedNamesTest, OnSubqueryFollowsOnScope) {
@@ -276,7 +276,7 @@ TEST_F(CorrelatedNamesTest, CorrelatedTermIsNeverFolded) {
         EXPECT_FALSE(FoldConstant(term).has_value()) << sql;
         // The whole EXISTS, a term of the outer level, never folds either.
         EXPECT_FALSE(FoldConstant(*query->body->select->where_clause).has_value()) << sql;
-        EXPECT_EQ(ErrorOf(sql), kInterim) << sql;
+        EXPECT_EQ(ErrorOf(sql), kPlans) << sql;
     }
 
     // (SELECT t.k + 1) has no FROM: its one output reads only t.
@@ -289,7 +289,7 @@ TEST_F(CorrelatedNamesTest, CorrelatedTermIsNeverFolded) {
     auto plain = Resolve("SELECT 1 FROM t WHERE (SELECT 1) = 1");
     EXPECT_FALSE(FoldConstant(*plain->body->select->where_clause).has_value());
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE (SELECT 1) = 1"), kPlans);
-    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE false AND EXISTS (SELECT 1 FROM u WHERE t.k = 1)"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE false AND EXISTS (SELECT 1 FROM u WHERE t.k = 1)"), kPlans);
 }
 
 TEST_F(CorrelatedNamesTest, CorrelatedTermIsNotColumnFree) {
@@ -344,12 +344,12 @@ TEST_F(CorrelatedNamesTest, UngroupedOuterColumn) {
 
     // Group keys, by name, position or alias, and anything at row level, are fine.
     EXPECT_EQ(ErrorOf("SELECT count(*) FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.k = t.k)"), kPlans);
-    EXPECT_EQ(ErrorOf("SELECT t.k AS kk, (SELECT t.k) FROM t GROUP BY kk"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT k FROM t GROUP BY 1 HAVING (SELECT t.k) > 0 ORDER BY 1"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT t.k AS kk, (SELECT t.k) FROM t GROUP BY kk"), kPlans);
+    EXPECT_EQ(ErrorOf("SELECT k FROM t GROUP BY 1 HAVING (SELECT t.k) > 0 ORDER BY 1"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT k, (SELECT count(*) FROM u WHERE u.k = t.k) FROM t GROUP BY k ORDER BY 1"), kPlans);
-    EXPECT_EQ(ErrorOf("SELECT k, sum((SELECT t.id)) FROM t GROUP BY k"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE (SELECT t.k) IS NULL GROUP BY k"), kInterim);
-    EXPECT_EQ(ErrorOf("SELECT k, (SELECT t.id FROM one) FROM t"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT k, sum((SELECT t.id)) FROM t GROUP BY k"), kPlans);
+    EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE (SELECT t.k) IS NULL GROUP BY k"), kPlans);
+    EXPECT_EQ(ErrorOf("SELECT k, (SELECT t.id FROM one) FROM t"), kPlans);
 }
 
 TEST_F(CorrelatedNamesTest, OuterAggregateRefused) {
@@ -359,7 +359,7 @@ TEST_F(CorrelatedNamesTest, OuterAggregateRefused) {
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE (SELECT max(t.k) FROM u) > 1"), kOuterAggregate);
     EXPECT_EQ(ErrorOf("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE max(t.k) > 1)"), kOuterAggregate);
     // An aggregate reading the subquery's own columns, or none, is the subquery's.
-    EXPECT_EQ(ErrorOf("SELECT t.id, (SELECT max(t.k + u.k) FROM u) AS s FROM t"), kInterim);
+    EXPECT_EQ(ErrorOf("SELECT t.id, (SELECT max(t.k + u.k) FROM u) AS s FROM t"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT (SELECT count(*) FROM u WHERE u.k = t.k) FROM t"), kPlans);
     EXPECT_EQ(ErrorOf("SELECT (SELECT max(1) FROM u) FROM t"), kPlans);
 }
