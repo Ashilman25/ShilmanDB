@@ -4,7 +4,7 @@ Queries with Postgres 17's answers, recorded from a real server and committed. `
 
 ## Files
 
-- `<topic>.test`: hand-written cases, one topic a file (`errors.test`: errors a query can reach).
+- `<topic>.test`: hand-written cases, one topic a file (`errors.test`: errors a query can reach). The join files: `using_natural.test` (`JOIN ... USING` and `NATURAL JOIN`: merged columns and their errors), `outer_joins.test` (`RIGHT`, `FULL` and `CROSS` joins, chains, and the keyless joins still refused) and `join_order.test` (outer joins simplified by strict terms and reordered: answers that move under a wrong order).
 - `generated/<topic>.test`: seeded cases from `bench/sql_check/generate.py`, recorded like any file.
 - `tpch_q13.test`: TPC-H Q13 in its own text and its inner query, over SF=0.01's TPC-H tables (below).
 - `fixtures/`: the tables every case runs over unless its file names others, in the NULL oracle's formats. `schemas.txt` has one line per column (`<table>|<column>|<TYPE>|<nullable 0/1>`); `<table>.tbl` has one line per row, `|` after every field, `\N` for NULL.
@@ -26,7 +26,7 @@ Six tables, at most 40 rows each, so each is one row group.
 
 A file with the line `tables tpch_sf0.01` before its first block runs over TPC-H's 7 tables at SF=0.01 (`region`, `nation`, `part`, `supplier`, `customer`, `orders`, `lineitem`; no `partsupp`) from `bench/tpch_data/sf0.01/` instead of the fixtures; make them with `bash bench/tpch/generate_tpch_data.sh`. Each is one row group too (`lineitem` has 60,175 rows).
 
-- **ShilmanDB** loads them through its own loader with `bench/tpch/tpch_workload.hpp`'s schemas, as the TPC-H tests do. Without the data the file's three runs skip (CI has it).
+- **ShilmanDB** loads them through its own loader with `bench/tpch/tpch_workload.hpp`'s schemas, as the TPC-H tests do. Without the data the file's runs skip (CI has it).
 - **Postgres** gets them in their own pair of scratch databases (`sql_check_<pid>_tpch` and `sql_check_<pid>_tpch_reversed`) with the Postgres baseline's types (`bench/tpch/baseline_common.py`'s `typed_schema`: `INTEGER` keys, `NUMERIC(15,2)` money, `DATE` dates, `VARCHAR` text), every column NOT NULL as in ShilmanDB. The recorder stops when the data isn't there, and the reversed-order check reverses every TPC-H table's rows too.
 
 A new table set goes in three places: `TABLE_SETS` in `bench/sql_check/sql_file.py`; `DATABASE_SUFFIX` and `read_tables` in `bench/sql_check/record_postgres.py`; and a constant beside `kFixtureTables` / `kTpchTables` in `sql_test_file.hpp`, named in `ReadSqlTestFile`'s check and loaded by `ParallelSqlFileTest`.
