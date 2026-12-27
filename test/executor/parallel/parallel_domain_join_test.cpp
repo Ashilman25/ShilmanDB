@@ -10,13 +10,17 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/exception.hpp"
 #include "engine/database.hpp"
+#include "executor/parallel/compiler.hpp"
 #include "executor/parallel/hash_join.hpp"
 #include "executor/parallel/materialize.hpp"
 #include "executor/parallel/memory_budget.hpp"
+#include "executor/parallel/parallel_executor.hpp"
+#include "executor/parallel/pipeline.hpp"
 #include "parser/parser.hpp"
 #include "planner/plan_dump.hpp"
 #include "planner/planner.hpp"
@@ -142,6 +146,11 @@ protected:
         std::ostringstream small;
         for (const SmallRow& row : kSmall) small << (row.x ? std::to_string(*row.x) : "\\N") << "|" << (row.y ? std::to_string(*row.y) : "\\N") << "\n";
         Load("sm", Schema({Column("x", TypeId::INTEGER, true), Column("y", TypeId::INTEGER, true)}), small.str());
+
+        // d's f holds NaN, both zeros, inf and NULL; i is what its subqueries read.
+        Load("d", Schema({Column("id", TypeId::INTEGER), Column("k", TypeId::INTEGER, true), Column("f", TypeId::DECIMAL, true)}),
+             "1|1|1.5\n2|2|NaN\n3|3|NaN\n4|\\N|NaN\n5|5|2.0\n6|2|\\N\n7|3|-0.0\n8|4|inf\n9|3|0.0\n");
+        Load("i", Schema({Column("k", TypeId::INTEGER, true), Column("f", TypeId::DECIMAL, true)}), "0|0.5\n1|NaN\n2|1.0\n4|\\N\n\\N|3.0\n2|-0.0\n");
     }
 
     static void TearDownTestSuite() {
@@ -204,6 +213,29 @@ protected:
         Planner planner = db_->MakePlanner(QueryOptions{});
         const auto plan = planner.PlanQuery(std::move(*Parser(sql).ParseQuery()), CteScope{});
         return test::DumpPlan(*plan);
+    }
+
+    // The plan's hash joins after a one-thread run, as their probe operators saw them.
+    static std::vector<parallel::HashJoinInfo> HashJoinsOf(const std::string& sql) {
+        Planner planner = db_->MakePlanner(QueryOptions{});
+        const auto plan = planner.PlanQuery(std::move(*Parser(sql).ParseQuery()), CteScope{});
+        parallel::MemoryBudget budget(size_t{1} << 30, 1);
+        parallel::SpillCounters counters;
+        const std::string temp_dir = file_ + ".inspect";
+        std::vector<parallel::HashJoinInfo> out;
+        {
+            parallel::QueryContext ctx{db_->GetBufferPoolManager(), db_->GetCatalog(), 1};
+            ctx.budget = &budget;
+            ctx.spill = &counters;
+            ctx.temp_dir = &temp_dir;
+            parallel::PhysicalPlan physical = parallel::CompilePlan(*plan, ctx);
+            (void)parallel::RunPhysicalPlan(physical, ctx);
+            for (const auto& op : physical.operators) {
+                if (const auto info = parallel::InspectHashJoin(*op)) out.push_back(*info);
+            }
+        }
+        std::filesystem::remove_all(temp_dir);
+        return out;
     }
 
     static std::string ErrorOf(const std::string& sql, unsigned threads) {
@@ -346,10 +378,46 @@ TEST_F(ParallelDomainJoinTest, BufferReadTwiceSpilled) {
     EXPECT_EQ(Squeezed(running), RunningTotals());
     EXPECT_EQ(Squeezed("SELECT count(*) FROM big a WHERE EXISTS (SELECT 1 FROM sm WHERE sm.x = a.k OR sm.y = a.g)"), UnderOrCount());
     EXPECT_EQ(Squeezed("SELECT c, count(*) FROM (SELECT (SELECT count(*) FROM sm WHERE sm.x < a.k OR (a.k IS NULL AND sm.y IS NULL)) AS c FROM big a) x GROUP BY c"), NullOuterCounts());
-    // Each build side of the join back, squeezed.
+    // The join back squeezed with each side built. A SINGLE join, as in the running
+    // total, always builds the subquery's side; this SEMI join builds the one forced.
+    const std::string under_or = "SELECT count(*) FROM big a WHERE EXISTS (SELECT 1 FROM sm WHERE sm.x = a.k OR sm.y = a.g)";
     for (const int side : {0, 1}) {
         const BuildSideScope forced(side);
-        EXPECT_EQ(Squeezed(running), RunningTotals()) << "build " << side;
+        const std::vector<parallel::HashJoinInfo> joins = HashJoinsOf(under_or);
+        ASSERT_EQ(joins.size(), 1u) << DumpOf(under_or);
+        EXPECT_EQ(joins[0].build_left, side == 1);
+        // The left is every buffered row; the right, the outer values some sm row met.
+        if (side == 1) EXPECT_EQ(joins[0].build_rows, static_cast<size_t>(kBigRows));
+        if (side == 0) EXPECT_LT(joins[0].build_rows, static_cast<size_t>(kBigRows));
+        EXPECT_EQ(Squeezed(under_or), UnderOrCount()) << "build " << side;
+    }
+}
+
+TEST_F(ParallelDomainJoinTest, NotEqualToItselfOnlyForNaN) {
+    // The domain's NULL-safe equalities lean on this: x <> x holds for NaN and for no
+    // other value, both zeros and inf included (IEEE, not Postgres's NaN = NaN).
+    EXPECT_EQ(EveryWay("SELECT id FROM d WHERE f <> f", false), Sorted({"2", "3", "4"}));
+    EXPECT_EQ(EveryWay("SELECT id FROM d WHERE NOT (f <> f)", false), Sorted({"1", "5", "7", "8", "9"}));
+    EXPECT_EQ(EveryWay("SELECT id, CASE WHEN f <> f THEN 1 ELSE 0 END AS n FROM d", false), Sorted({"1|0", "2|1", "3|1", "4|1", "5|0", "6|0", "7|0", "8|0", "9|0"}));
+    // In a join's residual too, over the pair.
+    EXPECT_EQ(EveryWay("SELECT d.id, i.k FROM d JOIN i ON d.k = i.k AND (d.f <> d.f OR i.f <> i.f)", false), Sorted({"1|1", "2|2", "2|2"}));
+}
+
+TEST_F(ParallelDomainJoinTest, NaNOuterValuesJoinBack) {
+    // f, a second outer column the subquery reads, holds NaN: a NaN row still meets its
+    // own domain row, as Postgres runs the subquery for it. Postgres's answers.
+    const std::vector<std::pair<std::string, std::vector<std::string>>> cases = {
+        {"SELECT d.id, (SELECT count(*) FROM i WHERE i.k < d.k AND d.f IS NOT NULL) AS c FROM d", {"1|1", "2|2", "3|4", "4|0", "5|5", "6|0", "7|4", "8|4", "9|4"}},
+        {"SELECT d.id, EXISTS (SELECT 1 FROM i WHERE i.k < d.k AND d.f IS NOT NULL) AS e FROM d", {"1|1", "2|1", "3|1", "4|0", "5|1", "6|0", "7|1", "8|1", "9|1"}},
+        {"SELECT d.id FROM d WHERE EXISTS (SELECT 1 FROM i WHERE i.k < d.k AND d.f IS NOT NULL)", {"1", "2", "3", "5", "7", "8", "9"}},
+        {"SELECT d.id FROM d WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.k < d.k AND d.f IS NOT NULL)", {"4", "6"}},
+        // A RIGHT join inside matches the domain's values with themselves too.
+        {"SELECT d.id, (SELECT count(i.k) FROM i RIGHT JOIN i i2 ON i.k = i2.k AND d.f IS NOT NULL) AS c FROM d", {"1|7", "2|7", "3|7", "4|7", "5|7", "6|0", "7|7", "8|7", "9|7"}},
+        {"SELECT d.id, (SELECT count(i.k) FROM i RIGHT JOIN i i2 ON i.k = i2.k AND d.k IS NOT NULL AND d.f IS NOT NULL) AS c FROM d", {"1|7", "2|7", "3|7", "4|0", "5|7", "6|0", "7|7", "8|7", "9|7"}},
+    };
+    for (const auto& [sql, expected] : cases) {
+        EXPECT_EQ(EveryWay(sql), Sorted(expected)) << sql;
+        EXPECT_EQ(Squeezed(sql), Sorted(expected)) << sql;
     }
 }
 

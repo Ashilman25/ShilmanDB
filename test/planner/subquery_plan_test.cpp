@@ -2,9 +2,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -104,6 +106,88 @@ size_t Count(const std::string& text, const std::string& needle) {
     return n;
 }
 
+// bl's rows, three row groups so many workers get morsels: four rows to an order o; s
+// its supplier, 1 for an order's first row and 0 for the others, or 7 for the whole
+// order when o % 5 == 0; k NULL every 97th row, else id % 50; x NULL every 17th row,
+// else id % 40. Many rows meet exactly one other row of their order.
+constexpr int kLineRows = 2 * 65536 + 3000;
+
+struct LineRow {
+    int o;
+    int s;
+    bool late;
+    std::optional<int> k;
+    std::optional<int> x;
+};
+
+std::vector<LineRow> LineRows() {
+    std::vector<LineRow> rows;
+    rows.reserve(kLineRows);
+    for (int id = 0; id < kLineRows; ++id) {
+        const int o = id / 4;
+        LineRow row{o, o % 5 == 0 ? 7 : (id % 4 == 0 ? 1 : 0), id % 6 == 1 || o % 13 == 0, std::nullopt, std::nullopt};
+        if (id % 97 != 0) row.k = id % 50;
+        if (id % 17 != 0) row.x = id % 40;
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+// sk: one row for each k from 0 to 29, y = 10k, NULL for 5 and 7. sd: each k from 0 to
+// 19 twice, with y = k % 4 and (k + 2) % 4, then (NULL, 1) and (3, NULL).
+struct KeyRow {
+    std::optional<int> k;
+    std::optional<int> y;
+};
+
+std::vector<KeyRow> SkRows() {
+    std::vector<KeyRow> rows;
+    for (int k = 0; k < 30; ++k) rows.push_back({k, k == 5 || k == 7 ? std::nullopt : std::optional<int>(10 * k)});
+    return rows;
+}
+
+std::vector<KeyRow> SdRows() {
+    std::vector<KeyRow> rows;
+    for (int k = 0; k < 20; ++k) {
+        rows.push_back({k, k % 4});
+        rows.push_back({k, (k + 2) % 4});
+    }
+    rows.push_back({std::nullopt, 1});
+    rows.push_back({3, std::nullopt});
+    return rows;
+}
+
+std::string Text(const std::optional<int64_t>& v) { return v ? std::to_string(*v) : "NULL"; }
+
+// Rows counted by a value, as "value|count" sorted.
+std::vector<std::string> CountedBy(const std::map<std::optional<int64_t>, int64_t>& counts) {
+    std::vector<std::string> rows;
+    for (const auto& [v, n] : counts) rows.push_back(Text(v) + "|" + std::to_string(n));
+    return Sorted(std::move(rows));
+}
+
+// The sd rows whose k equals k; none for a NULL k.
+std::vector<KeyRow> SdGroup(const std::optional<int>& k) {
+    std::vector<KeyRow> out;
+    if (!k) return out;
+    for (const KeyRow& r : SdRows()) {
+        if (r.k && *r.k == *k) out.push_back(r);
+    }
+    return out;
+}
+
+// x IN (group): 1, 0 or NULL by Postgres's rules.
+std::optional<int64_t> InGroup(const std::optional<int>& x, const std::vector<KeyRow>& group) {
+    if (group.empty()) return 0;
+    if (!x) return std::nullopt;
+    bool any_null = false;
+    for (const KeyRow& r : group) {
+        if (!r.y) any_null = true;
+        else if (*r.y == *x) return 1;
+    }
+    return any_null ? std::nullopt : std::optional<int64_t>(0);
+}
+
 }  // namespace
 
 // The SQL harness's fixtures, the probes' small tables and TPC-H-shaped ones.
@@ -165,12 +249,32 @@ protected:
         std::filesystem::remove(path);
     }
 
+    // bl, sk and sd, loaded the first time a test asks, so only those tests pay for bl.
+    static void LoadBig() {
+        if (db_->GetCatalog()->GetTable("sd") != nullptr) return;
+        const auto cell = [](const std::optional<int>& v) { return v ? std::to_string(*v) : std::string("\\N"); };
+        std::ostringstream bl;
+        int id = 0;
+        for (const LineRow& r : LineRows()) bl << id++ << "|" << r.o << "|" << r.s << "|" << (r.late ? 1 : 0) << "|" << cell(r.k) << "|" << cell(r.x) << "\n";
+        Load("bl", Schema({Column("id", TypeId::INTEGER), Column("o", TypeId::INTEGER), Column("s", TypeId::INTEGER), Column("late", TypeId::INTEGER), Column("k", TypeId::INTEGER, true),
+                           Column("x", TypeId::INTEGER, true)}),
+             bl.str());
+        const auto keyed = [&](const std::vector<KeyRow>& rows) {
+            std::ostringstream text;
+            for (const KeyRow& r : rows) text << cell(r.k) << "|" << cell(r.y) << "\n";
+            return text.str();
+        };
+        const Schema ky({Column("k", TypeId::INTEGER, true), Column("y", TypeId::INTEGER, true)});
+        Load("sk", ky, keyed(SkRows()));
+        Load("sd", ky, keyed(SdRows()));
+    }
+
     // The query's rows, sorted.
     static std::vector<std::string> Rows(const std::string& sql, const QueryOptions& options = {}) { return RowsOf(db_->ExecuteSQL(sql, options)); }
 
     // The rows at 1 and 18 threads, spilled, and spilled with each build side forced and
-    // loads capped; every run must agree. Returns them.
-    static std::vector<std::string> EveryWay(const std::string& sql) {
+    // loads capped at `cap` build rows; every run must agree. Returns them.
+    static std::vector<std::string> EveryWay(const std::string& sql, size_t cap = 2) {
         QueryOptions one;
         one.threads = 1;
         const std::vector<std::string> rows = Rows(sql, one);
@@ -182,7 +286,7 @@ protected:
         EXPECT_EQ(Rows(sql, spilled), rows) << "spilled: " << sql;
         for (const int side : {0, 1}) {
             const BuildSideScope forced(side);
-            const LoadCapScope cap(2);
+            const LoadCapScope capped(cap);
             EXPECT_EQ(Rows(sql, spilled), rows) << "building side " << side << ", loads capped: " << sql;
         }
         return rows;
@@ -769,6 +873,137 @@ TEST_F(SubqueryPlanTest, GroupLevelSubqueryAboveTheAggregate) {
     EXPECT_EQ(lines[static_cast<size_t>(below)].depth, lines[static_cast<size_t>(join)].depth + 1);
     EXPECT_EQ(EveryWay(sql), Sorted({"1|2", "2|2", "3|2", "4|1", "5|1", "NULL|0"}));
     EXPECT_EQ(EveryWay("SELECT k FROM t GROUP BY k HAVING count(*) = (SELECT count(*) FROM u WHERE u.k = t.k)"), Sorted({"1", "3", "5"}));
+}
+
+// The same shapes over a table of three row groups, so every join runs on many workers:
+// per-worker flags, counts and 21000 across workers, each build side, squeezed.
+TEST_F(SubqueryPlanTest, ManyMorselsSemiAndAnti) {
+    LoadBig();
+    const std::vector<LineRow> rows = LineRows();
+    std::map<int, std::vector<const LineRow*>> by_order;
+    for (const LineRow& r : rows) by_order[r.o].push_back(&r);
+
+    // Q21's shape: late rows of orders another supplier shares, none of whose others is late.
+    int64_t q21 = 0;
+    for (const LineRow& r : rows) {
+        if (!r.late) continue;
+        const auto& order = by_order[r.o];
+        const bool other = std::any_of(order.begin(), order.end(), [&](const LineRow* o) { return o->s != r.s; });
+        const bool other_late = std::any_of(order.begin(), order.end(), [&](const LineRow* o) { return o->s != r.s && o->late; });
+        q21 += other && !other_late ? 1 : 0;
+    }
+    const std::string q21_sql =
+        "SELECT count(*) FROM bl l1 WHERE l1.late = 1 AND EXISTS (SELECT * FROM bl l2 WHERE l2.o = l1.o AND l2.s <> l1.s) "
+        "AND NOT EXISTS (SELECT * FROM bl l3 WHERE l3.o = l1.o AND l3.s <> l1.s AND l3.late = 1)";
+    const Planned planned = PlanFor(q21_sql);
+    EXPECT_NE(planned.dump.find("HashJoin SEMI"), std::string::npos) << planned.dump;
+    EXPECT_NE(planned.dump.find("HashJoin ANTI"), std::string::npos) << planned.dump;
+    // Loads capped at 300 rows still split, as a spilled piece here holds hundreds of rows;
+    // at 2, each order's rows would load as chunks of their own, seconds of temp-file work.
+    EXPECT_EQ(EveryWay(q21_sql, 300), Sorted({std::to_string(q21)}));
+    EXPECT_EQ(Squeezed(q21_sql), Sorted({std::to_string(q21)}));
+
+    // Q4's shape, the many-morsel side outside: late rows with an sd row of their key above s.
+    int64_t exists = 0;
+    int64_t late = 0;
+    for (const LineRow& r : rows) {
+        if (!r.late) continue;
+        ++late;
+        const auto group = SdGroup(r.k);
+        exists += std::any_of(group.begin(), group.end(), [&](const KeyRow& g) { return g.y && *g.y > r.s; }) ? 1 : 0;
+    }
+    const std::string q4 = "SELECT count(*) FROM bl WHERE late = 1 AND EXISTS (SELECT * FROM sd WHERE sd.k = bl.k AND sd.y > bl.s)";
+    const std::string q4_not = "SELECT count(*) FROM bl WHERE late = 1 AND NOT EXISTS (SELECT * FROM sd WHERE sd.k = bl.k AND sd.y > bl.s)";
+    EXPECT_EQ(EveryWay(q4), Sorted({std::to_string(exists)}));
+    EXPECT_EQ(Squeezed(q4), Sorted({std::to_string(exists)}));
+    EXPECT_EQ(EveryWay(q4_not), Sorted({std::to_string(late - exists)}));
+    EXPECT_EQ(Squeezed(q4_not), Sorted({std::to_string(late - exists)}));
+}
+
+TEST_F(SubqueryPlanTest, ManyMorselsNotInWithNulls) {
+    LoadBig();
+    const std::vector<LineRow> rows = LineRows();
+
+    // Uncorrelated, NULL x on the many-morsel side: a NULL in S keeps nothing.
+    std::vector<int> s_values;
+    for (const KeyRow& r : SkRows()) {
+        if (r.y) s_values.push_back(*r.y);
+    }
+    int64_t kept = 0;
+    for (const LineRow& r : rows) kept += r.x && std::find(s_values.begin(), s_values.end(), *r.x) == s_values.end() ? 1 : 0;
+    EXPECT_EQ(EveryWay("SELECT count(*) FROM bl WHERE x NOT IN (SELECT y FROM sk WHERE y IS NOT NULL)"), Sorted({std::to_string(kept)}));
+    EXPECT_EQ(Squeezed("SELECT count(*) FROM bl WHERE x NOT IN (SELECT y FROM sk WHERE y IS NOT NULL)"), Sorted({std::to_string(kept)}));
+    EXPECT_EQ(EveryWay("SELECT count(*) FROM bl WHERE x NOT IN (SELECT y FROM sk)"), Sorted({"0"}));
+    EXPECT_EQ(Squeezed("SELECT count(*) FROM bl WHERE x NOT IN (SELECT y FROM sk)"), Sorted({"0"}));
+
+    // The many-morsel side as S, its NULLs counted on whichever side builds.
+    std::vector<int> big_s;
+    for (const LineRow& r : rows) {
+        if (r.x && *r.x > 2 && std::find(big_s.begin(), big_s.end(), *r.x) == big_s.end()) big_s.push_back(*r.x);
+    }
+    int64_t sd_kept = 0;
+    for (const KeyRow& r : SdRows()) sd_kept += r.y && std::find(big_s.begin(), big_s.end(), *r.y) == big_s.end() ? 1 : 0;
+    EXPECT_EQ(EveryWay("SELECT count(*) FROM sd WHERE sd.y NOT IN (SELECT bl.x FROM bl WHERE bl.x > 2)"), Sorted({std::to_string(sd_kept)}));
+    EXPECT_EQ(Squeezed("SELECT count(*) FROM sd WHERE sd.y NOT IN (SELECT bl.x FROM bl WHERE bl.x > 2)"), Sorted({std::to_string(sd_kept)}));
+    EXPECT_EQ(EveryWay("SELECT count(*) FROM sd WHERE sd.y NOT IN (SELECT bl.x FROM bl WHERE bl.x > 2 OR bl.x IS NULL)"), Sorted({"0"}));
+    EXPECT_EQ(Squeezed("SELECT count(*) FROM sd WHERE sd.y NOT IN (SELECT bl.x FROM bl WHERE bl.x > 2 OR bl.x IS NULL)"), Sorted({"0"}));
+
+    // Correlated, NULLs on both sides: an empty group keeps every row, NULL x included;
+    // as a value, TRUE, FALSE or NULL, counted by an aggregate over many workers' marks.
+    int64_t not_in = 0;
+    std::map<std::optional<int64_t>, int64_t> marks;
+    for (const LineRow& r : rows) {
+        const std::optional<int64_t> in = InGroup(r.x, SdGroup(r.k));
+        not_in += in && *in == 0 ? 1 : 0;
+        ++marks[in];
+    }
+    const std::string correlated = "SELECT count(*) FROM bl WHERE bl.x NOT IN (SELECT sd.y FROM sd WHERE sd.k = bl.k)";
+    EXPECT_EQ(EveryWay(correlated), Sorted({std::to_string(not_in)}));
+    EXPECT_EQ(Squeezed(correlated), Sorted({std::to_string(not_in)}));
+    const std::string valued = "SELECT v, count(*) FROM (SELECT bl.x IN (SELECT sd.y FROM sd WHERE sd.k = bl.k) AS v FROM bl) z GROUP BY v";
+    EXPECT_EQ(EveryWay(valued), CountedBy(marks));
+    EXPECT_EQ(Squeezed(valued), CountedBy(marks));
+}
+
+TEST_F(SubqueryPlanTest, ManyMorselsCountBugAndSingle) {
+    LoadBig();
+    const std::vector<LineRow> rows = LineRows();
+
+    // The count bug: a key no sd row has, NULL included, counts 0.
+    std::map<std::optional<int64_t>, int64_t> counts;
+    for (const LineRow& r : rows) ++counts[static_cast<int64_t>(SdGroup(r.k).size())];
+    const std::string count_sql = "SELECT c, count(*) FROM (SELECT (SELECT count(*) FROM sd WHERE sd.k = bl.k) AS c FROM bl) z GROUP BY c";
+    EXPECT_EQ(EveryWay(count_sql), CountedBy(counts));
+    EXPECT_EQ(Squeezed(count_sql), CountedBy(counts));
+
+    // A keyed SINGLE over unique keys: the one y, or NULL.
+    std::map<std::optional<int64_t>, int64_t> values;
+    for (const LineRow& r : rows) {
+        std::optional<int64_t> y;
+        for (const KeyRow& s : SkRows()) {
+            if (r.k && s.k && *s.k == *r.k && s.y) y = *s.y;
+        }
+        ++values[y];
+    }
+    const std::string single = "SELECT y, count(*) FROM (SELECT (SELECT sk.y FROM sk WHERE sk.k = bl.k) AS y FROM bl) z GROUP BY y";
+    EXPECT_NE(PlanFor(single).dump.find("HashJoin SINGLE"), std::string::npos) << PlanFor(single).dump;
+    EXPECT_EQ(EveryWay(single), CountedBy(values));
+    EXPECT_EQ(Squeezed(single), CountedBy(values));
+
+    // Over sd's doubled keys a row's second match raises, whichever worker finds it.
+    for (const bool spilled : {false, true}) {
+        for (const unsigned threads : {1u, 18u}) {
+            QueryOptions options;
+            options.threads = threads;
+            options.spill_everything = spilled;
+            try {
+                (void)db_->ExecuteSQL("SELECT count(*) FROM (SELECT (SELECT sd.y FROM sd WHERE sd.k = bl.k) AS y FROM bl) z", options);
+                ADD_FAILURE() << "no 21000 at " << threads << " threads, spilled " << spilled;
+            } catch (const DatabaseException& e) {
+                EXPECT_EQ(e.State(), sqlstate::kCardinalityViolation);
+            }
+        }
+    }
 }
 
 }  // namespace shilmandb

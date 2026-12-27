@@ -61,16 +61,14 @@ std::unique_ptr<Expression> ZeroWhenNull(std::unique_ptr<Expression> count) {
     return out;
 }
 
-// l = r OR (l IS NULL AND r IS NULL): NULL matches NULL, as a NULL-safe key does.
-std::unique_ptr<Expression> NullSafe(std::unique_ptr<Expression> eq) {
-    auto& bin = static_cast<BinaryOp&>(*eq);
-    auto both = Binary(Op::AND, IsNull(bin.left->Clone()), IsNull(bin.right->Clone()));
-    return Binary(Op::OR, std::move(eq), std::move(both));
-}
-
-// A domain join's keys: the first is its NULL-safe hash key, the others match NULL with NULL.
-void NullSafeKeys(std::vector<std::unique_ptr<Expression>>& keys) {
-    for (size_t i = 1; i < keys.size(); ++i) keys[i] = NullSafe(std::move(keys[i]));
+// A domain join's keys: the first is its NULL-safe hash key, the others meet NULL with
+// NULL and NaN with NaN, as that key does.
+void NullSafeKeys(std::vector<std::unique_ptr<Expression>>& keys, const std::vector<TypeId>& types) {
+    if (types.size() != keys.size()) throw DatabaseException(sqlstate::kInternalError, "a domain join's keys and their types differ in number");
+    for (size_t i = 1; i < keys.size(); ++i) {
+        auto& eq = static_cast<BinaryOp&>(*keys[i]);
+        keys[i] = NullSafeEqual(std::move(eq.left), std::move(eq.right), types[i]);
+    }
 }
 
 // The AND-separated terms of expr, in order.
@@ -507,7 +505,7 @@ private:
             on.push_back(std::move(key));
         }
 
-        if (pulled.domain) NullSafeKeys(on);
+        if (pulled.domain) NullSafeKeys(on, pulled.key_types);
         const size_t key_count = columns.size();
         columns.emplace_back("min_" + s.name, s.type, true);
         columns.emplace_back("max_" + s.name, s.type, true);
@@ -591,7 +589,7 @@ private:
     // The keys a join takes from its pulled terms; a domain join's made NULL-safe.
     static std::vector<std::unique_ptr<Expression>> TakeKeys(PulledTerms& pulled) {
         std::vector<std::unique_ptr<Expression>> keys = std::move(pulled.keys);
-        if (pulled.domain) NullSafeKeys(keys);
+        if (pulled.domain) NullSafeKeys(keys, pulled.key_types);
         return keys;
     }
 
@@ -875,6 +873,17 @@ bool IsCorrelationKey(const Expression& term) {
     const auto* a = dynamic_cast<const ColumnRef*>(bin.left.get());
     const auto* b = dynamic_cast<const ColumnRef*>(bin.right.get());
     return bin.op == Op::EQ && a != nullptr && b != nullptr && (a->outer_level == 0) != (b->outer_level == 0) && a->outer_level <= 1 && b->outer_level <= 1;
+}
+
+std::unique_ptr<Expression> NullSafeEqual(std::unique_ptr<Expression> left, std::unique_ptr<Expression> right, TypeId type) {
+    auto same = Binary(Op::AND, IsNull(left->Clone()), IsNull(right->Clone()));
+    // Only a double holds NaN, and x <> x is true for NaN alone.
+    if (type == TypeId::DECIMAL) {
+        auto nan = Binary(Op::AND, Binary(Op::NEQ, left->Clone(), left->Clone()), Binary(Op::NEQ, right->Clone(), right->Clone()));
+        same = Binary(Op::OR, std::move(same), std::move(nan));
+    }
+    // The equality stays the OR's left, where a domain key's column is looked for.
+    return Binary(Op::OR, Binary(Op::EQ, std::move(left), std::move(right)), std::move(same));
 }
 
 void BringOut(Expression& term) {

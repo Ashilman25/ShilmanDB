@@ -3,6 +3,7 @@
 
 #include "engine/database.hpp"
 #include "executor/parallel/hash_join.hpp"
+#include "executor/parallel/memory_budget.hpp"
 #include "integration/tpch_sqlite_answers.hpp"
 #include "sql/sql_test_file.hpp"
 #include "tpch/tpch_workload.hpp"
@@ -36,6 +37,15 @@ public:
     ~BuildSideScope() { parallel::SetHashJoinBuildSideForTest(-1); }
     BuildSideScope(const BuildSideScope&) = delete;
     BuildSideScope& operator=(const BuildSideScope&) = delete;
+};
+
+// Keeps at most `bytes` on each worker's floor while alive; the default afterwards.
+class KeptCapScope {
+public:
+    explicit KeptCapScope(size_t bytes) { parallel::SetKeptFloorBytesForTest(bytes); }
+    ~KeptCapScope() { parallel::SetKeptFloorBytesForTest(parallel::kKeptFloorBytes); }
+    KeptCapScope(const KeptCapScope&) = delete;
+    KeptCapScope& operator=(const KeptCapScope&) = delete;
 };
 
 // The nine tags, in TPC-H's order.
@@ -109,6 +119,19 @@ TEST_P(ParallelTpchSubqueryTest, MatchesSqlite) {
     ASSERT_TRUE(columns.has_value()) << tag;
     Database& db = Tables();
 
+    // Runs the query; when it must spill, checks it wrote something.
+    const auto check = [&](const QueryOptions& options, const std::string& where, bool must_spill) {
+        QueryResult got;
+        try {
+            got = db.ExecuteSQL(query.sql, options);
+        } catch (const std::exception& e) {
+            ADD_FAILURE() << where << ": " << e.what();
+            return;
+        }
+        EXPECT_EQ(test::SqliteAnswerDifference(tag, got), "") << where;
+        if (must_spill) EXPECT_GT(db.LastParallelStats().spill_bytes_written, 0u) << where;
+    };
+
     // -1 builds the side the estimate picks; a subquery's MARK or SINGLE join builds its own side always.
     for (const int side : {-1, 0, 1}) {
         const BuildSideScope scope(side);
@@ -117,18 +140,15 @@ TEST_P(ParallelTpchSubqueryTest, MatchesSqlite) {
                 QueryOptions options;
                 options.threads = threads;
                 options.spill_everything = spill;
-                const std::string where = tag + ", side " + std::to_string(side) + ", " + std::to_string(threads) + " threads" + (spill ? ", spilled" : "");
-                QueryResult got;
-                try {
-                    got = db.ExecuteSQL(query.sql, options);
-                } catch (const std::exception& e) {
-                    ADD_FAILURE() << where << ": " << e.what();
-                    continue;
-                }
-                EXPECT_EQ(test::SqliteAnswerDifference(tag, got), "") << where;
-                if (spill) EXPECT_GT(db.LastParallelStats().spill_bytes_written, 0u) << where;
+                check(options, tag + ", side " + std::to_string(side) + ", " + std::to_string(threads) + " threads" + (spill ? ", spilled" : ""), spill);
             }
         }
+        // Squeezed: only the workers' floors, nothing kept on them, so every breaker spills.
+        const KeptCapScope kept(0);
+        QueryOptions squeezed;
+        squeezed.threads = 18;
+        squeezed.memory_limit = 18 * parallel::kWorkerMinimumBytes;
+        check(squeezed, tag + ", side " + std::to_string(side) + ", squeezed", true);
     }
 }
 

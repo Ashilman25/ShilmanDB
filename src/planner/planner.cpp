@@ -1719,6 +1719,7 @@ void JoinDomain(SelectStatement& stmt, PulledTerms& pulled, const std::vector<Ou
         eq->left = ReferTo(outer[k].column.name, outer[k].column.id);
         eq->right = ReferTo(value.name, value.id);
         pulled.keys.push_back(std::move(eq));
+        pulled.key_types.push_back(outer[k].column.type);
         pulled.inner_ids.push_back(value.id);
     }
 
@@ -3223,23 +3224,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
                         const Column& left_value = domain_columns.GetColumn(c);
                         const Column& right_value = values->output_schema.GetColumn(c);
                         domain_sides.emplace_back(left_value, right_value);
-                        auto eq = std::make_unique<BinaryOp>();
-                        eq->op = BinaryOp::Op::EQ;
-                        eq->left = ReferTo(left_value.name, left_value.id);
-                        eq->right = ReferTo(right_value.name, right_value.id);
-                        auto both = std::make_unique<BinaryOp>();
-                        both->op = BinaryOp::Op::AND;
-                        auto left_null = std::make_unique<NullTest>();
-                        left_null->operand = ReferTo(left_value.name, left_value.id);
-                        auto right_null = std::make_unique<NullTest>();
-                        right_null->operand = ReferTo(right_value.name, right_value.id);
-                        both->left = std::move(left_null);
-                        both->right = std::move(right_null);
-                        auto same = std::make_unique<BinaryOp>();
-                        same->op = BinaryOp::Op::OR;
-                        same->left = std::move(eq);
-                        same->right = std::move(both);
-                        terms.push_back(std::move(same));
+                        terms.push_back(NullSafeEqual(ReferTo(left_value.name, left_value.id), ReferTo(right_value.name, right_value.id), left_value.type));
                     }
                     auto crossed = std::make_unique<NestedLoopJoinPlanNode>(BuildJoinSchema(scans[new_idx]->output_schema, values->output_schema), nullptr);
                     crossed->est_left_rows = est_new;

@@ -554,6 +554,30 @@ TEST_F(OuterJoinOrderTest, LearnedModelNotAskedWithOuterJoins) {
     EXPECT_FALSE(inner.model_order.empty());
     EXPECT_TRUE(inner.source == JoinOrderSource::LEARNED || inner.source == JoinOrderSource::LEARNED_REJECTED);
 }
+
+TEST_F(OuterJoinOrderTest, LearnedModelNotAskedWithSubquerySlots) {
+    // Q17's shape: a correlated average, joined back as a grouped table.
+    const std::string q17 = "SELECT sum(b.y) FROM b, a WHERE a.k = b.k AND a.x > 5 AND b.y < (SELECT avg(b2.y) FROM b b2 WHERE b2.k = a.k)";
+    QueryOptions no_model;
+    no_model.use_learned_join = false;
+    const std::vector<std::string> without = RowsOf(db_->ExecuteSQL(q17, no_model));
+    EXPECT_EQ(without, (std::vector<std::string>{"100.0"}));
+
+    db_.reset();
+    db_ = std::make_unique<Database>(file_, 1024, EvictionPolicyKind::LRU, "", JOIN_MODEL_PATH);
+
+    // An IN slot of the join search: classical search over its rules, no model. The
+    // same query without it does ask the model.
+    const std::string slot = "SELECT a.x FROM a JOIN c ON a.k = c.k WHERE a.k IN (SELECT b.k FROM b)";
+    const JoinOrderInfo info = db_->ExplainJoinOrder(slot);
+    EXPECT_EQ(info.tables, (std::vector<std::string>{"a", "c", "subquery"}));
+    EXPECT_EQ(info.source, JoinOrderSource::CLASSICAL);
+    EXPECT_TRUE(info.model_order.empty());
+    EXPECT_FALSE(db_->ExplainJoinOrder("SELECT a.x FROM a JOIN c ON a.k = c.k").model_order.empty());
+    EXPECT_EQ(RowsOf(db_->ExecuteSQL(slot)), (std::vector<std::string>{"10"}));
+
+    EXPECT_EQ(RowsOf(db_->ExecuteSQL(q17)), without);
+}
 #endif
 
 }  // namespace

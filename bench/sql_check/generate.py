@@ -1102,9 +1102,11 @@ def queries_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[Queries
 
 SUB_KINDS = {"INTEGER": "int", "BIGINT": "int", "NUMERIC": "num", "VARCHAR": "str", "DATE": "date"}  # no DOUBLE
 UNIQUE_IDS = ("t", "u", "p", "e")  # tables whose id is unique
-OUTER_WEIGHTS = {"t": 4, "u": 3, "v": 3, "w": 2, "p": 1, "e": 1}
-INNER_WEIGHTS = {"t": 3, "u": 3, "v": 3, "w": 3, "p": 2, "e": 1}
+# The empty table is rare: an empty outer item, or an empty subquery under IN or EXISTS, answers no row.
+OUTER_WEIGHTS = {"t": 16, "u": 12, "v": 12, "w": 8, "p": 4, "e": 1}
+INNER_WEIGHTS = {"t": 12, "u": 12, "v": 12, "w": 12, "p": 8, "e": 1}
 QUANTIFIED = ("ANY", "SOME", "ALL")
+SUB_OPS = ("=", "<>", "<", ">", "<=", ">=", "<>", "<=", ">=")  # comparing with a subquery's value keeps rows more often than =
 
 
 @dataclass(frozen=True)
@@ -1126,12 +1128,22 @@ def _weighted(rng: random.Random, schemas: Dict[str, Table], weights: Dict[str, 
     return schemas[rng.choice(names)]
 
 
-# A filter on one column of an item: a comparison with a literal, or IS [NOT] NULL.
+# A filter on one column of an item: a comparison with a literal, or IS [NOT] NULL on a
+# column that holds NULLs (on any other, IS NULL keeps no row).
 def _sub_filter(rng: random.Random, table: Table, name: str) -> str:
     column = rng.choice(_sub_columns(table))
-    if rng.random() < 0.2:
-        return f"{name}.{column.name} IS {rng.choice(('', 'NOT '))}NULL"
-    return f"{name}.{column.name} {rng.choice(OPS)} {_literal(rng, table, column)}"
+    if column.nullable and rng.random() < 0.3:
+        return f"{name}.{column.name} IS {rng.choice(('', 'NOT ', 'NOT '))}NULL"
+    return f"{name}.{column.name} {rng.choice(SUB_OPS)} {_literal(rng, table, column)}"
+
+
+# Columns of a and b of this kind whose values meet, as the outer_joins topic's links
+# do; any two of the kind when none meet.
+def _meeting(rng: random.Random, a: Table, b: Table, kind: str) -> Tuple[str, str]:
+    pairs = [(x.name, y.name) for x in _sub_columns(a, kind) for y in _sub_columns(b, kind) if any((a.name, x.name) in g and (b.name, y.name) in g for g in LINK_GROUPS)]
+    if pairs and rng.random() < 0.8:
+        return rng.choice(pairs)
+    return rng.choice(_sub_columns(a, kind)).name, rng.choice(_sub_columns(b, kind)).name
 
 
 # The correlation between the subquery's item i and the outer item, as WHERE terms:
@@ -1140,8 +1152,7 @@ def _sub_filter(rng: random.Random, table: Table, name: str) -> str:
 def _correlation(rng: random.Random, inner: Table, outer: Table, outer_name: str) -> List[str]:
     kinds = [k for k in ("int", "str", "date", "num") if _sub_columns(inner, k) and _sub_columns(outer, k)]
     kind = rng.choice([k for k in kinds for _ in range(4 if k == "int" else 1)])
-    ic = rng.choice(_sub_columns(inner, kind)).name
-    oc = rng.choice(_sub_columns(outer, kind)).name
+    ic, oc = _meeting(rng, inner, outer, kind)
     roll = rng.random()
     
     if roll < 0.45:
@@ -1163,7 +1174,7 @@ def _correlation(rng: random.Random, inner: Table, outer: Table, outer_name: str
         return [f"(i.{ic} = {outer_name}.{oc} OR {_sub_filter(rng, inner, 'i')})"]
     
     column = rng.choice(_sub_columns(outer))
-    if rng.random() < 0.3:
+    if column.nullable and rng.random() < 0.4:
         own = f"{outer_name}.{column.name} IS {rng.choice(('', 'NOT '))}NULL"
     else:
         own = f"{outer_name}.{column.name} {rng.choice(OPS)} {_literal(rng, outer, column)}"
@@ -1260,7 +1271,9 @@ def _sub_predicate(rng: random.Random, schemas: Dict[str, Table], outer: Table, 
     correlated = (outer, name) if rng.random() < 0.6 else None
     roll = rng.random()
     if roll < 0.28:
-        return f"{rng.choice(('', 'NOT '))}EXISTS {_exists_subquery(rng, schemas, correlated)}"
+        # Uncorrelated, NOT EXISTS keeps no row unless its subquery is empty, so it's rarer.
+        negated = rng.random() < (0.5 if correlated else 0.1)
+        return f"{'NOT ' if negated else ''}EXISTS {_exists_subquery(rng, schemas, correlated)}"
     
     column = _outer_column(rng, outer)
     kind = SUB_KINDS[column.base]
@@ -1269,10 +1282,10 @@ def _sub_predicate(rng: random.Random, schemas: Dict[str, Table], outer: Table, 
     if kind == "int" and rng.random() < 0.15:
         x = f"{x} + 1"
     if roll < 0.6:
-        return f"{x} {rng.choice(('IN', 'NOT IN', 'NOT IN'))} {_list_subquery(rng, schemas, kind, correlated)}"
+        return f"{x} {rng.choice(('IN', 'NOT IN'))} {_list_subquery(rng, schemas, kind, correlated)}"
     if roll < 0.8:
-        return f"{x} {rng.choice(OPS)} {rng.choice(QUANTIFIED)} {_list_subquery(rng, schemas, kind, correlated)}"
-    return f"{x} {rng.choice(OPS)} {_scalar_subquery(rng, schemas, kind, correlated)}"
+        return f"{x} {rng.choice(SUB_OPS)} {rng.choice(QUANTIFIED)} {_list_subquery(rng, schemas, kind, correlated)}"
+    return f"{x} {rng.choice(SUB_OPS)} {_scalar_subquery(rng, schemas, kind, correlated)}"
 
 
 # A WHERE built round a subquery predicate: alone, beside a filter, under NOT or OR.
@@ -1284,7 +1297,7 @@ def _sub_where_clause(rng: random.Random, schemas: Dict[str, Table], outer: Tabl
         return f" WHERE {pred}"
     if roll < 0.7:
         return f" WHERE {_sub_filter(rng, outer, name)} AND {pred}"
-    if roll < 0.85:
+    if roll < 0.82:
         return f" WHERE NOT ({pred})"
     return f" WHERE {pred} OR {_sub_filter(rng, outer, name)}"
 
@@ -1354,11 +1367,11 @@ def _sub_grouped_case(rng: random.Random, schemas: Dict[str, Table]) -> SubQuery
     g = f"{name}.{key.name}"
     inner = _weighted(rng, schemas, INNER_WEIGHTS, kind)
     ic = rng.choice(_sub_columns(inner, kind)).name
-    corr = f" WHERE i.{ic} = {g}" if rng.random() < 0.7 else ""
+    corr = f" WHERE i.{ic} = {g}" if rng.random() < 0.85 else ""  # uncorrelated, a HAVING compares with one constant
     roll = rng.random()
     
     if roll < 0.35:
-        having = f" HAVING count(*) {rng.choice(OPS)} (SELECT count(*) FROM {inner.name} i{corr})"
+        having = f" HAVING count(*) {rng.choice(SUB_OPS)} (SELECT count(*) FROM {inner.name} i{corr})"
         return SubQuery(f"SELECT {g}, count(*) FROM {item} GROUP BY {g}{having}{_positions(rng, 2)}", True, 2)
     if roll < 0.55:
         having = f" HAVING {rng.choice(('', 'NOT '))}EXISTS (SELECT 1 FROM {inner.name} i{corr})"
@@ -1376,8 +1389,7 @@ def _sub_join_case(rng: random.Random, schemas: Dict[str, Table]) -> SubQuery:
     outer, name, item = _outer_item(rng, schemas)
     other = _weighted(rng, schemas, OUTER_WEIGHTS, "int")
     
-    a = rng.choice(_sub_columns(outer, "int")).name
-    b = rng.choice(_sub_columns(other, "int")).name
+    a, b = _meeting(rng, outer, other, "int")
     outs = _outer_outputs(rng, outer, name)[:2] + [f"x.{rng.choice(_sub_columns(other)).name}"]
     order, ordered = _sub_order(rng, len(outs))
     
@@ -1436,7 +1448,7 @@ def subqueries_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[SubQ
 # joins always have a key; every item past the first is tied to an earlier one, so answers
 # stay short. Every ordered block sorts by every output, by position.
 
-OJ_WEIGHTS = {"t": 4, "u": 4, "v": 3, "w": 3, "p": 1, "e": 1}
+OJ_WEIGHTS = {"t": 16, "u": 16, "v": 12, "w": 12, "p": 4, "e": 1}  # the empty table pads every row it joins
 JOIN_WORDS = {
     "INNER": ("JOIN", "JOIN", "INNER JOIN"),
     "LEFT": ("LEFT JOIN", "LEFT JOIN", "LEFT OUTER JOIN"),
@@ -1481,8 +1493,10 @@ def _oj_link(rng: random.Random, tables: Sequence[Table], reach: Sequence[int], 
     return f"x{j + 1}.{a.name} = x{new + 1}.{b.name}"
 
 
-# A WHERE term over the items: its strictness on each side varies.
-def _oj_term(rng: random.Random, tables: Sequence[Table]) -> str:
+# A WHERE term over the items: its strictness on each side varies. IS [NOT] NULL reads
+# only a column that can be NULL: one that holds NULLs, or any column of an item an
+# outer join can pad (on any other, IS NULL keeps no row).
+def _oj_term(rng: random.Random, tables: Sequence[Table], padded: Sequence[int]) -> str:
     def column(i: int) -> Tuple[str, Column]:
         c = rng.choice(_sub_columns(tables[i]))
         return f"x{i + 1}.{c.name}", c
@@ -1491,29 +1505,48 @@ def _oj_term(rng: random.Random, tables: Sequence[Table]) -> str:
         name, c = column(i)
         return f"{name} {rng.choice(RANGE_OPS)} {_literal(rng, tables[i], c)}"
 
+    # An arm under NOT ... OR must be false for the row to stay, so it's mostly false.
+    def rare(i: int) -> str:
+        name, c = column(i)
+        return f"{name} {rng.choice(('=', '<', '>'))} {_literal(rng, tables[i], c)}"
+
+    def nullable(i: int) -> List[Column]:
+        return [c for c in _sub_columns(tables[i]) if i in padded or c.nullable]
+
+    def null_column(i: int) -> str:
+        return f"x{i + 1}.{rng.choice(nullable(i)).name}"
+
     # Two different items, so a term's arms can sit on a preserved side and a padded one.
+    # An IS [NOT] NULL arm prefers a padded item.
+    can_null = [n for n in range(len(tables)) if nullable(n)]
+    roll = rng.random()
+    if roll < 0.3 and can_null:
+        i = rng.choice([n for n in can_null if n in padded] or can_null)
+        return f"{null_column(i)} IS {'NOT ' if roll >= 0.09 else ''}NULL"
+
     i = rng.randrange(len(tables))
     j = rng.choice([n for n in range(len(tables)) if n != i])
-    roll = rng.random()
-    if roll < 0.17:
-        return f"{column(i)[0]} IS NULL"
-    if roll < 0.3:
-        return f"{column(i)[0]} IS NOT NULL"
     if roll < 0.42:
         return compare(i)
     if roll < 0.54:
         return f"({compare(i)} OR {compare(j)})"
     if roll < 0.64:
         return f"NOT ({compare(i)} AND {compare(j)})"
-    if roll < 0.72:
-        return f"NOT ({compare(i)} OR {column(j)[0]} IS NULL)"
+    j_null = [n for n in can_null if n != i]
+    if roll < 0.72 and j_null:
+        return f"NOT ({rare(i)} OR {null_column(rng.choice(j_null))} IS NULL)"
     
     # Not strict on i's item (true when it's padded), strict on j's.
-    if roll < 0.82:
-        return f"NOT ({column(i)[0]} IS NOT NULL OR {compare(j)})"
-    if roll < 0.9:
-        return f"NOT ({compare(i)} OR {compare(j)})"
-    return f"({column(i)[0]} IS NULL OR {compare(j)})"
+    i_null = [n for n in can_null if n in padded] or can_null
+    if roll < 0.82 and i_null:
+        i = rng.choice(i_null)
+        j = rng.choice([n for n in range(len(tables)) if n != i])
+        return f"NOT ({null_column(i)} IS NOT NULL OR {rare(j)})"
+    if roll < 0.9 or not i_null:
+        return f"NOT ({rare(i)} OR {rare(j)})"
+    i = rng.choice(i_null)
+    j = rng.choice([n for n in range(len(tables)) if n != i])
+    return f"({null_column(i)} IS NULL OR {compare(j)})"
 
 
 # One outer_joins block: a chain, its WHERE, its outputs, ordered three times in four.
@@ -1531,6 +1564,7 @@ def outer_joins_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[Out
     names: Dict[str, int] = {c.name: 1 for c in tables[chain_start].columns}
     joins = []
     where: List[str] = []
+    padded: List[int] = []  # items an outer join can pad
     for new in range(commas, count):
         kind = rng.choices([k for k, _ in JOIN_TYPE_WEIGHTS], weights=[w for _, w in JOIN_TYPE_WEIGHTS])[0]
         if tables[new].row_count == 0:
@@ -1538,12 +1572,17 @@ def outer_joins_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[Out
             
         item = f"{tables[new].name} x{new + 1}"
         reach = list(range(chain_start, new))
+        if kind in ("LEFT", "FULL"):
+            padded.append(new)
+        if kind in ("RIGHT", "FULL"):
+            padded += [i for i in reach if i not in padded]
         if kind == "CROSS":
             joins.append(f" CROSS JOIN {item}")
             where.append(_oj_link(rng, tables, list(range(new)), new))
             
         else:
-            shared = [c.name for c in tables[new].columns if names.get(c.name) == 1 and c.name in USING_NAMES and any(c.name == d.name and c.type == d.type for i in reach for d in tables[i].columns)]
+            # USING a column unique on the new side when it can be, as a link is, so rows don't multiply.
+            shared = [c.name for c in tables[new].columns if names.get(c.name) == 1 and c.name in USING_NAMES and any(c.name == d.name and c.type == d.type for i in reach for d in tables[i].columns) and ((tables[new].name, c.name) in UNIQUE_COLUMNS or tables[new].name in ("v", "w"))]
             if shared and rng.random() < 0.3:
                 using = rng.choice(shared)
                 joins.append(f" {rng.choice(JOIN_WORDS[kind])} {item} USING ({using})")
@@ -1555,10 +1594,10 @@ def outer_joins_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[Out
             on = [_oj_link(rng, tables, reach, new)]
             if kind == "FULL" and rng.random() < 0.2:
                 on.append(_oj_link(rng, tables, reach, new))
-            elif kind != "FULL" and rng.random() < 0.3:
+            elif kind != "FULL" and rng.random() < 0.2:
                 side = rng.choice((new, rng.choice(reach)))
                 c = rng.choice(_sub_columns(tables[side]))
-                on.append(f"x{side + 1}.{c.name} {rng.choice(OPS)} {_literal(rng, tables[side], c)}")
+                on.append(f"x{side + 1}.{c.name} {rng.choice(RANGE_OPS)} {_literal(rng, tables[side], c)}")
             joins.append(f" {rng.choice(JOIN_WORDS[kind])} {item} ON " + " AND ".join(on))
             
         for c in tables[new].columns:
@@ -1567,7 +1606,7 @@ def outer_joins_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[Out
     # A comma item before the chain is tied to it in WHERE; then 0 to 3 more terms.
     if commas == 2:
         where.insert(0, _oj_link(rng, tables, [rng.randrange(1, count)], 0))
-    where += [_oj_term(rng, tables) for _ in range(rng.choice((0, 1, 1, 1, 2, 2)))]
+    where += [_oj_term(rng, tables, padded) for _ in range(rng.choice((0, 1, 1, 1, 1, 2)))]
 
     # Outputs: 2 to 4 qualified columns of different items.
     picked = rng.sample(range(count), min(count, rng.randint(2, 4)))

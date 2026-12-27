@@ -776,6 +776,26 @@ SELECT t.id, (SELECT DISTINCT u.k * 0 FROM u WHERE u.k = t.k) AS z FROM t
 error 21000 GROUP BY inside, two groups for a key
 SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.qty) AS c FROM t
 
+query u no aggregate, under an OR arm never reached for the keys with two matches
+differs 12-later 21000: the SINGLE join sits below the OR
+SELECT t.id FROM t WHERE t.k <= 3 OR t.id < (SELECT u.id FROM u WHERE u.k = t.k)
+---- 1
+1
+11
+2
+3
+4
+5
+7
+8
+
+query u no aggregate, under an AND arm never reached for the keys with two matches
+differs 12-later 21000: the SINGLE join sits below the AND
+SELECT t.id FROM t WHERE (t.k >= 4 AND t.id < (SELECT u.id FROM u WHERE u.k = t.k)) OR t.id = 1
+---- 1
+1
+8
+
 query u no aggregate, guarded by CASE
 differs 12-later 21000: the SINGLE join sits below the CASE
 SELECT t.id, CASE WHEN t.k >= 4 THEN (SELECT u.id FROM u WHERE u.k = t.k) END AS c FROM t
