@@ -117,6 +117,13 @@ def test_tpch_columns_match_header():   # every TableDescs() column name in tpch
     # Same names, order and types as each Schema() function in the header, in TableDescs() order.
     schemas = {table.lower(): re.findall(r'\{"(\w+)", TypeId::(\w+)\}', body)
                for table, body in re.findall(r"Schema (\w+)Schema\(\) \{(.*?)\n\}", text, re.S)}
+    # Only the tables TableDescs() lists: partsupp's schema sits beside them for the tests alone.
+    descs = re.search(r"TableDescs\(\) -> std::vector<TableDesc> \{(.*?)\n\}", text, re.S).group(1)
+    listed = re.findall(r'\{"(\w+)", \w+Schema\(\)', descs)
+    assert listed == ["region", "nation", "part", "supplier", "customer", "orders", "lineitem"]
+    # Any other new Schema function is still noticed: only partsupp sits outside TableDescs().
+    assert set(schemas) - set(listed) == {"partsupp"}
+    schemas = {name: schemas[name] for name in listed}
     assert schemas == mod.TPCH_COLUMNS
     assert list(mod.TPCH_COLUMNS) == ["region", "nation", "part", "supplier", "customer", "orders", "lineitem"]
 

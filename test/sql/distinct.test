@@ -762,3 +762,13 @@ SELECT DISTINCT ON (k, sum(DISTINCT id) + 1) k FROM t GROUP BY k
 4
 5
 \N
+
+query u DISTINCT ON an aggregate alone groups the query
+SELECT DISTINCT ON (count(*)) 1 FROM t
+---- 1
+1
+
+query u DISTINCT ON an aggregate over filtered rows
+SELECT DISTINCT ON (sum(k)) 7 FROM t WHERE k > 1
+---- 1
+7

@@ -3,6 +3,7 @@
 #include "parser/ast.hpp"
 #include "parser/token.hpp"
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,10 @@ private:
     Token current_token_;
     // The operand just parsed ends in a NOT, which took the rest of its comparison
     bool ends_in_not_{false};
+    // While set, a subquery is refused with this text (paging, GROUP BY, an outer join's ON)
+    const char* no_subquery_{nullptr};
+    // The first subquery's opening bracket, which Parse() refuses
+    std::optional<Token> first_subquery_;
 
     void Advance();
     void Expect(TokenType type);
@@ -48,6 +53,9 @@ private:
     [[noreturn]] void FailAtCurrent() const;
     [[nodiscard]] bool AtQueryStart();
     [[nodiscard]] bool AtBracketedJoin();
+    [[nodiscard]] bool AtSubqueryStart();
+    [[nodiscard]] std::unique_ptr<SubqueryExpr> ParseSubquery(SubqueryExpr::Kind kind, const Token& open);
+    [[nodiscard]] std::unique_ptr<Expression> ParseQuantified(std::unique_ptr<Expression> lhs, BinaryOp::Op op);
 
     [[nodiscard]] std::unique_ptr<QueryStatement> ParseQueryExpr();
     [[nodiscard]] std::vector<CommonTableExpr> ParseWith();

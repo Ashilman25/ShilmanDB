@@ -74,6 +74,28 @@ void WalkSteps(const std::vector<int>& order, const std::vector<EquiEdge>& edges
     for (size_t k = 1; k < order.size(); ++k) {
         const int new_table = order[k];
         const double new_rows = static_cast<double>(stats[new_table].row_count);
+        const JoinType type = static_cast<size_t>(new_table) < step_types.size() ? step_types[new_table] : JoinType::INNER;
+
+        // A subquery's SEMI join keeps at most the rows so far: a share of them as large as
+        // the subquery's distinct keys are against theirs. ANTI keeps the rest.
+        if (type == JoinType::SEMI || type == JoinType::ANTI) {
+            double share = 1.0;
+            for (const auto& edge : edges) {
+                const bool new_is_a = edge.slot_a == new_table;
+                const int other = new_is_a ? edge.slot_b : edge.slot_a;
+                if ((!new_is_a && edge.slot_b != new_table) || joined.find(other) == joined.end()) continue;
+                for (const auto& [col_a, col_b] : edge.column_pairs) {
+                    const auto inner = LookupDistinct(stats[new_table], new_is_a ? col_a : col_b);
+                    const auto outer = LookupDistinct(stats[other], new_is_a ? col_b : col_a);
+                    if (outer > 0) share = std::min(share, static_cast<double>(inner) / static_cast<double>(outer));
+                }
+            }
+            const double kept = intermediate * share;
+            intermediate = type == JoinType::SEMI ? kept : intermediate - kept;
+            on_step(intermediate);
+            joined.insert(new_table);
+            continue;
+        }
 
         double selectivity = 1.0;
         bool has_join = false;
@@ -100,7 +122,6 @@ void WalkSteps(const std::vector<int>& order, const std::vector<EquiEdge>& edges
         }
 
         const double joined_rows = has_join ? intermediate * new_rows * selectivity : intermediate * new_rows;
-        const JoinType type = static_cast<size_t>(new_table) < step_types.size() ? step_types[new_table] : JoinType::INNER;
         // A kept side never shrinks: LEFT keeps the rows so far, RIGHT the new slot's, FULL both.
         double rows = joined_rows;
         if (type == JoinType::LEFT || type == JoinType::FULL) rows = std::max(rows, intermediate);

@@ -1,5 +1,7 @@
 #pragma once
 #include "types/value.hpp"
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 #include <memory>
@@ -9,7 +11,7 @@
 namespace shilmandb {
 
 enum class ExprType {
-    COLUMN_REF, LITERAL, BINARY_OP, UNARY_OP, AGGREGATE, STAR, CASE, IS_NULL
+    COLUMN_REF, LITERAL, BINARY_OP, UNARY_OP, AGGREGATE, STAR, CASE, IS_NULL, SUBQUERY
 };
 
 struct Expression {
@@ -27,6 +29,7 @@ struct ColumnRef : Expression {
     std::string column_name;
     std::optional<uint32_t> bound_index;  // position in the schema this ref is read from; empty if unbound
     uint32_t column_id{0};                // the plan column it reads (Column::id); 0 when not resolved
+    uint32_t outer_level{0};              // query levels out the column lives; 0 is this level
     ColumnRef() : Expression(ExprType::COLUMN_REF) {}
 
     [[nodiscard]] std::unique_ptr<Expression> Clone() const override {
@@ -34,6 +37,7 @@ struct ColumnRef : Expression {
         c->table_name = table_name;
         c->column_name = column_name;
         c->column_id = column_id;
+        c->outer_level = outer_level;
         return c;
     }
 };
@@ -198,9 +202,11 @@ struct TableRef {
 };
 
 // CROSS comes only from the parser; the planner reads it as INNER with no ON.
-enum class JoinType { INNER, LEFT, RIGHT, FULL, CROSS };
+// SEMI, ANTI, MARK and SINGLE are the planner's own, for subqueries; no SQL writes them.
+enum class JoinType { INNER, LEFT, RIGHT, FULL, CROSS, SEMI, ANTI, MARK, SINGLE };
 
-// The word a join type is written with: INNER, LEFT, RIGHT, FULL or CROSS.
+// The word a join type is written with: INNER, LEFT, RIGHT, FULL or CROSS;
+// the planner's own are SEMI, ANTI, MARK and SINGLE.
 [[nodiscard]] const char* JoinTypeName(JoinType type);
 
 struct JoinClause {
@@ -289,6 +295,29 @@ struct QueryStatement {
     // A deep copy: every query it holds, at any depth, is copied too
     [[nodiscard]] std::unique_ptr<QueryStatement> Clone() const;
 };
+
+// A query in an expression: (query), EXISTS (query), lhs IN (query), lhs op ANY / ALL (query).
+// NOT IN and NOT EXISTS are a NOT over it; SOME is ANY.
+struct SubqueryExpr : Expression {
+    enum class Kind { SCALAR, EXISTS, IN, ANY, ALL };
+    Kind kind{Kind::SCALAR};
+    BinaryOp::Op op{BinaryOp::Op::EQ};  // ANY / ALL comparison; IN is = ANY
+    std::unique_ptr<Expression> lhs;    // IN, ANY, ALL
+    ClonePtr<QueryStatement> query;
+    int line{0};                        // the opening bracket
+    int column{0};
+    SubqueryExpr() : Expression(ExprType::SUBQUERY) {}
+
+    [[nodiscard]] std::unique_ptr<Expression> Clone() const override;
+};
+
+// Calls visit on every column reference in expr, those in its subqueries' queries
+// included, with how many query levels inside expr each one sits (0: expr's own).
+// A FROM item's query and a WITH query are a level deeper; a set operation's branches aren't.
+void ForEachColumnRef(const Expression& expr, const std::function<void(const ColumnRef&, uint32_t depth)>& visit);
+
+// True when a subquery sits anywhere in expr, a subquery's left operand included.
+[[nodiscard]] bool HoldsSubquery(const Expression* expr);
 
 
 } //namespace shilmandb

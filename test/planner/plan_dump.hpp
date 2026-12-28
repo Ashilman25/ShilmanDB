@@ -120,6 +120,18 @@ inline std::string ExprText(const Expression* expr) {
             const auto* null_test = static_cast<const NullTest*>(expr);
             return "(" + ExprText(null_test->operand.get()) + (null_test->negated ? " IS NOT NULL)" : " IS NULL)");
         }
+        case ExprType::SUBQUERY: {
+            // The query itself isn't printed.
+            const auto* sub = static_cast<const SubqueryExpr*>(expr);
+            switch (sub->kind) {
+                case SubqueryExpr::Kind::SCALAR: return "SUBQUERY";
+                case SubqueryExpr::Kind::EXISTS: return "EXISTS SUBQUERY";
+                case SubqueryExpr::Kind::IN: return "(" + ExprText(sub->lhs.get()) + " IN SUBQUERY)";
+                case SubqueryExpr::Kind::ANY: return "(" + ExprText(sub->lhs.get()) + " " + OpText(sub->op) + " ANY SUBQUERY)";
+                case SubqueryExpr::Kind::ALL: return "(" + ExprText(sub->lhs.get()) + " " + OpText(sub->op) + " ALL SUBQUERY)";
+            }
+            return "SUBQUERY";
+        }
     }
     return "?";
 }
@@ -152,6 +164,14 @@ inline std::string ReadColumnsText(const std::optional<std::vector<uint32_t>>& c
 
 // An index scan bound, or "none" when open.
 inline std::string KeyText(const std::optional<Value>& key) { return key ? ValueText(*key) : "none"; }
+
+// A join's header: an inner join's name alone, any other's with its type,
+// and " null_aware" and " null_safe" when set.
+inline std::string JoinLine(const std::string& name, JoinType type, bool null_aware, bool null_safe) {
+    std::string out = type == JoinType::INNER ? name : name + " " + JoinTypeName(type);
+    if (null_aware) out += " null_aware";
+    return null_safe ? out + " null_safe" : out;
+}
 
 // One node and its subtree: header, "| " detail lines, children two spaces deeper.
 // An outer join's header names its type; an inner join's says nothing more.
@@ -187,16 +207,18 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
         }
         case PlanNodeType::HASH_JOIN: {
             const auto& n = static_cast<const HashJoinPlanNode&>(node);
-            line(n.join_type == JoinType::INNER ? std::string("HashJoin") : std::string("HashJoin ") + JoinTypeName(n.join_type));
+            line(JoinLine("HashJoin", n.join_type, n.null_aware, n.null_safe_key));
             detail("schema", SchemaText(n.output_schema));
             detail("predicate", ExprText(n.join_predicate.get()));
+            if (n.mark_null_predicate) detail("mark_null", ExprText(n.mark_null_predicate.get()));
             break;
         }
         case PlanNodeType::NESTED_LOOP_JOIN: {
             const auto& n = static_cast<const NestedLoopJoinPlanNode&>(node);
-            line(n.join_type == JoinType::INNER ? std::string("NestedLoopJoin") : std::string("NestedLoopJoin ") + JoinTypeName(n.join_type));
+            line(JoinLine("NestedLoopJoin", n.join_type, n.null_aware, n.null_safe_key));
             detail("schema", SchemaText(n.output_schema));
             detail("predicate", ExprText(n.predicate.get()));
+            if (n.mark_null_predicate) detail("mark_null", ExprText(n.mark_null_predicate.get()));
             break;
         }
         case PlanNodeType::SORT: {

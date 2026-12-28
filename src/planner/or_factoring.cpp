@@ -31,7 +31,7 @@ void Flatten(const Expression* expr, BinaryOp::Op op, Parts& out) {
     }
 }
 
-// True when a CASE sits anywhere in the tree.
+// True when a CASE, or a subquery, sits anywhere in the tree.
 bool HoldsCase(const Expression* expr) {
     if (expr == nullptr) return false;
     switch (expr->type) {
@@ -47,6 +47,8 @@ bool HoldsCase(const Expression* expr) {
             return HoldsCase(static_cast<const NullTest*>(expr)->operand.get());
         case ExprType::AGGREGATE:
             return HoldsCase(static_cast<const Aggregate*>(expr)->arg.get());
+        case ExprType::SUBQUERY:
+            return true;  // like a CASE, its value isn't a plain test of this level's columns
         default:
             return false;
     }
@@ -186,6 +188,9 @@ bool SameExpression(const Expression& a, const Expression& b) {
             }
             return SameChild(ac.else_clause.get(), bc.else_clause.get());
         }
+        case ExprType::SUBQUERY:
+            // Two subqueries are never one, even written alike: each runs its own query.
+            return false;
     }
     return false;
 }

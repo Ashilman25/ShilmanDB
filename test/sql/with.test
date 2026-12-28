@@ -74,7 +74,6 @@ WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SEL
 3
 
 query o TPC-H Q15's shape: a WITH query read again in a scalar subquery
-differs 12d 0A000: a subquery in an expression isn't built
 WITH rev AS (SELECT grp, sum(amt) AS total FROM p GROUP BY grp) SELECT grp, total FROM rev WHERE total = (SELECT max(total) FROM rev) ORDER BY 1
 ---- 2
 4|71.25

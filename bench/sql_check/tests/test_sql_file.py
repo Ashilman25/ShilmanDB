@@ -510,7 +510,8 @@ def test_a_tables_line_names_the_tables_a_file_runs_over():
     assert sf.tables_of(sf.parse("tables tpch_sf0.01\nquery u\nSELECT 1 FROM customer\n")) == "tpch_sf0.01"
     assert sf.tables_of(sf.parse("tables fixtures\n\nquery u\nSELECT 1 FROM t\n")) == "fixtures"
     assert sf.tables_of(sf.parse(SAMPLE)) == "fixtures"
-    assert sf.TABLE_SETS == ("fixtures", "tpch_sf0.01")
+    assert sf.TABLE_SETS == ("fixtures", "tpch_sf0.01", "tpch_sf0.01_all")
+    assert sf.tables_of(sf.parse("tables tpch_sf0.01_all\n\nquery u\nSELECT 1 FROM partsupp\n")) == "tpch_sf0.01_all"
 
 
 # Two rows per TPC-H table: integers, money, dates and text where the baseline puts them.
@@ -542,6 +543,39 @@ def test_tpch_tables_take_the_postgres_baselines_types(tmp_path):
     assert orders.rows[0][:5] == ("1", "1", "o_orderstatus 1", "1.50", "1991-01-02")
     for table in tables:
         assert rec.nc.cases.tbl_text(table) == (tmp_path / f"{table.name}.tbl").read_text(), table.name
+
+
+# partsupp's two rows: integer keys and quantity, money, a comment.
+def _tiny_partsupp(directory: Path) -> None:
+    (directory / "partsupp.tbl").write_text("1|1|10|1.50|ps one|\n2|1|20|2.50|ps two|\n")
+
+
+def test_all_tpch_tables_add_partsupp(tmp_path):
+    _tiny_tpch(tmp_path)
+    _tiny_partsupp(tmp_path)
+    seven = rec.read_tpch_tables(tmp_path)
+    eight = rec.read_tpch_tables(tmp_path, with_partsupp=True)
+    assert [t.name for t in eight] == TPCH_TABLES + ["partsupp"]
+    assert [t.name for t in seven] == TPCH_TABLES
+    partsupp = eight[-1]
+    assert [(c.name, c.type, c.nullable) for c in partsupp.columns] == [
+        ("ps_partkey", "INTEGER", False), ("ps_suppkey", "INTEGER", False), ("ps_availqty", "INTEGER", False),
+        ("ps_supplycost", "NUMERIC(15,2)", False), ("ps_comment", "VARCHAR", False)]
+    assert partsupp.rows == [("1", "1", "10", "1.50", "ps one"), ("2", "1", "20", "2.50", "ps two")]
+    # Each set by its name: the 7 stay 7, so files over them never see partsupp.
+    monkey_dir = rec.TPCH_DIR
+    try:
+        rec.TPCH_DIR = tmp_path
+        assert [t.name for t in rec.read_tables("tpch_sf0.01")] == TPCH_TABLES
+        assert [t.name for t in rec.read_tables("tpch_sf0.01_all")] == TPCH_TABLES + ["partsupp"]
+    finally:
+        rec.TPCH_DIR = monkey_dir
+    assert rec.DATABASE_SUFFIX == {"fixtures": "", "tpch_sf0.01": "_tpch", "tpch_sf0.01_all": "_tpch_all"}
+    # Without partsupp's file the 7 still read, and all 8 stop on it.
+    _tiny_tpch(tmp_path / "seven")
+    assert len(rec.read_tpch_tables(tmp_path / "seven")) == 7
+    with pytest.raises(rec.Stop, match=r"partsupp\.tbl isn't there"):
+        rec.read_tpch_tables(tmp_path / "seven", with_partsupp=True)
 
 
 def test_tpch_tables_stop_without_the_data(tmp_path):
@@ -595,8 +629,8 @@ def test_record_runs_each_file_over_its_own_tables(monkeypatch, tmp_path):
     assert [t.name for t in loaded[plain]] == [t.name for t in rec.read_fixtures(FIXTURES)]
     # The reversed check reverses the TPC-H tables' rows too, with hash aggregates off.
     assert [t.rows for t in loaded[tpch_flipped]] == [list(reversed(t.rows)) for t in loaded[tpch]]
-    assert asked[tpch] == ["SELECT c_custkey FROM customer ORDER BY 1"]
-    assert asked[tpch_flipped] == [rec.NO_HASH_AGGREGATES, "SELECT c_custkey FROM customer ORDER BY 1"]
+    assert asked[tpch] == [rec.TPCH_STATEMENT_TIMEOUT, "SELECT c_custkey FROM customer ORDER BY 1"]
+    assert asked[tpch_flipped] == [rec.TPCH_STATEMENT_TIMEOUT, rec.NO_HASH_AGGREGATES, "SELECT c_custkey FROM customer ORDER BY 1"]
     assert asked[plain] == ["SELECT k FROM t ORDER BY k"]
 
     # Files over the fixtures alone load no TPC-H table, and need no TPC-H data.
@@ -604,3 +638,44 @@ def test_record_runs_each_file_over_its_own_tables(monkeypatch, tmp_path):
     monkeypatch.setattr(rec, "TPCH_DIR", tmp_path / "none")
     rec.record(5434, [fixtures_file])
     assert set(loaded) == {plain, flipped}
+
+
+def test_tpch_files_get_a_longer_statement_timeout(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    asked = {}
+
+    @contextmanager
+    def scratch(port, name, tables):
+        asked[name] = []
+
+        def run(sql):
+            asked[name].append(sql)
+            return [INT4], [["1"]]
+
+        yield run
+
+    monkeypatch.setattr(rec.nc, "scratch_runner", scratch)
+    _tiny_tpch(tmp_path / "tpch")
+    _tiny_partsupp(tmp_path / "tpch")
+    monkeypatch.setattr(rec, "TPCH_DIR", tmp_path / "tpch")
+    files = {"fixtures": "", "tpch_sf0.01": "tables tpch_sf0.01\n\n", "tpch_sf0.01_all": "tables tpch_sf0.01_all\n\n"}
+    paths = []
+    for name, header in files.items():
+        paths.append(tmp_path / f"{name}.test")
+        paths[-1].write_text(f"{header}query o\nSELECT 1 ORDER BY 1\n")
+    rec.record(5434, paths)
+
+    # Two minutes a statement, set before any block in both of a TPC-H set's databases;
+    # the fixtures keep the shared 20 s.
+    assert "'statement_timeout', '120s'" in rec.TPCH_STATEMENT_TIMEOUT
+    assert set(rec.SESSION_SETTINGS) == set(sf.TABLE_SETS)
+    pid = os.getpid()
+    for suffix in ("_tpch", "_tpch_all"):
+        assert asked[f"sql_check_{pid}{suffix}"][0] == rec.TPCH_STATEMENT_TIMEOUT
+        assert asked[f"sql_check_{pid}{suffix}_reversed"][:2] == [rec.TPCH_STATEMENT_TIMEOUT, rec.NO_HASH_AGGREGATES]
+    for name in (f"sql_check_{pid}", f"sql_check_{pid}_reversed"):
+        assert not any("statement_timeout" in sql for sql in asked[name])
+    # The reversed check still reruns the ordered block in every set.
+    assert all(asked[name][-1] == "SELECT 1 ORDER BY 1" for name in asked)
+    assert len(asked) == 6

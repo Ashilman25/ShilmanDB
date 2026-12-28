@@ -18,6 +18,8 @@ namespace shilmandb {
 class LearnedJoinOptimizer;
 #endif
 
+struct PulledTerms;
+
 // Who picked the join order. LEARNED_REJECTED means the model ran but its order wasn't used.
 // WRITTEN: a query keeping an outer join over more than six tables keeps its written order.
 enum class JoinOrderSource { SINGLE_TABLE, CLASSICAL, LEARNED, LEARNED_REJECTED, FORCED, WRITTEN };
@@ -110,12 +112,17 @@ private:
     struct Planned {
         std::unique_ptr<PlanNode> root;
         double rows{0.0};
+        std::unique_ptr<QueryStatement> resolved;  // names only: the query as resolved, handed back
     };
 
     // A query level's body, with ORDER BY and paging over VALUES or set operations.
     // outer: enclosing levels' items, known to names but out of reach.
     // report: this level fills the join report.
     [[nodiscard]] auto PlanBody(QueryStatement query, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned;
+
+    // ORDER BY and paging over a set operation or VALUES list, as SELECT * over its rows.
+    // Names only, they go back into query once resolved.
+    [[nodiscard]] auto PlanRows(QueryStatement& query, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned;
 
     // One SELECT; each FROM slot is a table's scan or a planned subtree.
     [[nodiscard]] auto PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::vector<ScopeItem>& outer, bool report) -> Planned;
@@ -125,7 +132,7 @@ private:
     [[nodiscard]] auto PlanSetOp(SetOp set_op, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned;
 
     // A VALUES list: rows of constants, one type per column.
-    [[nodiscard]] auto PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const std::vector<ScopeItem>& outer) -> Planned;
+    [[nodiscard]] auto PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> rows, const CteScope& ctes, const std::vector<ScopeItem>& outer) -> Planned;
 
     // A query with a WITH list: each WITH query resolved in order, then the body,
     // under one Materialize per WITH query computed once.
@@ -137,6 +144,18 @@ private:
     // A WITH query's own query, planned in its own scope. With resolve_only,
     // values it would compute at plan time raise nothing.
     [[nodiscard]] auto PlanCteQuery(const CteDef& def, bool resolve_only) -> Planned;
+
+    // Resolves the names in a subquery's query, given what the level it sits in shows it
+    // and that level's own enclosing levels, and says what it outputs.
+    [[nodiscard]] auto ResolveSubquery(SubqueryExpr& subquery, const std::vector<ScopeItem>& level, const CteScope& ctes, const EnclosingLevels& enclosing) -> SubqueryOutput;
+
+    // A SELECT whose names alone were wanted: its outputs typed over every column its
+    // names could reach, and the statement as resolved.
+    [[nodiscard]] auto NamesOnly(SelectStatement stmt, const std::vector<ScopeItem>& scope, const EnclosingLevels& enclosing) -> Planned;
+
+    // A copy of expr with each scalar subquery a column of its output's type, added to
+    // columns: a names-only pass types an output over them as the plan would.
+    [[nodiscard]] auto TypedCopy(const Expression* expr, std::vector<Column>& columns) -> std::unique_ptr<Expression>;
 
     // Lists on every scan the columns its plan reads (read_columns).
     void AssignReadColumns(PlanNode* root) const;
@@ -157,8 +176,19 @@ private:
     std::vector<const PlanNode*> scan_nodes_;
     uint32_t next_id_{1};  // the next Column::id; one counter for every level of a plan
     int resolving_{0};     // above 0 while planning a WITH query only to check its names
+    int names_only_{0};    // above 0 while resolving a subquery's names: each level stops once they resolve
+    EnclosingLevels enclosing_;  // the query levels around the one being planned, innermost first
+    bool rows_wrapper_{false};   // the next SELECT only orders or pages a set operation or VALUES list
     // Type names, by column id, that buffer readers and folded FROMs take from their sources.
     std::unordered_map<uint32_t, std::string> source_type_names_;
+    // Each subquery of a level being planned, as written, until the level plans it.
+    std::unordered_map<const SubqueryExpr*, std::unique_ptr<QueryStatement>> written_subqueries_;
+    // What each subquery a level resolved outputs, for a names-only pass to type it by.
+    std::unordered_map<const SubqueryExpr*, SubqueryOutput> subquery_outputs_;
+    // What each subquery of a level being planned saw of that level, for a correlated one to see again.
+    std::unordered_map<const SubqueryExpr*, std::vector<ScopeItem>> subquery_levels_;
+    // A correlated subquery's terms reading out: the next SELECT planned pulls them here.
+    PulledTerms* pull_{nullptr};
 };
 
 }  // namespace shilmandb

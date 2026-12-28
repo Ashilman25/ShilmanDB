@@ -15,6 +15,10 @@ namespace detail {
 // Added before mixing each key, so a zero key still moves the hash.
 inline constexpr uint64_t kKeySeed = 0x9e3779b97f4a7c15ULL;
 
+// What a NULL key folds into its row's hash, in place of its placeholder's bits:
+// group keys, and a hash join's NULL-safe keys.
+inline constexpr uint64_t kNullKeyBits = 0x6e756c6c2d6b6579ULL;
+
 // Spreads 64 bits over the whole word (murmur3's finalizer); a bijection.
 [[nodiscard]] constexpr uint64_t HashMix(uint64_t x) {
     x ^= x >> 33;

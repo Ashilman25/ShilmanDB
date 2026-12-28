@@ -23,6 +23,7 @@ bool NullWhenNull(const Expression& e, const InSide& in_side) {
         case ExprType::STAR:
         case ExprType::CASE:
         case ExprType::IS_NULL:
+        case ExprType::SUBQUERY:  // over no rows it can be false whatever its operand is
             return false;
     }
     return false;
@@ -56,6 +57,7 @@ bool IsStrictFor(const Expression& term, const InSide& in_side) {
         case ExprType::AGGREGATE:
         case ExprType::STAR:
         case ExprType::CASE:
+        case ExprType::SUBQUERY:
             return false;
     }
     return false;

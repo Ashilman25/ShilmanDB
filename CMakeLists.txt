@@ -106,6 +106,7 @@ file(GLOB_RECURSE CORE_SOURCES
     src/planner/constant_folder.cpp
     src/planner/type_unify.cpp
     src/planner/outer_joins.cpp
+    src/planner/subqueries.cpp
     src/executor/*.cpp
     src/engine/*.cpp
 )

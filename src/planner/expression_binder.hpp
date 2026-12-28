@@ -10,6 +10,10 @@ namespace shilmandb {
 // A literal compared to a column is also converted to the column's type once.
 void BindExpression(Expression* expr, const Schema& schema);
 
+// The columns a join's predicate reads: a pair's, left then right. SEMI, ANTI and MARK
+// hand up less than that, so their pair is their children's columns.
+[[nodiscard]] Schema PairSchema(const PlanNode& join, JoinType type);
+
 // Binds every expression in the plan against the schema its executor reads rows with.
 void BindPlan(PlanNode* node);
 

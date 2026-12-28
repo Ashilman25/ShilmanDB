@@ -190,7 +190,7 @@ TEST(SqlTestFileReaderTest, ReadsTheTablesLine) {
     }
 
     // Named before the first block, after comments and blank lines.
-    for (const std::string& name : {kFixtureTables, kTpchTables}) {
+    for (const std::string& name : {kFixtureTables, kTpchTables, kTpchAllTables}) {
         const TempTestFile file("# TPC-H\ntables " + name + "\n\n" + block);
         const std::vector<SqlCase> cases = ReadSqlTestFile(file.Path(), &tables);
         ASSERT_EQ(cases.size(), 1U);
@@ -198,6 +198,7 @@ TEST(SqlTestFileReaderTest, ReadsTheTablesLine) {
         EXPECT_EQ(tables, name);
     }
     EXPECT_EQ(kTpchTables, "tpch_sf0.01");
+    EXPECT_EQ(kTpchAllTables, "tpch_sf0.01_all");
 
     // Callers that don't ask still read the cases.
     const TempTestFile named("tables tpch_sf0.01\n\n" + block);
@@ -205,6 +206,7 @@ TEST(SqlTestFileReaderTest, ReadsTheTablesLine) {
 
     const std::vector<std::string> bad = {
         "tables nope\n\n" + block,                                 // no such tables
+        "tables tpch_sf0.01_al\n\n" + block,                      // no such tables either
         "tables\n\n" + block,                                      // no name
         "tables  tpch_sf0.01\n\n" + block,                         // two spaces
         "tables tpch_sf0.01 \n\n" + block,                         // a space after the name

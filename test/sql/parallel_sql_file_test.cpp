@@ -116,6 +116,7 @@ class ParallelSqlFileTest : public ::testing::TestWithParam<SqlRun> {
 protected:
     static std::unique_ptr<Database> db_;
     static std::unique_ptr<Database> tpch_db_;
+    static std::unique_ptr<Database> tpch_all_db_;  // the 7 and partsupp
     static std::string file_;
 
     static void SetUpTestSuite() {
@@ -130,29 +131,35 @@ protected:
     static void TearDownTestSuite() {
         db_.reset();
         tpch_db_.reset();
-        for (const std::string& name : {file_, file_ + "_tpch"}) {
+        tpch_all_db_.reset();
+        for (const std::string& name : {file_, file_ + "_tpch", file_ + "_tpch_all"}) {
             std::filesystem::remove(name);
             std::filesystem::remove_all(name + "_spill");
         }
     }
 
-    // SF=0.01's TPC-H tables through the database's own loader, built on first use.
-    // Kept only once every table loaded, so a failed load isn't reused.
-    static Database& TpchDatabase() {
-        if (!tpch_db_) {
-            const std::string name = file_ + "_tpch";
+    // SF=0.01's TPC-H tables through the database's own loader, built on first use:
+    // the benchmark's 7, or with partsupp too. Kept only once every table loaded,
+    // so a failed load isn't reused.
+    static Database& TpchDatabase(bool with_partsupp) {
+        std::unique_ptr<Database>& kept = with_partsupp ? tpch_all_db_ : tpch_db_;
+        if (!kept) {
+            const std::string name = file_ + (with_partsupp ? "_tpch_all" : "_tpch");
             std::filesystem::remove(name);
             auto db = std::make_unique<Database>(name, 4096);
             db->SetTempDirectory(name + "_spill");
-            for (const auto& td : tpch::TableDescs()) db->LoadTable(td.name, td.schema, kTpchDir + "/" + td.tbl_file, LoadOptions{});
-            tpch_db_ = std::move(db);
+            std::vector<tpch::TableDesc> tables = tpch::TableDescs();
+            if (with_partsupp) tables.push_back(tpch::PartsuppDesc());
+            for (const auto& td : tables) db->LoadTable(td.name, td.schema, kTpchDir + "/" + td.tbl_file, LoadOptions{});
+            kept = std::move(db);
         }
-        return *tpch_db_;
+        return *kept;
     }
 };
 
 std::unique_ptr<Database> ParallelSqlFileTest::db_;
 std::unique_ptr<Database> ParallelSqlFileTest::tpch_db_;
+std::unique_ptr<Database> ParallelSqlFileTest::tpch_all_db_;
 std::string ParallelSqlFileTest::file_;
 
 TEST_P(ParallelSqlFileTest, MatchesPostgres) {
@@ -172,9 +179,12 @@ TEST_P(ParallelSqlFileTest, MatchesPostgres) {
     const std::vector<SqlCase> cases = ReadSqlTestFile(kSqlDir + "/" + file, &tables);
     ASSERT_FALSE(cases.empty()) << file << " has no cases";
     Database* db = db_.get();
-    if (tables == kTpchTables) {
-        if (!std::filesystem::exists(kTpchDir + "/lineitem.tbl")) GTEST_SKIP() << "TPC-H SF=0.01 data not found. Run bench/tpch/generate_tpch_data.sh first.";
-        db = &TpchDatabase();
+    if (tables == kTpchTables || tables == kTpchAllTables) {
+        const bool with_partsupp = tables == kTpchAllTables;
+        if (!std::filesystem::exists(kTpchDir + (with_partsupp ? "/partsupp.tbl" : "/lineitem.tbl"))) {
+            GTEST_SKIP() << "TPC-H SF=0.01 data not found. Run bench/tpch/generate_tpch_data.sh first.";
+        }
+        db = &TpchDatabase(with_partsupp);
     }
     int failures = 0;
     for (const SqlCase& c : cases) {

@@ -13,7 +13,8 @@ bool ColumnMayBeNull(const ColumnRef& col, const Schema& input) {
         const bool match = col.column_id != 0 ? column.id == col.column_id : column.name == col.column_name;
         if (match) return column.nullable;
     }
-    return false;  // an unknown name never runs
+    // An enclosing query's column this input doesn't hold may be NULL; an unknown name never runs.
+    return col.outer_level > 0;
 }
 
 }  // namespace
@@ -54,6 +55,9 @@ bool MayBeNull(const Expression& expr, const Schema& input, bool global_aggregat
         }
         case ExprType::STAR:
             return false;
+        case ExprType::SUBQUERY:
+            // EXISTS is TRUE or FALSE; a scalar over no rows, or IN / ANY / ALL meeting a NULL, is NULL.
+            return static_cast<const SubqueryExpr&>(expr).kind != SubqueryExpr::Kind::EXISTS;
     }
     return false;
 }

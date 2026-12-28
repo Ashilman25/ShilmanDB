@@ -33,8 +33,10 @@ gen = _load("sc_generate", "generate.py")
 
 # Shapes no generator may write yet: each arrives with the work that builds it.
 NOT_YET = re.compile(r"\bLATERAL\b", re.IGNORECASE)
-# The query shapes the names and shapes topics leave to the queries topic.
+# The query shapes the names, shapes and outer_joins topics leave to the queries and subqueries topics.
 QUERY_SHAPES = re.compile(r"\b(UNION|INTERSECT|EXCEPT|WITH|VALUES)\b|\(\s*SELECT\b", re.IGNORECASE)
+# The topics that may write a query inside a query.
+NESTING_TOPICS = ("queries", "subqueries")
 
 
 @pytest.mark.parametrize("topic", sorted(gen.TOPICS))
@@ -54,7 +56,7 @@ def test_generator_stays_inside_the_shapes_built_so_far(topic):
     assert len({c.sql for c in cases}) == 400  # no repeats
     for case in cases:
         assert not NOT_YET.search(case.sql), case.sql
-        if topic != "queries":
+        if topic not in NESTING_TOPICS:
             assert not QUERY_SHAPES.search(case.sql), case.sql
         assert case.rows is None and case.differs is None  # the recorder fills rows
         if case.kind == "query" and case.ordered:
@@ -110,6 +112,83 @@ def test_ordered_queries_sort_by_every_position():
         tail = re.split(r" (?:LIMIT|OFFSET|FETCH) ", case.sql.rsplit(" ORDER BY ", 1)[1], maxsplit=1)[0]
         keys = [re.sub(r"( (ASC|DESC))?( NULLS (FIRST|LAST))?$", "", key.strip()) for key in tail.split(",")]
         assert sorted(int(k) for k in keys) == list(range(1, q.outputs + 1)), case.sql
+
+
+# Every subquery form the subqueries topic writes, where it writes them, and every refusal.
+def test_every_subquery_shape_appears():
+    cases = sf.cases_of(gen.generate("subqueries", seed=1, count=300))
+    sqls = [c.sql for c in cases]
+
+    def some(pattern: str) -> bool:
+        return any(re.search(pattern, sql) for sql in sqls)
+
+    assert {c.state for c in cases if c.kind == "error"} == {"42601", "42883", "21000", "42803"}
+    assert sum(c.kind == "query" for c in cases) >= 250
+    assert sum(c.kind == "query" and c.ordered for c in cases) >= 150
+    # Each form, uncorrelated and correlated (reading the outer item o or a table's own name).
+    assert some(r"WHERE (NOT )?EXISTS \(SELECT ") and some(r"NOT EXISTS \(SELECT ")
+    assert some(r" NOT IN \(SELECT ") and some(r"[\w.]+ IN \(SELECT ")
+    assert some(r" (=|<>|<|>|<=|>=) (ANY|SOME) \(SELECT ") and some(r" (=|<>|<|>|<=|>=) ALL \(SELECT ")
+    assert some(r"\(SELECT (max|min|count|sum)\(")
+    assert some(r"WHERE [^()]*\bi\.\w+ = o\.\w+") and some(r"\bi\.\w+ (<>|<|>|<=|>=) o\.\w+") and some(r"\bi\.\w+ = o\.\w+ \+ 1")
+    assert some(r"\(i\.\w+ = o\.\w+ OR ")  # a correlation under OR
+    assert some(r"WHERE o\.\w+ (IS NULL|IS NOT NULL|=|<>|<|>|<=|>=)[^()]*\)")  # a term reading only the outer row
+    # Where they sit: the select list, HAVING, an inner join's ON, above a LEFT join, under NOT and OR.
+    assert some(r"^SELECT [^()]*, \((SELECT|EXISTS)") or some(r"^SELECT [^()]*, (EXISTS|[\w.]+ (NOT )?IN) \(SELECT ")
+    assert some(r" HAVING .*\(SELECT ") and some(r" JOIN \w+ \w+ ON .* AND .*\(SELECT ") and some(r" LEFT JOIN .* WHERE .*\(SELECT ")
+    assert some(r"WHERE NOT \(") and some(r" OR .*\(SELECT |\(SELECT .* OR ")
+    assert some(r"\(SELECT .*\(SELECT ")  # a subquery inside a subquery
+    assert some(r" GROUP BY i\.\w+\)")  # a correlated scalar grouped inside
+
+
+# Every ordered subqueries and outer_joins block sorts by each output position.
+@pytest.mark.parametrize("topic", ["subqueries", "outer_joins"])
+def test_ordered_blocks_sort_by_every_position(topic):
+    make = gen.TOPICS[topic]
+    rng = random.Random(5)
+    for _ in range(400):
+        q, case = make(rng, SCHEMAS)
+        if case.kind != "query" or not case.ordered:
+            continue
+        assert q.outputs >= 1, q
+        tail = re.split(r" (?:LIMIT|OFFSET|FETCH) ", case.sql.rsplit(" ORDER BY ", 1)[1], maxsplit=1)[0]
+        keys = [re.sub(r"( (ASC|DESC))?( NULLS (FIRST|LAST))?$", "", key.strip()) for key in tail.split(",")]
+        assert sorted(int(k) for k in keys) == list(range(1, q.outputs + 1)), case.sql
+
+
+# Every join type, chain shape and WHERE strictness the outer_joins topic writes.
+def test_every_outer_join_shape_appears():
+    cases = sf.cases_of(gen.generate("outer_joins", seed=1, count=200))
+    sqls = [c.sql for c in cases]
+
+    def some(pattern: str) -> bool:
+        return any(re.search(pattern, sql) for sql in sqls)
+
+    assert all(c.kind == "query" for c in cases)
+    assert sum(c.ordered for c in cases) >= 120
+    for join in (" JOIN ", " INNER JOIN ", " LEFT JOIN ", " LEFT OUTER JOIN ", " RIGHT JOIN ", " RIGHT OUTER JOIN ",
+                 " FULL JOIN ", " FULL OUTER JOIN ", " CROSS JOIN "):
+        assert some(join), join
+    assert some(r" USING \(\w+\)") and some(r" FULL (OUTER )?JOIN \w+ \w+ USING ")
+    assert some(r" FROM \w+ x1, \w+ x2 ")  # two comma items before the chain
+    # 3 to 6 items, and every count in between.
+    counts = {len(re.findall(r"\b(?:t|u|v|w|e|p) x\d\b", sql)) for sql in sqls}
+    assert counts == {3, 4, 5, 6}
+    # WHERE terms of mixed strictness.
+    assert some(r" IS NULL") and some(r" IS NOT NULL")
+    assert some(r"NOT \(x\d\.\w+ [^()]* AND x\d\.\w+ ") and some(r"NOT \(x\d\.\w+ [^()]* OR x\d\.\w+ ")
+    assert some(r"\(x\d\.\w+ [^()]* OR x\d\.\w+ ")
+    # NOT over OR of mixed strictness (IS NOT NULL is true for a padded row), and over two comparisons.
+    assert some(r"NOT \(x\d\.\w+ IS NOT NULL OR x\d\.\w+ (<>|<|>|<=|>=) ")
+    assert some(r"NOT \(x\d\.\w+ (<>|<|>|<=|>=) [^()]* OR x\d\.\w+ (<>|<|>|<=|>=) ")
+    # The two arms of a NOT read different items.
+    for sql in sqls:
+        for m in re.finditer(r"NOT \((x\d)\.\w+ [^()]* (?:AND|OR) (x\d)\.", sql):
+            assert m.group(1) != m.group(2), sql
+    # RIGHT and FULL joins always have a key across their sides.
+    for sql in sqls:
+        for m in re.finditer(r" (RIGHT|FULL)( OUTER)? JOIN \w+ (x\d) (\w+)", sql):
+            assert m.group(4) == "USING" or re.match(rf" (RIGHT|FULL)( OUTER)? JOIN \w+ {m.group(3)} ON x\d\.\w+ = {m.group(3)}\.\w+", sql[m.start():]), sql
 
 
 # Every shape the shapes topic writes, and every refusal it predicts.
