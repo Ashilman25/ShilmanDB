@@ -457,6 +457,44 @@ def test_recorder_reruns_distinct_on_blocks_and_stops_when_they_keep_other_rows(
     assert rec.order_sensitive(sf.cases_of(sf.parse("query u\nselect distinct\non (k) k from t\n", "e.test"))[0])
 
 
+TIED = r"the answer changes when the tables' rows come in reverse order, so its window's order leaves ties that decide the answer"
+
+
+def test_recorder_stops_when_a_windows_ties_decide_the_answer():
+    # Rows 1 and 2 tie on k, so which is numbered first is the storage order's choice.
+    tied = ([INT4, INT8], [["1", "1"], ["2", "2"]])
+    other = ([INT4, INT8], [["1", "2"], ["2", "1"]])
+    blocks = [("u", "SELECT id, row_number() OVER (ORDER BY k) FROM t"), ("o", "SELECT id, row_number() OVER (ORDER BY k) FROM t ORDER BY id"),
+              ("u", "select id, rank() over w from t window w as (order by k)"), ("o", "SELECT id, lag(id)\nOVER w AS r FROM t WINDOW w AS (ORDER BY k) ORDER BY id LIMIT 2")]
+    for order, sql in blocks:
+        items = sf.parse(f"query {order} ties\n{sql}\n", "w.test")
+        with pytest.raises(rec.Stop, match=rf"w\.test:1 \(ties\): {TIED}"):
+            rec.record_items(_fake_run({sql: tied}), items, "w.test", _fake_run({sql: other}))
+
+
+def test_recorder_takes_a_window_whose_answer_has_no_ties():
+    sql = "SELECT id, row_number() OVER (ORDER BY id) FROM t"
+    rows = ([INT4, INT8], [["1", "1"], ["2", "2"]])
+    items = sf.parse(f"query u\n{sql}\n", "w.test")
+    assert rec.order_sensitive(sf.cases_of(items)[0])
+    # Reversed tables may hand the same rows up in another order.
+    out = rec.record_items(_fake_run({sql: rows}), items, "w.test", _fake_run({sql: ([INT4, INT8], [["2", "2"], ["1", "1"]])}))
+    assert sf.cases_of(out)[0].rows == [["1", "1"], ["2", "2"]]
+
+    # An ordered block whose rows only trade places blames its own ORDER BY.
+    sql = "SELECT id, rank() OVER (ORDER BY id) FROM t ORDER BY k"
+    items = sf.parse(f"query o\n{sql}\n", "w.test")
+    with pytest.raises(rec.Stop, match="so its ORDER BY isn't a total order"):
+        rec.record_items(_fake_run({sql: rows}), items, "w.test", _fake_run({sql: ([INT4, INT8], [["2", "2"], ["1", "1"]])}))
+
+
+def test_recorder_reruns_blocks_with_a_window_only():
+    sensitive = {"SELECT id, count(*) OVER () FROM t": True, "SELECT id FROM t WINDOW w AS (ORDER BY k)": True, "SELECT 'over the moon' FROM t": False,
+                 "SELECT id FROM t WHERE name = 'a window'": False, "SELECT overt, windows FROM t": False}
+    for sql, expected in sensitive.items():
+        assert rec.order_sensitive(sf.cases_of(sf.parse(f"query u\n{sql}\n", "w.test"))[0]) is expected, sql
+
+
 def test_recorder_stops_when_the_reversed_tables_refuse_a_block():
     sql = "SELECT id FROM t ORDER BY id"
     items = sf.parse(f"query o\n{sql}\n", "x.test")

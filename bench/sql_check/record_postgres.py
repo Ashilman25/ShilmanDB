@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import tempfile
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
@@ -21,6 +22,7 @@ TPCH_DIR = REPO / "bench" / "tpch_data" / "sf0.01"  # for files whose tables lin
 ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
 PAGING = re.compile(r"\b(LIMIT|OFFSET|FETCH)\b", re.IGNORECASE)
 DISTINCT_ON = re.compile(r"\bDISTINCT\s+ON\b", re.IGNORECASE)
+WINDOW = re.compile(r"\b(OVER|WINDOW)\b", re.IGNORECASE)
 STRING = re.compile(r"'(?:[^']|'')*'")
 # Hash aggregates off in the reversed database, so a tie behind GROUP BY can move.
 NO_HASH_AGGREGATES = "SELECT set_config('enable_hashagg', 'off', false)"
@@ -164,9 +166,14 @@ def outermost(sql: str) -> str:
     return "".join(out)
 
 
+# True when a query calls a window function or names a window, outside its strings.
+def has_window(sql: str) -> bool:
+    return bool(WINDOW.search(STRING.sub(" ", sql)))
+
+
 # True when a block's rows could depend on the order rows are stored in.
 def order_sensitive(case) -> bool:
-    return case.kind == "query" and (case.ordered or bool(PAGING.search(case.sql)) or bool(DISTINCT_ON.search(case.sql)))
+    return case.kind == "query" and (case.ordered or bool(PAGING.search(case.sql)) or bool(DISTINCT_ON.search(case.sql)) or has_window(case.sql))
 
 
 # Stops when the block answers differently over the reversed tables: its order isn't total.
@@ -178,7 +185,9 @@ def check_reversed(reversed_run: Run, item, oids: Sequence[int], rows, where: st
         raise Stop(f"{where}: over the tables in reverse row order Postgres gave no answer ({e})") from e
     
     if list(reversed_oids) != list(oids) or reversed_rows != rows:
-        if item.ordered:
+        if has_window(item.sql) and Counter(map(tuple, reversed_rows)) != Counter(map(tuple, rows)):
+            why = "its window's order leaves ties that decide the answer"
+        elif item.ordered:
             why = "its ORDER BY isn't a total order"
         elif PAGING.search(item.sql):
             why = "its LIMIT or OFFSET picks rows the query doesn't fix"
