@@ -17,6 +17,7 @@
 #include "common/exception.hpp"
 #include "common/sql_state.hpp"
 #include "engine/database.hpp"
+#include "executor/parallel/hash_join.hpp"
 #include "parser/parser.hpp"
 #include "planner/plan_dump.hpp"
 #include "planner/planner.hpp"
@@ -110,6 +111,24 @@ void ForEachRead(const PlanNode& node, const std::function<void(const ColumnRef&
     }
 }
 
+// Forces the side every hash join builds, its loads capped at 2 rows, while alive.
+class ForcedBuildSide {
+public:
+    explicit ForcedBuildSide(int side) : old_(parallel::HashJoinBuildSideForTest()) {
+        parallel::SetHashJoinBuildSideForTest(side);
+        parallel::SetHashJoinLoadRowsForTest(2);
+    }
+    ~ForcedBuildSide() {
+        parallel::SetHashJoinLoadRowsForTest(0);
+        parallel::SetHashJoinBuildSideForTest(old_);
+    }
+    ForcedBuildSide(const ForcedBuildSide&) = delete;
+    ForcedBuildSide& operator=(const ForcedBuildSide&) = delete;
+
+private:
+    int old_;
+};
+
 }  // namespace
 
 // The harness's fixtures, and g: partitions of 6, 3, 1 and a NULL one of 3, with ties
@@ -131,6 +150,10 @@ protected:
         std::string big;
         for (int i = 0; i < 20; ++i) big += "999999999999999999\n";
         Load("big", Schema({Column("m", ColumnType::Numeric(18, 0))}), big);
+        // Keys that meet across types: 2^53 and 2^53 + 1 are one double. Zeros of both signs, NaN, NULL.
+        const Schema keys({Column("id", TypeId::INTEGER), Column("b", TypeId::BIGINT, true), Column("f", ColumnType::Double(), true), Column("n", ColumnType::Numeric(18, 1), true), Column("v", TypeId::INTEGER)});
+        Load("outer_keys", keys, "1|9007199254740992|9007199254740992|9007199254740992.0|0\n2|0|-0.0|0.0|0\n3|0|0|0.0|0\n4|\\N|NaN|\\N|0\n5|\\N|\\N|\\N|0\n6|1|1.5|1.5|0\n");
+        Load("inner_keys", keys, "1|9007199254740992|9007199254740992|9007199254740992.0|5\n2|9007199254740993|9007199254740992|9007199254740993.0|3\n3|0|0|0.0|7\n4|0|-0.0|0.0|2\n5|\\N|NaN|\\N|1\n6|1|1.5|1.5|9\n7|1|1.5|1.0|8\n8|\\N|\\N|\\N|4\n");
         // Two rows that tie on k and come in opposite orders by a and by b.
         Load("tied", Schema({Column("k", TypeId::INTEGER), Column("a", TypeId::INTEGER), Column("b", TypeId::INTEGER)}), "1|1|2\n1|2|1\n");
     }
@@ -179,6 +202,16 @@ protected:
         std::string out;
         for (const std::string& row : Rows(sql)) out += (out.empty() ? "" : " ") + row;
         return out;
+    }
+
+    // One column of every row, in one line; the same whichever side the joins build, spilled.
+    static std::string EveryWay(const std::string& sql) {
+        const std::string rows = Line(sql);
+        for (const int side : {0, 1}) {
+            const ForcedBuildSide forced(side);
+            EXPECT_EQ(Line(sql), rows) << "building side " << side << ": " << sql;
+        }
+        return rows;
     }
 
     static std::string ErrorOf(const std::string& sql) {
@@ -505,6 +538,182 @@ TEST_F(WindowPlanTest, NamesReachedOnlyThroughAWindow) {
     EXPECT_EQ(ErrorOf("SELECT rank() OVER (ORDER BY (SELECT u.qty FROM u WHERE u.k = t.k ORDER BY u.id LIMIT 1)) FROM t"), "0A000 a correlated subquery with LIMIT isn't supported yet");
     // The outer column stands only in the window's partition key, and it's the outer row's.
     EXPECT_EQ(Line("SELECT (SELECT sum(u.qty) OVER (PARTITION BY t.id) FROM u WHERE u.id = 3) AS s FROM t WHERE t.id < 4 ORDER BY t.id"), "8 8 8");
+}
+
+// ---- Inside correlated subqueries ----
+
+// Each outer row's window sees only the rows that row matches. u has overlapping qty
+// under different k, so a window over every outer row's matches numbers them otherwise.
+TEST_F(WindowPlanTest, CorrelationJoinsThePartition) {
+    const auto where = [&](const std::string& term) { return EveryWay("SELECT t.id FROM t WHERE " + term + " ORDER BY t.id"); };
+    const auto each = [&](const std::string& value) { return EveryWay("SELECT " + value + " AS x FROM t ORDER BY t.id"); };
+    EXPECT_EQ(where("t.id IN (SELECT row_number() OVER (ORDER BY u.qty, u.id) FROM u WHERE u.k = t.k)"), "1 2");
+    EXPECT_EQ(each("1 IN (SELECT row_number() OVER (ORDER BY u.qty, u.id) FROM u WHERE u.k = t.k)"), "1 1 1 1 1 0 1 1 0 1 1 1");
+    // A term beside the key, and one that is no key at all, filter before the window.
+    EXPECT_EQ(where("t.id IN (SELECT row_number() OVER (ORDER BY u.qty, u.id) FROM u WHERE u.k = t.k AND u.id <> t.id)"), "1 2");
+    EXPECT_EQ(each("(SELECT DISTINCT count(*) OVER () FROM u WHERE u.k = t.k AND u.id <> t.id)"), "1 2 1 2 2 NULL 2 1 NULL 1 2 1");
+    EXPECT_EQ(where("t.id IN (SELECT row_number() OVER (ORDER BY u.qty, u.id) FROM u WHERE u.qty > t.k)"), "1 2 3 4 5");
+    EXPECT_EQ(each("(SELECT DISTINCT count(*) OVER () FROM u WHERE u.qty > t.k)"), "8 8 7 7 6 NULL 6 5 NULL 4 7 5");
+    EXPECT_EQ(each("1 IN (SELECT count(*) OVER () FROM u WHERE u.k = t.k AND u.id <> t.id)"), "1 0 1 0 0 0 0 1 0 1 0 1");
+    // The window itself reads out, in its order and in its partition.
+    EXPECT_EQ(each("1 IN (SELECT row_number() OVER (ORDER BY u.qty + t.k, u.id) FROM u WHERE u.k = t.k)"), "1 1 1 1 1 0 1 1 0 1 1 1");
+    EXPECT_EQ(where("t.id + 7 IN (SELECT sum(u.qty) OVER (PARTITION BY t.k ORDER BY u.id) FROM u WHERE u.k = t.k)"), "2 4");
+    // A NULL key matches nothing, but it's an outer row of its own where the term lets it in.
+    EXPECT_EQ(EveryWay("SELECT t.id IN (SELECT row_number() OVER (ORDER BY u.qty, u.id) FROM u WHERE u.k = t.k) AS x FROM t WHERE t.k IS NULL"), "0 0");
+    EXPECT_EQ(each("(SELECT DISTINCT count(*) OVER () FROM u WHERE u.k = t.k OR t.k IS NULL)"), "2 2 2 2 2 10 2 1 10 1 2 1");
+    // EXISTS drops the window with its select list.
+    EXPECT_EQ(where("EXISTS (SELECT rank() OVER () FROM u WHERE u.k = t.k)"), "1 2 3 4 5 7 8 10 11 12");
+
+    // Over groups, and compared by order.
+    EXPECT_EQ(each("(SELECT DISTINCT count(*) OVER () FROM u WHERE u.k = t.k GROUP BY u.name)"), "2 2 2 2 2 NULL 2 1 NULL 1 2 1");
+    EXPECT_EQ(each("(SELECT DISTINCT sum(count(*)) OVER () FROM u WHERE u.qty > t.k GROUP BY u.k)"), "8 8 7 7 6 NULL 6 5 NULL 4 7 5");
+    EXPECT_EQ(where("t.id > ALL (SELECT rank() OVER (ORDER BY u.qty) FROM u WHERE u.k = t.k)"), "3 4 5 6 7 8 9 10 11 12");
+
+    // Every window of the level, however deep in an expression: a CASE, a default's value, an operand.
+    EXPECT_EQ(each("(SELECT DISTINCT CASE WHEN count(*) OVER () > 1 THEN sum(u.qty) OVER () + 100 ELSE -1 END FROM u WHERE u.k = t.k)"), "109 109 111 111 110 NULL 110 -1 NULL -1 111 -1");
+    EXPECT_EQ(each("(SELECT lag(u.qty, 1, -1) OVER (ORDER BY u.id) + lead(u.qty, 1, 0) OVER (ORDER BY u.id) FROM u WHERE u.k = t.k AND u.id = t.id)"), "-1 NULL -1 NULL NULL NULL NULL NULL NULL NULL NULL NULL");
+    EXPECT_EQ(each("(SELECT DISTINCT max(u.qty) OVER () IN (SELECT w.k + 4 FROM w) FROM u WHERE u.k = t.k)"), "1 1 1 1 1 NULL 1 1 NULL NULL 1 1");
+}
+
+// A term that isn't a key, or a window reading out, goes through the domain join; keys
+// alone don't, and neither does a window nothing computes.
+TEST_F(WindowPlanTest, CorrelatedWindowsPlans) {
+    const auto partitions = [&](const std::string& subquery) {
+        const auto plan = PlanOf("SELECT t.id IN (" + subquery + ") FROM t");
+        std::string out = test::DumpPlan(*plan).find("*domain*") != std::string::npos ? "domain" : "keys";
+        for (const WindowPlanNode* window : Windows(*plan)) {
+            for (const auto& key : window->partition_by) {
+                const auto* col = dynamic_cast<const ColumnRef*>(key.get());
+                out += " " + (col != nullptr ? col->column_name : std::string("?"));
+                // Bound by id, never by a name another column may have.
+                if (col != nullptr) EXPECT_NE(col->column_id, 0u) << subquery;
+            }
+        }
+        return out;
+    };
+    EXPECT_EQ(partitions("SELECT rank() OVER (ORDER BY u.qty) FROM u WHERE u.k = t.k"), "keys k");
+    EXPECT_EQ(partitions("SELECT rank() OVER (PARTITION BY u.name ORDER BY u.qty) FROM u WHERE u.k = t.k AND t.id = u.id"), "keys name k id");
+    // A column it partitions by already isn't added again.
+    EXPECT_EQ(partitions("SELECT rank() OVER (PARTITION BY u.k ORDER BY u.qty) FROM u WHERE u.k = t.k"), "keys k");
+    EXPECT_EQ(partitions("SELECT rank() OVER (ORDER BY u.qty) FROM u WHERE u.k = t.k AND u.id <> t.id"), "domain k id");
+    EXPECT_EQ(partitions("SELECT rank() OVER (ORDER BY t.id) FROM u WHERE u.k = t.k"), "domain k id");
+    // The same term beside the key, with no window computed.
+    EXPECT_EQ(partitions("SELECT u.qty FROM u WHERE u.k = t.k AND u.id <> t.id"), "keys");
+    EXPECT_EQ(partitions("SELECT u.qty FROM u WHERE u.k = t.k AND u.id <> t.id WINDOW w AS (ORDER BY u.id, t.id)"), "keys");
+    EXPECT_EQ(partitions("SELECT u.qty FROM u WHERE u.k = t.k AND u.id <> t.id ORDER BY rank() OVER (ORDER BY u.id)"), "keys");
+    // A window of a query inside is that query's own.
+    EXPECT_EQ(partitions("SELECT q.r FROM (SELECT u.k, rank() OVER (ORDER BY u.qty) AS r FROM u) q WHERE q.k = t.k"), "keys");
+}
+
+// A key between two types can meet several inner values with one outer value, and a
+// window partitioned by the inner column would take that outer row's rows apart.
+TEST_F(WindowPlanTest, CorrelatedKeysOfTwoTypes) {
+    const auto count = [&](const std::string& key) { return EveryWay("SELECT (SELECT DISTINCT count(*) OVER () FROM inner_keys i WHERE " + key + ") AS c FROM outer_keys o ORDER BY o.id"); };
+    EXPECT_EQ(count("i.b = o.f"), "2 2 2 NULL NULL NULL");
+    EXPECT_EQ(count("o.f = i.n"), "2 2 2 NULL NULL 1");
+    EXPECT_EQ(count("i.f = o.b"), "2 2 2 NULL NULL NULL");
+    // A numeric worked out inside a query has a numeric's name and may still be a double.
+    EXPECT_EQ(EveryWay("SELECT (SELECT DISTINCT count(*) OVER () FROM inner_keys i WHERE i.n = o.f) AS c FROM (SELECT id, f + 0 AS f FROM outer_keys) o ORDER BY o.id"), "2 2 2 NULL NULL 1");
+    // One type: the key's own column is enough, and zeros of both signs are one outer value.
+    EXPECT_EQ(count("i.b = o.b"), "1 2 2 NULL NULL 2");
+    EXPECT_EQ(count("i.n = o.n"), "1 2 2 NULL NULL 1");
+    // A NaN key meets nothing here, as in any join of this build; Postgres has 1 for the fourth.
+    EXPECT_EQ(count("i.f = o.f"), "2 2 2 NULL NULL 2");
+    // Through the domain a NaN, a NULL and the two zeros are one outer value each.
+    EXPECT_EQ(count("i.v > 2 AND (o.f IS NULL OR o.f <> 0)"), "6 NULL NULL 6 6 6");
+
+    const auto domain = [&](const std::string& key) { return test::DumpPlan(*PlanOf("SELECT 2 IN (SELECT count(*) OVER () FROM inner_keys i WHERE " + key + ") FROM outer_keys o")).find("*domain*") != std::string::npos; };
+    EXPECT_TRUE(domain("i.b = o.f"));
+    EXPECT_TRUE(domain("i.n = o.f"));
+    EXPECT_TRUE(domain("i.id = o.b"));
+    EXPECT_FALSE(domain("i.b = o.b"));
+    EXPECT_FALSE(domain("i.f = o.f"));
+    EXPECT_FALSE(domain("i.n = o.n"));
+    // Without a window such a key plans as it did.
+    EXPECT_EQ(test::DumpPlan(*PlanOf("SELECT 2 IN (SELECT i.v FROM inner_keys i WHERE i.b = o.f) FROM outer_keys o")).find("*domain*"), std::string::npos);
+}
+
+// One group for each outer row, its value worked out in the query around it, where a
+// window would see every outer row's group: refused wherever such a subquery stands.
+TEST_F(WindowPlanTest, WindowsOverOneCorrelatedGroup) {
+    const std::string refused = "0A000 a window function in a correlated one-group subquery isn't supported yet";
+    const std::string sum = "(SELECT sum(sum(u.qty)) OVER () FROM u WHERE u.k = t.k)";
+    for (const std::string sql : {
+             "SELECT " + sum + " FROM t",
+             "SELECT 1 + CASE WHEN t.id > 3 THEN " + sum + " END FROM t",
+             "SELECT id FROM t WHERE id < " + sum,
+             "SELECT id FROM t WHERE k IN " + sum,
+             "SELECT id FROM t WHERE k <= ALL " + sum,
+             "SELECT k FROM t GROUP BY k HAVING count(*) < " + sum,
+             "SELECT t.id FROM t JOIN w ON w.k = t.k AND t.id < " + sum,
+             "SELECT t.id FROM t LEFT JOIN w ON w.k = t.k WHERE t.id < " + sum,
+             "SELECT id FROM t ORDER BY " + sum,
+             "SELECT sum(" + sum + ") FROM t",
+             "SELECT sum(" + sum + ") OVER () FROM t",
+             "SELECT rank() OVER (PARTITION BY t.id ORDER BY " + sum + ") FROM t",
+             std::string("SELECT (SELECT rank() OVER (ORDER BY sum(u.qty)) FROM u WHERE u.k < t.k) FROM t"),
+             std::string("SELECT (SELECT rank() OVER () FROM u WHERE u.k = t.k HAVING true) FROM t"),
+             std::string("SELECT (SELECT 1 + CASE WHEN max(u.qty) > 3 THEN rank() OVER () END FROM u WHERE u.k = t.k) FROM t"),
+             std::string("SELECT (SELECT rank() OVER () + count(*) FROM u WHERE u.k = t.k ORDER BY rank() OVER ()) FROM t"),
+         }) {
+        EXPECT_EQ(ErrorOf(sql), refused) << sql;
+    }
+    // A definition no call uses is no window, whatever it holds.
+    EXPECT_EQ(EveryWay("SELECT (SELECT sum(u.qty) FROM u WHERE u.k = t.k WINDOW w AS (ORDER BY count(*), t.id)) AS s FROM t ORDER BY t.id"), "9 9 11 11 10 NULL 10 6 NULL 12 11 6");
+    // The refusals there already come first, in one subquery and among several.
+    EXPECT_EQ(ErrorOf("SELECT (SELECT sum(sum(u.qty)) OVER () FROM u WHERE u.k = t.k LIMIT 1) FROM t"), "0A000 a correlated subquery with LIMIT isn't supported yet");
+    EXPECT_EQ(ErrorOf("SELECT (SELECT sum(sum(u.qty)) OVER () + (SELECT 1) FROM u WHERE u.k = t.k) FROM t"), "0A000 a subquery in an expression isn't supported yet");
+    EXPECT_EQ(ErrorOf("SELECT " + sum + ", (SELECT max(u.qty) + (SELECT 1) FROM u WHERE u.k = t.k) FROM t"), "0A000 a subquery in an expression isn't supported yet");
+    EXPECT_EQ(ErrorOf("SELECT " + sum + ", (SELECT u.qty FROM u WHERE u.k = t.k LIMIT 1) FROM t"), "0A000 a correlated subquery with LIMIT isn't supported yet");
+    EXPECT_EQ(ErrorOf("SELECT " + sum + ", (SELECT max(r) FROM (SELECT rank() OVER (ORDER BY u.qty) AS r FROM u WHERE u.k = t.k) s) FROM t"), "0A000 a reference two or more query levels out isn't supported yet");
+    // Not correlated, one group is an ordinary query.
+    EXPECT_EQ(EveryWay("SELECT (SELECT sum(sum(u.qty)) OVER () FROM u) AS s FROM t WHERE t.id < 3"), "50 50");
+}
+
+// A window that only sorts one group's one row, or stands where EXISTS never reads it,
+// changes nothing: each query answers as it does without that window.
+TEST_F(WindowPlanTest, WindowsOneCorrelatedGroupNeverReads) {
+    const std::string sorted = "(SELECT sum(u.qty) FROM u WHERE u.k = t.k ORDER BY rank() OVER (ORDER BY count(*), sum(u.qty)))";
+    const std::string kept = "(SELECT sum(u.qty) FROM u WHERE u.k = t.k HAVING count(*) > 1 ORDER BY max(count(*)) OVER ())";
+    // A LEFT join under the WHERE first of all: a term it can't place there used to crash.
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t LEFT JOIN w ON w.k = t.k WHERE t.id < " + sorted + " ORDER BY t.id"), "1 2 3 3 4 4 5 7 10");
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t LEFT JOIN w ON w.k = t.k WHERE t.id < " + kept + " OR w.k IS NULL ORDER BY t.id"), "1 2 3 3 4 4 5 6 7 9");
+    EXPECT_EQ(EveryWay("SELECT " + sorted + " AS x FROM t ORDER BY t.id"), "9 9 11 11 10 NULL 10 6 NULL 12 11 6");
+    EXPECT_EQ(EveryWay("SELECT " + kept + " AS x FROM t ORDER BY t.id"), "9 9 11 11 10 NULL 10 NULL NULL NULL 11 NULL");
+    EXPECT_EQ(EveryWay("SELECT 1 + CASE WHEN t.id > 3 THEN " + sorted + " END AS x FROM t ORDER BY t.id"), "NULL NULL NULL 12 11 NULL 11 7 NULL 13 12 7");
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE id < " + sorted + " ORDER BY id"), "1 2 3 4 5 7 10");
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE k + 5 IN " + sorted + " ORDER BY id"), "");
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE k <= ALL " + sorted + " ORDER BY id"), "1 2 3 4 5 7 8 10 11 12");
+    EXPECT_EQ(EveryWay("SELECT k FROM t GROUP BY k HAVING count(*) < " + sorted + " ORDER BY k"), "1 2 3 4 5");
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t JOIN w ON w.k = t.k AND t.id < " + sorted + " ORDER BY t.id"), "1 2 3 3 4 4 10");
+    EXPECT_EQ(EveryWay("SELECT id FROM t ORDER BY " + sorted + ", id"), "8 12 1 2 5 7 3 4 11 10 6 9");
+    EXPECT_EQ(EveryWay("SELECT sum(" + sorted + ") AS s FROM t"), "95");
+    EXPECT_EQ(EveryWay("SELECT sum(" + sorted + ") OVER (ORDER BY id) AS s FROM t ORDER BY id"), "9 18 29 40 50 50 60 66 66 78 89 95");
+    // No key, so its one group comes through the domain join.
+    EXPECT_EQ(EveryWay("SELECT (SELECT count(*) FROM u WHERE u.k < t.k ORDER BY row_number() OVER (ORDER BY count(*))) AS x FROM t ORDER BY t.id"), "0 0 2 2 4 0 4 6 0 7 2 6");
+
+    // EXISTS over one group is true, but for what HAVING drops.
+    const std::string one = "EXISTS (SELECT sum(sum(u.qty)) OVER () FROM u WHERE u.k = t.k)";
+    const std::string some = "EXISTS (SELECT rank() OVER (ORDER BY max(u.qty)) FROM u WHERE u.k = t.k HAVING count(*) > 1)";
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t LEFT JOIN w ON w.k = t.k WHERE " + one + " AND w.k IS NULL ORDER BY t.id"), "5 6 7 9");
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t LEFT JOIN w ON w.k = t.k WHERE NOT " + some + " ORDER BY t.id"), "6 8 9 10 12");
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t LEFT JOIN w ON w.k = t.k WHERE " + some + " OR w.k IS NULL ORDER BY t.id"), "1 2 3 3 4 4 5 6 7 9 11 11");
+    EXPECT_EQ(EveryWay("SELECT " + one + " AS x FROM t ORDER BY t.id"), "1 1 1 1 1 1 1 1 1 1 1 1");
+    EXPECT_EQ(EveryWay("SELECT " + some + " AS x FROM t ORDER BY t.id"), "1 1 1 1 1 0 1 0 0 0 1 0");
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE " + some + " ORDER BY id"), "1 2 3 4 5 7 11");
+    EXPECT_EQ(EveryWay("SELECT id FROM t WHERE NOT " + one + " ORDER BY id"), "");
+    EXPECT_EQ(EveryWay("SELECT k FROM t GROUP BY k HAVING " + some + " ORDER BY k"), "1 2 3");
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t JOIN w ON w.k = t.k AND " + some + " ORDER BY t.id"), "1 2 3 3 4 4 11 11");
+    EXPECT_EQ(EveryWay("SELECT id FROM t ORDER BY " + some + ", id"), "6 8 9 10 12 1 2 3 4 5 7 11");
+    EXPECT_EQ(EveryWay("SELECT sum(CASE WHEN " + some + " THEN id END) AS s FROM t"), "33");
+    EXPECT_EQ(EveryWay("SELECT count(CASE WHEN " + some + " THEN 1 END) OVER (ORDER BY id) AS s FROM t ORDER BY id"), "1 2 3 4 5 5 6 6 6 6 7 7");
+    EXPECT_EQ(EveryWay("SELECT EXISTS (SELECT rank() OVER () FROM u WHERE u.k < t.k HAVING count(*) > 2 ORDER BY rank() OVER ()) AS x FROM t ORDER BY t.id"), "0 0 0 0 1 0 1 1 0 1 0 1");
+
+    // Each inside the other.
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t LEFT JOIN w ON w.k = t.k WHERE t.id < (SELECT sum(u.qty) FROM u WHERE u.k = t.k AND EXISTS (SELECT sum(count(*)) OVER () FROM v WHERE v.k = u.k HAVING count(*) > 1) ORDER BY rank() OVER ()) ORDER BY t.id"), "1 2 3 3 4 4");
+    EXPECT_EQ(EveryWay("SELECT t.id FROM t LEFT JOIN w ON w.k = t.k WHERE EXISTS (SELECT sum(count(*)) OVER () FROM u WHERE u.k = t.k AND u.qty > (SELECT count(*) FROM v WHERE v.k = u.k ORDER BY rank() OVER (ORDER BY count(*))) HAVING count(*) > 1) ORDER BY t.id"), "1 2");
+    // What they read is still checked: a column of no group.
+    EXPECT_EQ(ErrorOf("SELECT EXISTS (SELECT rank() OVER (ORDER BY u.qty), count(*) FROM u WHERE u.k = t.k) FROM t"), Ungrouped("u.qty"));
 }
 
 // ---- With the rest of a query ----

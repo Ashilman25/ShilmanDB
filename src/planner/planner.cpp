@@ -73,6 +73,11 @@ bool CteScope::IsFuture(const std::string& name) const {
     return false;
 }
 
+size_t SlotIndex(int slot) {
+    if (slot < 0) throw DatabaseException(sqlstate::kInternalError, "a term among the joins reads outside its level");
+    return static_cast<size_t>(slot);
+}
+
 // Each column adds its slot, or kOutsideLevel when it's an enclosing query's. A subquery or
 // a window call adds kOutsideLevel for its result, plus the slot of each column of this level it reads.
 void CollectTableIndices(const Expression* expr, const ScanColumns& ids, std::unordered_set<int>& indices) {
@@ -502,7 +507,7 @@ OrderRules BuildOrderRules(const WrittenJoins& w, const std::vector<LevelJoin>& 
         for (const SpecialJoin& special : rules.special) {
             if (refs.find(special.slot) == refs.end()) continue;
             for (const int s : refs) {
-                const auto at = static_cast<size_t>(s);
+                const size_t at = SlotIndex(s);
                 const bool needed = std::find(special.needs.begin(), special.needs.end(), s) != special.needs.end();
                 // Only an inner slot written after the padded one; the written order always passes.
                 if (s == special.slot || needed || w.step[at] != JoinType::INNER) continue;
@@ -1527,6 +1532,10 @@ void PullCorrelatedTerms(SelectStatement& stmt, PulledTerms& pulled, const ScanC
     }
     for (const auto& [id, name] : inner) pulled.inner_ids.push_back(id);
     stmt.order_by.clear();
+    // Each outer row's rows are a partition of their own.
+    std::vector<const ColumnRef*> keyed;
+    for (const auto& key : pulled.keys) keyed.push_back(static_cast<const ColumnRef*>(static_cast<const BinaryOp&>(*key).right.get()));
+    PartitionAlsoBy(stmt, keyed);
 
     const auto column = [](const std::pair<uint32_t, std::string>& c) {
         auto ref = std::make_unique<ColumnRef>();
@@ -1591,31 +1600,33 @@ struct OuterColumn {
     std::string type_name;
 };
 
+// The column of a level's items with this id, its type as that level has it.
+OuterColumn ColumnOf(const std::vector<ScopeItem>& level, uint32_t id) {
+    for (const ScopeItem& item : level) {
+        const auto& columns = item.columns.GetColumns();
+        for (size_t c = 0; c < columns.size(); ++c) {
+            if (columns[c].id == id) return OuterColumn{columns[c], c < item.type_names.size() ? item.type_names[c] : PostgresTypeName(columns[c].type)};
+        }
+
+        for (const MergedColumn& m : item.merged) {
+            if (m.id != id) continue;
+            Column column(m.name, m.type != TypeId::INVALID ? m.type : TypeId::VARCHAR, true);
+            column.id = m.id;
+            return OuterColumn{std::move(column), m.type_name};
+        }
+    }
+    throw DatabaseException(sqlstate::kInternalError, "a correlated column isn't in the level around its subquery");
+}
+
 // The columns of the level around a subquery its own level reads, each once, in the
 // order they're read; their types as that level has them.
 std::vector<OuterColumn> DomainColumns(const SelectStatement& stmt, const std::vector<ScopeItem>& around) {
     std::vector<OuterColumn> out;
-    const auto find = [&](uint32_t id) {
-        for (const ScopeItem& item : around) {
-            const auto& columns = item.columns.GetColumns();
-            for (size_t c = 0; c < columns.size(); ++c) {
-                if (columns[c].id == id) return OuterColumn{columns[c], c < item.type_names.size() ? item.type_names[c] : PostgresTypeName(columns[c].type)};
-            }
-
-            for (const MergedColumn& m : item.merged) {
-                if (m.id != id) continue;
-                Column column(m.name, m.type != TypeId::INVALID ? m.type : TypeId::VARCHAR, true);
-                column.id = m.id;
-                return OuterColumn{std::move(column), m.type_name};
-            }
-        }
-        throw DatabaseException(sqlstate::kInternalError, "a correlated column isn't in the level around its subquery");
-    };
     for (const Expression* part : LevelExpressions(stmt)) {
         if (part == nullptr) continue;
         ForEachColumnRef(*part, [&](const ColumnRef& col, uint32_t depth) {
             if (depth != 0 || col.outer_level != 1) return;
-            if (std::none_of(out.begin(), out.end(), [&](const OuterColumn& c) { return c.column.id == col.column_id; })) out.push_back(find(col.column_id));
+            if (std::none_of(out.begin(), out.end(), [&](const OuterColumn& c) { return c.column.id == col.column_id; })) out.push_back(ColumnOf(around, col.column_id));
         });
     }
     return out;
@@ -1796,6 +1807,16 @@ void JoinDomain(SelectStatement& stmt, PulledTerms& pulled, const std::vector<Ou
     for (JoinClause& join : stmt.joins) ForEachLevelColumn(join.on_condition.get(), read_domain);
     for (auto& key : stmt.group_by) ForEachLevelColumn(key.get(), read_domain);
     for (auto& key : stmt.distinct_on) ForEachLevelColumn(key.get(), read_domain);
+
+    // Each outer value's rows are a partition of their own.
+    std::vector<ColumnRef> values(domain.GetColumnCount());
+    std::vector<const ColumnRef*> partitions;
+    for (uint32_t c = 0; c < domain.GetColumnCount(); ++c) {
+        values[c].column_name = domain.GetColumn(c).name;
+        values[c].column_id = domain.GetColumn(c).id;
+        partitions.push_back(&values[c]);
+    }
+    PartitionAlsoBy(stmt, partitions);
 }
 
 // The AND-separated terms of expr, in order, left in place.
@@ -1806,6 +1827,33 @@ std::vector<const Expression*> AndTerms(const Expression* expr) {
     std::vector<const Expression*> out = AndTerms(bin->left.get());
     for (const Expression* term : AndTerms(bin->right.get())) out.push_back(term);
     return out;
+}
+
+// True when both columns compare as one type, so inner values equal to one outer value
+// are equal to each other. A numeric worked out inside the query may be a double here.
+bool CompareAsOneType(const OuterColumn& a, const OuterColumn& b) {
+    if (a.column.type != b.column.type || a.type_name != b.type_name) return false;
+    const auto stored = [](const OuterColumn& c) { return c.column.storage_type.id == ColumnTypeId::NUMERIC; };
+    return a.column.type != TypeId::DECIMAL || a.type_name == "double precision" || (stored(a) && stored(b));
+}
+
+// True when a level with a window has a correlation key between two types: one outer value can
+// equal several inner ones (2^53 and 2^53 + 1 are one double), which a partition would split.
+bool KeysNeedDomain(const SelectStatement& stmt, const std::vector<ScopeItem>& scope, const std::vector<ScopeItem>& around) {
+    if (std::none_of(stmt.select_list.begin(), stmt.select_list.end(), [](const SelectItem& item) { return HoldsWindow(item.expr.get()); })) return false;
+    std::vector<const Expression*> terms = AndTerms(stmt.where_clause.get());
+    for (size_t j = 0; j < stmt.joins.size(); ++j) {
+        if (!PullsFromOn(stmt, j)) continue;
+        for (const Expression* term : AndTerms(stmt.joins[j].on_condition.get())) terms.push_back(term);
+    }
+    return std::any_of(terms.begin(), terms.end(), [&](const Expression* term) {
+        if (!IsCorrelationKey(*term)) return false;
+        const auto& eq = static_cast<const BinaryOp&>(*term);
+        const auto* inner = static_cast<const ColumnRef*>(eq.left.get());
+        const auto* outer = static_cast<const ColumnRef*>(eq.right.get());
+        if (inner->outer_level != 0) std::swap(inner, outer);
+        return !CompareAsOneType(ColumnOf(scope, inner->column_id), ColumnOf(around, outer->column_id));
+    });
 }
 
 // Every expression a SELECT's own level holds; FROM items are levels of their own.
@@ -1827,13 +1875,13 @@ std::vector<const Expression*> LevelExpressions(const SelectStatement& stmt) {
 // longest first. FROM items are levels of their own, checked when they're planned.
 void RefuseCorrelatedSubqueries(const SelectStatement& stmt) {
     std::string refusal;
-    bool by_equalities = true;
+    int order = 0;
     for (const Expression* part : LevelExpressions(stmt)) {
         ForEachSubquery(part, [&](const SubqueryExpr& sub) {
             const Correlation correlation = CorrelationOf(sub);
-            if (correlation.refusal.empty() || (!refusal.empty() && (by_equalities || !correlation.by_equalities))) return;
+            if (correlation.refusal.empty() || (!refusal.empty() && order <= correlation.refusal_order)) return;
             refusal = correlation.refusal;
-            by_equalities = correlation.by_equalities;
+            order = correlation.refusal_order;
         });
     }
 
@@ -2475,6 +2523,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     int domain_slot = -1;
     std::vector<OuterColumn> domain_outer;
     Schema domain_columns;
+    if (pull != nullptr && !pull->domain && !enclosing.empty()) pull->domain = KeysNeedDomain(stmt, scope, *enclosing.front());
     if (pull != nullptr && pull->domain) {
         pull->buffer_id = next_id++;
         domain_outer = DomainColumns(stmt, enclosing.empty() ? std::vector<ScopeItem>{} : *enclosing.front());
@@ -2552,8 +2601,8 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
             std::unique_ptr<QueryStatement> query = std::move(found->second);
             written_subqueries_.erase(found);
             if (exists) SimplifyExistsQuery(*query);
-            // Through the domain join: as many outer values as the columns it reads have.
-            if (pulled != nullptr && pulled->domain) {
+            // If it goes through the domain join: as many outer values as the columns it reads have.
+            if (pulled != nullptr) {
                 double values = 1.0;
                 std::unordered_set<uint32_t> seen_ids;
                 ForEachColumnRef(sub, [&](const ColumnRef& col, uint32_t depth) {
@@ -2689,7 +2738,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
         const size_t deadline = found != deadline_of.end() ? found->second : std::numeric_limits<size_t>::max();
         long last = -1;
         for (const int r : refs) {
-            for (const size_t p : written.pads[static_cast<size_t>(r)]) {
+            for (const size_t p : written.pads[SlotIndex(r)]) {
                 if (p <= deadline) last = std::max(last, step_of_written[p]);
             }
         }
@@ -2739,11 +2788,14 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
         AddEquiPair(edges, ids.SlotOf(a), name(a), ids.SlotOf(b), name(b));
     };
 
+    // Two slots a term reads are tied in the search; both have to be this level's.
+    const auto tie = [&](int a, int b) { AddConnection(edges, static_cast<int>(SlotIndex(a)), static_cast<int>(SlotIndex(b))); };
+
     // A term reading exactly two tables ties them; an equality also counts.
     // One reading three or more is no edge: it waits until all are joined.
     const auto add_join_term = [&](const Expression* term, const std::unordered_set<int>& refs) {
         if (refs.size() != 2) return;
-        AddConnection(edges, *refs.begin(), *std::next(refs.begin()));
+        tie(*refs.begin(), *std::next(refs.begin()));
         if (const auto cols = CrossSlotEquality(term, ids)) add_equality(*cols->first, *cols->second);
     };
 
@@ -2857,7 +2909,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
             std::unordered_set<int> refs;
             CollectTableIndices(term.get(), ids, refs);
             for (const int r : refs) {
-                if (r != right) AddConnection(edges, right, r);
+                if (r != right) tie(right, r);
             }
             const auto cols = CrossSlotEquality(term.get(), ids);
             if (cols && (ids.SlotOf(*cols->first) == right || ids.SlotOf(*cols->second) == right)) add_equality(*cols->first, *cols->second);
@@ -2902,7 +2954,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
         std::vector<int> tied(refs.begin(), refs.end());
         std::sort(tied.begin(), tied.end());
 
-        for (const int r : tied) AddConnection(edges, r, static_cast<int>(s));
+        for (const int r : tied) tie(r, static_cast<int>(s));
         for (const Expression* term : AndTerms(on)) {
             const auto* eq = dynamic_cast<const BinaryOp*>(term);
             const auto* x = eq != nullptr && eq->op == BinaryOp::Op::EQ ? dynamic_cast<const ColumnRef*>(eq->left.get()) : nullptr;

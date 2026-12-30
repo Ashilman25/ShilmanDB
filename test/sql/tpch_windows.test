@@ -1,0 +1,54 @@
+# Ten window queries over SF=0.01's TPC-H tables (bench/tpch_data/sf0.01/): a top 3, running
+# and whole sums, ranks and a lag, from many small partitions to one partition of every row.
+# Each adds its rows up into one, so every value a window gives decides the answer.
+tables tpch_sf0.01
+
+query u w01 top3 per customer
+SELECT count(*) AS n, sum(o_totalprice) AS s FROM (SELECT o_totalprice, row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate DESC, o_orderkey DESC) AS rn FROM orders) t WHERE rn <= 3
+---- 2
+2998|418079996.49
+
+query u w02 running per order
+SELECT count(*) AS n, sum(r) AS s FROM (SELECT sum(l_extendedprice) OVER (PARTITION BY l_orderkey ORDER BY l_linenumber) AS r FROM lineitem) t
+---- 2
+60175|6475233622.52
+
+query u w03 share of part
+SELECT count(*) AS n, sum(total) AS s FROM (SELECT sum(l_extendedprice) OVER (PARTITION BY l_partkey) AS total FROM lineitem) t
+---- 2
+60175|66985666411.02
+
+query u w05 lag
+SELECT count(p) AS n, sum(p) AS s FROM (SELECT lag(o_totalprice) OVER (PARTITION BY o_custkey ORDER BY o_orderdate, o_orderkey) AS p FROM orders) t
+---- 2
+14000|1984543120.96
+
+query u w06 rank 4 partitions
+SELECT count(*) AS n, sum(r) AS s FROM (SELECT rank() OVER (PARTITION BY l_returnflag, l_linestatus ORDER BY l_shipdate) AS r FROM lineitem) t
+---- 2
+60175|672690412
+
+query u w07 running all
+SELECT count(*) AS n, sum(r) AS s FROM (SELECT sum(o_totalprice) OVER (ORDER BY o_orderdate, o_orderkey) AS r FROM orders) t
+---- 2
+15000|16014322591757.10
+
+query u w08 row number all
+SELECT count(*) AS n, sum(rn * l_linenumber) AS s FROM (SELECT l_linenumber, row_number() OVER (ORDER BY l_extendedprice DESC, l_orderkey, l_linenumber) AS rn FROM lineitem) t
+---- 2
+60175|5455744017
+
+query u w09 rank over groups
+SELECT count(*) AS n, sum(spend) AS s FROM (SELECT sum(o_totalprice) AS spend, rank() OVER (PARTITION BY c_nationkey ORDER BY sum(o_totalprice) DESC, c_custkey) AS r FROM customer JOIN orders ON o_custkey = c_custkey GROUP BY c_nationkey, c_custkey) t WHERE r <= 3
+---- 2
+75|292968813.85
+
+query u w10 running by day
+SELECT count(*) AS n, sum(r) AS s FROM (SELECT sum(sum(o_totalprice)) OVER (ORDER BY o_orderdate) AS r FROM orders GROUP BY o_orderdate) t
+---- 2
+2401|2559408599415.21
+
+query u w11 two windows
+SELECT count(*) AS n, sum(a) AS s, sum(b) AS s2 FROM (SELECT sum(l_quantity) OVER (PARTITION BY l_partkey) AS a, sum(l_quantity) OVER (PARTITION BY l_suppkey) AS b FROM lineitem) t
+---- 3
+60175|47787853.00|925892756.00

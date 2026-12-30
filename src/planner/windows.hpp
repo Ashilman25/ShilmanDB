@@ -20,6 +20,10 @@ struct LevelWindows {
 // computed only where it's used. input: what the windows' rows hold.
 void ExtractWindows(std::unique_ptr<Expression>& expr, LevelWindows& windows, const Schema& input, uint32_t& next_id);
 
+// Partitions every window call of stmt's select list, sort keys and DISTINCT ON by columns
+// too, so each sees the rows of one outer row only.
+void PartitionAlsoBy(SelectStatement& stmt, const std::vector<const ColumnRef*>& columns);
+
 // Stacks the nodes computing windows above input, in the order the calls were written.
 // Calls with the same partitions share one when one's ORDER BY starts the other's.
 [[nodiscard]] std::unique_ptr<PlanNode> AttachWindows(std::unique_ptr<PlanNode> input, LevelWindows windows);

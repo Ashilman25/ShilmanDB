@@ -980,13 +980,12 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
 
     const auto waits = [&] {
         out.refusal = "a subquery in an expression isn't supported yet";
-        out.by_equalities = false;
+        out.refusal_order = 1;
         return out;
     };
 
     const auto domain = [&] {
         out.domain = true;
-        out.by_equalities = false;
         return out;
     };
 
@@ -1016,6 +1015,14 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
         bool nested = HoldsSubquery(select.having.get());
         for (const SelectItem& item : select.select_list) nested = nested || HoldsSubquery(item.expr.get());
         if (nested) return waits();
+    }
+    // A window among one group's outputs would see every outer row's group. One in its ORDER BY
+    // sorts a single row, and EXISTS reads no output, so those change nothing.
+    const bool windows = std::any_of(select.select_list.begin(), select.select_list.end(), [](const SelectItem& item) { return HoldsWindow(item.expr.get()); });
+    if (out.shape == CorrelatedShape::AGGREGATED && windows && subquery.kind != Kind::EXISTS) {
+        out.refusal = "a window function in a correlated one-group subquery isn't supported yet";
+        out.refusal_order = 2;
+        return out;
     }
     if (!query->with.empty()) return domain();
 
@@ -1055,6 +1062,8 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
         (IsCorrelationKey(*term) ? keyed : residual) = true;
     }
     if (!keyed) return domain();
+    // A residual filters above the level, after its windows; below them only the domain join can.
+    if (residual && windows) return domain();
 
     // Its kind decides what a residual or an aggregate allows.
     const bool scalar = subquery.kind == Kind::SCALAR;

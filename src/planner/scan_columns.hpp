@@ -1,5 +1,6 @@
 #pragma once
 #include "parser/ast.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
@@ -11,6 +12,10 @@ namespace shilmandb {
 // What CollectTableIndices adds for anything read from outside the level:
 // an enclosing query's column, a subquery's result or a window call's.
 constexpr int kOutsideLevel = -1;
+
+// A slot a term reads, as an index. Terms placed among the joins read their own level only,
+// so kOutsideLevel here means one that should have been rewritten first.
+[[nodiscard]] size_t SlotIndex(int slot);
 
 // Where each FROM item's column ids point: their slot and their column in its table.
 struct ScanColumns {

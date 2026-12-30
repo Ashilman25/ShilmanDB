@@ -80,6 +80,50 @@ bool SameSort(const WindowDef& a, const WindowDef& b) {
     });
 }
 
+// Adds columns to the partition keys of each window call in expr at its own level.
+void AddPartitions(Expression* expr, const std::vector<const ColumnRef*>& columns) {
+    if (expr == nullptr) return;
+    switch (expr->type) {
+        case ExprType::WINDOW: {
+            // No window sits inside another's parts.
+            auto& keys = static_cast<WindowCall&>(*expr).def.partition_by;
+            for (const ColumnRef* column : columns) {
+                const bool there = std::any_of(keys.begin(), keys.end(), [&](const auto& key) { return ExpressionEquals(key.get(), column); });
+                if (!there) keys.push_back(ReferTo(column->column_name, column->column_id));
+            }
+            return;
+        }
+        case ExprType::BINARY_OP:
+            AddPartitions(static_cast<BinaryOp&>(*expr).left.get(), columns);
+            AddPartitions(static_cast<BinaryOp&>(*expr).right.get(), columns);
+            return;
+        case ExprType::UNARY_OP:
+            AddPartitions(static_cast<UnaryOp&>(*expr).operand.get(), columns);
+            return;
+        case ExprType::IS_NULL:
+            AddPartitions(static_cast<NullTest&>(*expr).operand.get(), columns);
+            return;
+        case ExprType::CASE: {
+            auto& ce = static_cast<CaseExpression&>(*expr);
+            for (auto& [cond, result] : ce.when_clauses) {
+                AddPartitions(cond.get(), columns);
+                AddPartitions(result.get(), columns);
+            }
+            AddPartitions(ce.else_clause.get(), columns);
+            return;
+        }
+        case ExprType::SUBQUERY:
+            // Its query's windows are that query's own.
+            AddPartitions(static_cast<SubqueryExpr&>(*expr).lhs.get(), columns);
+            return;
+        case ExprType::AGGREGATE:
+        case ExprType::COLUMN_REF:
+        case ExprType::LITERAL:
+        case ExprType::STAR:
+            return;
+    }
+}
+
 // Calls one node computes, and the one of them with the longest ORDER BY.
 struct SharedSort {
     std::vector<size_t> calls;
@@ -142,6 +186,12 @@ void ExtractWindows(std::unique_ptr<Expression>& expr, LevelWindows& windows, co
         case ExprType::STAR:
             return;
     }
+}
+
+void PartitionAlsoBy(SelectStatement& stmt, const std::vector<const ColumnRef*>& columns) {
+    for (SelectItem& item : stmt.select_list) AddPartitions(item.expr.get(), columns);
+    for (OrderByItem& item : stmt.order_by) AddPartitions(item.expr.get(), columns);
+    for (auto& expr : stmt.distinct_on) AddPartitions(expr.get(), columns);
 }
 
 std::unique_ptr<PlanNode> AttachWindows(std::unique_ptr<PlanNode> input, LevelWindows windows) {
