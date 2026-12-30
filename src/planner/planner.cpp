@@ -3,6 +3,7 @@
 #include "planner/index_selector.hpp"
 #include "planner/cost_model.hpp"
 #include "planner/expression_binder.hpp"
+#include "planner/expression_types.hpp"
 #include "planner/column_usage.hpp"
 #include "planner/or_factoring.hpp"
 #include "planner/outer_joins.hpp"
@@ -13,6 +14,7 @@
 #include "planner/scan_columns.hpp"
 #include "planner/subqueries.hpp"
 #include "planner/type_unify.hpp"
+#include "planner/windows.hpp"
 #include "common/exception.hpp"
 #include "types/value.hpp"
 #include <algorithm>
@@ -515,8 +517,6 @@ OrderRules BuildOrderRules(const WrittenJoins& w, const std::vector<LevelJoin>& 
     return rules;
 }
 
-auto ResolveExprType(const Expression* expr, const Schema& schema) -> TypeId;
-
 // True for a FULL join's merged column: a new one, neither side's own.
 bool IsFullMerge(const MergedColumn& m) { return m.id != m.left_id && m.id != m.right_id; }
 
@@ -592,12 +592,18 @@ std::unique_ptr<PlanNode> KeepDomainValues(std::unique_ptr<PlanNode> join, const
     return projection;
 }
 
+// Which parts of an expression FirstColumn looks in, beside the plain ones.
+struct LookIn {
+    bool window_keys{true};  // what a window call's OVER holds
+    bool subqueries{true};   // a subquery's own query; its left operand always counts
+};
+
 // The first column in expr, left to right and CASE branches included, that `pick` takes.
-auto FirstColumn(const Expression* expr, const std::function<bool(const ColumnRef&)>& pick) -> const ColumnRef* {
+auto FirstColumn(const Expression* expr, const std::function<bool(const ColumnRef&)>& pick, LookIn in = {}) -> const ColumnRef* {
     if (!expr) return nullptr;
     const auto first_of = [&](std::initializer_list<const Expression*> parts) -> const ColumnRef* {
         for (const Expression* part : parts) {
-            if (const ColumnRef* col = FirstColumn(part, pick)) return col;
+            if (const ColumnRef* col = FirstColumn(part, pick, in)) return col;
         }
         return nullptr;
     };
@@ -624,6 +630,7 @@ auto FirstColumn(const Expression* expr, const std::function<bool(const ColumnRe
             return first_of({ce->else_clause.get()});
         }
         case ExprType::SUBQUERY: {
+            if (!in.subqueries) return first_of({static_cast<const SubqueryExpr*>(expr)->lhs.get()});
             // Every column inside counts: its own query's, this level's it reads, and any outer one.
             const ColumnRef* found = nullptr;
             ForEachColumnRef(*expr, [&](const ColumnRef& col, uint32_t) {
@@ -632,10 +639,13 @@ auto FirstColumn(const Expression* expr, const std::function<bool(const ColumnRe
             return found;
         }
         case ExprType::WINDOW: {
+            const auto& call = static_cast<const WindowCall&>(*expr);
             const ColumnRef* found = nullptr;
-            ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) {
-                if (found == nullptr) found = FirstColumn(part.get(), pick);
-            });
+            const auto look = [&](const std::unique_ptr<Expression>& part) {
+                if (found == nullptr) found = FirstColumn(part.get(), pick, in);
+            };
+            for (const auto& arg : call.args) look(arg);
+            if (in.window_keys) ForEachWindowKey(call.def, look);
             return found;
         }
         case ExprType::LITERAL:
@@ -789,6 +799,21 @@ std::string SetOpTypeName(PlanNode& node, uint32_t c, const SourceTypeNames& sou
         const auto* ref = dynamic_cast<const ColumnRef*>(&expr);
         return ref != nullptr ? ref->column_id : 0u;
     };
+    // A window call's: a fraction is a double, a value keeps its argument's name, an
+    // aggregate goes by the rule below, and the rest by type.
+    const auto window_name = [&](WindowFunc func, Aggregate::Func aggregate, const std::vector<std::unique_ptr<Expression>>& args) {
+        if (func == WindowFunc::PERCENT_RANK || func == WindowFunc::CUME_DIST) return std::string("double precision");
+        const bool value = func == WindowFunc::LAG || func == WindowFunc::LEAD || func == WindowFunc::FIRST_VALUE || func == WindowFunc::LAST_VALUE || func == WindowFunc::NTH_VALUE;
+        const bool extreme_or_sum = func == WindowFunc::AGGREGATE && aggregate != Aggregate::Func::COUNT;
+        const uint32_t arg = (value || extreme_or_sum) && !args.empty() ? reference(*args.front()) : 0;
+        for (auto& child : node.children) {
+            const auto position = PositionOfId(child->output_schema, arg);
+            if (!position) continue;
+            const std::string name = SetOpTypeName(*child, *position, sources);
+            if (value || name == "double precision") return name;
+        }
+        return PostgresTypeName(column.type);
+    };
     // The input column this one copies, by id; 0 when it's computed.
     uint32_t copied = column.id;
     switch (node.type) {
@@ -803,8 +828,23 @@ std::string SetOpTypeName(PlanNode& node, uint32_t c, const SourceTypeNames& sou
         }
         case PlanNodeType::SET_OP:
             return SetOpColumnName(node, c, sources);
+        case PlanNodeType::WINDOW: {
+            const auto& window = static_cast<const WindowPlanNode&>(node);
+            uint32_t at = node.children[0]->output_schema.GetColumnCount();
+            for (const WindowPlanNode::Call& call : window.calls) {
+                if (at == c) return window_name(call.func, call.aggregate, call.args);
+                at += call.flags_default ? 2 : 1;
+            }
+            break;
+        }
         case PlanNodeType::PROJECTION: {
-            copied = reference(*static_cast<const ProjectionPlanNode&>(node).expressions[c]);
+            const Expression& expr = *static_cast<const ProjectionPlanNode&>(node).expressions[c];
+            // A plan made only for names still holds its window calls.
+            if (expr.type == ExprType::WINDOW) {
+                const auto& call = static_cast<const WindowCall&>(expr);
+                return window_name(call.func, call.aggregate, call.args);
+            }
+            copied = reference(expr);
             // A computed column the planner named, such as a FULL join's merged one.
             const auto named = sources.find(column.id);
             if (copied == 0 && named != sources.end()) return named->second;
@@ -1009,14 +1049,6 @@ struct AggregateOutputs {
     std::vector<uint32_t> ids;
 };
 
-// A reference to a column the planner made, by its name and id.
-auto ReferTo(const std::string& name, uint32_t id) -> std::unique_ptr<Expression> {
-    auto ref = std::make_unique<ColumnRef>();
-    ref->column_name = name;
-    ref->column_id = id;
-    return ref;
-}
-
 // Replaces every aggregate in expr with a reference to its output column, so
 // select sum, count, etc. read the aggregate node. New outputs take ids from next_id.
 void ExtractAggregates(std::unique_ptr<Expression>& expr, AggregateOutputs& aggs, uint32_t& next_id) {
@@ -1172,158 +1204,33 @@ void ReadExpressionKeys(std::unique_ptr<Expression>& expr, const std::vector<Exp
 }
 
 // Throws Postgres's 42803 for the first column in expr still read from a FROM item:
-// it is in no GROUP BY key and no aggregate.
-void CheckGrouped(const Expression* expr, const ScanColumns& ids, const std::vector<ScopeItem>& scope) {
-    const ColumnRef* col = FirstColumn(expr, [&](const ColumnRef& c) { return ids.SlotOf(c) >= 0; });
+// it is in no GROUP BY key and no aggregate. What a subquery's query reads isn't looked
+// at: CheckSubqueriesGrouped has done that, and there a key still goes by its input column.
+void CheckGrouped(const Expression* expr, const ScanColumns& ids, const std::vector<ScopeItem>& scope, bool window_keys = true) {
+    const ColumnRef* col = FirstColumn(expr, [&](const ColumnRef& c) { return ids.SlotOf(c) >= 0; }, LookIn{window_keys, false});
     if (col == nullptr) return;
     const std::string& range = scope[static_cast<size_t>(ids.SlotOf(*col))].range_name;
     throw DatabaseException(sqlstate::kGroupingError, "column \"" + range + "." + col->column_name + "\" must appear in the GROUP BY clause or be used in an aggregate function");
 }
 
+// The WINDOW clause's definitions no call uses: each must read only what the groups have
+// (read_keys points it at their keys) or an outer query's columns, then it goes, since
+// nothing computes it.
+void DropUnusedWindows(SelectStatement& stmt, const std::function<void(std::unique_ptr<Expression>&)>& read_keys, const ScanColumns& ids, const std::vector<ScopeItem>& scope, uint32_t& next_id) {
+    AggregateOutputs unread;
+    for (NamedWindow& window : stmt.windows) {
+        ForEachWindowKey(window.def, [&](std::unique_ptr<Expression>& key) {
+            ExtractAggregates(key, unread, next_id);
+            read_keys(key);
+            CheckGrouped(key.get(), ids, scope);
+        });
+    }
+    stmt.windows.clear();
+}
+
 // True when every resolved column expr reads is a selected output's column.
 bool ReadsOnlyOutputs(const Expression* expr, const std::unordered_map<uint32_t, uint32_t>& output_of) {
     return FirstColumn(expr, [&](const ColumnRef& c) { return c.column_id != 0 && output_of.find(c.column_id) == output_of.end(); }) == nullptr;
-}
-
-TypeId WindowCallType(const WindowCall& call, const Schema& input);
-
-// An expression's result type, or INVALID when only NULL literals decide it.
-// COUNT is BIGINT.
-auto ResolveTypeOrUnknown(const Expression* expr, const Schema& schema) -> TypeId {
-    if (const auto* col = dynamic_cast<const ColumnRef*>(expr)) {
-        for (uint32_t i = 0; i < schema.GetColumnCount(); ++i) {
-            const Column& column = schema.GetColumn(i);
-            if (col->column_id != 0 ? column.id == col->column_id : column.name == col->column_name) return column.type;
-        }
-        return TypeId::INTEGER;
-    }
-    
-    if (const auto* lit = dynamic_cast<const Literal*>(expr)) {
-        return lit->value.type_;  // INVALID for NULL
-    }
-    if (const auto* agg = dynamic_cast<const Aggregate*>(expr)) {
-        switch (agg->func) {
-            case Aggregate::Func::COUNT:
-            case Aggregate::Func::SUM_COUNTS:
-                return TypeId::BIGINT;
-            case Aggregate::Func::SUM:
-                return TypeId::DECIMAL;
-            case Aggregate::Func::AVG:
-                return TypeId::DECIMAL;
-            case Aggregate::Func::MIN:
-            case Aggregate::Func::MAX:
-                return agg->arg ? ResolveTypeOrUnknown(agg->arg.get(), schema) : TypeId::INTEGER;
-        }
-    }
-    if (const auto* ce = dynamic_cast<const CaseExpression*>(expr)) {
-        if (ce->when_clauses.empty()) return TypeId::INTEGER;  // guarded by parser
-
-        // A NULL branch takes the other branches' type.
-        TypeId resolved = TypeId::INVALID;
-        TypeId first = TypeId::INVALID;
-        for (const auto& branch : ce->when_clauses) {
-            const TypeId t = ResolveTypeOrUnknown(branch.second.get(), schema);
-            if (t == TypeId::INVALID) continue;
-            if (resolved == TypeId::INVALID) {
-                resolved = first = t;
-                continue;
-            }
-            const TypeId merged = CommonType(resolved, t);
-            if (merged == TypeId::INVALID) return first;
-            resolved = merged;
-        }
-
-        if (ce->else_clause) {
-            const TypeId t = ResolveTypeOrUnknown(ce->else_clause.get(), schema);
-            if (resolved == TypeId::INVALID) {
-                resolved = t;
-            } else if (t != TypeId::INVALID) {
-                const TypeId merged = CommonType(resolved, t);
-                if (merged != TypeId::INVALID) resolved = merged;
-            }
-        }
-        return resolved;
-    }
-    if (const auto* bin = dynamic_cast<const BinaryOp*>(expr)) {
-        using Op = BinaryOp::Op;
-        switch (bin->op) {
-            case Op::EQ: case Op::NEQ: case Op::LT: case Op::GT:
-            case Op::LTE: case Op::GTE: case Op::AND: case Op::OR:
-            case Op::LIKE:
-                return TypeId::INTEGER;  // boolean result
-            case Op::ADD: case Op::SUB: case Op::MUL: case Op::DIV: {
-                auto lt = ResolveTypeOrUnknown(bin->left.get(), schema);
-                auto rt = ResolveTypeOrUnknown(bin->right.get(), schema);
-                if (lt == TypeId::INVALID) return rt;
-                if (rt == TypeId::INVALID) return lt;
-                auto merged = CommonType(lt, rt);
-                return merged == TypeId::INVALID ? lt : merged;
-            }
-        }
-    }
-    if (const auto* un = dynamic_cast<const UnaryOp*>(expr)) {
-        if (un->op == UnaryOp::Op::NOT) return TypeId::INTEGER;
-        return ResolveTypeOrUnknown(un->operand.get(), schema);
-    }
-    if (dynamic_cast<const NullTest*>(expr) != nullptr) {
-        return TypeId::INTEGER;  // boolean result
-    }
-    if (const auto* call = dynamic_cast<const WindowCall*>(expr)) return WindowCallType(*call, schema);
-    return TypeId::INTEGER;
-}
-
-// An expression's result type. When only NULL literals set it, it's VARCHAR,
-// as Postgres reads an unknown type as text.
-auto ResolveExprType(const Expression* expr, const Schema& schema) -> TypeId {
-    const TypeId type = ResolveTypeOrUnknown(expr, schema);
-    return type == TypeId::INVALID ? TypeId::VARCHAR : type;
-}
-
-// An aggregate's type: COUNT is BIGINT, SUM and AVG DECIMAL, MIN / MAX the argument's.
-TypeId AggregateType(Aggregate::Func func, const Expression* arg, const Schema& input) {
-    switch (func) {
-        case Aggregate::Func::COUNT:
-        case Aggregate::Func::SUM_COUNTS:
-            return TypeId::BIGINT;
-        case Aggregate::Func::SUM:
-        case Aggregate::Func::AVG:
-            return TypeId::DECIMAL;
-        case Aggregate::Func::MIN:
-        case Aggregate::Func::MAX:
-            return arg ? ResolveExprType(arg, input) : TypeId::INTEGER;
-    }
-    return TypeId::INTEGER;
-}
-
-// A window call's type: BIGINT for a rank, a value function's argument's (widened by a
-// default, as a CASE's results are), an aggregate's as the plain one's.
-TypeId WindowCallType(const WindowCall& call, const Schema& input) {
-    const Expression* arg = call.args.empty() ? nullptr : call.args.front().get();
-    switch (call.func) {
-        case WindowFunc::ROW_NUMBER:
-        case WindowFunc::RANK:
-        case WindowFunc::DENSE_RANK:
-            return TypeId::BIGINT;
-        case WindowFunc::PERCENT_RANK:
-        case WindowFunc::CUME_DIST:
-            return TypeId::DECIMAL;
-        case WindowFunc::NTILE:
-            return TypeId::INTEGER;
-        case WindowFunc::AGGREGATE:
-            return AggregateType(call.aggregate, arg, input);
-        case WindowFunc::LAG:
-        case WindowFunc::LEAD:
-        case WindowFunc::FIRST_VALUE:
-        case WindowFunc::LAST_VALUE:
-        case WindowFunc::NTH_VALUE:
-            break;
-    }
-    std::vector<TypeId> types;
-    for (const auto& a : call.args) types.push_back(ResolveTypeOrUnknown(a.get(), input));
-    return WindowValueType(types, TypeId::INVALID, [](TypeId value, TypeId otherwise) {
-        const TypeId common = CommonType(value, otherwise);
-        return common == TypeId::INVALID ? value : common;
-    });
 }
 
 // The column a GROUP BY key makes: a plain column copies its input column,
@@ -1549,6 +1456,15 @@ void CollectPlanReads(PlanNode* node, ReadSet& reads, std::vector<PlanNode*>& sc
         case PlanNodeType::DISTINCT_ON:
             for (const auto& e : static_cast<const DistinctOnPlanNode*>(node)->on_exprs) CollectReads(e.get(), reads);
             break;
+        case PlanNodeType::WINDOW: {
+            const auto* window = static_cast<const WindowPlanNode*>(node);
+            for (const auto& key : window->partition_by) CollectReads(key.get(), reads);
+            for (const auto& item : window->order_by) CollectReads(item.expr.get(), reads);
+            for (const auto& call : window->calls) {
+                for (const auto& arg : call.args) CollectReads(arg.get(), reads);
+            }
+            break;
+        }
         case PlanNodeType::VALUES:
             for (const auto& row : static_cast<const ValuesPlanNode*>(node)->rows) {
                 for (const auto& e : row) CollectReads(e.get(), reads);
@@ -1638,6 +1554,7 @@ void PullCorrelatedTerms(SelectStatement& stmt, PulledTerms& pulled, const ScanC
     ExtractAggregates(value, aggs, next_id);
     ExtractAggregates(stmt.having, aggs, next_id);
     CheckGrouped(value.get(), ids, scope);
+    DropUnusedWindows(stmt, [](auto&) {}, ids, scope, next_id);
     CheckGrouped(stmt.having.get(), ids, scope);
 
     pulled.value = std::move(value);
@@ -1829,6 +1746,7 @@ void JoinDomain(SelectStatement& stmt, PulledTerms& pulled, const std::vector<Ou
             CheckGrouped(stmt.select_list[i].expr.get(), ids, scope);
         }
 
+        DropUnusedWindows(stmt, [](auto&) {}, ids, scope, next_id);
         ExtractAggregates(stmt.having, aggs, next_id);
         CheckGrouped(stmt.having.get(), ids, scope);
         // The asking level reads them, so their outer columns are its own.
@@ -1878,9 +1796,6 @@ void JoinDomain(SelectStatement& stmt, PulledTerms& pulled, const std::vector<Ou
     for (JoinClause& join : stmt.joins) ForEachLevelColumn(join.on_condition.get(), read_domain);
     for (auto& key : stmt.group_by) ForEachLevelColumn(key.get(), read_domain);
     for (auto& key : stmt.distinct_on) ForEachLevelColumn(key.get(), read_domain);
-    for (NamedWindow& window : stmt.windows) {
-        ForEachWindowKey(window.def, [&](auto& key) { ForEachLevelColumn(key.get(), read_domain); });
-    }
 }
 
 // The AND-separated terms of expr, in order, left in place.
@@ -1905,12 +1820,6 @@ std::vector<const Expression*> LevelExpressions(const SelectStatement& stmt) {
         ForEachWindowKey(window.def, [&](const auto& key) { parts.push_back(key.get()); });
     }
     return parts;
-}
-
-// I read windows but don't plan them yet, so once a level's names resolve one is refused:
-// no query may answer as if its window weren't there.
-void RefuseWindows(const std::vector<const Expression*>& parts, bool window_clause = false) {
-    if (window_clause || std::any_of(parts.begin(), parts.end(), HoldsWindow)) throw DatabaseException(sqlstate::kFeatureNotSupported, "window functions aren't supported yet");
 }
 
 // Correlated subqueries plan when they read out only by equalities and terms beside
@@ -1954,11 +1863,7 @@ bool FirstOutputHoldsSubquery(const QueryStatement& query) {
 // that isn't a group key. Such a subquery works on the group rows: in the select list,
 // ORDER BY or DISTINCT ON outside an aggregate's argument, or in HAVING.
 void CheckSubqueriesGrouped(const SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
-    bool grouped = !stmt.group_by.empty() || stmt.having != nullptr;
-    for (const SelectItem& item : stmt.select_list) grouped = grouped || HasAggregate(item.expr.get());
-    for (const OrderByItem& item : stmt.order_by) grouped = grouped || HasAggregate(item.expr.get());
-    for (const auto& key : stmt.distinct_on) grouped = grouped || HasAggregate(key.get());
-    if (!grouped) return;
+    if (!IsGrouped(stmt)) return;
 
     // A key that is a plain column, named, by position or by alias.
     std::unordered_set<uint32_t> keys;
@@ -1982,11 +1887,17 @@ void CheckSubqueriesGrouped(const SelectStatement& stmt, const std::vector<Scope
     std::function<void(const Expression*)> check = [&](const Expression* expr) {
         if (expr == nullptr) return;
         switch (expr->type) {
-            case ExprType::SUBQUERY:
+            case ExprType::SUBQUERY: {
+                // Its left operand is this level's, where an aggregate's argument is row level too.
+                const Expression* lhs = static_cast<const SubqueryExpr*>(expr)->lhs.get();
+                check(lhs);
+                std::unordered_set<const ColumnRef*> operand;
+                if (lhs != nullptr) ForEachColumnRef(*lhs, [&](const ColumnRef& col, uint32_t) { operand.insert(&col); });
                 ForEachColumnRef(*expr, [&](const ColumnRef& col, uint32_t depth) {
-                    if (depth > 0 && col.outer_level == depth && keys.find(col.column_id) == keys.end()) ungrouped(col);
+                    if (depth > 0 && col.outer_level == depth && operand.count(&col) == 0 && keys.find(col.column_id) == keys.end()) ungrouped(col);
                 });
                 return;
+            }
             case ExprType::BINARY_OP: {
                 const auto* bin = static_cast<const BinaryOp*>(expr);
                 check(bin->left.get());
@@ -2019,12 +1930,14 @@ void CheckSubqueriesGrouped(const SelectStatement& stmt, const std::vector<Scope
                 return;
         }
     };
-    // In Postgres's order: the select list, then ORDER BY and DISTINCT ON, then HAVING.
+    // In Postgres's order: the select list, then ORDER BY and DISTINCT ON, then the WINDOW
+    // clause, then HAVING.
     for (const SelectItem& item : stmt.select_list) check(item.expr.get());
     for (const OrderByItem& item : stmt.order_by) {
         if (!item.output) check(item.expr.get());
     }
     for (const auto& expr : stmt.distinct_on) check(expr.get());
+    for (const NamedWindow& window : stmt.windows) ForEachWindowKey(window.def, [&](const auto& key) { check(key.get()); });
     check(stmt.having.get());
 }
 
@@ -2174,7 +2087,6 @@ auto Planner::PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> r
     const PlanSubquery plan_subquery = [&](SubqueryExpr& sub, const std::vector<ScopeItem>& level) { return ResolveSubquery(sub, level, ctes, enclosing); };
     ResolveValues(rows, outer, enclosing, plan_subquery);
     for (const auto& row : rows) {
-        for (const auto& cell : row) RefuseWindows({cell.get()});
         if (names_only_ == 0 && std::any_of(row.begin(), row.end(), [](const auto& cell) { return HoldsSubquery(cell.get()); })) {
             throw DatabaseException(sqlstate::kFeatureNotSupported, "a subquery in an expression isn't supported yet");
         }
@@ -2554,8 +2466,6 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     const PlanSubquery plan_subquery = [&](SubqueryExpr& sub, const std::vector<ScopeItem>& level) { return ResolveSubquery(sub, level, ctes, enclosing); };
     std::vector<ScopeItem> scope = ResolveNames(stmt, make, next_id, outer, enclosing, plan_subquery);
     CheckSubqueriesGrouped(stmt, scope);
-    RefuseWindows(LevelExpressions(stmt), !stmt.windows.empty());
-    RefuseWindows({stmt.limit.get(), stmt.offset.get()});
     if (names_only_ > 0) return NamesOnly(std::move(stmt), scope, enclosing);
     RefuseCorrelatedSubqueries(stmt);
 
@@ -2619,12 +2529,9 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
         PullCorrelatedTerms(stmt, *pull, ids, scope, next_id);
     }
 
-    // HAVING groups the query as Postgres does, even with no aggregate; so does an
-    // aggregate in the select list, ORDER BY or a DISTINCT ON key (which sorts too).
-    const auto aggregates = [](const auto& items, const auto& expr_of) { return std::any_of(items.begin(), items.end(), [&](const auto& item) { return HasAggregate(expr_of(item)); }); };
-    const bool grouped = !stmt.group_by.empty() || stmt.having != nullptr || aggregates(stmt.select_list, [](const SelectItem& item) { return item.expr.get(); }) ||
-                         aggregates(stmt.order_by, [](const OrderByItem& item) { return item.expr.get(); }) ||
-                         aggregates(stmt.distinct_on, [](const std::unique_ptr<Expression>& key) { return key.get(); });
+    // HAVING groups the query as Postgres does, even with no aggregate; so does an aggregate
+    // in the select list, ORDER BY, a DISTINCT ON key (which sorts too) or a window.
+    const bool grouped = IsGrouped(stmt);
 
     // Each subquery becomes a join: a keyed SEMI or ANTI of WHERE a slot of the join
     // search, the others placed where what they read is. Outputs keep the names
@@ -3477,7 +3384,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     // The rest of the FROM's rows' subqueries, read by the select list, ORDER BY or an aggregate.
     for (size_t j = 0; j < subs.joins.size(); ++j) {
         const SubqueryJoin& join = subs.joins[j];
-        if (!join.group_level && join.slot < 0) current = AttachSubqueryJoin(std::move(current), subs, j, est_rows);
+        if (!join.group_level && !join.reads_window && join.slot < 0) current = AttachSubqueryJoin(std::move(current), subs, j, est_rows);
     }
 
     if (grouped) {
@@ -3569,11 +3476,17 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
         }
 
         // What still reads a FROM item is outside every key and aggregate, checked in
-        // Postgres's order: the select list, sort keys, then HAVING.
-        for (const auto& item : stmt.select_list) CheckGrouped(item.expr.get(), ids, scope);
-        for (const auto& item : stmt.order_by) {
-            if (!item.output) CheckGrouped(item.expr.get(), ids, scope);
-        }
+        // Postgres's order: the select list and sort keys but for their windows' keys, the
+        // unused windows, those keys, then HAVING.
+        const auto check_outputs = [&](bool window_keys) {
+            for (const auto& item : stmt.select_list) CheckGrouped(item.expr.get(), ids, scope, window_keys);
+            for (const auto& item : stmt.order_by) {
+                if (!item.output) CheckGrouped(item.expr.get(), ids, scope, window_keys);
+            }
+        };
+        check_outputs(false);
+        DropUnusedWindows(stmt, read_keys, ids, scope, next_id);
+        check_outputs(true);
         CheckGrouped(stmt.having.get(), ids, scope);
         for (const SubqueryJoin& join : subs.joins) {
             if (!join.group_level) continue;
@@ -3611,7 +3524,29 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     }
     // The group rows' subqueries the select list or ORDER BY read.
     for (size_t j = 0; j < subs.joins.size(); ++j) {
-        if (subs.joins[j].group_level) current = AttachSubqueryJoin(std::move(current), subs, j, est_rows);
+        if (subs.joins[j].group_level && !subs.joins[j].reads_window) current = AttachSubqueryJoin(std::move(current), subs, j, est_rows);
+    }
+
+    // The window calls work on these rows, every column and subquery they read among them.
+    // A subquery compared with a window's value joins above them. A definition no call
+    // uses is never computed.
+    stmt.windows.clear();
+    {
+        LevelWindows windows;
+        const Schema& input = current->output_schema;
+        for (auto& item : stmt.select_list) ExtractWindows(item.expr, windows, input, next_id);
+        for (auto& item : stmt.order_by) {
+            if (!item.output) ExtractWindows(item.expr, windows, input, next_id);
+        }
+        for (SubqueryJoin& join : subs.joins) {
+            if (!join.reads_window || join.attached) continue;
+            ExtractWindows(join.on, windows, input, next_id);
+            ExtractWindows(join.mark_null_on, windows, input, next_id);
+        }
+        if (!windows.calls.empty()) current = AttachWindows(std::move(current), std::move(windows));
+    }
+    for (size_t j = 0; j < subs.joins.size(); ++j) {
+        if (subs.joins[j].reads_window) current = AttachSubqueryJoin(std::move(current), subs, j, est_rows);
     }
 
     // Each output is a new column. A plain column selected is what an ORDER BY

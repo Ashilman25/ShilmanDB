@@ -12,4 +12,8 @@ namespace shilmandb {
 // the others do on empty input or a NULL argument.
 [[nodiscard]] bool AggregateMayBeNull(Aggregate::Func func, const Expression* arg, const Schema& input, bool global_aggregate);
 
+// True when this window call may give NULL. Its frame always holds the row itself, so
+// only a NULL argument, or a lag, lead or nth_value finding no row, makes one.
+[[nodiscard]] bool WindowMayBeNull(const WindowCall& call, const Schema& input);
+
 }  // namespace shilmandb

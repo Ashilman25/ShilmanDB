@@ -353,6 +353,8 @@ TEST_F(WindowNamesTest, QueriesWithNoWindowKeepTheirTypes) {
     // A mixed CASE goes by its first number and a FULL join's merged column by the left's.
     EXPECT_EQ(ErrorOf("SELECT id FROM t WHERE (d + CASE WHEN k = 1 THEN k ELSE b END) IN (SELECT d FROM t)"), "no error");
     EXPECT_EQ(ErrorOf("SELECT (id + DATE '2020-01-01') IN (SELECT d FROM t)" + merged), "no error");
+    // An operator over untyped values alone answers.
+    for (const std::string plain : {"SELECT -NULL", "SELECT NULL + NULL", "SELECT 1 WHERE (NULL + NULL) IN (SELECT 1)", "SELECT id FROM g LIMIT -NULL"}) EXPECT_EQ(ErrorOf(plain), "no error") << plain;
     ExpectErrors({
         {"SELECT CASE WHEN k = 1 THEN k ELSE b END IN (SELECT name FROM t) FROM t", mismatch("integer = character varying")},
         {"SELECT CASE WHEN k = 1 THEN 1 ELSE 2.5 END IN (SELECT d FROM t) FROM t", mismatch("integer = date")},
@@ -604,6 +606,27 @@ TEST_F(WindowNamesTest, ArgumentErrors) {
         {"SELECT sum(name + 1) OVER () FROM t", "42883 operator does not exist: character varying + integer"},
         {"SELECT sum(NULL) OVER () FROM g", "42725 function sum(unknown) is not unique"},
         {"SELECT avg('1') OVER () FROM g", "42725 function avg(unknown) is not unique"},
+        {"SELECT lag(id, -NULL) OVER (ORDER BY id) FROM g", "42725 operator is not unique: - unknown"},
+        {"SELECT lag(id, -(-NULL)) OVER (ORDER BY id) FROM g", "42725 operator is not unique: - unknown"},
+        {"SELECT lag(id, -'1') OVER (ORDER BY id) FROM g", "42725 operator is not unique: - unknown"},
+        {"SELECT lag(id, NULL + NULL) OVER (ORDER BY id) FROM g", "42725 operator is not unique: unknown + unknown"},
+        {"SELECT lag(id, NULL - (NULL * '2')) OVER (ORDER BY id) FROM g", "42725 operator is not unique: unknown * unknown"},
+        {"SELECT nth_value(id, NULL / NULL) OVER () FROM g", "42725 operator is not unique: unknown / unknown"},
+        {"SELECT ntile(NULL - '1') OVER () FROM g", "42725 operator is not unique: unknown - unknown"},
+        {"SELECT lag(-NULL) OVER () FROM g", "42725 operator is not unique: - unknown"},
+        {"SELECT lag(-NULL, 1, id) OVER () FROM g", "42725 operator is not unique: - unknown"},
+        {"SELECT lag(id, 1, NULL + NULL) OVER () FROM g", "42725 operator is not unique: unknown + unknown"},
+        {"SELECT sum(-NULL) OVER () FROM g", "42725 operator is not unique: - unknown"},
+        {"SELECT count(-NULL) OVER () FROM g", "42725 operator is not unique: - unknown"},
+        {"SELECT lag(id, 1 = -NULL) OVER () FROM g", "42725 operator is not unique: - unknown"},
+        {"SELECT lag(id, -NULL) FROM g", "42725 operator is not unique: - unknown"},
+        {"SELECT lag(id, -NULL) OVER nope FROM g", "42725 operator is not unique: - unknown"},
+        {"SELECT lag(id, max(NULL)) OVER (ORDER BY id) FROM g GROUP BY id", NoFunction("lag(integer, text)")},
+        {"SELECT ntile(min('2')) OVER () FROM g", NoFunction("ntile(text)")},
+        {"SELECT sum(max(NULL)) OVER () FROM g", NoFunction("sum(text)")},
+        {"SELECT lag(max('x'), 1, 5) OVER () FROM g", NoFunction("lag(text, integer, integer)")},
+        {"SELECT lag(id, sum(NULL)) OVER (ORDER BY id) FROM g GROUP BY id", "42725 function sum(unknown) is not unique"},
+        {"SELECT first_value(avg('1')) OVER () FROM g", "42725 function avg(unknown) is not unique"},
         {"SELECT count(DISTINCT v) OVER () FROM g", kNoDistinct},
         {"SELECT sum(DISTINCT v) OVER (ORDER BY id) FROM g", kNoDistinct},
         {"SELECT lag(DISTINCT v) OVER (ORDER BY id) FROM g", kNoDistinct},

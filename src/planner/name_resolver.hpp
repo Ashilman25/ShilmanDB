@@ -82,6 +82,10 @@ void ResolveValues(std::vector<std::vector<std::unique_ptr<Expression>>>& rows, 
 // A window call isn't one, but its arguments may hold one, and its keys, unless window_keys is off.
 [[nodiscard]] bool HasAggregate(const Expression* expr, bool distinct_only = false, bool window_keys = true);
 
+// True when a resolved SELECT works on groups: it has a GROUP BY, a HAVING or an aggregate
+// anywhere in its outputs, its sort and DISTINCT ON keys, or its windows, used or not.
+[[nodiscard]] bool IsGrouped(const SelectStatement& stmt);
+
 // The type of a value function (lag, first_value, ...) from its arguments' types: its value's,
 // widened by lag's or lead's default. An untyped one (a NULL, a string) takes the other's.
 template <typename Type, typename Widen>

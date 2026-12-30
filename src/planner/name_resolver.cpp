@@ -129,6 +129,11 @@ std::optional<ArgType> CommonArgType(ArgType a, ArgType b) {
     return std::nullopt;
 }
 
+// How + - * and / are written.
+const char* ArithmeticSign(BinaryOp::Op op) {
+    return op == BinaryOp::Op::ADD ? "+" : op == BinaryOp::Op::SUB ? "-" : op == BinaryOp::Op::MUL ? "*" : "/";
+}
+
 // l op r for the four operators, as Postgres picks the operator: numbers widen,
 // a date takes days, two dates give days apart; anything else is 42883.
 ArgType ArithmeticType(BinaryOp::Op op, ArgType l, ArgType r) {
@@ -142,8 +147,7 @@ ArgType ArithmeticType(BinaryOp::Op op, ArgType l, ArgType r) {
     } else if (IsNumberLike(l) && IsNumberLike(r)) {
         return std::max(l, r);
     }
-    const char* sign = add ? "+" : sub ? "-" : op == BinaryOp::Op::MUL ? "*" : "/";
-    throw DatabaseException(sqlstate::kUndefinedFunction, std::string("operator does not exist: ") + TypeName(l) + " " + sign + " " + TypeName(r));
+    throw DatabaseException(sqlstate::kUndefinedFunction, std::string("operator does not exist: ") + TypeName(l) + " " + ArithmeticSign(op) + " " + TypeName(r));
 }
 
 // An aggregate's type over an argument of this one, as Postgres types them:
@@ -605,7 +609,10 @@ private:
 
     // How TypeOf reads an expression, and what it met there.
     struct Typing {
-        bool widest{false};        // numbers of two kinds in a CASE or a merged column are the wider, as in Postgres; else the first's
+        // On, numbers of two kinds in a CASE or a merged column are the wider, and an operator
+        // or an aggregate no type picks is refused, as in Postgres. Off, the older rule stays:
+        // the first's type, and an untyped value passes.
+        bool widest{false};
         bool reads_column{false};  // set once it meets a column of this level
     };
 
@@ -635,12 +642,17 @@ private:
                 const ArgType l = TypeOf(*bin.left, typing);
                 const ArgType r = TypeOf(*bin.right, typing);
                 const bool arithmetic = bin.op == BinaryOp::Op::ADD || bin.op == BinaryOp::Op::SUB || bin.op == BinaryOp::Op::MUL || bin.op == BinaryOp::Op::DIV;
-                return arithmetic ? ArithmeticType(bin.op, l, r) : ArgType::BOOLEAN;
+                if (!arithmetic) return ArgType::BOOLEAN;
+                if (typing.widest && l == ArgType::UNKNOWN && r == ArgType::UNKNOWN) {
+                    throw DatabaseException(sqlstate::kAmbiguousFunction, std::string("operator is not unique: unknown ") + ArithmeticSign(bin.op) + " unknown");
+                }
+                return ArithmeticType(bin.op, l, r);
             }
             case ExprType::UNARY_OP: {
                 const auto& un = static_cast<const UnaryOp&>(expr);
                 const ArgType operand = TypeOf(*un.operand, typing);
                 if (un.op == UnaryOp::Op::NOT) return ArgType::BOOLEAN;
+                if (typing.widest && operand == ArgType::UNKNOWN) throw DatabaseException(sqlstate::kAmbiguousFunction, "operator is not unique: - unknown");
                 if (!IsNumberLike(operand)) throw DatabaseException(sqlstate::kUndefinedFunction, std::string("operator does not exist: - ") + TypeName(operand));
                 // A minus over a written integer folds into it, as Postgres's grammar does,
                 // so -2147483648 is an integer and -9223372036854775808 a bigint.
@@ -671,7 +683,13 @@ private:
             case ExprType::AGGREGATE: {
                 const auto& agg = static_cast<const Aggregate&>(expr);
                 if (agg.func == Aggregate::Func::COUNT || agg.func == Aggregate::Func::SUM_COUNTS || agg.arg == nullptr) return ArgType::BIGINT;
-                return AggregateArgType(agg.func, TypeOf(*agg.arg, typing));
+                const ArgType arg = TypeOf(*agg.arg, typing);
+                if (typing.widest && arg == ArgType::UNKNOWN) {
+                    // min and max read it as text; several sums and averages fit.
+                    if (agg.func == Aggregate::Func::MIN || agg.func == Aggregate::Func::MAX) return ArgType::TEXT;
+                    throw DatabaseException(sqlstate::kAmbiguousFunction, "function " + AggregatePrefix(agg.func) + "(unknown) is not unique");
+                }
+                return AggregateArgType(agg.func, arg);
             }
             case ExprType::WINDOW: {
                 // Its keys don't type it, and may not be resolved yet.
@@ -1198,6 +1216,13 @@ bool HasAggregate(const Expression* expr, bool distinct_only, bool window_keys) 
             return false;
     }
     return false;
+}
+
+bool IsGrouped(const SelectStatement& stmt) {
+    return !stmt.group_by.empty() || stmt.having != nullptr || stmt.window_groups ||
+           std::any_of(stmt.select_list.begin(), stmt.select_list.end(), [](const SelectItem& item) { return HasAggregate(item.expr.get()); }) ||
+           std::any_of(stmt.order_by.begin(), stmt.order_by.end(), [](const OrderByItem& item) { return HasAggregate(item.expr.get()); }) ||
+           std::any_of(stmt.distinct_on.begin(), stmt.distinct_on.end(), [](const auto& key) { return HasAggregate(key.get()); });
 }
 
 bool ExpressionEquals(const Expression* a, const Expression* b) {

@@ -147,6 +147,18 @@ void CheckPlanBound(const PlanNode* node, const std::string& where, int* problem
             for (const auto& e : static_cast<const DistinctOnPlanNode*>(node)->on_exprs)
                 CheckBound(e.get(), node->children[0]->output_schema, where + " DistinctOn", problems);
             break;
+        case PlanNodeType::WINDOW: {
+            const auto* window = static_cast<const WindowPlanNode*>(node);
+            for (const auto& key : window->partition_by)
+                CheckBound(key.get(), node->children[0]->output_schema, where + " Window", problems);
+            for (const auto& item : window->order_by)
+                CheckBound(item.expr.get(), node->children[0]->output_schema, where + " Window", problems);
+            for (const auto& call : window->calls) {
+                for (const auto& arg : call.args)
+                    CheckBound(arg.get(), node->children[0]->output_schema, where + " Window", problems);
+            }
+            break;
+        }
         case PlanNodeType::SEQ_SCAN:
         case PlanNodeType::INDEX_SCAN:
         case PlanNodeType::LIMIT:

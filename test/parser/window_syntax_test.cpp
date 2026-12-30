@@ -604,41 +604,6 @@ TEST_F(WindowSyntaxDatabaseTest, WordsStayNames) {
     EXPECT_EQ(RunError("SELECT sum(a) OVER FROM t").substr(0, 5), "42601");
 }
 
-// Goes when windows plan: until then no query may answer as if its window weren't there.
-TEST_F(WindowSyntaxDatabaseTest, NoWindowPlansYet) {
-    const auto stops = [&](const std::string& sql, const std::string& error) {
-        EXPECT_EQ(RunError(sql), error) << sql;
-        EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(sql); }), error) << sql;
-    };
-    for (const std::string sql : {"SELECT rank() OVER () FROM t", "SELECT a FROM t WINDOW w AS (ORDER BY a)", "SELECT a FROM t ORDER BY sum(a) OVER (PARTITION BY b)",
-                                  "SELECT DISTINCT ON (rank() OVER ()) a FROM t", "SELECT * FROM (SELECT rank() OVER () FROM t) x", "SELECT 1 UNION SELECT rank() OVER ()",
-                                  "WITH c AS (SELECT rank() OVER ()) SELECT 1", "WITH c AS (SELECT rank() OVER ()) SELECT * FROM c", "SELECT EXISTS (SELECT rank() OVER ())",
-                                  "SELECT 1 WHERE EXISTS (SELECT 1 WINDOW w AS ())", "SELECT 1 WHERE 1 = 0 AND 1 IN (SELECT rank() OVER ())"}) {
-        stops(sql, "0A000 " + kNotPlanned);
-    }
-
-    // Where no window may stand, or with no OVER, it's Postgres's error instead.
-    const std::pair<std::string, std::string> misplaced[] = {
-        {"SELECT a FROM t WHERE rank() OVER () = 1", "WHERE"},
-        {"SELECT count(*) FROM t GROUP BY a HAVING rank() OVER () = 1", "HAVING"},
-        {"SELECT a FROM t GROUP BY rank() OVER ()", "GROUP BY"},
-        {"SELECT x.a FROM t x JOIN t y ON rank() OVER () = 1", "JOIN conditions"},
-        {"SELECT a FROM t LIMIT rank() OVER ()", "LIMIT"},
-        {"SELECT a FROM t OFFSET count(*) OVER ()", "OFFSET"},
-        {"VALUES (rank() OVER ())", "VALUES"},
-        {"SELECT * FROM (VALUES (rank() OVER ())) v", "VALUES"},
-        {"SELECT 1 WHERE 1 IN (VALUES (rank() OVER ()))", "VALUES"},
-    };
-    for (const auto& [sql, place] : misplaced) stops(sql, "42P20 window functions are not allowed in " + place);
-    stops("SELECT rank()", "42809 window function rank requires an OVER clause");
-
-    // Names resolve first.
-    EXPECT_EQ(RunError("SELECT rank() OVER (ORDER BY nope) FROM t"), "42703 column \"nope\" does not exist");
-    EXPECT_EQ(RunError("SELECT rank() OVER (), nope FROM t"), "42703 column \"nope\" does not exist");
-    EXPECT_EQ(RunError("SELECT rank() OVER () FROM nope"), "42P01 Table not found: nope");
-    EXPECT_EQ(RunError("SELECT a FROM t WINDOW w AS (PARTITION BY nope)"), "42703 column \"nope\" does not exist");
-}
-
 TEST_F(WindowSyntaxDatabaseTest, AWindowIsTypedAsASubquerysOperand) {
     const std::pair<std::string, std::string> cases[] = {
         {"rank()", "bigint"}, {"ntile(1)", "integer"}, {"percent_rank()", "double precision"}, {"lag(a)", "integer"},

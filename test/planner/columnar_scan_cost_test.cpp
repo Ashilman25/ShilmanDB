@@ -300,6 +300,21 @@ TEST_F(ColumnarScanCostTest, ReadColumnsComeFromTheStatement) {
     db.SetColumnarScanCosts(std::nullopt);
 }
 
+TEST_F(ColumnarScanCostTest, AWindowsColumnsArePriced) {
+    // The same prices: every column a window reads makes the index dearer.
+    Database& db = Db();
+    db.SetColumnarScanCosts(ColumnarScanCosts{0.0, 0.25, 0.0, 1.0});
+    const auto uses_index = [&](const std::string& window) {
+        auto query = Parser("SELECT k, " + window + " FROM cs WHERE k >= 100000 AND k <= 126213").ParseQuery();
+        const auto plan = db.MakePlanner(QueryOptions{}).PlanQuery(std::move(*query), CteScope{});
+        return FindNode(*plan, PlanNodeType::INDEX_SCAN) != nullptr;
+    };
+    EXPECT_TRUE(uses_index("rank() OVER (ORDER BY k)"));
+    EXPECT_FALSE(uses_index("rank() OVER (PARTITION BY id, amt ORDER BY note, tag)"));
+    EXPECT_FALSE(uses_index("lag(id, id, id) OVER (PARTITION BY amt, note, tag)"));
+    db.SetColumnarScanCosts(std::nullopt);
+}
+
 TEST_F(ColumnarScanCostTest, OverrideForcesEitherPlan) {
     Database& db = Db();
     const ColumnarScanCosts defaults;

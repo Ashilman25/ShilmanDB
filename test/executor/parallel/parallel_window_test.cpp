@@ -1281,5 +1281,128 @@ TEST_F(ParallelWindowTest, FortyRowGroups) {
     std::filesystem::remove(tbl);
 }
 
+// ---- Through SQL: what the planner writes around the operator ----
+
+// g: partitions of 6, 3, 1 and a NULL one of 3, with ties and NULLs in o and a NULL in v.
+// one holds a single 1.
+class SqlTables {
+public:
+    SqlTables() {
+        std::filesystem::remove(file_);
+        db_ = std::make_unique<Database>(file_, 256);
+        Load("g", Schema({Column("id", TypeId::INTEGER), Column("p", TypeId::INTEGER, true), Column("o", TypeId::INTEGER, true), Column("v", TypeId::INTEGER, true)}),
+             "1|1|10|5\n2|1|10|7\n3|1|20|\\N\n4|1|30|2\n5|1|\\N|9\n6|2|10|1\n7|2|20|4\n8|2|20|6\n9|3|10|8\n10|\\N|10|3\n11|\\N|20|5\n12|\\N|\\N|6\n13|1|\\N|4\n");
+        Load("one", Schema({Column("x", TypeId::INTEGER, true)}), "1\n");
+    }
+    ~SqlTables() {
+        db_.reset();
+        std::filesystem::remove(file_);
+    }
+    SqlTables(const SqlTables&) = delete;
+    SqlTables& operator=(const SqlTables&) = delete;
+
+    // The last column of each row, in one line: the same at 1 and 18 threads, spilled, and in
+    // pieces of 2 rows.
+    [[nodiscard]] std::string Last(const std::string& sql) const {
+        std::string first;
+        for (int way = 0; way < 4; ++way) {
+            const SizesScope sizes(way == 3 ? 2 : 0);
+            QueryOptions options;
+            options.threads = way == 0 ? 1 : 18;
+            options.spill_everything = way == 2;
+            const QueryResult r = db_->ExecuteSQL(sql, options);
+            const uint32_t c = r.schema.GetColumnCount() - 1;
+            std::string text;
+            for (const Tuple& t : r.tuples) {
+                std::string cell = t.IsNull(c) ? "NULL" : t.GetValue(r.schema, c).ToString();
+                if (cell.size() > 2 && cell.compare(cell.size() - 2, 2, ".0") == 0) cell.resize(cell.size() - 2);  // a whole sum
+                text += (text.empty() ? "" : " ") + cell;
+            }
+            if (way == 0) first = text;
+            EXPECT_EQ(text, first) << "way " << way << ": " << sql;
+        }
+        return first;
+    }
+
+    [[nodiscard]] std::string Error(const std::string& sql) const {
+        return MessageOf([&] { (void)db_->ExecuteSQL(sql); });
+    }
+
+private:
+    void Load(const std::string& name, const Schema& schema, const std::string& text) {
+        const std::string path = file_ + "_" + name + ".tbl";
+        std::ofstream(path, std::ios::binary) << text;
+        LoadOptions options;
+        options.null_text = "\\N";
+        db_->LoadTable(name, schema, path, options);
+        std::filesystem::remove(path);
+    }
+
+    std::string file_ = (std::filesystem::temp_directory_path() / ("shilmandb_window_sql_" + std::to_string(::getpid()) + ".db")).string();
+    std::unique_ptr<Database> db_;
+};
+
+TEST_F(ParallelWindowTest, DefaultsAreLazy) {
+    const SqlTables t;
+    // id - 2 is 0 on a row that has one before it, so its default is never worked out.
+    EXPECT_EQ(t.Last("SELECT id, lag(id, 1, 1 / (id - 2)) OVER (ORDER BY id) AS l FROM g WHERE id < 5 ORDER BY id"), "-1 1 2 3");
+    EXPECT_EQ(t.Error("SELECT id, lag(id, 1, 1 / (id - 1)) OVER (ORDER BY id) AS l FROM g WHERE id < 5"), "22012: Division by zero");
+
+    // A NULL distance is NULL, never the default; so is a NULL value a row does have.
+    EXPECT_EQ(t.Last("SELECT id, lag(id, NULL, -1) OVER (ORDER BY id) AS l FROM g WHERE id < 4 ORDER BY id"), "NULL NULL NULL");
+    EXPECT_EQ(t.Last("SELECT id, lag(id, v, -1) OVER (ORDER BY id) AS l FROM g ORDER BY id"), "-1 -1 NULL 2 -1 5 3 2 1 7 6 6 9");
+    EXPECT_EQ(t.Last("SELECT id, lead(v, 2, id * 100) OVER (ORDER BY id) AS l FROM g WHERE id < 6 ORDER BY id"), "NULL 2 9 400 500");
+    EXPECT_EQ(t.Last("SELECT id, ntile(NULL) OVER (ORDER BY id) AS n FROM g WHERE id < 3 ORDER BY id"), "NULL NULL");
+    EXPECT_EQ(t.Last("SELECT id, nth_value(id, NULL) OVER (ORDER BY id) AS n FROM g WHERE id < 3 ORDER BY id"), "NULL NULL");
+    EXPECT_EQ(t.Last("SELECT id, lag(v, 1, NULL) OVER (ORDER BY id) AS l FROM g WHERE id < 5 ORDER BY id"), "NULL 5 7 NULL");
+
+    // The two types meet, and a default that is a subquery's value is the row's own.
+    EXPECT_EQ(t.Last("SELECT id, lag(id, 1, 1.5) OVER (ORDER BY id) AS l FROM g WHERE id < 3 ORDER BY id"), "1.5 1");
+    EXPECT_EQ(t.Last("SELECT id, lead(v, 1, (SELECT max(i.v) FROM g i WHERE i.p = g.p)) OVER (PARTITION BY p ORDER BY id) AS l FROM g ORDER BY id"), "7 NULL 2 9 4 4 6 6 8 5 6 NULL 9");
+}
+
+TEST_F(ParallelWindowTest, SubqueryAroundAWindow) {
+    const SqlTables t;
+    const auto over_rows = [&](const std::string& test) { return t.Last("SELECT id, " + test + " AS b FROM g ORDER BY id"); };
+    // The ranks are 1 1 6 10 11 1 6 6 1 1 6 11 11.
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) IN (SELECT v FROM g WHERE v > 5)"), "0 0 1 0 0 0 1 1 0 0 1 0 0");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) IN (SELECT v FROM g)"), "1 1 1 NULL NULL 1 1 1 1 1 1 NULL NULL");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) NOT IN (SELECT v FROM g WHERE v > 5)"), "1 1 0 1 1 1 0 0 1 1 0 1 1");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) NOT IN (SELECT v FROM g)"), "0 0 0 NULL NULL 0 0 0 0 0 0 NULL NULL");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) = ANY (SELECT v FROM g WHERE v > 5)"), "0 0 1 0 0 0 1 1 0 0 1 0 0");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) <> ALL (SELECT v FROM g WHERE v > 5)"), "1 1 0 1 1 1 0 0 1 1 0 1 1");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) > ALL (SELECT v FROM g WHERE v < 7)"), "0 0 0 1 1 0 0 0 0 0 0 1 1");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) > ALL (SELECT v FROM g)"), "0 0 0 NULL NULL 0 0 0 0 0 0 NULL NULL");
+    // Its value may be NULL, or a default.
+    EXPECT_EQ(over_rows("lag(v) OVER (ORDER BY id) IN (SELECT v FROM g WHERE v > 5)"), "NULL 0 1 NULL 0 1 0 0 1 1 0 0 1");
+    EXPECT_EQ(over_rows("lag(v, 1, 9) OVER (ORDER BY id) IN (SELECT v FROM g WHERE v > 5)"), "1 0 1 NULL 0 1 0 0 1 1 0 0 1");
+
+    // The subquery may read the outer row, by a key or any other way.
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) IN (SELECT i.v FROM g i WHERE i.p = g.p)"), "NULL NULL NULL NULL NULL 1 1 1 0 0 0 0 NULL");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) NOT IN (SELECT i.v FROM g i WHERE i.p = g.p)"), "NULL NULL NULL NULL NULL 0 0 0 1 1 1 1 NULL");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) IN (SELECT i.v FROM g i WHERE i.p < g.p OR i.id = g.id)"), "0 0 NULL 0 0 1 NULL 1 1 0 0 0 0");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) >= ANY (SELECT i.v FROM g i WHERE i.p = g.p)"), "NULL NULL 1 1 1 1 1 1 0 0 0 0 1");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY o) = (SELECT max(i.v) + 1 FROM g i WHERE i.p = g.p)"), "0 0 0 1 0 0 0 0 0 NULL NULL NULL 0");
+
+    // Over groups, 1's count is 6, 3's 1, the others' 3, so the ranks are 4, 2, 1 and 2.
+    const auto over_groups = [&](const std::string& test) { return t.Last("SELECT p, " + test + " AS b FROM g GROUP BY p ORDER BY p"); };
+    EXPECT_EQ(over_groups("rank() OVER (ORDER BY count(*)) IN (SELECT v FROM g WHERE v < 4)"), "0 1 1 1");
+    EXPECT_EQ(over_groups("rank() OVER (ORDER BY count(*)) NOT IN (SELECT v FROM g WHERE v < 4)"), "1 0 0 0");
+    EXPECT_EQ(over_groups("rank() OVER (ORDER BY count(*)) = ANY (SELECT i.v FROM g i WHERE i.p = g.p)"), "1 0 0 0");
+    EXPECT_EQ(over_groups("rank() OVER (ORDER BY count(*)) <> ALL (SELECT v FROM g WHERE v < 4)"), "1 0 0 0");
+    EXPECT_EQ(over_groups("rank() OVER (ORDER BY count(*)) > ALL (SELECT v FROM g WHERE v < 3)"), "1 0 0 0");
+
+    // No row, no group, and one group over no row.
+    EXPECT_EQ(t.Last("SELECT rank() OVER (ORDER BY o) IN (SELECT 1) AS b FROM g WHERE 1 = 0"), "");
+    EXPECT_EQ(t.Last("SELECT rank() OVER (ORDER BY count(*)) IN (SELECT 1) AS b FROM g WHERE 1 = 0 GROUP BY p"), "");
+    EXPECT_EQ(t.Last("SELECT rank() OVER (ORDER BY count(*)) IN (SELECT 1) AS b FROM g WHERE 1 = 0"), "1");
+
+    // A subquery inside the window: its argument and either kind of key.
+    EXPECT_EQ(over_rows("sum((SELECT max(i.v) FROM g i WHERE i.p = g.p)) OVER (PARTITION BY p)"), "54 54 54 54 54 18 18 18 8 NULL NULL NULL 54");
+    EXPECT_EQ(over_rows("count(*) OVER (PARTITION BY (SELECT count(*) FROM g i WHERE i.p = g.p))"), "6 6 6 6 6 3 3 3 1 3 3 3 6");
+    EXPECT_EQ(over_rows("rank() OVER (ORDER BY (SELECT sum(i.v) FROM g i WHERE i.p = g.p))"), "5 5 5 5 5 2 2 2 1 11 11 11 5");
+    EXPECT_EQ(over_rows("count(*) OVER (PARTITION BY EXISTS (SELECT 1 FROM g i WHERE i.p = g.p AND i.v > 8))"), "6 6 6 6 6 7 7 7 7 7 7 7 6");
+}
+
 }  // namespace
 }  // namespace shilmandb::parallel

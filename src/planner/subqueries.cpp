@@ -835,9 +835,22 @@ private:
         return Binary(Op::EQ, std::move(x), Ref(s.name, s.id));
     }
 
+    // True when join's condition holds a window call, or reads the column of a join whose does.
+    bool ReadsWindow(const SubqueryJoin& join) const {
+        for (const Expression* on : {join.on.get(), join.mark_null_on.get()}) {
+            if (HoldsWindow(on)) return true;
+            for (const uint32_t id : ColumnIds(on)) {
+                const auto found = out_.join_of.find(id);
+                if (found != out_.join_of.end() && out_.joins[found->second].reads_window) return true;
+            }
+        }
+        return false;
+    }
+
     // Keeps join; its result column lands where the columns in reads are.
     size_t Add(SubqueryJoin join, std::vector<uint32_t> reads) {
         const size_t index = out_.joins.size();
+        join.reads_window = ReadsWindow(join);
         if (join.result != 0) {
             out_.join_of[join.result] = index;
             ids_.via[join.result] = std::move(reads);
@@ -997,9 +1010,7 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
     if (body.kind != QueryBody::Kind::SELECT || !query->order_by.empty()) return waits();
     const SelectStatement& select = *body.select;
 
-    const auto any_aggregate = [](const auto& items, const auto& expr_of) { return std::any_of(items.begin(), items.end(), [&](const auto& item) { return HasAggregate(expr_of(item)); }); };
-    const bool aggregates = select.having != nullptr || any_aggregate(select.select_list, [](const SelectItem& item) { return item.expr.get(); }) || any_aggregate(select.order_by, [](const OrderByItem& item) { return item.expr.get(); });
-    out.shape = !select.group_by.empty() ? CorrelatedShape::GROUPED : aggregates ? CorrelatedShape::AGGREGATED : CorrelatedShape::PLAIN;
+    out.shape = !select.group_by.empty() ? CorrelatedShape::GROUPED : IsGrouped(select) ? CorrelatedShape::AGGREGATED : CorrelatedShape::PLAIN;
     // One group's value and HAVING are worked out in the asking level, which can't plan a subquery inside them.
     if (out.shape == CorrelatedShape::AGGREGATED) {
         bool nested = HoldsSubquery(select.having.get());
@@ -1029,6 +1040,7 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
         }
     }
 
+    // An outer column in a WINDOW definition no call uses doesn't count: nothing computes it.
     const auto reads = [](const Expression* expr) { return expr != nullptr && ReadsOuter(*expr); };
     bool elsewhere = reads(select.having.get());
     for (const SelectItem& item : select.select_list) elsewhere = elsewhere || reads(item.expr.get());

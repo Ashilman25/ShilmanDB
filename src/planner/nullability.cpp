@@ -24,6 +24,29 @@ bool AggregateMayBeNull(Aggregate::Func func, const Expression* arg, const Schem
     return global_aggregate || (arg != nullptr && MayBeNull(*arg, input, global_aggregate));
 }
 
+bool WindowMayBeNull(const WindowCall& call, const Schema& input) {
+    const auto value_may = [&] { return call.args.empty() || MayBeNull(*call.args.front(), input); };
+    switch (call.func) {
+        case WindowFunc::ROW_NUMBER:
+        case WindowFunc::RANK:
+        case WindowFunc::DENSE_RANK:
+        case WindowFunc::PERCENT_RANK:
+        case WindowFunc::CUME_DIST:
+            return false;
+        case WindowFunc::LAG:
+        case WindowFunc::LEAD:
+        case WindowFunc::NTH_VALUE:
+            return true;
+        case WindowFunc::NTILE:
+        case WindowFunc::FIRST_VALUE:
+        case WindowFunc::LAST_VALUE:
+            return value_may();
+        case WindowFunc::AGGREGATE:
+            return call.aggregate != Aggregate::Func::COUNT && value_may();
+    }
+    return true;
+}
+
 bool MayBeNull(const Expression& expr, const Schema& input, bool global_aggregate) {
     const auto may = [&](const Expression* e) { return e != nullptr && MayBeNull(*e, input, global_aggregate); };
 
@@ -59,8 +82,7 @@ bool MayBeNull(const Expression& expr, const Schema& input, bool global_aggregat
             // EXISTS is TRUE or FALSE; a scalar over no rows, or IN / ANY / ALL meeting a NULL, is NULL.
             return static_cast<const SubqueryExpr&>(expr).kind != SubqueryExpr::Kind::EXISTS;
         case ExprType::WINDOW:
-            // Some never are, but yes is always safe.
-            return true;
+            return WindowMayBeNull(static_cast<const WindowCall&>(expr), input);
     }
     return false;
 }

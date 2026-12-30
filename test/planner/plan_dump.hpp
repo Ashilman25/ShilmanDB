@@ -173,6 +173,16 @@ inline std::string ExprListText(const std::vector<std::unique_ptr<Expression>>& 
     return out;
 }
 
+// Sort keys joined with ", ", each with its direction, and where NULLs go when written.
+inline std::string SortKeysText(const std::vector<OrderByItem>& items) {
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        out += (i ? ", " : "") + ExprText(items[i].expr.get()) + (items[i].ascending ? " ASC" : " DESC");
+        if (items[i].nulls_first) out += *items[i].nulls_first ? " NULLS FIRST" : " NULLS LAST";
+    }
+    return out;
+}
+
 // Each column as "name TYPE", joined with ", ".
 inline std::string SchemaText(const Schema& schema) {
     std::string out;
@@ -254,12 +264,7 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
             const auto& n = static_cast<const SortPlanNode&>(node);
             line("Sort");
             detail("schema", SchemaText(n.output_schema));
-            std::string keys;
-            for (size_t i = 0; i < n.order_by.size(); ++i) {
-                const auto& item = n.order_by[i];
-                keys += (i ? ", " : "") + ExprText(item.expr.get()) + (item.ascending ? " ASC" : " DESC");
-                if (item.nulls_first) keys += *item.nulls_first ? " NULLS FIRST" : " NULLS LAST";
-            }
+            const std::string keys = SortKeysText(n.order_by);
             detail("keys", keys.empty() ? "none" : keys);
             break;
         }
@@ -317,6 +322,21 @@ inline void DumpNode(const PlanNode& node, int depth, std::string& out) {
         case PlanNodeType::CTE_SCAN: {
             const auto& n = static_cast<const CteScanPlanNode&>(node);
             line("CteScan " + n.name);
+            detail("schema", SchemaText(n.output_schema));
+            break;
+        }
+        case PlanNodeType::WINDOW: {
+            // A call shows how many of the sort keys are its own when it isn't all of them.
+            const auto& n = static_cast<const WindowPlanNode&>(node);
+            std::string calls;
+            for (const WindowPlanNode::Call& call : n.calls) {
+                calls += calls.empty() ? "" : ", ";
+                calls += call.func == WindowFunc::AGGREGATE ? FuncText(call.aggregate) : WindowFuncName(call.func);
+                calls += "(" + (call.args.empty() ? "" : ExprListText(call.args)) + ")";
+                if (call.order_keys != n.order_by.size()) calls += " by " + std::to_string(call.order_keys);
+                if (call.flags_default) calls += " flagged";
+            }
+            line("Window partition=[" + (n.partition_by.empty() ? "" : ExprListText(n.partition_by)) + "] order=[" + SortKeysText(n.order_by) + "] calls=[" + calls + "]");
             detail("schema", SchemaText(n.output_schema));
             break;
         }

@@ -397,6 +397,9 @@ struct SubqueryExpr : Expression {
 // A FROM item's query and a WITH query are a level deeper; a set operation's branches aren't.
 void ForEachColumnRef(const Expression& expr, const std::function<void(const ColumnRef&, uint32_t depth)>& visit);
 
+// A reference to a column the planner made, by its name and id.
+[[nodiscard]] std::unique_ptr<Expression> ReferTo(const std::string& name, uint32_t id);
+
 // True when a subquery sits anywhere in expr, a subquery's left operand included.
 [[nodiscard]] bool HoldsSubquery(const Expression* expr);
 

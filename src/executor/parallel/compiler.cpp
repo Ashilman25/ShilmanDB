@@ -12,6 +12,7 @@
 #include "executor/parallel/set_ops.hpp"
 #include "executor/parallel/sort.hpp"
 #include "executor/parallel/values_source.hpp"
+#include "executor/parallel/window.hpp"
 #include "planner/nullability.hpp"
 #include <algorithm>
 #include <cassert>
@@ -42,6 +43,7 @@ const char* PlanNodeTypeName(PlanNodeType type) {
         case PlanNodeType::MATERIALIZE: return "MATERIALIZE";
         case PlanNodeType::CTE_SCAN: return "CTE_SCAN";
         case PlanNodeType::SET_OP: return "SET_OP";
+        case PlanNodeType::WINDOW: return "WINDOW";
     }
     return "UNKNOWN";
 }
@@ -491,6 +493,8 @@ private:
                 return CteScan(static_cast<const CteScanPlanNode&>(node), needed);
             case PlanNodeType::SET_OP:
                 return SetOperation(static_cast<const SetOpPlanNode&>(node), needed);
+            case PlanNodeType::WINDOW:
+                return Window(static_cast<const WindowPlanNode&>(node), needed);
             default:
                 break;
         }
@@ -757,6 +761,110 @@ private:
         const size_t grouped = Close(Own(std::move(parts.first)), &agg);
         SetSource(std::move(parts.second), &agg);
         current_.pipeline.depends_on.push_back(grouped);
+        return out;
+    }
+
+    // A breaker: the child's pipeline ends in the window's sink, and the next starts from
+    // its source. Hands up only what's read above, and computes only those calls; when
+    // none is read, the rows pass through unsorted. count(x) reads x only when it may be NULL.
+    InputLayout Window(const WindowPlanNode& node, const std::vector<uint32_t>& needed) {
+        const Schema& child = node.children[0]->output_schema;
+        const auto is_needed = [&](uint32_t c) { return std::binary_search(needed.begin(), needed.end(), c); };
+        struct Computed {
+            const WindowPlanNode::Call* call;
+            uint32_t value;                // its value's column in the node's schema
+            std::optional<uint32_t> flag;  // its default flag's, when that's read
+            bool reads_args;
+        };
+
+        std::vector<Computed> computed;
+        uint32_t next = child.GetColumnCount();
+        for (const WindowPlanNode::Call& call : node.calls) {
+            const uint32_t value = next++;
+            const std::optional<uint32_t> flag = call.flags_default ? std::optional<uint32_t>(next++) : std::nullopt;
+            const bool flagged = flag && is_needed(*flag);
+            if (!is_needed(value) && !flagged) continue;
+            const bool counts = call.func == WindowFunc::AGGREGATE && call.aggregate == Aggregate::Func::COUNT;
+            const bool reads_args = !counts || call.args.empty() || MayBeNull(*call.args.front(), child);
+            computed.push_back(Computed{&call, value, flagged ? flag : std::nullopt, reads_args});
+        }
+        if (next != node.output_schema.GetColumnCount()) throw DatabaseException(sqlstate::kInternalError, "a window's columns don't match its calls");
+
+        std::vector<uint32_t> kept;
+        for (const uint32_t c : needed) {
+            if (c < child.GetColumnCount()) kept.push_back(c);
+        }
+
+        std::vector<uint32_t> child_needed = kept;
+        if (!computed.empty()) {
+            for (const auto& key : node.partition_by) CollectColumns(*key, child_needed);
+            for (const auto& item : node.order_by) CollectColumns(*item.expr, child_needed);
+        }
+
+        for (const Computed& c : computed) {
+            for (const auto& arg : c.call->args) {
+                if (c.reads_args) CollectColumns(*arg, child_needed);
+            }
+        }
+        const InputLayout in = Build(*node.children[0], child_needed);
+
+        WindowSpec spec;
+        InputLayout out;
+        out.slot_of_column.assign(node.output_schema.GetColumnCount(), -1);
+        for (const uint32_t c : kept) {
+            const uint32_t slot = SlotOf(in, c);
+            spec.columns.push_back(slot);
+            spec.types.push_back(in.slot_types[slot]);
+            AddSlot(out, c, in, slot);
+        }
+        
+        if (computed.empty()) {
+            std::vector<std::unique_ptr<CompiledExpr>> same;
+            for (const uint32_t c : kept) same.push_back(CompiledExpr::Compile(*BoundRef(child.GetColumn(c).name, c), in));
+            AddOperator(std::make_unique<ProjectionOperator>(std::move(same)), &node);
+            return out;
+        }
+
+        for (const auto& key : node.partition_by) spec.partition_keys.push_back(CompiledExpr::Compile(*key, in));
+        for (const auto& item : node.order_by) {
+            spec.order_keys.push_back(CompiledExpr::Compile(*item.expr, in));
+            spec.ascending.push_back(item.ascending);
+            spec.nulls_first.push_back(item.nulls_first.value_or(!item.ascending));
+        }
+        const auto add_slot = [&](uint32_t c, const VType& type, uint8_t precision, bool nullable) {
+            out.slot_of_column[c] = static_cast<int>(out.slot_types.size());
+            out.slot_types.push_back(type);
+            out.slot_precision.push_back(precision);
+            out.slot_nullable.push_back(nullable ? 1 : 0);
+        };
+        
+        for (const Computed& c : computed) {
+            WindowCallSpec call;
+            call.func = c.call->func;
+            call.aggregate = c.call->aggregate;
+            call.order_keys = c.call->order_keys;
+            call.flags_default = c.flag.has_value();
+            for (const auto& arg : c.call->args) {
+                if (c.reads_args) call.args.push_back(CompiledExpr::Compile(*arg, in));
+            }
+            const bool nullable = WindowMayBeNull(call);
+            const bool planned = node.output_schema.GetColumn(c.value).nullable;
+            // The planner and the operator each say when a value may be NULL. Given they agree
+            // on the argument they must agree on the call, or what's above could miss a NULL.
+            const bool same_args = call.args.empty() || call.args.front()->MayBeNull() == MayBeNull(*c.call->args.front(), child);
+            if (same_args && nullable != planned) throw DatabaseException(sqlstate::kInternalError, "the plan and the executor disagree on a window's NULLs");
+            // A value taken from its argument is no wider than it.
+            const bool sums = call.func == WindowFunc::AGGREGATE && call.aggregate != Aggregate::Func::MIN && call.aggregate != Aggregate::Func::MAX;
+            const uint8_t precision = call.args.empty() || sums ? 0 : PrecisionOf(c.call->args.front().get(), in);
+            add_slot(c.value, WindowOutputType(call), precision, nullable || planned);
+            if (c.flag) add_slot(*c.flag, VType{}, 0, false);
+            spec.calls.push_back(std::move(call));
+        }
+
+        auto parts = MakeWindow(std::move(spec));
+        const size_t sorted = Close(Own(std::move(parts.first)), &node);
+        SetSource(std::move(parts.second), &node);
+        current_.pipeline.depends_on.push_back(sorted);
         return out;
     }
 

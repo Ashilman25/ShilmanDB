@@ -144,6 +144,8 @@ target_compile_definitions(left_join_placement_test PRIVATE JOIN_MODEL_PATH="${C
 shilmandb_add_test(name_resolver_test planner/name_resolver_test.cpp)
 shilmandb_add_test(correlated_names_test planner/correlated_names_test.cpp)
 shilmandb_add_test(window_names_test planner/window_names_test.cpp)
+shilmandb_add_test(window_plan_test planner/window_plan_test.cpp)
+target_compile_definitions(window_plan_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}")
 shilmandb_add_test(subquery_plan_test planner/subquery_plan_test.cpp)
 target_compile_definitions(subquery_plan_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}")
 shilmandb_add_test(using_natural_test planner/using_natural_test.cpp)

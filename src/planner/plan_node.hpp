@@ -14,7 +14,7 @@ namespace shilmandb {
 enum class PlanNodeType {
     SEQ_SCAN, INDEX_SCAN, FILTER, HASH_JOIN, NESTED_LOOP_JOIN,
     SORT, AGGREGATE, PROJECTION, LIMIT, DISTINCT_ON, VALUES,
-    MATERIALIZE, CTE_SCAN, SET_OP
+    MATERIALIZE, CTE_SCAN, SET_OP, WINDOW
 };
 
 struct PlanNode {
@@ -145,6 +145,22 @@ struct SetOpPlanNode : PlanNode {
     SetOpKind kind;
     bool all;  // ALL keeps duplicates
     SetOpPlanNode(Schema schema, SetOpKind k, bool keep_all) : PlanNode(PlanNodeType::SET_OP, std::move(schema)), kind(k), all(keep_all) {}
+};
+
+// Window calls over one sort: rows cut by partition_by, each partition in order_by's order.
+// Hands up its child's columns, then one per call in order, each followed by its default flag's when it has one.
+struct WindowPlanNode : PlanNode {
+    struct Call {
+        WindowFunc func{WindowFunc::ROW_NUMBER};
+        Aggregate::Func aggregate{Aggregate::Func::COUNT};  // AGGREGATE only
+        std::vector<std::unique_ptr<Expression>> args;      // never a default: that's worked out above the node
+        size_t order_keys{0};       // the leading sort keys that are this call's own ORDER BY: its ties
+        bool flags_default{false};  // lag, lead: an INTEGER after the value, 1 where the default stands in for it
+    };
+    std::vector<std::unique_ptr<Expression>> partition_by;
+    std::vector<OrderByItem> order_by;
+    std::vector<Call> calls;
+    explicit WindowPlanNode(Schema schema) : PlanNode(PlanNodeType::WINDOW, std::move(schema)) {}
 };
 
 } //namespace shilmandb

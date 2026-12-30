@@ -55,6 +55,7 @@ struct SubqueryJoin {
     std::unique_ptr<Expression> mark_null_on;  // a MARK join's NULL condition; set only by a correlated IN (later), null for now
     bool null_aware{false};                    // IN's and NOT IN's NULL rules: a NULL on either side may decide
     bool group_level{false};                   // works on the group rows, above the aggregate
+    bool reads_window{false};                  // its condition reads a window call's value: it goes above the window nodes
     uint32_t result{0};                        // what the level reads: the value, the mark, or a filter's marker
     double rows{0.0};                          // the subquery's row estimate
     int slot{-1};                              // a keyed SEMI or ANTI from WHERE: its slot in the join search

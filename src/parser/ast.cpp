@@ -139,6 +139,13 @@ void ForEachColumnRef(const Expression& expr, const std::function<void(const Col
     VisitRefs(&expr, visit, 0);
 }
 
+std::unique_ptr<Expression> ReferTo(const std::string& name, uint32_t id) {
+    auto ref = std::make_unique<ColumnRef>();
+    ref->column_name = name;
+    ref->column_id = id;
+    return ref;
+}
+
 bool HoldsSubquery(const Expression* expr) {
     if (expr == nullptr) return false;
     switch (expr->type) {
