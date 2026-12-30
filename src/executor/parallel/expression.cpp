@@ -1945,6 +1945,9 @@ public:
             case ExprType::SUBQUERY:
                 // The planner turns every subquery into a join first.
                 throw DatabaseException(sqlstate::kInternalError, "the parallel executor can't run a subquery in an expression");
+            case ExprType::WINDOW:
+                // Nor a window call: the planner reads its value from a column instead.
+                throw DatabaseException(sqlstate::kInternalError, "a window call reached the executor");
             case ExprType::AGGREGATE:
             case ExprType::STAR:
                 break;
@@ -2226,6 +2229,8 @@ void Collect(const Expression& e, std::vector<uint32_t>& out) {
             if (sub.lhs) Collect(*sub.lhs, out);
             break;
         }
+        case ExprType::WINDOW:
+            throw DatabaseException(sqlstate::kInternalError, "a window call reached the executor");
         case ExprType::LITERAL:
         case ExprType::STAR:
             break;

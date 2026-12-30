@@ -9,7 +9,7 @@
 namespace shilmandb {
 
 // What CollectTableIndices adds for anything read from outside the level:
-// an enclosing query's column, or a subquery's result.
+// an enclosing query's column, a subquery's result or a window call's.
 constexpr int kOutsideLevel = -1;
 
 // Where each FROM item's column ids point: their slot and their column in its table.
@@ -59,8 +59,8 @@ struct ScanColumns {
 };
 
 // Adds the slot of every column in expr, CASE branches included. An enclosing query's
-// column and a subquery add kOutsideLevel, so neither is ever column-free; a
-// subquery's own reads of this level add their slots too.
+// column, a subquery and a window call add kOutsideLevel, so none is ever column-free;
+// what a subquery or a window call reads of this level adds its slots too.
 void CollectTableIndices(const Expression* expr, const ScanColumns& ids, std::unordered_set<int>& indices);
 
 }  // namespace shilmandb

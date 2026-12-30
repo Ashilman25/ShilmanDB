@@ -132,6 +132,35 @@ inline std::string ExprText(const Expression* expr) {
             }
             return "SUBQUERY";
         }
+        case ExprType::WINDOW: {
+            // A frame isn't printed.
+            const auto* call = static_cast<const WindowCall*>(expr);
+            std::string out = call->func == WindowFunc::AGGREGATE ? FuncText(call->aggregate) : WindowFuncName(call->func);
+            out += call->distinct ? "(DISTINCT " : "(";
+            for (size_t i = 0; i < call->args.size(); ++i) out += (i ? ", " : "") + ExprText(call->args[i].get());
+            out += call->star ? "*)" : ")";
+            if (!call->has_over) return out;
+            if (call->window) return out + " OVER " + *call->window;
+
+            std::vector<std::string> parts;
+            if (call->def.base) parts.push_back(*call->def.base);
+            if (!call->def.partition_by.empty()) {
+                std::string keys;
+                for (const auto& key : call->def.partition_by) keys += (keys.empty() ? "" : ", ") + ExprText(key.get());
+                parts.push_back("PARTITION BY " + keys);
+            }
+            if (!call->def.order_by.empty()) {
+                std::string keys;
+                for (const OrderByItem& item : call->def.order_by) {
+                    keys += (keys.empty() ? "" : ", ") + ExprText(item.expr.get()) + (item.ascending ? "" : " DESC");
+                    if (item.nulls_first) keys += *item.nulls_first ? " NULLS FIRST" : " NULLS LAST";
+                }
+                parts.push_back("ORDER BY " + keys);
+            }
+            std::string def;
+            for (const std::string& part : parts) def += (def.empty() ? "" : " ") + part;
+            return out + " OVER (" + def + ")";
+        }
     }
     return "?";
 }

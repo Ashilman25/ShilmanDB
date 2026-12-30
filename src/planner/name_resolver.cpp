@@ -106,6 +106,39 @@ ArgType ArithmeticType(BinaryOp::Op op, ArgType l, ArgType r) {
     throw DatabaseException(sqlstate::kUndefinedFunction, std::string("operator does not exist: ") + TypeName(l) + " " + sign + " " + TypeName(r));
 }
 
+// An aggregate's type over an argument of this one, as Postgres types them:
+// count a bigint, sum a step wider, avg numeric.
+ArgType AggregateArgType(Aggregate::Func func, ArgType arg) {
+    switch (func) {
+        case Aggregate::Func::COUNT:
+        case Aggregate::Func::SUM_COUNTS: return ArgType::BIGINT;
+        case Aggregate::Func::SUM: return arg == ArgType::INTEGER ? ArgType::BIGINT : arg == ArgType::BIGINT ? ArgType::NUMERIC : arg;
+        case Aggregate::Func::AVG: return arg == ArgType::DOUBLE ? ArgType::DOUBLE : ArgType::NUMERIC;
+        case Aggregate::Func::MIN:
+        case Aggregate::Func::MAX: break;
+    }
+    return arg;
+}
+
+// A window call's type over a first argument of this one, which is a value function's own.
+ArgType WindowArgType(const WindowCall& call, ArgType arg) {
+    switch (call.func) {
+        case WindowFunc::ROW_NUMBER:
+        case WindowFunc::RANK:
+        case WindowFunc::DENSE_RANK: return ArgType::BIGINT;
+        case WindowFunc::PERCENT_RANK:
+        case WindowFunc::CUME_DIST: return ArgType::DOUBLE;
+        case WindowFunc::NTILE: return ArgType::INTEGER;
+        case WindowFunc::AGGREGATE: return AggregateArgType(call.aggregate, arg);
+        case WindowFunc::LAG:
+        case WindowFunc::LEAD:
+        case WindowFunc::FIRST_VALUE:
+        case WindowFunc::LAST_VALUE:
+        case WindowFunc::NTH_VALUE: break;
+    }
+    return arg;
+}
+
 // A bare constant as ORDER BY and GROUP BY read it, as Postgres does.
 struct ListConstant {
     enum class Kind { NONE, POSITION, NON_INTEGER };
@@ -277,6 +310,10 @@ public:
                 outputs_[sub] = *out;
                 return;
             }
+            case ExprType::WINDOW:
+                // An aggregate may stand in any part of it, as in sum(sum(x)) OVER ().
+                ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { Expr(part.get(), reach, no_aggregate); });
+                return;
             case ExprType::LITERAL:
                 return;
         }
@@ -380,13 +417,14 @@ private:
                 return type == ArgType::UNKNOWN ? ArgType::TEXT : type;
             }
             case ExprType::AGGREGATE: {
-                // As Postgres types them: count a bigint, sum a step wider, avg numeric.
                 const auto& agg = static_cast<const Aggregate&>(expr);
                 if (agg.func == Aggregate::Func::COUNT || agg.func == Aggregate::Func::SUM_COUNTS || agg.arg == nullptr) return ArgType::BIGINT;
-                const ArgType arg = TypeOf(*agg.arg, reads_column);
-                if (agg.func == Aggregate::Func::SUM) return arg == ArgType::INTEGER ? ArgType::BIGINT : arg == ArgType::BIGINT ? ArgType::NUMERIC : arg;
-                if (agg.func == Aggregate::Func::AVG) return arg == ArgType::DOUBLE ? ArgType::DOUBLE : ArgType::NUMERIC;
-                return arg;
+                return AggregateArgType(agg.func, TypeOf(*agg.arg, reads_column));
+            }
+            case ExprType::WINDOW: {
+                const auto& call = static_cast<const WindowCall&>(expr);
+                ForEachWindowPart(call, [&](const auto& part) { (void)TypeOf(*part, reads_column); });
+                return WindowArgType(call, call.args.empty() ? ArgType::UNKNOWN : TypeOf(*call.args.front(), reads_column));
             }
             case ExprType::STAR:
             case ExprType::SUBQUERY:
@@ -818,6 +856,10 @@ std::string NameAggregates(const Expression* expr, std::vector<const Aggregate*>
             // Aggregates inside its query belong to that query.
             (void)NameAggregates(static_cast<const SubqueryExpr*>(expr)->lhs.get(), seen, names);
             return "";
+        case ExprType::WINDOW:
+            // The call is no aggregate itself; the ones in its parts are.
+            ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) { (void)NameAggregates(part.get(), seen, names); });
+            return "";
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -851,6 +893,9 @@ bool HasAggregate(const Expression* expr, bool distinct_only) {
         case ExprType::SUBQUERY:
             // Aggregates inside its query belong to that query.
             return HasAggregate(static_cast<const SubqueryExpr*>(expr)->lhs.get(), distinct_only);
+        case ExprType::WINDOW:
+            // sum(x) OVER () groups nothing; sum(sum(x)) OVER () does, through its argument.
+            return AnyWindowPart(static_cast<const WindowCall&>(*expr), [&](const Expression* part) { return HasAggregate(part, distinct_only); });
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -907,8 +952,7 @@ void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
     (void)ResolveNames(stmt, [&](size_t slot, const std::vector<ScopeItem>&) { return scope[slot]; }, next_id);
 }
 
-std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, uint32_t& next_id, const std::vector<ScopeItem>& outer,
-                                    const EnclosingLevels& enclosing, const PlanSubquery& plan_subquery) {
+std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& make, uint32_t& next_id, const std::vector<ScopeItem>& outer, const EnclosingLevels& enclosing, const PlanSubquery& plan_subquery) {
     const size_t commas = stmt.from_clause.size();
     std::vector<ScopeItem> scope;
     scope.reserve(commas + stmt.joins.size());
@@ -1045,6 +1089,11 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
     // OFFSET, then LIMIT, each wholly, as Postgres checks them.
     resolver.RowCount(stmt.offset.get(), all, "OFFSET", kAggregateInOffset);
     resolver.RowCount(stmt.limit.get(), all, "LIMIT", kAggregateInLimit);
+
+    // The WINDOW clause's definitions come last.
+    for (NamedWindow& window : stmt.windows) {
+        ForEachWindowKey(window.def, [&](auto& key) { resolver.Expr(key.get(), all); });
+    }
     return scope;
 }
 

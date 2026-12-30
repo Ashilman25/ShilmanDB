@@ -75,6 +75,7 @@ void ResolveValues(std::vector<std::vector<std::unique_ptr<Expression>>>& rows, 
 [[nodiscard]] std::vector<std::string> OutputNames(const std::vector<SelectItem>& select_list);
 
 // True when an aggregate sits anywhere in expr; only agg(DISTINCT x) when distinct_only.
+// A window call isn't one, but its arguments and keys may hold one.
 [[nodiscard]] bool HasAggregate(const Expression* expr, bool distinct_only = false);
 
 // SameExpression for pointers: both missing, or both there and the same.

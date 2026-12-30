@@ -130,6 +130,8 @@ bool HoldsOrOrCase(const Expression* expr) {
             return true;
         case ExprType::SUBQUERY:
             return HoldsOrOrCase(static_cast<const SubqueryExpr*>(expr)->lhs.get());
+        case ExprType::WINDOW:
+            return AnyWindowPart(static_cast<const WindowCall&>(*expr), HoldsOrOrCase);
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -175,6 +177,9 @@ void Repoint(Expression* expr, const std::unordered_map<uint32_t, uint32_t>& to)
         case ExprType::SUBQUERY:
             Repoint(static_cast<SubqueryExpr*>(expr)->lhs.get(), to);
             return;
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { Repoint(part.get(), to); });
+            return;
         case ExprType::LITERAL:
         case ExprType::STAR:
             return;
@@ -213,6 +218,9 @@ void FillPlaceholders(std::unique_ptr<Expression>& expr, const std::unordered_ma
             FillPlaceholders(ce.else_clause, outputs);
             return;
         }
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { FillPlaceholders(part, outputs); });
+            return;
         case ExprType::AGGREGATE:
         case ExprType::SUBQUERY:
         case ExprType::LITERAL:
@@ -352,6 +360,10 @@ public:
                 Value(ce.else_clause, group_level);
                 return;
             }
+            case ExprType::WINDOW:
+                // A window works on the rows its level's outputs do, groups when there are any.
+                ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { Value(part, group_level); });
+                return;
             case ExprType::COLUMN_REF:
             case ExprType::LITERAL:
             case ExprType::STAR:
@@ -911,6 +923,9 @@ void BringOut(Expression& term) {
         case ExprType::CASE:
         case ExprType::SUBQUERY:
             throw DatabaseException(sqlstate::kInternalError, "a pulled correlated term holds a CASE or a subquery");
+        case ExprType::WINDOW:
+            // Terms come from WHERE and ON, where no window may stand.
+            throw DatabaseException(sqlstate::kInternalError, "a pulled correlated term holds a window call");
         case ExprType::LITERAL:
         case ExprType::STAR:
             return;
@@ -1081,6 +1096,9 @@ void ForEachSubquery(const Expression* expr, const std::function<void(const Subq
             ForEachSubquery(ce.else_clause.get(), visit);
             return;
         }
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) { ForEachSubquery(part.get(), visit); });
+            return;
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -1091,7 +1109,11 @@ void ForEachSubquery(const Expression* expr, const std::function<void(const Subq
 void SimplifyExistsQuery(QueryStatement& query) {
     if (!query.order_by.empty() || query.limit || query.offset || query.body->kind != QueryBody::Kind::SELECT) return;
     SelectStatement& select = *query.body->select;
-    const bool aggregates = select.having != nullptr || std::any_of(select.select_list.begin(), select.select_list.end(), [](const SelectItem& item) { return HasAggregate(item.expr.get()); }) || std::any_of(select.order_by.begin(), select.order_by.end(), [](const OrderByItem& item) { return HasAggregate(item.expr.get()); });
+    bool aggregates = select.having != nullptr || std::any_of(select.select_list.begin(), select.select_list.end(), [](const SelectItem& item) { return HasAggregate(item.expr.get()); }) || std::any_of(select.order_by.begin(), select.order_by.end(), [](const OrderByItem& item) { return HasAggregate(item.expr.get()); });
+    // An aggregate in the WINDOW clause groups the query too, used or not.
+    for (const NamedWindow& window : select.windows) {
+        ForEachWindowKey(window.def, [&](const auto& key) { aggregates = aggregates || HasAggregate(key.get()); });
+    }
     if (aggregates || select.offset) return;
     if (select.limit) {
         const auto* lit = dynamic_cast<const Literal*>(select.limit.get());
@@ -1102,6 +1124,7 @@ void SimplifyExistsQuery(QueryStatement& query) {
     select.select_list.emplace_back();
     select.select_list.back().expr = Int(1);
     select.group_by.clear();
+    select.windows.clear();
     select.distinct = false;
     select.distinct_on.clear();
     select.order_by.clear();

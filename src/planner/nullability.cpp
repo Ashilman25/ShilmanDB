@@ -58,6 +58,9 @@ bool MayBeNull(const Expression& expr, const Schema& input, bool global_aggregat
         case ExprType::SUBQUERY:
             // EXISTS is TRUE or FALSE; a scalar over no rows, or IN / ANY / ALL meeting a NULL, is NULL.
             return static_cast<const SubqueryExpr&>(expr).kind != SubqueryExpr::Kind::EXISTS;
+        case ExprType::WINDOW:
+            // Some never are, but yes is always safe.
+            return true;
     }
     return false;
 }

@@ -71,8 +71,8 @@ bool CteScope::IsFuture(const std::string& name) const {
     return false;
 }
 
-// Each column adds its slot, or kOutsideLevel when it's an enclosing query's. A subquery
-// adds kOutsideLevel for its result, plus the slot of each column of this level it reads.
+// Each column adds its slot, or kOutsideLevel when it's an enclosing query's. A subquery or
+// a window call adds kOutsideLevel for its result, plus the slot of each column of this level it reads.
 void CollectTableIndices(const Expression* expr, const ScanColumns& ids, std::unordered_set<int>& indices) {
     if (!expr) return;
     switch (expr->type) {
@@ -116,6 +116,11 @@ void CollectTableIndices(const Expression* expr, const ScanColumns& ids, std::un
                 if (col.outer_level == depth) ids.AddSlots(col.column_id, indices);
                 if (col.outer_level > depth) indices.insert(kOutsideLevel);
             });
+            return;
+        case ExprType::WINDOW:
+            // Its value exists only above every join, so no table or join step can give it.
+            indices.insert(kOutsideLevel);
+            ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) { CollectTableIndices(part.get(), ids, indices); });
             return;
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -210,6 +215,9 @@ public:
             case ExprType::SUBQUERY:
                 // Its own columns' ids belong to no slot here; this level's ones it reads do.
                 ForEachColumnRef(*expr, [&](const ColumnRef& col, uint32_t) { AddColumn(col); });
+                return;
+            case ExprType::WINDOW:
+                ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) { Add(part.get()); });
                 return;
         }
     }
@@ -623,6 +631,13 @@ auto FirstColumn(const Expression* expr, const std::function<bool(const ColumnRe
             });
             return found;
         }
+        case ExprType::WINDOW: {
+            const ColumnRef* found = nullptr;
+            ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) {
+                if (found == nullptr) found = FirstColumn(part.get(), pick);
+            });
+            return found;
+        }
         case ExprType::LITERAL:
         case ExprType::STAR:
             return nullptr;
@@ -723,6 +738,9 @@ void UseTableNames(Expression* expr, const ScanColumns& ids, int slot, const Sch
         }
         case ExprType::SUBQUERY:
             UseTableNames(static_cast<SubqueryExpr*>(expr)->lhs.get(), ids, slot, table);
+            return;
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { UseTableNames(part.get(), ids, slot, table); });
             return;
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -1047,6 +1065,11 @@ void ExtractAggregates(std::unique_ptr<Expression>& expr, AggregateOutputs& aggs
         ExtractAggregates(ce->else_clause, aggs, next_id);
         return;
     }
+    // A window call isn't an aggregate, but it works on the groups: it reads the ones inside it.
+    if (auto* call = dynamic_cast<WindowCall*>(expr.get())) {
+        ForEachWindowPart(*call, [&](auto& part) { ExtractAggregates(part, aggs, next_id); });
+        return;
+    }
     // A subquery's own aggregates belong to its query.
     if (auto* sub = dynamic_cast<SubqueryExpr*>(expr.get())) ExtractAggregates(sub->lhs, aggs, next_id);
 }
@@ -1085,6 +1108,9 @@ void RemapColumns(Expression* expr, const std::unordered_map<uint32_t, uint32_t>
         }
         case ExprType::SUBQUERY:
             RemapColumns(static_cast<SubqueryExpr*>(expr)->lhs.get(), to);
+            return;
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { RemapColumns(part.get(), to); });
             return;
         case ExprType::AGGREGATE:
         case ExprType::LITERAL:
@@ -1134,6 +1160,9 @@ void ReadExpressionKeys(std::unique_ptr<Expression>& expr, const std::vector<Exp
         case ExprType::SUBQUERY:
             ReadExpressionKeys(static_cast<SubqueryExpr*>(expr.get())->lhs, keys);
             return;
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { ReadExpressionKeys(part, keys); });
+            return;
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::AGGREGATE:
@@ -1155,6 +1184,8 @@ void CheckGrouped(const Expression* expr, const ScanColumns& ids, const std::vec
 bool ReadsOnlyOutputs(const Expression* expr, const std::unordered_map<uint32_t, uint32_t>& output_of) {
     return FirstColumn(expr, [&](const ColumnRef& c) { return c.column_id != 0 && output_of.find(c.column_id) == output_of.end(); }) == nullptr;
 }
+
+TypeId WindowCallType(const WindowCall& call, const Schema& input);
 
 // An expression's result type, or INVALID when only NULL literals decide it.
 // COUNT is BIGINT.
@@ -1237,6 +1268,7 @@ auto ResolveTypeOrUnknown(const Expression* expr, const Schema& schema) -> TypeI
     if (dynamic_cast<const NullTest*>(expr) != nullptr) {
         return TypeId::INTEGER;  // boolean result
     }
+    if (const auto* call = dynamic_cast<const WindowCall*>(expr)) return WindowCallType(*call, schema);
     return TypeId::INTEGER;
 }
 
@@ -1261,6 +1293,37 @@ TypeId AggregateType(Aggregate::Func func, const Expression* arg, const Schema& 
             return arg ? ResolveExprType(arg, input) : TypeId::INTEGER;
     }
     return TypeId::INTEGER;
+}
+
+// A window call's type: BIGINT for a rank, a value function's argument's (widened by a
+// default, as a CASE's results are), an aggregate's as the plain one's.
+TypeId WindowCallType(const WindowCall& call, const Schema& input) {
+    const Expression* arg = call.args.empty() ? nullptr : call.args.front().get();
+    switch (call.func) {
+        case WindowFunc::ROW_NUMBER:
+        case WindowFunc::RANK:
+        case WindowFunc::DENSE_RANK:
+            return TypeId::BIGINT;
+        case WindowFunc::PERCENT_RANK:
+        case WindowFunc::CUME_DIST:
+            return TypeId::DECIMAL;
+        case WindowFunc::NTILE:
+            return TypeId::INTEGER;
+        case WindowFunc::AGGREGATE:
+            return AggregateType(call.aggregate, arg, input);
+        case WindowFunc::LAG:
+        case WindowFunc::LEAD:
+        case WindowFunc::FIRST_VALUE:
+        case WindowFunc::LAST_VALUE:
+        case WindowFunc::NTH_VALUE:
+            break;
+    }
+    const TypeId value = arg != nullptr ? ResolveTypeOrUnknown(arg, input) : TypeId::INVALID;
+    if (call.args.size() < 3) return value;
+    const TypeId otherwise = ResolveTypeOrUnknown(call.args[2].get(), input);
+    if (value == TypeId::INVALID) return otherwise;
+    const TypeId common = otherwise == TypeId::INVALID ? value : CommonType(value, otherwise);
+    return common == TypeId::INVALID ? value : common;
 }
 
 // The column a GROUP BY key makes: a plain column copies its input column,
@@ -1444,6 +1507,9 @@ void CollectReads(const Expression* expr, ReadSet& reads) {
             CollectReads(ce->else_clause.get(), reads);
             return;
         }
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) { CollectReads(part.get(), reads); });
+            return;
         case ExprType::SUBQUERY:
             break;  // its query may read any column around it
     }
@@ -1698,6 +1764,9 @@ void ForEachLevelColumn(Expression* expr, const std::function<void(ColumnRef&)>&
         case ExprType::SUBQUERY:
             ForEachLevelColumn(static_cast<SubqueryExpr*>(expr)->lhs.get(), visit);
             return;
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { ForEachLevelColumn(part.get(), visit); });
+            return;
         case ExprType::LITERAL:
         case ExprType::STAR:
             return;
@@ -1809,6 +1878,9 @@ void JoinDomain(SelectStatement& stmt, PulledTerms& pulled, const std::vector<Ou
     for (JoinClause& join : stmt.joins) ForEachLevelColumn(join.on_condition.get(), read_domain);
     for (auto& key : stmt.group_by) ForEachLevelColumn(key.get(), read_domain);
     for (auto& key : stmt.distinct_on) ForEachLevelColumn(key.get(), read_domain);
+    for (NamedWindow& window : stmt.windows) {
+        ForEachWindowKey(window.def, [&](auto& key) { ForEachLevelColumn(key.get(), read_domain); });
+    }
 }
 
 // The AND-separated terms of expr, in order, left in place.
@@ -1829,7 +1901,16 @@ std::vector<const Expression*> LevelExpressions(const SelectStatement& stmt) {
     for (const auto& expr : stmt.group_by) parts.push_back(expr.get());
     for (const auto& expr : stmt.distinct_on) parts.push_back(expr.get());
     for (const OrderByItem& item : stmt.order_by) parts.push_back(item.expr.get());
+    for (const NamedWindow& window : stmt.windows) {
+        ForEachWindowKey(window.def, [&](const auto& key) { parts.push_back(key.get()); });
+    }
     return parts;
+}
+
+// I read windows but don't plan them yet, so once a level's names resolve one is refused:
+// no query may answer as if its window weren't there.
+void RefuseWindows(const std::vector<const Expression*>& parts, bool window_clause = false) {
+    if (window_clause || std::any_of(parts.begin(), parts.end(), HoldsWindow)) throw DatabaseException(sqlstate::kFeatureNotSupported, "window functions aren't supported yet");
 }
 
 // Correlated subqueries plan when they read out only by equalities and terms beside
@@ -1927,6 +2008,10 @@ void CheckSubqueriesGrouped(const SelectStatement& stmt, const std::vector<Scope
                 check(ce->else_clause.get());
                 return;
             }
+            case ExprType::WINDOW:
+                // It works on the group rows, so its arguments and keys do.
+                ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) { check(part.get()); });
+                return;
             case ExprType::AGGREGATE:
             case ExprType::COLUMN_REF:
             case ExprType::LITERAL:
@@ -2089,6 +2174,7 @@ auto Planner::PlanValues(std::vector<std::vector<std::unique_ptr<Expression>>> r
     const PlanSubquery plan_subquery = [&](SubqueryExpr& sub, const std::vector<ScopeItem>& level) { return ResolveSubquery(sub, level, ctes, enclosing); };
     ResolveValues(rows, outer, enclosing, plan_subquery);
     for (const auto& row : rows) {
+        for (const auto& cell : row) RefuseWindows({cell.get()});
         if (names_only_ == 0 && std::any_of(row.begin(), row.end(), [](const auto& cell) { return HoldsSubquery(cell.get()); })) {
             throw DatabaseException(sqlstate::kFeatureNotSupported, "a subquery in an expression isn't supported yet");
         }
@@ -2315,6 +2401,16 @@ auto Planner::TypedCopy(const Expression* expr, std::vector<Column>& columns) ->
             copy->else_clause = TypedCopy(ce.else_clause.get(), columns);
             return copy;
         }
+        case ExprType::WINDOW: {
+            // Each part of a plain copy gives way to the typed copy of the original's.
+            const auto& call = static_cast<const WindowCall&>(*expr);
+            std::vector<std::unique_ptr<Expression>> parts;
+            ForEachWindowPart(call, [&](const auto& part) { parts.push_back(TypedCopy(part.get(), columns)); });
+            auto copy = call.Clone();
+            size_t next = 0;
+            ForEachWindowPart(static_cast<WindowCall&>(*copy), [&](auto& part) { part = std::move(parts[next++]); });
+            return copy;
+        }
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -2457,6 +2553,8 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     const PlanSubquery plan_subquery = [&](SubqueryExpr& sub, const std::vector<ScopeItem>& level) { return ResolveSubquery(sub, level, ctes, enclosing); };
     std::vector<ScopeItem> scope = ResolveNames(stmt, make, next_id, outer, enclosing, plan_subquery);
     CheckSubqueriesGrouped(stmt, scope);
+    RefuseWindows(LevelExpressions(stmt), !stmt.windows.empty());
+    RefuseWindows({stmt.limit.get(), stmt.offset.get()});
     if (names_only_ > 0) return NamesOnly(std::move(stmt), scope, enclosing);
     RefuseCorrelatedSubqueries(stmt);
 

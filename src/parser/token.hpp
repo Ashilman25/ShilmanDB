@@ -34,7 +34,8 @@ enum class TokenType {
     TRUE_LITERAL, FALSE_LITERAL,
     WITH, RECURSIVE, MATERIALIZED, UNION, INTERSECT, EXCEPT, VALUES,
     CROSS, NATURAL, USING, LATERAL,
-    EXISTS, ANY, SOME
+    EXISTS, ANY, SOME,
+    OVER, WINDOW, PARTITION, RANGE, GROUPS, UNBOUNDED, PRECEDING, FOLLOWING, CURRENT, EXCLUDE
 };
 
 // Keywords that still work as names: columns, tables and aliases
@@ -52,6 +53,15 @@ constexpr bool IsNonReservedKeyword(TokenType type) {
         case TokenType::MATERIALIZED:
         case TokenType::VALUES:
         case TokenType::EXISTS:
+        case TokenType::OVER:
+        case TokenType::PARTITION:
+        case TokenType::RANGE:
+        case TokenType::GROUPS:
+        case TokenType::UNBOUNDED:
+        case TokenType::PRECEDING:
+        case TokenType::FOLLOWING:
+        case TokenType::CURRENT:
+        case TokenType::EXCLUDE:
             return true;
         default:
             return false;

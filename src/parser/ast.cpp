@@ -25,6 +25,11 @@ std::vector<OrderByItem> CloneOrderBy(const std::vector<OrderByItem>& items) {
     return out;
 }
 
+// A frame edge with its own copy of the offset
+FrameEdge CloneEdge(const FrameEdge& edge) {
+    return {edge.kind, CloneOf(edge.offset)};
+}
+
 using RefVisitor = std::function<void(const ColumnRef&, uint32_t depth)>;
 
 void VisitRefs(const Expression* expr, const RefVisitor& visit, uint32_t depth);
@@ -58,6 +63,9 @@ void VisitQueryRefs(const QueryStatement& query, const RefVisitor& visit, uint32
                 VisitRefs(s.where_clause.get(), visit, depth);
                 for (const auto& e : s.group_by) VisitRefs(e.get(), visit, depth);
                 VisitRefs(s.having.get(), visit, depth);
+                for (const auto& window : s.windows) {
+                    ForEachWindowKey(window.def, [&](const auto& key) { VisitRefs(key.get(), visit, depth); });
+                }
                 order(s.order_by);
                 VisitRefs(s.limit.get(), visit, depth);
                 VisitRefs(s.offset.get(), visit, depth);
@@ -116,6 +124,9 @@ void VisitRefs(const Expression* expr, const RefVisitor& visit, uint32_t depth) 
             if (sub.query) VisitQueryRefs(*sub.query, visit, depth + 1);
             return;
         }
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) { VisitRefs(part.get(), visit, depth); });
+            return;
         case ExprType::LITERAL:
         case ExprType::STAR:
             return;
@@ -150,6 +161,40 @@ bool HoldsSubquery(const Expression* expr) {
             }
             return HoldsSubquery(ce->else_clause.get());
         }
+        case ExprType::WINDOW:
+            return AnyWindowPart(static_cast<const WindowCall&>(*expr), HoldsSubquery);
+        case ExprType::COLUMN_REF:
+        case ExprType::LITERAL:
+        case ExprType::STAR:
+            return false;
+    }
+    return false;
+}
+
+bool HoldsWindow(const Expression* expr) {
+    if (expr == nullptr) return false;
+    switch (expr->type) {
+        case ExprType::WINDOW:
+            return true;
+        case ExprType::BINARY_OP: {
+            const auto* bin = static_cast<const BinaryOp*>(expr);
+            return HoldsWindow(bin->left.get()) || HoldsWindow(bin->right.get());
+        }
+        case ExprType::UNARY_OP:
+            return HoldsWindow(static_cast<const UnaryOp*>(expr)->operand.get());
+        case ExprType::IS_NULL:
+            return HoldsWindow(static_cast<const NullTest*>(expr)->operand.get());
+        case ExprType::AGGREGATE:
+            return HoldsWindow(static_cast<const Aggregate*>(expr)->arg.get());
+        case ExprType::CASE: {
+            const auto* ce = static_cast<const CaseExpression*>(expr);
+            for (const auto& [cond, result] : ce->when_clauses) {
+                if (HoldsWindow(cond.get()) || HoldsWindow(result.get())) return true;
+            }
+            return HoldsWindow(ce->else_clause.get());
+        }
+        case ExprType::SUBQUERY:
+            return HoldsWindow(static_cast<const SubqueryExpr*>(expr)->lhs.get());
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -167,6 +212,24 @@ const char* SetOpName(SetOpKind kind) {
     return "UNION";
 }
 
+const char* WindowFuncName(WindowFunc func) {
+    switch (func) {
+        case WindowFunc::ROW_NUMBER: return "row_number";
+        case WindowFunc::RANK: return "rank";
+        case WindowFunc::DENSE_RANK: return "dense_rank";
+        case WindowFunc::PERCENT_RANK: return "percent_rank";
+        case WindowFunc::CUME_DIST: return "cume_dist";
+        case WindowFunc::NTILE: return "ntile";
+        case WindowFunc::LAG: return "lag";
+        case WindowFunc::LEAD: return "lead";
+        case WindowFunc::FIRST_VALUE: return "first_value";
+        case WindowFunc::LAST_VALUE: return "last_value";
+        case WindowFunc::NTH_VALUE: return "nth_value";
+        case WindowFunc::AGGREGATE: return "aggregate";
+    }
+    return "aggregate";
+}
+
 const char* JoinTypeName(JoinType type) {
     switch (type) {
         case JoinType::INNER: return "INNER";
@@ -180,6 +243,31 @@ const char* JoinTypeName(JoinType type) {
         case JoinType::SINGLE: return "SINGLE";
     }
     return "INNER";
+}
+
+// The keys, the frame and its offsets are all copied
+WindowDef WindowDef::Clone() const {
+    WindowDef c;
+    c.base = base;
+    c.partition_by = CloneAll(partition_by);
+    c.order_by = CloneOrderBy(order_by);
+    c.frame = {frame.mode, CloneEdge(frame.start), CloneEdge(frame.end), frame.written};
+    return c;
+}
+
+std::unique_ptr<Expression> WindowCall::Clone() const {
+    auto c = std::make_unique<WindowCall>();
+    c->func = func;
+    c->aggregate = aggregate;
+    c->args = CloneAll(args);
+    c->star = star;
+    c->distinct = distinct;
+    c->has_over = has_over;
+    c->window = window;
+    c->def = def.Clone();
+    c->line = line;
+    c->column = column;
+    return c;
 }
 
 // Every field, so a copy plans exactly as the original would
@@ -200,6 +288,8 @@ std::unique_ptr<SelectStatement> SelectStatement::Clone() const {
     c->group_by_output = group_by_output;
 
     c->having = CloneOf(having);
+    for (const auto& window : windows) c->windows.push_back({window.name, window.def.Clone()});
+    c->window_groups = window_groups;
     c->order_by = CloneOrderBy(order_by);
     c->limit = CloneOf(limit);
 

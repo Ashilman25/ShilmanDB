@@ -42,6 +42,8 @@ private:
     const char* no_subquery_{nullptr};
     // The first subquery's opening bracket, which Parse() refuses
     std::optional<Token> first_subquery_;
+    // The first window call's name or WINDOW clause, which Parse() refuses too
+    std::optional<Token> first_window_;
 
     void Advance();
     void Expect(TokenType type);
@@ -90,6 +92,13 @@ private:
     [[nodiscard]] std::unique_ptr<Expression> ParseMulDiv(std::unique_ptr<Expression> first = nullptr);
     [[nodiscard]] std::unique_ptr<Expression> ParseUnary();
     [[nodiscard]] std::unique_ptr<Expression> ParsePrimary();
+
+    void NoteWindow(const Token& at);
+    [[nodiscard]] std::unique_ptr<WindowCall> StartWindowCall(WindowFunc func, const Token& name);
+    [[nodiscard]] std::unique_ptr<Expression> ParseWindowFunction(WindowFunc func, const Token& name);
+    void ParseOver(WindowCall& call);
+    [[nodiscard]] WindowDef ParseWindowDef();
+    [[nodiscard]] std::vector<NamedWindow> ParseWindowClause();
     
     [[nodiscard]] std::vector<std::unique_ptr<Expression>> ParseGroupBy();
     [[nodiscard]] std::unique_ptr<Expression> ParseHaving();

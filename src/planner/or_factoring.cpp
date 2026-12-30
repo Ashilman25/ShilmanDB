@@ -31,7 +31,7 @@ void Flatten(const Expression* expr, BinaryOp::Op op, Parts& out) {
     }
 }
 
-// True when a CASE, or a subquery, sits anywhere in the tree.
+// True when a CASE, a subquery or a window call sits anywhere in the tree.
 bool HoldsCase(const Expression* expr) {
     if (expr == nullptr) return false;
     switch (expr->type) {
@@ -49,6 +49,8 @@ bool HoldsCase(const Expression* expr) {
             return HoldsCase(static_cast<const Aggregate*>(expr)->arg.get());
         case ExprType::SUBQUERY:
             return true;  // like a CASE, its value isn't a plain test of this level's columns
+        case ExprType::WINDOW:
+            return true;  // nor is this: it reads other rows
         default:
             return false;
     }
@@ -136,6 +138,21 @@ void AddImplied(const Expression& conj, const TablesOf& tables_of, const std::un
     }
 }
 
+// Same length, and the same expression at each place.
+bool SameChildren(const std::vector<std::unique_ptr<Expression>>& a, const std::vector<std::unique_ptr<Expression>>& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto& x, const auto& y) { return SameChild(x.get(), y.get()); });
+}
+
+bool SameEdge(const FrameEdge& a, const FrameEdge& b) {
+    return a.kind == b.kind && SameChild(a.offset.get(), b.offset.get());
+}
+
+// Same keys, directions and frame, as written.
+bool SameWindow(const WindowDef& a, const WindowDef& b) {
+    const auto same_item = [](const OrderByItem& x, const OrderByItem& y) { return x.ascending == y.ascending && x.nulls_first == y.nulls_first && SameChild(x.expr.get(), y.expr.get()); };
+    return a.base == b.base && SameChildren(a.partition_by, b.partition_by) && std::equal(a.order_by.begin(), a.order_by.end(), b.order_by.begin(), b.order_by.end(), same_item) && a.frame.mode == b.frame.mode && a.frame.written == b.frame.written && SameEdge(a.frame.start, b.frame.start) && SameEdge(a.frame.end, b.frame.end);
+}
+
 }  // namespace
 
 bool SameExpression(const Expression& a, const Expression& b) {
@@ -191,12 +208,17 @@ bool SameExpression(const Expression& a, const Expression& b) {
         case ExprType::SUBQUERY:
             // Two subqueries are never one, even written alike: each runs its own query.
             return false;
+        case ExprType::WINDOW: {
+            // Every part but where it's written.
+            const auto& aw = static_cast<const WindowCall&>(a);
+            const auto& bw = static_cast<const WindowCall&>(b);
+            return aw.func == bw.func && aw.aggregate == bw.aggregate && aw.star == bw.star && aw.distinct == bw.distinct && aw.has_over == bw.has_over && aw.window == bw.window && SameChildren(aw.args, bw.args) && SameWindow(aw.def, bw.def);
+        }
     }
     return false;
 }
 
-std::vector<std::unique_ptr<Expression>> FactorOrConjuncts(std::vector<std::unique_ptr<Expression>> conjuncts, const TablesOf& tables_of,
-                                                         const std::unordered_set<int>& unfiltered) {
+std::vector<std::unique_ptr<Expression>> FactorOrConjuncts(std::vector<std::unique_ptr<Expression>> conjuncts, const TablesOf& tables_of, const std::unordered_set<int>& unfiltered) {
     // Every original conjunct and every addition so far, so nothing is added twice.
     Parts seen;
     for (const auto& conj : conjuncts) {

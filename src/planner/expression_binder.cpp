@@ -83,6 +83,9 @@ void BindExpression(Expression* expr, const Schema& schema) {
             // Its query is planned and bound on its own; only the left operand reads this row.
             BindExpression(static_cast<SubqueryExpr*>(expr)->lhs.get(), schema);
             break;
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { BindExpression(part.get(), schema); });
+            break;
         case ExprType::LITERAL:
         case ExprType::STAR:
             break;

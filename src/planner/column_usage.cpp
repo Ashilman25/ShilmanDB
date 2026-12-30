@@ -58,6 +58,9 @@ void Walk(const Expression* expr, const Schema& schema, std::vector<uint32_t>& o
             // Its query reads its own columns; only the left operand is this level's.
             Walk(static_cast<const SubqueryExpr&>(*expr).lhs.get(), schema, out);
             break;
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) { Walk(part.get(), schema, out); });
+            break;
         case ExprType::LITERAL:
         case ExprType::STAR:
             break;

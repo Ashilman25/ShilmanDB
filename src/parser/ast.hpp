@@ -11,7 +11,7 @@
 namespace shilmandb {
 
 enum class ExprType {
-    COLUMN_REF, LITERAL, BINARY_OP, UNARY_OP, AGGREGATE, STAR, CASE, IS_NULL, SUBQUERY
+    COLUMN_REF, LITERAL, BINARY_OP, UNARY_OP, AGGREGATE, STAR, CASE, IS_NULL, SUBQUERY, WINDOW
 };
 
 struct Expression {
@@ -226,6 +226,86 @@ struct OrderByItem {
     std::optional<size_t> output;  // set by name resolution when the item names a select output
 };
 
+// A window function, or AGGREGATE for an aggregate computed over a window
+enum class WindowFunc { ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE, AGGREGATE };
+
+// The name a window function is written with, in lower case; "aggregate" for AGGREGATE
+[[nodiscard]] const char* WindowFuncName(WindowFunc func);
+
+enum class FrameMode { ROWS, RANGE, GROUPS };
+enum class FrameEdgeKind { UNBOUNDED_PRECEDING, PRECEDING, CURRENT_ROW, FOLLOWING, UNBOUNDED_FOLLOWING };
+
+struct FrameEdge {
+    FrameEdgeKind kind{FrameEdgeKind::CURRENT_ROW};
+    std::unique_ptr<Expression> offset;  // PRECEDING and FOLLOWING only
+};
+
+// The rows a call reads around its row; as it stands here when none is written
+struct WindowFrame {
+    FrameMode mode{FrameMode::RANGE};
+    FrameEdge start{FrameEdgeKind::UNBOUNDED_PRECEDING, nullptr};
+    FrameEdge end{FrameEdgeKind::CURRENT_ROW, nullptr};
+    bool written{false};
+};
+
+// What the brackets of OVER (...) or WINDOW w AS (...) hold
+struct WindowDef {
+    std::optional<std::string> base;  // OVER (w ...): the window it copies; empty once resolved
+    std::vector<std::unique_ptr<Expression>> partition_by;
+    std::vector<OrderByItem> order_by;
+    WindowFrame frame;
+
+    [[nodiscard]] WindowDef Clone() const;
+};
+
+// f(args) OVER w, or f(args) OVER (...)
+struct WindowCall : Expression {
+    WindowFunc func{WindowFunc::ROW_NUMBER};
+    Aggregate::Func aggregate{Aggregate::Func::COUNT};  // AGGREGATE only
+    std::vector<std::unique_ptr<Expression>> args;      // empty for count(*) and f(*)
+    bool star{false};
+    bool distinct{false};
+    bool has_over{false};               // false for a window function written with no OVER, an error once names resolve
+    std::optional<std::string> window;  // OVER w; empty once resolved
+    WindowDef def;
+    int line{0};                        // the function's name
+    int column{0};
+    WindowCall() : Expression(ExprType::WINDOW) {}
+
+    [[nodiscard]] std::unique_ptr<Expression> Clone() const override;
+};
+
+// WINDOW name AS (...)
+struct NamedWindow {
+    std::string name;
+    WindowDef def;
+};
+
+// Calls visit on each expression pointer a definition holds: its sort keys, its partition
+// keys, then its frame's offsets, the order Postgres reads them in
+template <typename Def, typename Visit>
+void ForEachWindowKey(Def& def, const Visit& visit) {
+    for (auto& item : def.order_by) visit(item.expr);
+    for (auto& key : def.partition_by) visit(key);
+    if (def.frame.start.offset) visit(def.frame.start.offset);
+    if (def.frame.end.offset) visit(def.frame.end.offset);
+}
+
+// The same for a whole call: its arguments first, then what its definition holds
+template <typename Call, typename Visit>
+void ForEachWindowPart(Call& call, const Visit& visit) {
+    for (auto& arg : call.args) visit(arg);
+    ForEachWindowKey(call.def, visit);
+}
+
+// True when test holds for any part of the call
+template <typename Test>
+[[nodiscard]] bool AnyWindowPart(const WindowCall& call, const Test& test) {
+    bool any = false;
+    ForEachWindowPart(call, [&](const std::unique_ptr<Expression>& part) { any = any || test(part.get()); });
+    return any;
+}
+
 
 struct SelectStatement {
     bool distinct{false};  // SELECT DISTINCT; DISTINCT ON fills distinct_on instead
@@ -238,6 +318,8 @@ struct SelectStatement {
     std::vector<std::unique_ptr<Expression>> group_by;
     std::vector<std::optional<size_t>> group_by_output;  // set by name resolution: the output a position or alias names
     std::unique_ptr<Expression> having;
+    std::vector<NamedWindow> windows;    // the WINDOW clause, as written
+    bool window_groups{false};           // an unused window's definition holds an aggregate
     std::vector<OrderByItem> order_by;
     std::unique_ptr<Expression> limit;   // null for none; LIMIT ALL is a NULL literal
     bool fetch{false};                   // the limit was written FETCH FIRST n ROWS ONLY
@@ -318,6 +400,10 @@ void ForEachColumnRef(const Expression& expr, const std::function<void(const Col
 
 // True when a subquery sits anywhere in expr, a subquery's left operand included.
 [[nodiscard]] bool HoldsSubquery(const Expression* expr);
+
+// True when a window call sits in expr at its own level: one inside a subquery's
+// query is that query's, one in a subquery's left operand counts.
+[[nodiscard]] bool HoldsWindow(const Expression* expr);
 
 
 } //namespace shilmandb

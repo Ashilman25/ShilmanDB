@@ -115,6 +115,7 @@ shilmandb_add_test(like_test parser/like_test.cpp)
 shilmandb_add_test(query_parser_test parser/query_parser_test.cpp)
 shilmandb_add_test(join_syntax_test parser/join_syntax_test.cpp)
 shilmandb_add_test(subquery_parser_test parser/subquery_parser_test.cpp)
+shilmandb_add_test(window_syntax_test parser/window_syntax_test.cpp)
 
 # Planner tests
 shilmandb_add_test(join_order_optimizer_test planner/join_order_optimizer_test.cpp)
