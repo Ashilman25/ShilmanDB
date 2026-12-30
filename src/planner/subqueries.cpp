@@ -406,9 +406,8 @@ private:
         const bool in = sub.kind == Kind::IN || (sub.kind == Kind::ANY && sub.op == Op::EQ);
         const bool not_in = sub.kind == Kind::ALL && sub.op == Op::NEQ;
         if (!exists && !in && !not_in) return false;
-        // One group per outer row through the domain: its answer is a value, filtered as one.
-        const Correlation correlation = CorrelationOf(sub);
-        if (correlation.domain && correlation.shape == CorrelatedShape::AGGREGATED) return false;
+        // One group per outer row: its answer is a value, filtered as one.
+        if (CorrelationOf(sub).shape == CorrelatedShape::AGGREGATED) return false;
 
         Value(sub.lhs, group_level);
         SubqueryJoin join;
@@ -444,8 +443,7 @@ private:
 
     // A subquery as a value: a scalar, a mark, or the CASE an ordering ANY or ALL reads.
     std::unique_ptr<Expression> AsValue(SubqueryExpr& sub, bool group_level) {
-        const Correlation correlation = CorrelationOf(sub);
-        if (correlation.domain && correlation.shape == CorrelatedShape::AGGREGATED) return OneGroupValue(sub, group_level);
+        if (CorrelationOf(sub).shape == CorrelatedShape::AGGREGATED) return OneGroupValue(sub, group_level);
         SubqueryJoin join;
         join.group_level = group_level;
         const bool quantified = (sub.kind == Kind::ANY && sub.op != Op::EQ) || (sub.kind == Kind::ALL && sub.op != Op::NEQ);
@@ -584,6 +582,7 @@ private:
 
         pulled.shape = correlation.shape;
         pulled.domain = correlation.domain;
+        pulled.splits_by_key = correlation.splits_by_key;
         pulled.exists = exists;
 
         SubqueryPlan planned = plan_(sub, exists, &pulled);
@@ -605,8 +604,8 @@ private:
         return keys;
     }
 
-    // A subquery whose level is one group per outer row, through the domain: its row,
-    // when HAVING keeps it, is the aggregates of a table grouped by the outer values,
+    // A subquery whose level is one group per outer row: its row, when HAVING keeps it, is
+    // the aggregates of a table grouped by the keys, or by the domain's outer values, and
     // joined on them, counts reading 0 where no group matched. Each kind reads that row:
     //   scalar: CASE WHEN having THEN value END; EXISTS: having; x op ANY / ALL / IN:
     //   CASE WHEN having THEN x op value ELSE <ANY: 0, ALL: 1> END.
@@ -707,44 +706,12 @@ private:
         return true;
     }
 
-    // A correlated subquery as a value: a SINGLE join on the keys for a scalar (over a
-    // table grouped by the keys when it aggregates), a MARK for EXISTS and IN.
+    // A correlated subquery as a value: a SINGLE join on the keys for a scalar, a MARK for
+    // EXISTS and IN. One that aggregates to one group is OneGroupValue's.
     std::unique_ptr<Expression> CorrelatedValue(SubqueryExpr& sub, SubqueryJoin join, PulledTerms pulled) {
         std::vector<std::unique_ptr<Expression>> on = TakeKeys(pulled);
         if (sub.kind == Kind::SCALAR) {
             join.type = JoinType::SINGLE;
-            if (pulled.shape == CorrelatedShape::AGGREGATED) {
-                // CASE WHEN having THEN value END, over the aggregates after the keys.
-                join.derived = true;
-                join.on = Combine(std::move(on));
-                const std::vector<uint32_t> reads = OuterReads(join);
-                const Schema& outputs = join.plan->output_schema;
-                const size_t first = pulled.inner_ids.size();
-                std::unique_ptr<Expression> value = std::move(pulled.value);
-
-                if (pulled.having) {
-                    auto guarded = std::make_unique<CaseExpression>();
-                    guarded->when_clauses.emplace_back(std::move(pulled.having), std::move(value));
-                    value = std::move(guarded);
-                }
-
-                if (first == outputs.GetColumnCount()) {
-                    // HAVING with no aggregate: the value reads nothing of the join.
-                    join.result = next_id_++;
-                    Add(std::move(join), reads);
-                    return value;
-                }
-
-                join.result = outputs.GetColumn(static_cast<uint32_t>(first)).id;
-                const size_t index = Add(std::move(join), reads);
-                for (size_t c = first + 1; c < outputs.GetColumnCount(); ++c) {
-                    const uint32_t id = out_.joins[index].plan->output_schema.GetColumn(static_cast<uint32_t>(c)).id;
-                    out_.join_of[id] = index;
-                    ids_.via[id] = reads;
-                }
-                return value;
-            }
-
             for (auto& rest : pulled.residual) on.push_back(std::move(rest));
             join.on = Combine(std::move(on));
             const Column value = join.plan->output_schema.GetColumn(0);
@@ -1081,6 +1048,8 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
             if (!scalar || residual) return domain();
             break;
     }
+    // IN and EXISTS ask only whether a row matches, so a DISTINCT there changes nothing.
+    out.splits_by_key = out.shape != CorrelatedShape::PLAIN || windows || quantified || (scalar && select.distinct);
     return out;
 }
 

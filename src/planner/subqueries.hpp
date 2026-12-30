@@ -39,10 +39,10 @@ struct PulledTerms {
 
     // Correlated any other way: the subquery's level joins the distinct outer values
     // (the domain) in as a FROM item, and the keys are outer column = domain column.
-    // A level holding a window turns this on itself when a key's two sides differ in type.
     bool domain{false};
     std::vector<TypeId> key_types;  // a domain join's keys' types, one per key
     bool exists{false};        // asked for by EXISTS: only whether it has a row matters
+    bool splits_by_key{false};  // as in Correlation. Its level alone knows its keys' types, so it turns domain on itself
     double domain_rows{1.0};   // how many outer values, as the asking level estimates them
     uint32_t buffer_id{0};     // the buffer the asking level's rows go into, set by the subquery's level
 };
@@ -95,7 +95,10 @@ struct Correlation {
     CorrelatedShape shape{CorrelatedShape::PLAIN};
     std::string refusal;  // empty when it plans
     int refusal_order{0};  // of a level's refused subqueries, the first with the least is named
-    bool domain{false};    // planned through the domain join; its keys' types may still send it there
+    bool domain{false};    // planned through the domain join
+    // By equalities, but its rows are grouped, picked or partitioned by the keys' inner
+    // columns: a key where one outer value equals several of those needs the domain join too.
+    bool splits_by_key{false};
 };
 
 // Reads a resolved subquery: correlated by equalities, through the domain join, or

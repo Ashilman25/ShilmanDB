@@ -625,7 +625,9 @@ TEST_F(WindowPlanTest, CorrelatedKeysOfTwoTypes) {
     const auto domain = [&](const std::string& key) { return test::DumpPlan(*PlanOf("SELECT 2 IN (SELECT count(*) OVER () FROM inner_keys i WHERE " + key + ") FROM outer_keys o")).find("*domain*") != std::string::npos; };
     EXPECT_TRUE(domain("i.b = o.f"));
     EXPECT_TRUE(domain("i.n = o.f"));
-    EXPECT_TRUE(domain("i.id = o.b"));
+    // Whole numbers meet exactly, and a double inside is partitioned as it's compared.
+    EXPECT_FALSE(domain("i.id = o.b"));
+    EXPECT_FALSE(domain("i.f = o.b"));
     EXPECT_FALSE(domain("i.b = o.b"));
     EXPECT_FALSE(domain("i.f = o.f"));
     EXPECT_FALSE(domain("i.n = o.n"));

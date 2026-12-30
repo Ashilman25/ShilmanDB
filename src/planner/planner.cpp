@@ -1600,8 +1600,8 @@ struct OuterColumn {
     std::string type_name;
 };
 
-// The column of a level's items with this id, its type as that level has it.
-OuterColumn ColumnOf(const std::vector<ScopeItem>& level, uint32_t id) {
+// The column of a level's items with this id, its type as that level has it; none when it isn't there.
+std::optional<OuterColumn> ColumnOf(const std::vector<ScopeItem>& level, uint32_t id) {
     for (const ScopeItem& item : level) {
         const auto& columns = item.columns.GetColumns();
         for (size_t c = 0; c < columns.size(); ++c) {
@@ -1615,7 +1615,7 @@ OuterColumn ColumnOf(const std::vector<ScopeItem>& level, uint32_t id) {
             return OuterColumn{std::move(column), m.type_name};
         }
     }
-    throw DatabaseException(sqlstate::kInternalError, "a correlated column isn't in the level around its subquery");
+    return std::nullopt;
 }
 
 // The columns of the level around a subquery its own level reads, each once, in the
@@ -1626,7 +1626,10 @@ std::vector<OuterColumn> DomainColumns(const SelectStatement& stmt, const std::v
         if (part == nullptr) continue;
         ForEachColumnRef(*part, [&](const ColumnRef& col, uint32_t depth) {
             if (depth != 0 || col.outer_level != 1) return;
-            if (std::none_of(out.begin(), out.end(), [&](const OuterColumn& c) { return c.column.id == col.column_id; })) out.push_back(ColumnOf(around, col.column_id));
+            if (std::any_of(out.begin(), out.end(), [&](const OuterColumn& c) { return c.column.id == col.column_id; })) return;
+            std::optional<OuterColumn> column = ColumnOf(around, col.column_id);
+            if (!column) throw DatabaseException(sqlstate::kInternalError, "a correlated column isn't in the level around its subquery");
+            out.push_back(std::move(*column));
         });
     }
     return out;
@@ -1829,30 +1832,43 @@ std::vector<const Expression*> AndTerms(const Expression* expr) {
     return out;
 }
 
-// True when both columns compare as one type, so inner values equal to one outer value
-// are equal to each other. A numeric worked out inside the query may be a double here.
-bool CompareAsOneType(const OuterColumn& a, const OuterColumn& b) {
-    if (a.column.type != b.column.type || a.type_name != b.type_name) return false;
-    const auto stored = [](const OuterColumn& c) { return c.column.storage_type.id == ColumnTypeId::NUMERIC; };
-    return a.column.type != TypeId::DECIMAL || a.type_name == "double precision" || (stored(a) && stored(b));
+// True when a column may be a double in the executor. DECIMAL is the planner's type for
+// doubles and numerics alike, and only a table's own NUMERIC keeps its storage type.
+bool MayBeDouble(const std::optional<OuterColumn>& c) {
+    return !c || (c->column.type == TypeId::DECIMAL && c->column.storage_type.id != ColumnTypeId::NUMERIC);
 }
 
-// True when a level with a window has a correlation key between two types: one outer value can
-// equal several inner ones (2^53 and 2^53 + 1 are one double), which a partition would split.
-bool KeysNeedDomain(const SelectStatement& stmt, const std::vector<ScopeItem>& scope, const std::vector<ScopeItem>& around) {
-    if (std::none_of(stmt.select_list.begin(), stmt.select_list.end(), [](const SelectItem& item) { return HoldsWindow(item.expr.get()); })) return false;
+// True when a double may blur a column's numbers. A table's own double is grouped as it's
+// compared, but any other DECIMAL is marked DOUBLE too, whatever worked it out.
+bool MayPassDouble(const std::optional<OuterColumn>& c, bool of_table) {
+    if (!c || c->column.type == TypeId::BIGINT) return true;
+    if (c->column.type != TypeId::DECIMAL) return false;
+    if (c->column.storage_type.id == ColumnTypeId::NUMERIC) return c->column.storage_type.precision > kExactDoubleDigits;
+    return !of_table;
+}
+
+// True when a level that splits its rows by its keys has one where an outer value can equal
+// several inner ones: 2^53 and 2^53 + 1 are one double, and it would split that row's rows.
+bool KeysNeedDomain(const SelectStatement& stmt, const PulledTerms& pulled, const std::vector<ScopeItem>& scope, const std::vector<TableInfo*>& tables, const std::vector<ScopeItem>& around) {
+    if (!pulled.splits_by_key) return false;
     std::vector<const Expression*> terms = AndTerms(stmt.where_clause.get());
     for (size_t j = 0; j < stmt.joins.size(); ++j) {
         if (!PullsFromOn(stmt, j)) continue;
         for (const Expression* term : AndTerms(stmt.joins[j].on_condition.get())) terms.push_back(term);
     }
+    const auto of_table = [&](uint32_t id) {
+        for (size_t slot = 0; slot < scope.size(); ++slot) {
+            if (PositionOfId(scope[slot].columns, id)) return tables[slot] != nullptr;
+        }
+        return false;
+    };
     return std::any_of(terms.begin(), terms.end(), [&](const Expression* term) {
         if (!IsCorrelationKey(*term)) return false;
         const auto& eq = static_cast<const BinaryOp&>(*term);
         const auto* inner = static_cast<const ColumnRef*>(eq.left.get());
         const auto* outer = static_cast<const ColumnRef*>(eq.right.get());
         if (inner->outer_level != 0) std::swap(inner, outer);
-        return !CompareAsOneType(ColumnOf(scope, inner->column_id), ColumnOf(around, outer->column_id));
+        return MayBeDouble(ColumnOf(around, outer->column_id)) && MayPassDouble(ColumnOf(scope, inner->column_id), of_table(inner->column_id));
     });
 }
 
@@ -2523,7 +2539,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     int domain_slot = -1;
     std::vector<OuterColumn> domain_outer;
     Schema domain_columns;
-    if (pull != nullptr && !pull->domain && !enclosing.empty()) pull->domain = KeysNeedDomain(stmt, scope, *enclosing.front());
+    if (pull != nullptr && !pull->domain && !enclosing.empty()) pull->domain = KeysNeedDomain(stmt, *pull, scope, table_infos, *enclosing.front());
     if (pull != nullptr && pull->domain) {
         pull->buffer_id = next_id++;
         domain_outer = DomainColumns(stmt, enclosing.empty() ? std::vector<ScopeItem>{} : *enclosing.front());

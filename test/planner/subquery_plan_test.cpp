@@ -232,6 +232,28 @@ protected:
         Load("q_supp", ints({"s_suppkey", "s_nationkey"}), "1|1\n2|2\n3|1\n");
         Load("q_nation", ints({"n_nationkey", "n_regionkey"}), "1|1\n2|2\n");
         Load("q_region", Schema({Column("r_regionkey", TypeId::INTEGER), Column("r_name", ColumnType::Varchar(4))}), "1|EU\n2|US\n");
+
+        // Numbers around 2^53, where BIGINT and NUMERIC tell apart what a double can't; zeros of both signs.
+        const Schema wide({Column("id", TypeId::INTEGER), Column("bi", TypeId::BIGINT, true), Column("n1", ColumnType::Numeric(18, 1), true), Column("n3", ColumnType::Numeric(20, 3), true),
+                           Column("ns", ColumnType::Numeric(4, 1), true), Column("f", ColumnType::Double(), true), Column("v", TypeId::INTEGER), Column("g", TypeId::INTEGER, true)});
+        Load("wa", wide,
+             "1|9007199254740993|9007199254740992.0|1.500|1.0|9007199254740992|5|\\N\n2|9007199254740993|\\N|9007199254740993.000|2.0|\\N|3|3\n"
+             "3|9007199254740994|9007199254740992.0|1.001|3.0|-0.0|-4|2\n4|1|2.0|2.000|0.0|\\N|-5|1\n"
+             "5|0|9007199254740992.0|9007199254740993.000|1.0|9007199254740994|8|3\n6|9007199254740992|1.0|0.000|\\N|\\N|8|\\N\n"
+             "7|0|3.0|9007199254740993.000|2.0|1|10|3\n8|9007199254740994|2.0|1.001|1.5|1|-2|1\n9|\\N|1.5|1.500|0.0|\\N|-3|\\N\n10|\\N|3.0|0.000|1.5|0|10|1\n"
+             "11|9007199254740993|1.5|1.500|3.0|2|11|2\n12|3|9007199254740993.0|9007199254740993.000|3.0|1|4|3\n13|2|3.0|2.000|3.0|3|4|3\n"
+             "14|9007199254740992|1.0|0.000|3.0|9007199254740994|-3|2\n15|0|1.0|1.500|1.0|9007199254740992|9|2\n16|1|9007199254740993.0|1.001|3.0|0|11|1\n");
+        Load("wb", wide,
+             "1|0|9007199254740992.0|1.000|2.0|9007199254740994|6|2\n2|1|1.5|9007199254740992.000|0.0|2|10|3\n"
+             "3|0|9007199254740992.0|9007199254740992.000|1.5|3|6|3\n4|9007199254740993|0.0|9007199254740992.000|1.5|\\N|10|1\n"
+             "5|9007199254740992|2.0|1.000|\\N|1|7|\\N\n6|\\N|0.0|1.000|1.0|0|7|1\n7|0|\\N|9007199254740993.000|3.0|1.5|12|\\N\n8|3|1.0|1.500|2.0|2|-4|1\n"
+             "9|3|3.0|9007199254740992.000|1.5|1|10|\\N\n10|3|9007199254740992.0|1.500|2.0|-0.0|7|2\n11|9007199254740992|3.0|1.500|0.0|1.5|8|3\n"
+             "12|9007199254740992|9007199254740992.0|0.000|1.5|3|-1|3\n13|3|9007199254740992.0|1.001|3.0|0|6|1\n14|\\N|3.0|1.001|2.0|3|0|3\n"
+             "15|9007199254740992|9007199254740992.0|9007199254740993.000|0.0|9007199254740994|9|1\n16|\\N|1.0|1.500|3.0|1|-1|3\n"
+             "17|9007199254740993|9007199254740993.0|1.500|\\N|1.5|6|3\n18|9007199254740994|\\N|1.001|0.0|\\N|3|3\n19|\\N|1.0|2.000|1.0|3|11|3\n"
+             "20|9007199254740993|1.5|2.000|3.0|-0.0|7|1\n21|1|1.0|9007199254740993.000|\\N|1.5|9|3\n22|1|1.5|1.001|3.0|1|-2|3\n"
+             "23|9007199254740994|9007199254740992.0|9007199254740992.000|1.0|1|5|2\n24|3|0.0|9007199254740992.000|1.5|1|-4|3\n"
+             "25|0|9007199254740992.0|1.000|1.0|1|2|3\n26|3|\\N|0.000|0.0|9007199254740992|-5|2\n");
     }
 
     static void TearDownTestSuite() {
@@ -289,6 +311,15 @@ protected:
             const LoadCapScope capped(cap);
             EXPECT_EQ(Rows(sql, spilled), rows) << "building side " << side << ", loads capped: " << sql;
         }
+        return rows;
+    }
+
+    // EveryWay's checks, and the rows in the order the query gives them.
+    static std::vector<std::string> InOrder(const std::string& sql) {
+        (void)EveryWay(sql);
+        const QueryResult r = db_->ExecuteSQL(sql);
+        std::vector<std::string> rows;
+        for (const Tuple& t : r.tuples) rows.push_back(t.IsNull(0) ? "NULL" : t.GetValue(r.schema, 0).ToString());
         return rows;
     }
 
@@ -754,6 +785,116 @@ TEST_F(SubqueryPlanTest, DecorrelatedScalarOverNonUniqueKeyRaises21000) {
     EXPECT_EQ(Squeezed("SELECT t.id, (SELECT u.name FROM u WHERE u.k = t.k AND u.qty > 4) FROM t WHERE t.id IN (1, 3, 6)"), Sorted({"1|apple", "3|cherry", "6|NULL"}));
     // With GROUP BY inside, two groups for a key raise too.
     EXPECT_EQ(ErrorOf("SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.qty) FROM t"), k21000);
+}
+
+// A key between two types can meet several inner values with one outer value: BIGINT 2^53
+// and 2^53 + 1 are one double. What groups its rows by the key must see them together.
+TEST_F(SubqueryPlanTest, KeysBetweenTwoTypes) {
+    const auto where = [&](const std::string& term) {
+        std::string out;
+        for (const std::string& row : InOrder("SELECT o.id FROM wa o WHERE " + term + (term.find(" ORDER BY ") == std::string::npos ? " ORDER BY o.id" : ""))) out += (out.empty() ? "" : " ") + row;
+        return out;
+    };
+    const auto each = [&](const std::string& value) {
+        std::string out;
+        for (const std::string& row : InOrder("SELECT " + value + " AS x FROM wa o ORDER BY o.id")) out += (out.empty() ? "" : " ") + row;
+        return out;
+    };
+    // A join that turned inner gave the outer row once for each inner group it met.
+    EXPECT_EQ(where("o.id < (SELECT sum(x.v) FROM wb x WHERE x.bi = o.f)"), "1 3 5 7 8 10 12 15 16");
+    EXPECT_EQ(where("o.id < (SELECT sum(x.v) FROM wb x WHERE x.n3 = o.f)"), "1 7 8 11 12 15");
+    EXPECT_EQ(where("o.v >= (SELECT avg(x.v) FROM wb x WHERE x.bi = o.f)"), "5 7 10 13 15 16");
+    EXPECT_EQ(EveryWay("SELECT count(*) FROM wa o WHERE o.id < (SELECT sum(x.v) FROM wb x WHERE x.n1 = o.f)"), Sorted({"8"}));
+    EXPECT_EQ(EveryWay("SELECT sum(o.v) FROM wa o WHERE o.id < (SELECT sum(x.v) FROM wb x WHERE x.bi = o.f)"), Sorted({"51.0"}));
+    // Groups were cut in pieces, each with a count of its own.
+    EXPECT_EQ(where("2 IN (SELECT count(*) FROM wb x WHERE x.bi = o.f GROUP BY x.g)"), "3 10 13 16");
+    EXPECT_EQ(where("2 NOT IN (SELECT count(*) FROM wb x WHERE x.bi = o.f GROUP BY x.g)"), "1 2 4 5 6 7 8 9 11 12 14 15");
+    EXPECT_EQ(where("EXISTS (SELECT x.g FROM wb x WHERE x.bi = o.f GROUP BY x.g HAVING count(*) > 1)"), "1 3 7 8 10 12 13 15 16");
+    EXPECT_EQ(where("3 IN (SELECT count(*) FROM wb x WHERE x.bi = o.f)"), "7 8 12");
+    // These raised 21000. A count no row matched reads 0, for NULL keys too.
+    EXPECT_EQ(each("(SELECT count(*) FROM wb x WHERE x.bi = o.f)"), "7 0 4 0 2 0 3 3 0 4 0 3 6 2 7 4");
+    EXPECT_EQ(each("(SELECT sum(x.v) FROM wb x WHERE o.f = x.bi HAVING count(*) > 2)"), "46.0 NULL 26.0 NULL NULL NULL 17.0 17.0 NULL 26.0 NULL 17.0 10.0 NULL 46.0 26.0");
+    EXPECT_EQ(each("(SELECT DISTINCT 1 FROM wb x WHERE x.bi = o.f)"), "1 NULL 1 NULL 1 NULL 1 1 NULL 1 NULL 1 1 1 1 1");
+    EXPECT_EQ(each("o.id < ANY (SELECT x.v FROM wb x WHERE x.bi = o.f)"), "1 0 1 0 0 0 1 1 0 1 0 0 0 0 0 0");
+    EXPECT_EQ(each("o.id > ALL (SELECT x.v FROM wb x WHERE x.bi = o.f)"), "0 1 0 1 0 1 0 0 1 0 1 1 1 1 1 1");
+    EXPECT_EQ(where("(SELECT count(*) FROM wb x WHERE x.bi = o.f) = 0"), "2 4 6 9 11");
+    EXPECT_EQ(where("(SELECT count(*) FROM wb x WHERE x.bi = o.f) > 0"), "1 3 5 7 8 10 12 13 14 15 16");
+    EXPECT_EQ(where("o.bi = (SELECT max(x.bi) FROM wb x WHERE x.bi = o.f)"), "1");
+    // Beside an exact key, in an ON, a HAVING, an ORDER BY, above a LEFT join and inside another subquery.
+    EXPECT_EQ(each("(SELECT count(*) FROM wb x WHERE x.bi = o.f AND x.g = o.g)"), "0 0 1 0 1 0 3 0 0 0 0 3 1 1 0 0");
+    EXPECT_EQ(EveryWay("SELECT o.id FROM wa o JOIN wa q ON o.id = q.id AND o.id < (SELECT sum(x.v) FROM wb x WHERE x.bi = o.f)"), Sorted({"1", "3", "5", "7", "8", "10", "12", "15", "16"}));
+    EXPECT_EQ(EveryWay("SELECT o.f IS NULL, count(*) FROM wa o GROUP BY o.f HAVING count(*) < (SELECT count(*) FROM wb x WHERE x.bi = o.f)"), Sorted({"0|3", "0|1", "0|2"}));
+    EXPECT_EQ(where("true ORDER BY (SELECT count(*) FROM wb x WHERE x.bi = o.f) DESC, o.f, o.id"), "1 15 13 3 10 16 7 8 12 5 14 11 2 4 6 9");
+    EXPECT_EQ(EveryWay("SELECT o.id FROM wa o LEFT JOIN wa q ON q.id = o.v WHERE q.id < (SELECT sum(x.v) FROM wb x WHERE x.bi = q.f) OR q.id IS NULL"), Sorted({"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "14"}));
+    EXPECT_EQ(where("EXISTS (SELECT 1 FROM wa y WHERE y.g = o.g AND y.id < (SELECT sum(x.v) FROM wb x WHERE x.bi = y.f))"), "2 3 4 5 7 8 10 11 12 13 14 15 16");
+    // Worked out in a query of its own, joined by USING, and read from a WITH query.
+    EXPECT_EQ(EveryWay("SELECT o.id, (SELECT count(*) FROM (SELECT bi + 0 AS bi FROM wb) x WHERE x.bi = o.f) FROM (SELECT id, f + 0 AS f FROM wa) o WHERE o.id < 5"), Sorted({"1|7", "2|0", "3|4", "4|0"}));
+    EXPECT_EQ(EveryWay("SELECT o.id, (SELECT count(*) FROM (SELECT bi * 1.0 AS k FROM wb) x WHERE x.k = o.f) FROM wa o WHERE o.id < 5"), Sorted({"1|7", "2|0", "3|4", "4|0"}));
+    EXPECT_EQ(EveryWay("SELECT o.id, (SELECT count(*) FROM wb y JOIN wb x USING (bi) WHERE bi = o.f) FROM wa o WHERE o.id IN (1, 3, 4, 5)"), Sorted({"1|25", "3|16", "4|0", "5|4"}));
+    EXPECT_EQ(EveryWay("WITH m AS MATERIALIZED (SELECT id, f * 1 AS f FROM wa) SELECT o.id, (SELECT count(*) FROM wb x WHERE x.n3 = o.f) FROM m o WHERE o.id < 5"), Sorted({"1|9", "2|0", "3|2", "4|0"}));
+}
+
+// Only a key a double can blur, under what groups by it, takes the domain join. Every
+// other one stays a join on the key.
+TEST_F(SubqueryPlanTest, WhichKeysNeedTheDomain) {
+    const auto domain = [&](const std::string& sql) { return PlanFor(sql).dump.find("*domain*") != std::string::npos; };
+    struct Pair {
+        std::string outer, inner, key;
+        bool domain;
+    };
+    const std::string a = "wa", b = "wb";
+    const std::string sums = "(SELECT id, sum(n3) AS n, sum(f) AS r, avg(ns) AS e, max(bi) AS m FROM wa GROUP BY id)";
+    const std::string made = "(SELECT id, v, bi + 0 AS bi, n3 * 1 AS n3, ns + 1 AS ns, -f AS f, n1 / 2 AS half FROM wb)";
+    const std::vector<Pair> pairs = {
+        // Exact both sides, whatever the types: INTEGER, BIGINT and every NUMERIC meet without losing a digit.
+        {a, b, "x.bi = o.id", false}, {a, b, "x.id = o.bi", false}, {a, b, "x.bi = o.bi", false}, {a, b, "x.n1 = o.bi", false}, {a, b, "x.bi = o.n3", false}, {a, b, "x.n3 = o.n1", false},
+        // A double outside: only what has more than 15 digits can blur.
+        {a, b, "x.bi = o.f", true}, {a, b, "x.n1 = o.f", true}, {a, b, "x.n3 = o.f", true}, {a, b, "x.id = o.f", false}, {a, b, "x.ns = o.f", false}, {a, b, "x.f = o.f", false},
+        // A double inside is grouped as it is compared.
+        {a, b, "x.f = o.bi", false}, {a, b, "x.f = o.n3", false},
+        // Worked out inside a query, or only read through one, a DECIMAL may be a double or exact:
+        // the planner can't tell, so it counts as either. A whole number still says what it is.
+        {sums, b, "x.n3 = o.n", true}, {sums, b, "x.bi = o.n", true}, {sums, b, "x.bi = o.m", false}, {sums, b, "x.bi = o.r", true}, {sums, b, "x.n1 = o.e", true}, {sums, b, "x.ns = o.e", false},
+        {a, made, "x.bi = o.f", true}, {a, made, "x.n3 = o.f", true}, {a, made, "x.ns = o.f", true}, {a, made, "x.f = o.bi", false}, {a, made, "x.half = o.n1", false}, {a, made, "x.n3 = o.n1", false},
+        {a, "(SELECT * FROM wb)", "x.n3 = o.n3", false}, {a, "(SELECT * FROM wb)", "x.n3 = o.f", true}, {"(SELECT * FROM wa)", b, "x.n3 = o.n3", true},
+        {"(SELECT id, bi AS k FROM wa UNION ALL SELECT id, f FROM wa)", b, "x.bi = o.k", true}, {"(SELECT id, bi AS k FROM wa UNION ALL SELECT id, n3 FROM wa)", b, "x.bi = o.k", true},
+        {"(SELECT id, CASE WHEN g = 1 THEN bi ELSE f END AS k FROM wa)", b, "x.n3 = o.k", true}, {"(SELECT id, CASE WHEN g = 1 THEN bi ELSE 1.5 END AS k FROM wa)", b, "x.n3 = o.k", true},
+        {"(SELECT id, lag(f) OVER (ORDER BY id) AS k FROM wa)", b, "x.bi = o.k", true}, {"(SELECT id, sum(n1) OVER (ORDER BY id) AS k FROM wa)", b, "x.bi = o.k", true},
+        {"(VALUES (1, 1.5), (2, 9007199254740992.0)) o(id, k), (SELECT 1 AS one)", b, "x.bi = o.k", true},
+        {"(SELECT id, bi + 0.00000000000000000001 * 0.00000000000000000001 AS k FROM wa)", b, "x.bi = o.k", true}, {"(SELECT id, percent_rank() OVER (ORDER BY id) AS k FROM wa)", b, "x.bi = o.k", true},
+        {"(SELECT id, k FROM (SELECT id, bi AS k FROM wa) q FULL JOIN (SELECT f AS k FROM wa) r USING (k))", b, "x.bi = o.k", true},
+        {"(SELECT id, k FROM (SELECT id, bi AS k FROM wa) q FULL JOIN (SELECT n3 AS k FROM wa) r USING (k))", b, "x.bi = o.k", true},
+    };
+    for (const Pair& pair : pairs) {
+        const std::string outer = pair.outer + (pair.outer.find(" o(") == std::string::npos ? " o" : " z");
+        EXPECT_EQ(domain("SELECT o.id, (SELECT sum(x.id) FROM " + pair.inner + " x WHERE " + pair.key + ") FROM " + outer), pair.domain) << pair.key << " over " << outer << " and " << pair.inner;
+    }
+    // Two WITH queries' columns, read from their buffers.
+    const std::string with = "WITH m AS MATERIALIZED (SELECT id, f * 1 AS f, n3 * 1 AS n FROM wa) SELECT (SELECT sum(x.id) FROM wb x WHERE x.bi = ";
+    EXPECT_TRUE(domain(with + "o.f) FROM m o"));
+    EXPECT_TRUE(domain(with + "o.n) FROM m o"));
+
+    // So does an outer value handed on by a domain join of its own.
+    const auto domains = [&](const std::string& column) { return Count(PlanFor("SELECT (SELECT sum(x.id) FROM wb x WHERE x.bi = o.k) FROM (SELECT id, (SELECT wa." + column + ") AS k FROM wa) o").dump, "Materialize *domain*"); };
+    EXPECT_EQ(domains("f"), 2u);
+    EXPECT_EQ(domains("n3"), 2u);
+
+    // What groups or picks its rows by the key, over one that blurs.
+    for (const std::string value : {"(SELECT count(*) FROM wb x WHERE KEY)", "2 IN (SELECT count(*) FROM wb x WHERE KEY GROUP BY x.g)", "EXISTS (SELECT 1 FROM wb x WHERE KEY GROUP BY x.g HAVING count(*) > 1)",
+                                    "(SELECT max(x.v) FROM wb x WHERE KEY GROUP BY x.g)", "(SELECT DISTINCT 1 FROM wb x WHERE KEY)", "o.v < ANY (SELECT x.v FROM wb x WHERE KEY)", "o.v <> ANY (SELECT x.v FROM wb x WHERE KEY)",
+                                    "o.v >= ALL (SELECT x.v FROM wb x WHERE KEY)", "o.v = ALL (SELECT x.v FROM wb x WHERE KEY)", "(SELECT count(*) FROM wb x WHERE KEY AND x.g = o.g)"}) {
+        const auto with_key = [&](const std::string& key) { return "SELECT " + std::string(value).replace(value.find("KEY"), 3, key) + " FROM wa o"; };
+        EXPECT_TRUE(domain(with_key("x.bi = o.f"))) << value;
+        EXPECT_FALSE(domain(with_key("x.bi = o.id"))) << value;
+        EXPECT_FALSE(domain(with_key("x.ns = o.f"))) << value;
+    }
+    // What only asks whether a row matches, or wants the one row, joins on the key as before.
+    for (const std::string value : {"o.v IN (SELECT x.v FROM wb x WHERE x.bi = o.f)", "o.v NOT IN (SELECT x.v FROM wb x WHERE x.bi = o.f)", "o.v = ANY (SELECT x.v FROM wb x WHERE x.bi = o.f)", "o.v <> ALL (SELECT x.v FROM wb x WHERE x.bi = o.f)",
+                                    "o.v IN (SELECT DISTINCT x.v FROM wb x WHERE x.bi = o.f)", "EXISTS (SELECT 1 FROM wb x WHERE x.bi = o.f)", "NOT EXISTS (SELECT x.g FROM wb x WHERE x.bi = o.f GROUP BY x.g)", "(SELECT x.v FROM wb x WHERE x.bi = o.f)"}) {
+        EXPECT_FALSE(domain("SELECT " + value + " FROM wa o")) << value;
+        if (value[0] != '(') EXPECT_FALSE(domain("SELECT o.id FROM wa o WHERE " + value)) << value;
+    }
+    EXPECT_EQ(ErrorOf("SELECT (SELECT x.v FROM wb x WHERE x.bi = o.f) FROM wa o"), k21000);
 }
 
 TEST_F(SubqueryPlanTest, CorrelatedNotInWithNulls) {
