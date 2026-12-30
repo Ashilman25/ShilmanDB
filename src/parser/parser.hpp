@@ -94,8 +94,10 @@ private:
     [[nodiscard]] std::unique_ptr<Expression> ParsePrimary();
 
     void NoteWindow(const Token& at);
-    [[nodiscard]] std::unique_ptr<WindowCall> StartWindowCall(WindowFunc func, const Token& name);
+    [[nodiscard]] static std::unique_ptr<WindowCall> StartWindowCall(WindowFunc func, const Token& name);
     [[nodiscard]] std::unique_ptr<Expression> ParseWindowFunction(WindowFunc func, const Token& name);
+    [[nodiscard]] std::unique_ptr<Expression> ParseAggregate();
+    [[nodiscard]] bool AtWindowedCall();
     void ParseOver(WindowCall& call);
     [[nodiscard]] WindowDef ParseWindowDef();
     [[nodiscard]] std::vector<NamedWindow> ParseWindowClause();

@@ -12,7 +12,9 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace shilmandb {
 
@@ -48,22 +50,29 @@ std::string TypeNameOf(const NameColumn& column) {
     return column.type_name.empty() ? PostgresTypeName(column.type) : column.type_name;
 }
 
-// Postgres's texts for an aggregate where none may stand.
-constexpr const char* kNestedAggregate = "aggregate function calls cannot be nested";
-constexpr const char* kAggregateInWhere = "aggregate functions are not allowed in WHERE";
-constexpr const char* kAggregateInGroupBy = "aggregate functions are not allowed in GROUP BY";
-constexpr const char* kAggregateInJoin = "aggregate functions are not allowed in JOIN conditions";
-constexpr const char* kAggregateInLimit = "aggregate functions are not allowed in LIMIT";
-constexpr const char* kAggregateInOffset = "aggregate functions are not allowed in OFFSET";
-constexpr const char* kAggregateInValues = "aggregate functions are not allowed in VALUES";
+// Where an expression stands: Postgres's text for an aggregate there and for a window
+// call, null where one may stand.
+struct Place {
+    const char* no_aggregate{nullptr};
+    const char* no_window{nullptr};
+};
+
+constexpr Place kInWhere{"aggregate functions are not allowed in WHERE", "window functions are not allowed in WHERE"};
+constexpr Place kInGroupBy{"aggregate functions are not allowed in GROUP BY", "window functions are not allowed in GROUP BY"};
+constexpr Place kInHaving{nullptr, "window functions are not allowed in HAVING"};
+constexpr Place kInJoin{"aggregate functions are not allowed in JOIN conditions", "window functions are not allowed in JOIN conditions"};
+constexpr Place kInLimit{"aggregate functions are not allowed in LIMIT", "window functions are not allowed in LIMIT"};
+constexpr Place kInOffset{"aggregate functions are not allowed in OFFSET", "window functions are not allowed in OFFSET"};
+constexpr Place kInValues{"aggregate functions are not allowed in VALUES", "window functions are not allowed in VALUES"};
+constexpr Place kInWindow{nullptr, "window functions are not allowed in window definitions"};
 
 // Refusals for what a subquery's names may not do yet.
 constexpr const char* kTwoLevelsOut = "a reference two or more query levels out isn't supported yet";
 constexpr const char* kOuterAggregate = "an aggregate of outer columns inside a subquery isn't supported yet";
 
-// A LIMIT or OFFSET argument's type, or a subquery's left operand's, as Postgres
-// sees it: UNKNOWN for a NULL or string literal, which becomes a bigint in a count;
-// TEXT for a CASE of only those.
+// A LIMIT or OFFSET argument's type, a window call's, or a subquery's left operand's,
+// as Postgres sees it: UNKNOWN for a NULL or string literal, which takes the type its
+// place needs; TEXT for a CASE of only those.
 // The numbers come first, narrowest first.
 enum class ArgType { UNKNOWN, INTEGER, BIGINT, NUMERIC, DOUBLE, BOOLEAN, VARCHAR, TEXT, DATE, TIMESTAMP };
 
@@ -84,9 +93,40 @@ const char* TypeName(ArgType type) {
     return "unknown";
 }
 
+// The type with this name, text for one that isn't here.
+ArgType ArgTypeNamed(const std::string& name) {
+    for (const ArgType type : {ArgType::INTEGER, ArgType::BIGINT, ArgType::NUMERIC, ArgType::DOUBLE, ArgType::BOOLEAN, ArgType::VARCHAR, ArgType::DATE, ArgType::TIMESTAMP}) {
+        if (name == TypeName(type)) return type;
+    }
+    return ArgType::TEXT;
+}
+
+// The type the executor holds such a value in.
+TypeId HeldType(ArgType type) {
+    switch (type) {
+        case ArgType::INTEGER:
+        case ArgType::BOOLEAN: return TypeId::INTEGER;
+        case ArgType::BIGINT: return TypeId::BIGINT;
+        case ArgType::NUMERIC:
+        case ArgType::DOUBLE: return TypeId::DECIMAL;
+        case ArgType::DATE: return TypeId::DATE;
+        default: return TypeId::VARCHAR;
+    }
+}
+
 // True for a number, or a NULL or string literal: what a count can be.
 bool IsNumberLike(ArgType type) {
     return type <= ArgType::DOUBLE;
+}
+
+// The type two values share as Postgres picks it: the wider number, or their one kind;
+// none when they have none. An untyped one takes the other's.
+std::optional<ArgType> CommonArgType(ArgType a, ArgType b) {
+    const auto text = [](ArgType t) { return t == ArgType::VARCHAR || t == ArgType::TEXT; };
+    if (IsNumberLike(a) && IsNumberLike(b)) return std::max(a, b);
+    if (a == ArgType::UNKNOWN) return b;
+    if (b == ArgType::UNKNOWN || a == b || (text(a) && text(b))) return a;
+    return std::nullopt;
 }
 
 // l op r for the four operators, as Postgres picks the operator: numbers widen,
@@ -120,8 +160,9 @@ ArgType AggregateArgType(Aggregate::Func func, ArgType arg) {
     return arg;
 }
 
-// A window call's type over a first argument of this one, which is a value function's own.
-ArgType WindowArgType(const WindowCall& call, ArgType arg) {
+// A window call's type over arguments of these.
+ArgType WindowArgType(const WindowCall& call, const std::vector<ArgType>& args) {
+    ArgType type = ArgType::UNKNOWN;
     switch (call.func) {
         case WindowFunc::ROW_NUMBER:
         case WindowFunc::RANK:
@@ -129,14 +170,66 @@ ArgType WindowArgType(const WindowCall& call, ArgType arg) {
         case WindowFunc::PERCENT_RANK:
         case WindowFunc::CUME_DIST: return ArgType::DOUBLE;
         case WindowFunc::NTILE: return ArgType::INTEGER;
-        case WindowFunc::AGGREGATE: return AggregateArgType(call.aggregate, arg);
+        case WindowFunc::AGGREGATE:
+            type = AggregateArgType(call.aggregate, args.empty() ? ArgType::UNKNOWN : args.front());
+            if (type == ArgType::VARCHAR) type = ArgType::TEXT;  // only min and max of text, which have no varchar form
+            break;
         case WindowFunc::LAG:
         case WindowFunc::LEAD:
         case WindowFunc::FIRST_VALUE:
         case WindowFunc::LAST_VALUE:
-        case WindowFunc::NTH_VALUE: break;
+        case WindowFunc::NTH_VALUE:
+            type = WindowValueType(args, ArgType::UNKNOWN, [](ArgType value, ArgType otherwise) { return CommonArgType(value, otherwise).value_or(value); });
+            break;
     }
-    return arg;
+    return type == ArgType::UNKNOWN ? ArgType::TEXT : type;
+}
+
+// The aggregate function's name, in lower case, which starts its output's.
+std::string AggregatePrefix(Aggregate::Func func) {
+    switch (func) {
+        case Aggregate::Func::COUNT: return "count";
+        case Aggregate::Func::SUM: return "sum";
+        case Aggregate::Func::AVG: return "avg";
+        case Aggregate::Func::MIN: return "min";
+        case Aggregate::Func::MAX: return "max";
+        case Aggregate::Func::SUM_COUNTS: break;  // the planner's own, never written
+    }
+    return "agg";
+}
+
+// The name a window call's function is written with, in lower case.
+std::string FunctionName(const WindowCall& call) {
+    return call.func == WindowFunc::AGGREGATE ? AggregatePrefix(call.aggregate) : WindowFuncName(call.func);
+}
+
+// True when there's such a function over arguments of these types. A count is left for later.
+bool TakesArguments(const WindowCall& call, const std::vector<ArgType>& args) {
+    const size_t n = args.size();
+    const auto integer = [&](size_t i) { return args[i] == ArgType::INTEGER || args[i] == ArgType::UNKNOWN; };
+    switch (call.func) {
+        case WindowFunc::ROW_NUMBER:
+        case WindowFunc::RANK:
+        case WindowFunc::DENSE_RANK:
+        case WindowFunc::PERCENT_RANK:
+        case WindowFunc::CUME_DIST: return n == 0;
+        case WindowFunc::NTILE: return n == 1 && integer(0);
+        case WindowFunc::FIRST_VALUE:
+        case WindowFunc::LAST_VALUE: return n == 1;
+        case WindowFunc::NTH_VALUE: return n == 2 && integer(1);
+        case WindowFunc::LAG:
+        case WindowFunc::LEAD: return n == 1 || (n == 2 && integer(1)) || (n == 3 && integer(1) && CommonArgType(args[0], args[2]));
+        case WindowFunc::AGGREGATE: break;
+    }
+    switch (call.aggregate) {
+        case Aggregate::Func::COUNT: return n <= 1;
+        case Aggregate::Func::SUM:
+        case Aggregate::Func::AVG: return n == 1 && IsNumberLike(args[0]) && args[0] != ArgType::UNKNOWN;
+        case Aggregate::Func::MIN:
+        case Aggregate::Func::MAX: return n == 1 && args[0] != ArgType::BOOLEAN;
+        case Aggregate::Func::SUM_COUNTS: break;
+    }
+    return false;
 }
 
 // A bare constant as ORDER BY and GROUP BY read it, as Postgres does.
@@ -248,15 +341,22 @@ bool ReadsOnlyOuterColumns(const Expression* expr) {
     return any && !own;
 }
 
+// The window with this name, or null.
+const NamedWindow* FindWindow(const std::vector<NamedWindow>& windows, const std::string& name) {
+    const auto found = std::find_if(windows.begin(), windows.end(), [&](const NamedWindow& w) { return w.name == name; });
+    return found == windows.end() ? nullptr : &*found;
+}
+
 class Resolver {
 public:
     // outer: items a FROM item can name but never reach. enclosing: the levels around
     // a subquery, innermost first. plan_subquery resolves a subquery's own query.
-    Resolver(const std::vector<ScopeItem>& scope, const std::vector<ScopeItem>& outer, const EnclosingLevels& enclosing, const PlanSubquery& plan_subquery)
-        : scope_(scope), outer_(outer), enclosing_(enclosing), plan_subquery_(plan_subquery) {}
+    // windows: the level's WINDOW clause.
+    Resolver(const std::vector<ScopeItem>& scope, const std::vector<ScopeItem>& outer, const EnclosingLevels& enclosing, const PlanSubquery& plan_subquery, const std::vector<NamedWindow>& windows) : scope_(scope), outer_(outer), enclosing_(enclosing), plan_subquery_(plan_subquery), windows_(windows) {}
 
-    // Resolves every name in expr. An aggregate where no_aggregate is set is refused with it.
-    void Expr(Expression* expr, const Reach& reach, const char* no_aggregate = nullptr) const {
+    // Resolves every name in expr, refusing what may not stand in its place. A window
+    // call's keys wait for FinishWindows().
+    void Expr(Expression* expr, const Reach& reach, const Place& place = {}) const {
         if (expr == nullptr) return;
         switch (expr->type) {
             case ExprType::COLUMN_REF:
@@ -264,32 +364,34 @@ public:
                 return;
             case ExprType::BINARY_OP: {
                 auto* bin = static_cast<BinaryOp*>(expr);
-                Expr(bin->left.get(), reach, no_aggregate);
-                Expr(bin->right.get(), reach, no_aggregate);
+                Expr(bin->left.get(), reach, place);
+                Expr(bin->right.get(), reach, place);
                 return;
             }
             case ExprType::UNARY_OP:
-                Expr(static_cast<UnaryOp*>(expr)->operand.get(), reach, no_aggregate);
+                Expr(static_cast<UnaryOp*>(expr)->operand.get(), reach, place);
                 return;
             case ExprType::IS_NULL:
-                Expr(static_cast<NullTest*>(expr)->operand.get(), reach, no_aggregate);
+                Expr(static_cast<NullTest*>(expr)->operand.get(), reach, place);
                 return;
             case ExprType::AGGREGATE: {
-                // The argument first, as Postgres does: a bad name in it is reported first.
+                // The whole argument first, as Postgres does: a bad name in it is reported first.
                 auto* agg = static_cast<Aggregate*>(expr);
-                Expr(agg->arg.get(), reach, no_aggregate != nullptr ? no_aggregate : kNestedAggregate);
+                Expr(agg->arg.get(), reach, place);
+                if (HoldsWindow(agg->arg.get())) throw DatabaseException(sqlstate::kGroupingError, "aggregate function calls cannot contain window function calls");
+                if (HasAggregate(agg->arg.get())) throw DatabaseException(sqlstate::kGroupingError, "aggregate function calls cannot be nested");
                 // Reading only enclosing columns, it belongs to an enclosing query.
                 if (ReadsOnlyOuterColumns(agg->arg.get())) throw DatabaseException(sqlstate::kFeatureNotSupported, kOuterAggregate);
-                if (no_aggregate != nullptr) throw DatabaseException(sqlstate::kGroupingError, no_aggregate);
+                if (place.no_aggregate != nullptr) throw DatabaseException(sqlstate::kGroupingError, place.no_aggregate);
                 return;
             }
             case ExprType::CASE: {
                 auto* c = static_cast<CaseExpression*>(expr);
                 for (auto& [cond, result] : c->when_clauses) {
-                    Expr(cond.get(), reach, no_aggregate);
-                    Expr(result.get(), reach, no_aggregate);
+                    Expr(cond.get(), reach, place);
+                    Expr(result.get(), reach, place);
                 }
-                Expr(c->else_clause.get(), reach, no_aggregate);
+                Expr(c->else_clause.get(), reach, place);
                 return;
             }
             case ExprType::STAR: {
@@ -304,30 +406,68 @@ public:
                 auto* sub = static_cast<SubqueryExpr*>(expr);
                 std::optional<SubqueryOutput> out;
                 if (plan_subquery_) out = plan_subquery_(*sub, LevelView(reach));
-                Expr(sub->lhs.get(), reach, no_aggregate);
+                Expr(sub->lhs.get(), reach, place);
                 if (!out) return;
                 CheckSubquery(*sub, *out);
                 outputs_[sub] = *out;
                 return;
             }
             case ExprType::WINDOW:
-                // An aggregate may stand in any part of it, as in sum(sum(x)) OVER ().
-                ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { Expr(part.get(), reach, no_aggregate); });
+                Window(static_cast<WindowCall&>(*expr), reach, place);
                 return;
             case ExprType::LITERAL:
                 return;
         }
     }
 
+    // Completes each window and resolves its keys, the WINDOW clause's first, once the other
+    // clauses resolve, as Postgres does. Returns the clause's definitions no call uses.
+    [[nodiscard]] std::vector<NamedWindow> FinishWindows(const Reach& reach) const {
+        // The windows some call names or copies, straight or through another.
+        const auto base_of = [&](const WindowDef& def) { return def.base ? FindWindow(windows_, *def.base) : nullptr; };
+        std::unordered_set<std::string> used;
+        for (const PendingCall& p : calls_) {
+            const NamedWindow* window = p.named != nullptr ? p.named : base_of(p.call->def);
+            while (window != nullptr && used.insert(window->name).second) window = base_of(window->def);
+        }
+
+        // The definitions so far, completed but with no name resolved: each use resolves
+        // its own copy, since the planner knows a subquery by its address.
+        std::vector<NamedWindow> written;
+        std::vector<NamedWindow> unused;
+        for (const NamedWindow& window : windows_) {
+            if (FindWindow(written, window.name) != nullptr) throw DatabaseException(sqlstate::kWindowingError, "window \"" + window.name + "\" is already defined");
+            bool called = false;
+            for (const PendingCall& p : calls_) {
+                if (p.named != &window) continue;
+                Define(p.call->def, written, reach);
+                called = true;
+            }
+            if (!called) {
+                NamedWindow own{window.name, window.def.Clone()};
+                Define(own.def, written, reach);
+                (used.count(window.name) == 0 ? unused : checked_).push_back(std::move(own));
+            }
+
+            written.push_back(NamedWindow{window.name, window.def.Clone()});
+            WindowDef& def = written.back().def;
+            if (def.base) Inherit(def, FindWindow(written, *def.base)->def.Clone());
+        }
+        for (const PendingCall& p : calls_) {
+            if (p.named == nullptr) Define(p.call->def, written, reach);
+        }
+        return unused;
+    }
+
     // Resolves a LIMIT or OFFSET argument, then checks it as Postgres does:
     // first that it can be a bigint (42804), then that it reads no column (42P10).
-    void RowCount(Expression* expr, const Reach& reach, const std::string& clause, const char* no_aggregate) const {
+    void RowCount(Expression* expr, const Reach& reach, const std::string& clause, const Place& place) const {
         if (expr == nullptr) return;
-        Expr(expr, reach, no_aggregate);
-        bool reads_column = false;
-        const ArgType type = TypeOf(*expr, reads_column);
+        Expr(expr, reach, place);
+        Typing typing;
+        const ArgType type = TypeOf(*expr, typing);
         if (!IsNumberLike(type)) throw DatabaseException(sqlstate::kDatatypeMismatch, "argument of " + clause + " must be type bigint, not type " + TypeName(type));
-        if (reads_column) throw DatabaseException(sqlstate::kInvalidColumnReference, "argument of " + clause + " must not contain variables");
+        if (typing.reads_column) throw DatabaseException(sqlstate::kInvalidColumnReference, "argument of " + clause + " must not contain variables");
     }
 
     // True when a bare name finds a column with this name.
@@ -358,15 +498,126 @@ public:
     }
 
 private:
+    // A window call whose keys aren't resolved yet, and the WINDOW clause's entry OVER w named.
+    struct PendingCall {
+        WindowCall* call;
+        const NamedWindow* named;
+    };
+
+    // Resolves a window call but for its keys. The checks come in Postgres's order, which
+    // decides the error a call with two mistakes gets.
+    void Window(WindowCall& call, const Reach& reach, const Place& place) const {
+        for (auto& arg : call.args) Expr(arg.get(), reach, place);
+        CheckArguments(call);
+        if (call.distinct) throw DatabaseException(sqlstate::kFeatureNotSupported, "DISTINCT is not implemented for window functions");
+        if (call.func == WindowFunc::AGGREGATE && call.args.empty() && !call.star) {
+            throw DatabaseException(sqlstate::kWrongObjectType, FunctionName(call) + "(*) must be used to call a parameterless aggregate function");
+        }
+        if (std::any_of(call.args.begin(), call.args.end(), [](const auto& arg) { return HoldsWindow(arg.get()); })) {
+            throw DatabaseException(sqlstate::kWindowingError, "window function calls cannot be nested");
+        }
+        if (place.no_window != nullptr) throw DatabaseException(sqlstate::kWindowingError, place.no_window);
+
+        const NamedWindow* named = nullptr;
+        if (call.window) {
+            named = FindWindow(windows_, *call.window);
+            if (named == nullptr) throw DatabaseException(sqlstate::kUndefinedObject, "window \"" + *call.window + "\" does not exist");
+            // OVER w is w's definition as written, so it equals a call that writes the same out.
+            call.def = named->def.Clone();
+            call.window.reset();
+        }
+        calls_.push_back(PendingCall{&call, named});
+    }
+
+    // Refuses arguments no such function takes, then a call with no OVER. Then reads each
+    // untyped string as the type the function takes there.
+    void CheckArguments(WindowCall& call) const {
+        Typing typing;
+        typing.widest = true;
+        std::vector<ArgType> types;
+        for (const auto& arg : call.args) types.push_back(TypeOf(*arg, typing));
+        const std::string name = FunctionName(call);
+        if (!TakesArguments(call, types)) {
+            switch (call.func) {
+                case WindowFunc::RANK:
+                case WindowFunc::DENSE_RANK:
+                case WindowFunc::PERCENT_RANK:
+                case WindowFunc::CUME_DIST:
+                    // With arguments these are Postgres's other functions of the same name.
+                    throw DatabaseException(sqlstate::kWrongObjectType, "WITHIN GROUP is required for ordered-set aggregate " + name);
+                default:
+                    break;
+            }
+            // An untyped argument fits several sums and averages, and Postgres picks none.
+            if (call.func == WindowFunc::AGGREGATE && types.size() == 1 && types[0] == ArgType::UNKNOWN) {
+                throw DatabaseException(sqlstate::kAmbiguousFunction, "function " + name + "(unknown) is not unique");
+            }
+            std::string list;
+            for (size_t i = 0; i < types.size(); ++i) list += (i > 0 ? ", " : "") + NameOfType(*call.args[i], types[i]);
+            throw DatabaseException(sqlstate::kUndefinedFunction, "function " + name + "(" + list + ") does not exist");
+        }
+        if (!call.has_over) throw DatabaseException(sqlstate::kWrongObjectType, "window function " + name + " requires an OVER clause");
+
+        // An aggregate reads an untyped string as text. ntile takes a count; a value
+        // function a value, then a count, then a default of the value's type.
+        if (call.func == WindowFunc::AGGREGATE || types.empty()) return;
+        const bool ntile = call.func == WindowFunc::NTILE;
+        if (!ntile && types.size() < 3 && types[0] == ArgType::UNKNOWN) {
+            throw DatabaseException(sqlstate::kDatatypeMismatch, "could not determine polymorphic type because input has type unknown");
+        }
+        for (size_t i = 0; i < types.size(); ++i) {
+            if (types[i] != ArgType::UNKNOWN) continue;
+            const ArgType wanted = ntile || i == 1 ? ArgType::INTEGER : WindowArgType(call, types);
+            ReadUnknownLiteral(*call.args[i], HeldType(wanted), TypeName(wanted));
+        }
+    }
+
+    // Resolves def's keys and completes it from the window it copies, one of earlier,
+    // checking in Postgres's order.
+    void Define(WindowDef& def, const std::vector<NamedWindow>& earlier, const Reach& reach) const {
+        const NamedWindow* base = def.base ? FindWindow(earlier, *def.base) : nullptr;
+        if (def.base && base == nullptr) throw DatabaseException(sqlstate::kUndefinedObject, "window \"" + *def.base + "\" does not exist");
+        const auto resolve_keys = [&](WindowDef& d) {
+            for (OrderByItem& item : d.order_by) Expr(item.expr.get(), reach, kInWindow);
+            for (auto& key : d.partition_by) Expr(key.get(), reach, kInWindow);
+        };
+        resolve_keys(def);
+
+        if (base != nullptr) {
+            const std::string window = "window \"" + base->name + "\"";
+            if (!def.partition_by.empty()) throw DatabaseException(sqlstate::kWindowingError, "cannot override PARTITION BY clause of " + window);
+            if (!def.order_by.empty() && !base->def.order_by.empty()) throw DatabaseException(sqlstate::kWindowingError, "cannot override ORDER BY clause of " + window);
+            if (base->def.frame.written) throw DatabaseException(sqlstate::kWindowingError, "cannot copy " + window + " because it has a frame clause");
+            WindowDef copy = base->def.Clone();
+            resolve_keys(copy);
+            Inherit(def, std::move(copy));
+        }
+        Expr(def.frame.start.offset.get(), reach, kInWindow);
+        Expr(def.frame.end.offset.get(), reach, kInWindow);
+    }
+
+    // Gives def the keys of the window it copies, which it may only add an ORDER BY to.
+    static void Inherit(WindowDef& def, WindowDef base) {
+        def.partition_by = std::move(base.partition_by);
+        if (def.order_by.empty()) def.order_by = std::move(base.order_by);
+        def.base.reset();
+    }
+
+    // How TypeOf reads an expression, and what it met there.
+    struct Typing {
+        bool widest{false};        // numbers of two kinds in a CASE or a merged column are the wider, as in Postgres; else the first's
+        bool reads_column{false};  // set once it meets a column of this level
+    };
+
     // A resolved expression's type, as a row count's check reads it; notes any column.
     // An operator no type pair has is Postgres's 42883.
-    [[nodiscard]] ArgType TypeOf(const Expression& expr, bool& reads_column) const {
+    [[nodiscard]] ArgType TypeOf(const Expression& expr, Typing& typing) const {
         switch (expr.type) {
             case ExprType::COLUMN_REF: {
                 // An enclosing query's column is a value here, never a variable.
                 const auto& col = static_cast<const ColumnRef&>(expr);
-                reads_column = reads_column || col.outer_level == 0;
-                return ColumnArgType(col.column_id);
+                typing.reads_column = typing.reads_column || col.outer_level == 0;
+                return ColumnArgType(col.column_id, typing.widest);
             }
             case ExprType::LITERAL: {
                 const auto& lit = static_cast<const Literal&>(expr);
@@ -381,14 +632,14 @@ private:
             }
             case ExprType::BINARY_OP: {
                 const auto& bin = static_cast<const BinaryOp&>(expr);
-                const ArgType l = TypeOf(*bin.left, reads_column);
-                const ArgType r = TypeOf(*bin.right, reads_column);
+                const ArgType l = TypeOf(*bin.left, typing);
+                const ArgType r = TypeOf(*bin.right, typing);
                 const bool arithmetic = bin.op == BinaryOp::Op::ADD || bin.op == BinaryOp::Op::SUB || bin.op == BinaryOp::Op::MUL || bin.op == BinaryOp::Op::DIV;
                 return arithmetic ? ArithmeticType(bin.op, l, r) : ArgType::BOOLEAN;
             }
             case ExprType::UNARY_OP: {
                 const auto& un = static_cast<const UnaryOp&>(expr);
-                const ArgType operand = TypeOf(*un.operand, reads_column);
+                const ArgType operand = TypeOf(*un.operand, typing);
                 if (un.op == UnaryOp::Op::NOT) return ArgType::BOOLEAN;
                 if (!IsNumberLike(operand)) throw DatabaseException(sqlstate::kUndefinedFunction, std::string("operator does not exist: - ") + TypeName(operand));
                 // A minus over a written integer folds into it, as Postgres's grammar does,
@@ -399,18 +650,19 @@ private:
                 return lit != nullptr && lit->text == "9223372036854775808" ? ArgType::BIGINT : operand;
             }
             case ExprType::IS_NULL:
-                (void)TypeOf(*static_cast<const NullTest&>(expr).operand, reads_column);
+                (void)TypeOf(*static_cast<const NullTest&>(expr).operand, typing);
                 return ArgType::BOOLEAN;
             case ExprType::CASE: {
-                // The first result with a type types the CASE; with none it's text.
+                // The first result with a type types the CASE, or the widest number; with none it's text.
                 const auto& c = static_cast<const CaseExpression&>(expr);
                 ArgType type = ArgType::UNKNOWN;
                 const auto take = [&](const Expression& result) {
-                    const ArgType t = TypeOf(result, reads_column);
+                    const ArgType t = TypeOf(result, typing);
                     if (type == ArgType::UNKNOWN) type = t;
+                    if (typing.widest) type = CommonArgType(type, t).value_or(type);
                 };
                 for (const auto& [cond, result] : c.when_clauses) {
-                    (void)TypeOf(*cond, reads_column);
+                    (void)TypeOf(*cond, typing);
                     take(*result);
                 }
                 if (c.else_clause) take(*c.else_clause);
@@ -419,27 +671,55 @@ private:
             case ExprType::AGGREGATE: {
                 const auto& agg = static_cast<const Aggregate&>(expr);
                 if (agg.func == Aggregate::Func::COUNT || agg.func == Aggregate::Func::SUM_COUNTS || agg.arg == nullptr) return ArgType::BIGINT;
-                return AggregateArgType(agg.func, TypeOf(*agg.arg, reads_column));
+                return AggregateArgType(agg.func, TypeOf(*agg.arg, typing));
             }
             case ExprType::WINDOW: {
+                // Its keys don't type it, and may not be resolved yet.
                 const auto& call = static_cast<const WindowCall&>(expr);
-                ForEachWindowPart(call, [&](const auto& part) { (void)TypeOf(*part, reads_column); });
-                return WindowArgType(call, call.args.empty() ? ArgType::UNKNOWN : TypeOf(*call.args.front(), reads_column));
+                std::vector<ArgType> args;
+                for (const auto& arg : call.args) args.push_back(TypeOf(*arg, typing));
+                return WindowArgType(call, args);
+            }
+            case ExprType::SUBQUERY: {
+                // A scalar one is its query's output; the others are tests.
+                if (static_cast<const SubqueryExpr&>(expr).kind != SubqueryExpr::Kind::SCALAR) return ArgType::BOOLEAN;
+                const auto found = outputs_.find(&expr);
+                if (found != outputs_.end()) return ArgTypeNamed(found->second.type_name);
+                break;
             }
             case ExprType::STAR:
-            case ExprType::SUBQUERY:
-                break;  // refused in a count, never typed as an operand here
+                break;  // refused before it's typed
         }
         return ArgType::INTEGER;
     }
 
-    // The type Postgres would give the scope column with this plan id.
-    [[nodiscard]] ArgType ColumnArgType(uint32_t id) const {
+    // Postgres's name for an argument's type. A FROM query's column goes by its source's:
+    // its own type here doesn't tell numeric from double, or varchar from text.
+    [[nodiscard]] std::string NameOfType(const Expression& arg, ArgType type) const {
+        if (arg.type != ExprType::COLUMN_REF || (type != ArgType::DOUBLE && type != ArgType::TEXT)) return TypeName(type);
+        for (const ScopeItem* item : ReachableItems()) {
+            const auto& columns = item->columns.GetColumns();
+            for (size_t c = 0; c < columns.size() && c < item->type_names.size(); ++c) {
+                if (columns[c].id == static_cast<const ColumnRef&>(arg).column_id) return item->type_names[c];
+            }
+        }
+        return TypeName(type);
+    }
+
+    // Every item of this level and the ones around it.
+    [[nodiscard]] std::vector<const ScopeItem*> ReachableItems() const {
         std::vector<const ScopeItem*> items;
         for (const ScopeItem& item : scope_) items.push_back(&item);
         for (const auto* level : enclosing_) {
             for (const ScopeItem& item : *level) items.push_back(&item);
         }
+        return items;
+    }
+
+    // The type Postgres would give the scope column with this plan id. A FULL join's merged
+    // column has the left's, or when widest the wider of the two.
+    [[nodiscard]] ArgType ColumnArgType(uint32_t id, bool widest) const {
+        const std::vector<const ScopeItem*> items = ReachableItems();
         for (const ScopeItem* item : items) {
             for (const Column& column : item->columns.GetColumns()) {
                 if (column.id != id) continue;
@@ -457,10 +737,11 @@ private:
                 }
             }
         }
-        // A FULL join's merged column is the left's kind of value.
         for (const ScopeItem* item : items) {
             for (const MergedColumn& merged : item->merged) {
-                if (merged.id == id && merged.left_id != id) return ColumnArgType(merged.left_id);
+                if (merged.id != id || merged.left_id == id) continue;
+                const ArgType left = ColumnArgType(merged.left_id, widest);
+                return widest ? CommonArgType(left, ColumnArgType(merged.right_id, widest)).value_or(left) : left;
             }
         }
         throw DatabaseException(sqlstate::kInternalError, "name resolution lost column " + std::to_string(id));
@@ -566,18 +847,20 @@ private:
         if (!out.typed || sub.lhs == nullptr) return;
 
         // The left operand: a scalar subquery's output, else typed as Postgres types it.
-        // One holding a subquery elsewhere is checked when it's planned.
+        // One holding a subquery elsewhere is checked when it's planned, unless a window does.
         std::string left_name;
         ValueKind left_kind = ValueKind::kText;
-        const auto found = outputs_.find(sub.lhs.get());
+        const bool window = HoldsWindow(sub.lhs.get());
+        const auto found = sub.lhs->type == ExprType::SUBQUERY ? outputs_.find(sub.lhs.get()) : outputs_.end();
         if (found != outputs_.end() && found->second.typed) {
             left_name = found->second.type_name;
             left_kind = KindOf(found->second.type);
-        } else if (HoldsSubquery(sub.lhs.get())) {
+        } else if (HoldsSubquery(sub.lhs.get()) && !window) {
             return;
         } else {
-            bool reads_column = false;
-            const ArgType left = TypeOf(*sub.lhs, reads_column);
+            Typing typing;
+            typing.widest = window;
+            const ArgType left = TypeOf(*sub.lhs, typing);
             if (left == ArgType::UNKNOWN) return;
             left_name = TypeName(left);
             left_kind = KindOf(left);
@@ -590,7 +873,11 @@ private:
     const std::vector<ScopeItem>& outer_;
     const EnclosingLevels& enclosing_;
     const PlanSubquery& plan_subquery_;
-    mutable std::unordered_map<const Expression*, SubqueryOutput> outputs_;  // each subquery's outputs, once it resolves
+    const std::vector<NamedWindow>& windows_;
+    // Each subquery's outputs, once it resolves, by its address: none may be freed before this is.
+    mutable std::unordered_map<const Expression*, SubqueryOutput> outputs_;
+    mutable std::vector<NamedWindow> checked_;  // definitions only other ones use, kept for their subqueries' sake
+    mutable std::vector<PendingCall> calls_;    // in the order they're read
 };
 
 // Throws when item `added` has the range name of one in `existing`.
@@ -699,22 +986,14 @@ std::vector<NameColumn> MergeUsing(JoinClause& join, const std::vector<NameColum
     return out;
 }
 
-// The aggregate function's output prefix.
-std::string AggregatePrefix(Aggregate::Func func) {
-    switch (func) {
-        case Aggregate::Func::COUNT: return "count";
-        case Aggregate::Func::SUM: return "sum";
-        case Aggregate::Func::AVG: return "avg";
-        case Aggregate::Func::MIN: return "min";
-        case Aggregate::Func::MAX: return "max";
-        case Aggregate::Func::SUM_COUNTS: break;  // the planner's own, never written
-    }
-    return "agg";
+// True for a window function's call, whose output Postgres names as I do: by the function.
+bool IsWindowFunction(const Expression* expr) {
+    return expr != nullptr && expr->type == ExprType::WINDOW && static_cast<const WindowCall*>(expr)->func != WindowFunc::AGGREGATE;
 }
 
 // The output whose visible name a bare ORDER BY or DISTINCT ON name is.
-// Aliases and column names come first, two that differ being ambiguous; else the
-// first derived name, unless an input column has it (Postgres never names an output so).
+// Aliases, column names and window functions' come first, two that differ being ambiguous;
+// else the first derived name, unless an input column has it (Postgres never names an output so).
 std::optional<size_t> OutputNamed(const Expression* expr, const std::vector<SelectItem>& select_list, const std::vector<std::string>& names, const std::function<bool(const std::string&)>& is_input, const std::string& clause) {
     if (expr == nullptr || expr->type != ExprType::COLUMN_REF) return std::nullopt;
     const auto& col = static_cast<const ColumnRef&>(*expr);
@@ -725,7 +1004,7 @@ std::optional<size_t> OutputNamed(const Expression* expr, const std::vector<Sele
     for (size_t i = 0; i < select_list.size(); ++i) {
         if (names[i] != col.column_name) continue;
         const SelectItem& out = select_list[i];
-        const bool postgres_name = out.alias.has_value() || (out.expr != nullptr && out.expr->type == ExprType::COLUMN_REF);
+        const bool postgres_name = out.alias.has_value() || (out.expr != nullptr && out.expr->type == ExprType::COLUMN_REF) || IsWindowFunction(out.expr.get());
         if (!postgres_name) {
             if (!derived) derived = i;
         } else if (!named) {
@@ -788,8 +1067,8 @@ void CheckDistinctOrder(SelectStatement& stmt) {
     }
 }
 
-// A bare GROUP BY name no input column has names the output with that alias.
-// Two outputs with the alias that differ are ambiguous.
+// A bare GROUP BY name no input column has names the output with that alias, or of that
+// window function, which is then refused. Two such outputs that differ are ambiguous.
 std::optional<size_t> GroupByAlias(const Expression& expr, const std::vector<SelectItem>& select_list, const std::function<bool(const std::string&)>& is_input) {
     if (expr.type != ExprType::COLUMN_REF) return std::nullopt;
     const auto& col = static_cast<const ColumnRef&>(expr);
@@ -797,7 +1076,9 @@ std::optional<size_t> GroupByAlias(const Expression& expr, const std::vector<Sel
 
     std::optional<size_t> found;
     for (size_t i = 0; i < select_list.size(); ++i) {
-        if (select_list[i].alias != col.column_name) continue;
+        const Expression* out = select_list[i].expr.get();
+        const std::string name = select_list[i].alias ? *select_list[i].alias : IsWindowFunction(out) ? DeriveColumnName(out) : "";
+        if (name != col.column_name) continue;
         if (!found) {
             found = i;
         } else if (!ExpressionEquals(select_list[*found].expr.get(), select_list[i].expr.get())) {
@@ -815,51 +1096,63 @@ size_t OutputAt(const ListConstant& constant, size_t outputs, const std::string&
     return static_cast<size_t>(constant.position - 1);
 }
 
-// Names expr's aggregates in the planner's extraction order; one equal to an earlier one
-// takes its name. Returns the name when expr is itself an aggregate.
-std::string NameAggregates(const Expression* expr, std::vector<const Aggregate*>& seen, std::vector<std::string>& names) {
+// Aggregates and the names given them, in the order they're met.
+struct AggregateNames {
+    std::vector<const Expression*> calls;
+    std::vector<std::string> names;
+
+    // The name of call, an aggregate of arg: an equal earlier one takes the same, and
+    // one over more than a column is numbered.
+    std::string NameOf(const Expression& call, const Expression* arg) {
+        for (size_t i = 0; i < calls.size(); ++i) {
+            if (ExpressionEquals(calls[i], &call)) return names[i];
+        }
+        std::string name = DeriveColumnName(&call);
+        if (arg != nullptr && arg->type != ExprType::COLUMN_REF) name += "_" + std::to_string(calls.size());
+        calls.push_back(&call);
+        names.push_back(name);
+        return name;
+    }
+};
+
+// Names expr's aggregates in the planner's extraction order, and those over a window apart,
+// so no plain one's number moves. Returns the name when expr is itself an aggregate.
+std::string NameAggregates(const Expression* expr, AggregateNames& plain, AggregateNames& windowed) {
     if (expr == nullptr) return "";
     switch (expr->type) {
-        case ExprType::AGGREGATE: {
-            const auto* agg = static_cast<const Aggregate*>(expr);
-            for (size_t i = 0; i < seen.size(); ++i) {
-                if (ExpressionEquals(seen[i], agg)) return names[i];
-            }
-            std::string name = DeriveColumnName(agg);
-            if (agg->arg && agg->arg->type != ExprType::COLUMN_REF) name += "_" + std::to_string(seen.size());
-            seen.push_back(agg);
-            names.push_back(name);
-            return name;
-        }
+        case ExprType::AGGREGATE:
+            return plain.NameOf(*expr, static_cast<const Aggregate*>(expr)->arg.get());
         case ExprType::BINARY_OP: {
             const auto* bin = static_cast<const BinaryOp*>(expr);
-            (void)NameAggregates(bin->left.get(), seen, names);
-            (void)NameAggregates(bin->right.get(), seen, names);
+            (void)NameAggregates(bin->left.get(), plain, windowed);
+            (void)NameAggregates(bin->right.get(), plain, windowed);
             return "";
         }
         case ExprType::UNARY_OP:
-            (void)NameAggregates(static_cast<const UnaryOp*>(expr)->operand.get(), seen, names);
+            (void)NameAggregates(static_cast<const UnaryOp*>(expr)->operand.get(), plain, windowed);
             return "";
         case ExprType::IS_NULL:
-            (void)NameAggregates(static_cast<const NullTest*>(expr)->operand.get(), seen, names);
+            (void)NameAggregates(static_cast<const NullTest*>(expr)->operand.get(), plain, windowed);
             return "";
         case ExprType::CASE: {
             const auto* ce = static_cast<const CaseExpression*>(expr);
             for (const auto& [cond, result] : ce->when_clauses) {
-                (void)NameAggregates(cond.get(), seen, names);
-                (void)NameAggregates(result.get(), seen, names);
+                (void)NameAggregates(cond.get(), plain, windowed);
+                (void)NameAggregates(result.get(), plain, windowed);
             }
-            (void)NameAggregates(ce->else_clause.get(), seen, names);
+            (void)NameAggregates(ce->else_clause.get(), plain, windowed);
             return "";
         }
         case ExprType::SUBQUERY:
             // Aggregates inside its query belong to that query.
-            (void)NameAggregates(static_cast<const SubqueryExpr*>(expr)->lhs.get(), seen, names);
+            (void)NameAggregates(static_cast<const SubqueryExpr*>(expr)->lhs.get(), plain, windowed);
             return "";
-        case ExprType::WINDOW:
-            // The call is no aggregate itself; the ones in its parts are.
-            ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) { (void)NameAggregates(part.get(), seen, names); });
-            return "";
+        case ExprType::WINDOW: {
+            // The ones in its parts are plain aggregates, on the groups below it.
+            const auto& call = static_cast<const WindowCall&>(*expr);
+            ForEachWindowPart(call, [&](const auto& part) { (void)NameAggregates(part.get(), plain, windowed); });
+            return call.func == WindowFunc::AGGREGATE ? windowed.NameOf(call, call.args.empty() ? nullptr : call.args.front().get()) : "";
+        }
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -870,32 +1163,35 @@ std::string NameAggregates(const Expression* expr, std::vector<const Aggregate*>
 
 }  // namespace
 
-bool HasAggregate(const Expression* expr, bool distinct_only) {
+bool HasAggregate(const Expression* expr, bool distinct_only, bool window_keys) {
     if (expr == nullptr) return false;
     switch (expr->type) {
         case ExprType::AGGREGATE:
             return !distinct_only || static_cast<const Aggregate*>(expr)->distinct;
         case ExprType::BINARY_OP: {
             const auto* bin = static_cast<const BinaryOp*>(expr);
-            return HasAggregate(bin->left.get(), distinct_only) || HasAggregate(bin->right.get(), distinct_only);
+            return HasAggregate(bin->left.get(), distinct_only, window_keys) || HasAggregate(bin->right.get(), distinct_only, window_keys);
         }
         case ExprType::UNARY_OP:
-            return HasAggregate(static_cast<const UnaryOp*>(expr)->operand.get(), distinct_only);
+            return HasAggregate(static_cast<const UnaryOp*>(expr)->operand.get(), distinct_only, window_keys);
         case ExprType::IS_NULL:
-            return HasAggregate(static_cast<const NullTest*>(expr)->operand.get(), distinct_only);
+            return HasAggregate(static_cast<const NullTest*>(expr)->operand.get(), distinct_only, window_keys);
         case ExprType::CASE: {
             const auto* ce = static_cast<const CaseExpression*>(expr);
             for (const auto& [cond, result] : ce->when_clauses) {
-                if (HasAggregate(cond.get(), distinct_only) || HasAggregate(result.get(), distinct_only)) return true;
+                if (HasAggregate(cond.get(), distinct_only, window_keys) || HasAggregate(result.get(), distinct_only, window_keys)) return true;
             }
-            return HasAggregate(ce->else_clause.get(), distinct_only);
+            return HasAggregate(ce->else_clause.get(), distinct_only, window_keys);
         }
         case ExprType::SUBQUERY:
             // Aggregates inside its query belong to that query.
-            return HasAggregate(static_cast<const SubqueryExpr*>(expr)->lhs.get(), distinct_only);
-        case ExprType::WINDOW:
+            return HasAggregate(static_cast<const SubqueryExpr*>(expr)->lhs.get(), distinct_only, window_keys);
+        case ExprType::WINDOW: {
             // sum(x) OVER () groups nothing; sum(sum(x)) OVER () does, through its argument.
-            return AnyWindowPart(static_cast<const WindowCall&>(*expr), [&](const Expression* part) { return HasAggregate(part, distinct_only); });
+            const auto& call = static_cast<const WindowCall&>(*expr);
+            const auto holds = [&](const Expression* part) { return HasAggregate(part, distinct_only, window_keys); };
+            return window_keys ? AnyWindowPart(call, holds) : std::any_of(call.args.begin(), call.args.end(), [&](const auto& arg) { return holds(arg.get()); });
+        }
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -911,13 +1207,13 @@ bool ExpressionEquals(const Expression* a, const Expression* b) {
 
 
 std::vector<std::string> OutputNames(const std::vector<SelectItem>& select_list) {
-    std::vector<const Aggregate*> seen;
-    std::vector<std::string> aggregate_names;
+    AggregateNames plain;
+    AggregateNames windowed;
     std::vector<std::string> out;
     out.reserve(select_list.size());
     
     for (const SelectItem& item : select_list) {
-        const std::string own = NameAggregates(item.expr.get(), seen, aggregate_names);
+        const std::string own = NameAggregates(item.expr.get(), plain, windowed);
         if (item.alias) {
             out.push_back(*item.alias);
         } else {
@@ -930,12 +1226,20 @@ std::vector<std::string> OutputNames(const std::vector<SelectItem>& select_list)
 std::string DeriveColumnName(const Expression* expr) {
     if (expr == nullptr) return "expr";
     if (expr->type == ExprType::COLUMN_REF) return static_cast<const ColumnRef*>(expr)->column_name;
+    const auto aggregate = [](Aggregate::Func func, const Expression* arg) {
+        const std::string prefix = AggregatePrefix(func);
+        if (arg == nullptr) return prefix + "_star";
+        if (arg->type == ExprType::COLUMN_REF) return prefix + "_" + static_cast<const ColumnRef*>(arg)->column_name;
+        return prefix + "_expr";
+    };
     if (expr->type == ExprType::AGGREGATE) {
         const auto* agg = static_cast<const Aggregate*>(expr);
-        const std::string prefix = AggregatePrefix(agg->func);
-        if (!agg->arg) return prefix + "_star";
-        if (agg->arg->type == ExprType::COLUMN_REF) return prefix + "_" + static_cast<const ColumnRef*>(agg->arg.get())->column_name;
-        return prefix + "_expr";
+        return aggregate(agg->func, agg->arg.get());
+    }
+    if (expr->type == ExprType::WINDOW) {
+        const auto* call = static_cast<const WindowCall*>(expr);
+        if (call->func != WindowFunc::AGGREGATE) return WindowFuncName(call->func);
+        return aggregate(call->aggregate, call->args.empty() ? nullptr : call->args.front().get());
     }
     return "expr";
 }
@@ -956,7 +1260,7 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
     const size_t commas = stmt.from_clause.size();
     std::vector<ScopeItem> scope;
     scope.reserve(commas + stmt.joins.size());
-    const Resolver resolver(scope, outer, enclosing, plan_subquery);
+    const Resolver resolver(scope, outer, enclosing, plan_subquery, stmt.windows);
     const auto add = [&](size_t slot) { scope.push_back(make(slot, scope)); };
 
     // Comma items, each made then checked against those before it.
@@ -988,7 +1292,7 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
             }
             Reach on{joined, right + 1, std::move(joined_columns)};
             on.columns.insert(on.columns.end(), right_columns.begin(), right_columns.end());
-            resolver.Expr(join.on_condition.get(), on, kAggregateInJoin);
+            resolver.Expr(join.on_condition.get(), on, kInJoin);
             joined_columns = std::move(on.columns);
         }
         for (size_t i : joined) CheckNewName(scope, before, i);
@@ -1024,8 +1328,8 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
     stmt.select_list = std::move(items);
 
     // Then the clauses in Postgres's order, so I report the bad name it would report.
-    resolver.Expr(stmt.where_clause.get(), all, kAggregateInWhere);
-    resolver.Expr(stmt.having.get(), all);
+    resolver.Expr(stmt.where_clause.get(), all, kInWhere);
+    resolver.Expr(stmt.having.get(), all, kInHaving);
 
     // ORDER BY: a position, an output's name, else an expression over the input.
     const auto is_input = [&](const std::string& name) { return resolver.HasColumn(name, all); };
@@ -1063,10 +1367,13 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
         }
 
         if (!output) {
-            resolver.Expr(&expr, all, kAggregateInGroupBy);
+            resolver.Expr(&expr, all, kInGroupBy);
             continue;
         }
-        if (HasAggregate(stmt.select_list[*output].expr.get())) throw DatabaseException(sqlstate::kGroupingError, kAggregateInGroupBy);
+        // An aggregate in a window's keys is the window's, not the output's, to Postgres.
+        const Expression* named = stmt.select_list[*output].expr.get();
+        if (HasAggregate(named, false, false)) throw DatabaseException(sqlstate::kGroupingError, kInGroupBy.no_aggregate);
+        if (HoldsWindow(named)) throw DatabaseException(sqlstate::kWindowingError, kInGroupBy.no_window);
         stmt.group_by_output[i] = output;
     }
 
@@ -1087,12 +1394,20 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
     if (stmt.distinct || !stmt.distinct_on.empty()) CheckDistinctOrder(stmt);
 
     // OFFSET, then LIMIT, each wholly, as Postgres checks them.
-    resolver.RowCount(stmt.offset.get(), all, "OFFSET", kAggregateInOffset);
-    resolver.RowCount(stmt.limit.get(), all, "LIMIT", kAggregateInLimit);
+    resolver.RowCount(stmt.offset.get(), all, "OFFSET", kInOffset);
+    resolver.RowCount(stmt.limit.get(), all, "LIMIT", kInLimit);
 
-    // The WINDOW clause's definitions come last.
-    for (NamedWindow& window : stmt.windows) {
-        ForEachWindowKey(window.def, [&](auto& key) { resolver.Expr(key.get(), all); });
+    // Every window's keys come last. One no call uses still groups the query by an aggregate in it.
+    // Completed, two calls may be one and names count differently, so outputs keep the names
+    // ORDER BY matched.
+    stmt.windows = resolver.FinishWindows(all);
+    if (std::any_of(stmt.select_list.begin(), stmt.select_list.end(), [](const SelectItem& item) { return HoldsWindow(item.expr.get()); })) {
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (!stmt.select_list[i].alias) stmt.select_list[i].alias = names[i];
+        }
+    }
+    for (const NamedWindow& window : stmt.windows) {
+        ForEachWindowKey(window.def, [&](const auto& key) { stmt.window_groups = stmt.window_groups || HasAggregate(key.get()); });
     }
     return scope;
 }
@@ -1100,9 +1415,10 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
 void ResolveValues(std::vector<std::vector<std::unique_ptr<Expression>>>& rows, const std::vector<ScopeItem>& outer, const EnclosingLevels& enclosing,
                    const PlanSubquery& plan_subquery) {
     const std::vector<ScopeItem> none;
-    const Resolver resolver(none, outer, enclosing, plan_subquery);
+    const std::vector<NamedWindow> no_windows;
+    const Resolver resolver(none, outer, enclosing, plan_subquery, no_windows);
     for (auto& row : rows) {
-        for (auto& cell : row) resolver.Expr(cell.get(), Reach{}, kAggregateInValues);
+        for (auto& cell : row) resolver.Expr(cell.get(), Reach{}, kInValues);
         if (row.size() != rows.front().size()) throw DatabaseException(sqlstate::kSyntaxError, "VALUES lists must all be the same length");
     }
 }

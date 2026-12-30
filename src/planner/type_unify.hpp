@@ -24,4 +24,8 @@ struct ColumnInput {
 // Then each string literal among them is read as that type (22007, 22008, 22P02, 22003).
 [[nodiscard]] TypeId UnifyColumn(std::vector<ColumnInput>& inputs, const std::string& context);
 
+// Reads a string literal as `type`, which Postgres calls type_name, with the errors above;
+// as "boolean" it becomes TRUE or FALSE. A NULL, and anything else, stays as it is.
+void ReadUnknownLiteral(Expression& expr, TypeId type, const std::string& type_name);
+
 }  // namespace shilmandb

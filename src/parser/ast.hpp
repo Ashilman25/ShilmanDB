@@ -306,7 +306,6 @@ template <typename Test>
     return any;
 }
 
-
 struct SelectStatement {
     bool distinct{false};  // SELECT DISTINCT; DISTINCT ON fills distinct_on instead
     std::vector<std::unique_ptr<Expression>> distinct_on;
@@ -318,7 +317,7 @@ struct SelectStatement {
     std::vector<std::unique_ptr<Expression>> group_by;
     std::vector<std::optional<size_t>> group_by_output;  // set by name resolution: the output a position or alias names
     std::unique_ptr<Expression> having;
-    std::vector<NamedWindow> windows;    // the WINDOW clause, as written
+    std::vector<NamedWindow> windows;    // the WINDOW clause; once names resolve, only the ones no call uses, completed
     bool window_groups{false};           // an unused window's definition holds an aggregate
     std::vector<OrderByItem> order_by;
     std::unique_ptr<Expression> limit;   // null for none; LIMIT ALL is a NULL literal

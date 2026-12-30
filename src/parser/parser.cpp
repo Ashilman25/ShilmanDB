@@ -964,7 +964,6 @@ void Parser::NoteWindow(const Token& at) {
 
 // A call placed at its function's name, with nothing read into it yet
 std::unique_ptr<WindowCall> Parser::StartWindowCall(WindowFunc func, const Token& name) {
-    NoteWindow(name);
     auto call = std::make_unique<WindowCall>();
     call->func = func;
     call->line = static_cast<int>(name.line);
@@ -972,9 +971,26 @@ std::unique_ptr<WindowCall> Parser::StartWindowCall(WindowFunc func, const Token
     return call;
 }
 
+// Inside an aggregate's brackets: true when OVER follows the closing one.
+// Reads ahead on a copy of the lexer, so only a list no plain aggregate takes asks
+bool Parser::AtWindowedCall() {
+    try {
+        Lexer ahead = lexer_;
+        size_t depth = 1;
+        for (Token token = current_token_; token.type != TokenType::END_OF_INPUT; token = ahead.NextToken()) {
+            if (token.type == TokenType::LPAREN) ++depth;
+            if (token.type == TokenType::RPAREN && --depth == 0) return ahead.NextToken().type == TokenType::OVER;
+        }
+    } catch (const ParseException&) {
+        // A word that can't be read: the parse proper reports it where it is
+    }
+    return false;
+}
+
 // A window function's brackets, then its OVER if there's one. Which arguments
 // it takes, and that OVER must be there, are checked once names resolve
 std::unique_ptr<Expression> Parser::ParseWindowFunction(WindowFunc func, const Token& name) {
+    NoteWindow(name);
     auto call = StartWindowCall(func, name);
     Expect(TokenType::LPAREN);
     
@@ -993,12 +1009,50 @@ std::unique_ptr<Expression> Parser::ParseWindowFunction(WindowFunc func, const T
     return call;
 }
 
-// OVER w, or OVER (...)
+// COUNT, SUM, AVG, MIN or MAX, a window call when OVER follows. Over a window it may list
+// nothing, several arguments or a star, refused once names resolve; else it fails here
+std::unique_ptr<Expression> Parser::ParseAggregate() {
+    const Token name = current_token_;
+    const Aggregate::Func func = ToAggregateFunc(name.type);
+    auto call = StartWindowCall(WindowFunc::AGGREGATE, name);
+    call->aggregate = func;
+    Advance();
+    Expect(TokenType::LPAREN);
+
+    if (current_token_.type == TokenType::STAR) {
+        // As in Postgres: SUM(*) asks for a SUM with no argument
+        if (func != Aggregate::Func::COUNT && !AtWindowedCall()) {
+            throw ParseException(sqlstate::kUndefinedFunction, "function " + Lowered(name.value) + "() does not exist", name.line, name.column);
+        }
+        Advance();
+        call->star = true;
+    } else if (current_token_.type != TokenType::RPAREN || !AtWindowedCall()) {
+        call->distinct = Match(TokenType::DISTINCT);
+        if (!call->distinct) (void)Match(TokenType::ALL);  // agg(ALL x) is agg(x)
+        call->args.push_back(ParseExpression());
+        const bool several = current_token_.type == TokenType::COMMA && AtWindowedCall();
+        while (several && Match(TokenType::COMMA)) call->args.push_back(ParseExpression());
+    }
+    Expect(TokenType::RPAREN);
+
+    if (current_token_.type == TokenType::OVER) {
+        NoteWindow(name);
+        ParseOver(*call);
+        return call;
+    }
+    auto node = std::make_unique<Aggregate>();
+    node->func = func;
+    node->distinct = call->distinct;
+    if (!call->args.empty()) node->arg = std::move(call->args.front());
+    return node;
+}
+
+// OVER w, or OVER (...). A window's name reads the same in any case, as Postgres folds it
 void Parser::ParseOver(WindowCall& call) {
     Expect(TokenType::OVER);
     call.has_over = true;
     if (AtName()) {
-        call.window = ExpectName();
+        call.window = Lowered(ExpectName());
     } else {
         call.def = ParseWindowDef();
     }
@@ -1010,7 +1064,7 @@ WindowDef Parser::ParseWindowDef() {
 
     // In here PARTITION and a frame's words start a clause, so none names a window
     WindowDef def;
-    if (AtName() && current_token_.type != TokenType::PARTITION && !StartsFrame(current_token_.type)) def.base = ExpectName();
+    if (AtName() && current_token_.type != TokenType::PARTITION && !StartsFrame(current_token_.type)) def.base = Lowered(ExpectName());
 
     if (Match(TokenType::PARTITION)) {
         if (!Match(TokenType::BY)) SyntaxErrorAt(current_token_);
@@ -1040,7 +1094,7 @@ std::vector<NamedWindow> Parser::ParseWindowClause() {
     std::vector<NamedWindow> windows;
     do {
         NamedWindow window;
-        window.name = ExpectName();
+        window.name = Lowered(ExpectName());
         Expect(TokenType::AS);
         window.def = ParseWindowDef();
         windows.push_back(std::move(window));
@@ -1168,40 +1222,7 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         return case_expr;
     }
 
-    // agg funcs: COUNT, SUM, AVG, MIN, MAX
-    if (IsAggregateFunc(current_token_.type)) {
-        const Token name = current_token_;
-        auto func = ToAggregateFunc(current_token_.type);
-        Advance();
-        Expect(TokenType::LPAREN);
-
-        auto node = std::make_unique<Aggregate>();
-        node->func = func;
-
-        if (func == Aggregate::Func::COUNT && current_token_.type == TokenType::STAR) {
-            Advance();
-            node->arg = nullptr;
-        } else if (current_token_.type == TokenType::STAR) {
-            // As in Postgres: SUM(*) asks for a SUM with no argument
-            throw ParseException(sqlstate::kUndefinedFunction, "function " + Lowered(name.value) + "() does not exist", name.line, name.column);
-        } else {
-            node->distinct = Match(TokenType::DISTINCT);
-            if (!node->distinct) (void)Match(TokenType::ALL);  // agg(ALL x) is agg(x)
-            node->arg = ParseExpression();
-        }
-
-        Expect(TokenType::RPAREN);
-        if (current_token_.type != TokenType::OVER) return node;
-
-        // OVER makes a window call of it
-        auto call = StartWindowCall(WindowFunc::AGGREGATE, name);
-        call->aggregate = func;
-        call->star = node->arg == nullptr;
-        call->distinct = node->distinct;
-        if (node->arg) call->args.push_back(std::move(node->arg));
-        ParseOver(*call);
-        return call;
-    }
+    if (IsAggregateFunc(current_token_.type)) return ParseAggregate();
 
     // col ref, identifier or table.column, or a window function's name before a bracket
     if (AtName()) {

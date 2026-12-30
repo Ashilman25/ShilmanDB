@@ -198,6 +198,26 @@ TEST(WindowSyntaxTest, ReadsAnAggregate) {
     EXPECT_EQ(QueryError("SELECT v OVER () FROM t").substr(0, 5), "42601");
 }
 
+TEST(WindowSyntaxTest, AnAggregatesArgumentsWait) {
+    // With OVER, whatever its brackets list is read, for its names to be checked first.
+    EXPECT_TRUE(AsWindow(Expr("sum() OVER ()").get()).args.empty());
+    EXPECT_FALSE(AsWindow(Expr("count() OVER ()").get()).star);
+    EXPECT_TRUE(AsWindow(Expr("sum(*) OVER ()").get()).star);
+    EXPECT_EQ(AsWindow(Expr("max(a, (b + 1), c) OVER (PARTITION BY d)").get()).args.size(), 3u);
+    EXPECT_FALSE(AsWindow(Expr("sum(ALL a) OVER w").get()).distinct);
+    EXPECT_EQ(QueryError("SELECT sum(a b) OVER () FROM t"), "42601 " + At(14, "Expected token type 49 but got 35 ('b')"));
+
+    // With none, the errors are the ones they were.
+    EXPECT_EQ(QueryError("SELECT sum() FROM t"), "42601 " + At(12, "Unexpected token ')'"));
+    EXPECT_EQ(QueryError("SELECT sum(a, b) FROM t"), "42601 " + At(13, "Expected token type 49 but got 46 (',')"));
+    EXPECT_EQ(QueryError("SELECT sum(*) FROM t"), "42883 " + At(8, "function sum() does not exist"));
+    EXPECT_EQ(QueryError("SELECT sum(a"), "42601 " + At(13, "Expected token type 49 but got 51 ('')"));
+    // Only the OVER right after its own closing bracket counts.
+    EXPECT_EQ(QueryError("SELECT sum(*) + sum(a) OVER () FROM t"), "42883 " + At(8, "function sum() does not exist"));
+    EXPECT_EQ(Expr("sum(sum(a) + 1) OVER ()")->type, ExprType::WINDOW);
+    EXPECT_EQ(Expr("sum((SELECT sum(a) OVER () FROM t))")->type, ExprType::AGGREGATE);
+}
+
 TEST(WindowSyntaxTest, ReadsNamedWindows) {
     const auto stmt = SelectOf("SELECT rank() OVER w, sum(v) OVER (w ORDER BY o) FROM t WINDOW w AS (PARTITION BY p) ORDER BY 1");
     ASSERT_EQ(stmt->select_list.size(), 2u);
@@ -235,6 +255,10 @@ TEST(WindowSyntaxTest, NamesAreAnyCase) {
     EXPECT_EQ(AsWindow(Expr("Row_Number() OVER ()").get()).func, WindowFunc::ROW_NUMBER);
     EXPECT_EQ(AsWindow(Expr("FIRST_VALUE(v) over ()").get()).func, WindowFunc::FIRST_VALUE);
     EXPECT_EQ(AsWindow(Expr("rank () OVER ()").get()).func, WindowFunc::RANK);
+    // A window's own name is kept in lower case, as Postgres folds it.
+    EXPECT_EQ(AsWindow(Expr("rank() OVER Win").get()).window, std::optional<std::string>("win"));
+    EXPECT_EQ(AsWindow(Expr("rank() OVER (Win)").get()).def.base, std::optional<std::string>("win"));
+    EXPECT_EQ(SelectOf("SELECT 1 WINDOW Win AS (Base)")->windows.at(0).name, "win");
 }
 
 TEST(WindowSyntaxTest, OtherNamesStay42601) {
@@ -582,17 +606,31 @@ TEST_F(WindowSyntaxDatabaseTest, WordsStayNames) {
 
 // Goes when windows plan: until then no query may answer as if its window weren't there.
 TEST_F(WindowSyntaxDatabaseTest, NoWindowPlansYet) {
-    const std::string refused = "0A000 " + kNotPlanned;
+    const auto stops = [&](const std::string& sql, const std::string& error) {
+        EXPECT_EQ(RunError(sql), error) << sql;
+        EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(sql); }), error) << sql;
+    };
     for (const std::string sql : {"SELECT rank() OVER () FROM t", "SELECT a FROM t WINDOW w AS (ORDER BY a)", "SELECT a FROM t ORDER BY sum(a) OVER (PARTITION BY b)",
-                                  "SELECT DISTINCT ON (rank() OVER ()) a FROM t", "SELECT a FROM t WHERE rank() OVER () = 1", "SELECT count(*) FROM t GROUP BY a HAVING rank() OVER () = 1",
-                                  "SELECT a FROM t GROUP BY rank() OVER ()", "SELECT x.a FROM t x JOIN t y ON rank() OVER () = 1", "SELECT a FROM t LIMIT rank() OVER ()",
-                                  "SELECT a FROM t OFFSET count(*) OVER ()", "VALUES (rank() OVER ())", "SELECT * FROM (VALUES (rank() OVER ())) v",
-                                  "SELECT * FROM (SELECT rank() OVER () FROM t) x", "SELECT 1 UNION SELECT rank() OVER ()", "WITH c AS (SELECT rank() OVER ()) SELECT 1",
-                                  "WITH c AS (SELECT rank() OVER ()) SELECT * FROM c", "SELECT EXISTS (SELECT rank() OVER ())", "SELECT 1 WHERE EXISTS (SELECT 1 WINDOW w AS ())",
-                                  "SELECT 1 WHERE 1 = 0 AND 1 IN (SELECT rank() OVER ())", "SELECT 1 WHERE 1 IN (VALUES (rank() OVER ()))", "SELECT rank()"}) {
-        EXPECT_EQ(RunError(sql), refused) << sql;
-        EXPECT_EQ(ErrorOf([&] { (void)db_->ExplainJoinOrder(sql); }), refused) << sql;
+                                  "SELECT DISTINCT ON (rank() OVER ()) a FROM t", "SELECT * FROM (SELECT rank() OVER () FROM t) x", "SELECT 1 UNION SELECT rank() OVER ()",
+                                  "WITH c AS (SELECT rank() OVER ()) SELECT 1", "WITH c AS (SELECT rank() OVER ()) SELECT * FROM c", "SELECT EXISTS (SELECT rank() OVER ())",
+                                  "SELECT 1 WHERE EXISTS (SELECT 1 WINDOW w AS ())", "SELECT 1 WHERE 1 = 0 AND 1 IN (SELECT rank() OVER ())"}) {
+        stops(sql, "0A000 " + kNotPlanned);
     }
+
+    // Where no window may stand, or with no OVER, it's Postgres's error instead.
+    const std::pair<std::string, std::string> misplaced[] = {
+        {"SELECT a FROM t WHERE rank() OVER () = 1", "WHERE"},
+        {"SELECT count(*) FROM t GROUP BY a HAVING rank() OVER () = 1", "HAVING"},
+        {"SELECT a FROM t GROUP BY rank() OVER ()", "GROUP BY"},
+        {"SELECT x.a FROM t x JOIN t y ON rank() OVER () = 1", "JOIN conditions"},
+        {"SELECT a FROM t LIMIT rank() OVER ()", "LIMIT"},
+        {"SELECT a FROM t OFFSET count(*) OVER ()", "OFFSET"},
+        {"VALUES (rank() OVER ())", "VALUES"},
+        {"SELECT * FROM (VALUES (rank() OVER ())) v", "VALUES"},
+        {"SELECT 1 WHERE 1 IN (VALUES (rank() OVER ()))", "VALUES"},
+    };
+    for (const auto& [sql, place] : misplaced) stops(sql, "42P20 window functions are not allowed in " + place);
+    stops("SELECT rank()", "42809 window function rank requires an OVER clause");
 
     // Names resolve first.
     EXPECT_EQ(RunError("SELECT rank() OVER (ORDER BY nope) FROM t"), "42703 column \"nope\" does not exist");

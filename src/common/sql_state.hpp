@@ -53,6 +53,10 @@ inline constexpr SqlState kIoError{"58030"};
 inline constexpr SqlState kDataCorrupted{"XX001"};
 inline constexpr SqlState kObjectNotInPrerequisiteState{"55000"};
 inline constexpr SqlState kCardinalityViolation{"21000"};
+inline constexpr SqlState kWindowingError{"42P20"};
+inline constexpr SqlState kUndefinedObject{"42704"};
+inline constexpr SqlState kWrongObjectType{"42809"};
+inline constexpr SqlState kAmbiguousFunction{"42725"};
 
 }  // namespace sqlstate
 

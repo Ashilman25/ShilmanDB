@@ -1318,12 +1318,12 @@ TypeId WindowCallType(const WindowCall& call, const Schema& input) {
         case WindowFunc::NTH_VALUE:
             break;
     }
-    const TypeId value = arg != nullptr ? ResolveTypeOrUnknown(arg, input) : TypeId::INVALID;
-    if (call.args.size() < 3) return value;
-    const TypeId otherwise = ResolveTypeOrUnknown(call.args[2].get(), input);
-    if (value == TypeId::INVALID) return otherwise;
-    const TypeId common = otherwise == TypeId::INVALID ? value : CommonType(value, otherwise);
-    return common == TypeId::INVALID ? value : common;
+    std::vector<TypeId> types;
+    for (const auto& a : call.args) types.push_back(ResolveTypeOrUnknown(a.get(), input));
+    return WindowValueType(types, TypeId::INVALID, [](TypeId value, TypeId otherwise) {
+        const TypeId common = CommonType(value, otherwise);
+        return common == TypeId::INVALID ? value : common;
+    });
 }
 
 // The column a GROUP BY key makes: a plain column copies its input column,
@@ -2493,10 +2493,11 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     // The ids stay on scans' and subtrees' schemas, so binding finds the right column.
     uint32_t& next_id = next_id_;
     // A USING or NATURAL join's type error names each column's type as Postgres does,
-    // and so does a subquery's when its operand or output is a column of this level.
+    // and so do a subquery's and a window call's when they read a column of this level.
     const bool merges = std::any_of(stmt.joins.begin(), stmt.joins.end(), [](const JoinClause& join) { return join.natural || !join.using_columns.empty(); });
     const std::vector<const Expression*> level_exprs = LevelExpressions(stmt);
-    const bool type_names = merges || names_only_ > 0 || std::any_of(level_exprs.begin(), level_exprs.end(), HoldsSubquery);
+    const auto compares_types = [](const Expression* expr) { return HoldsSubquery(expr) || HoldsWindow(expr); };
+    const bool type_names = merges || names_only_ > 0 || std::any_of(level_exprs.begin(), level_exprs.end(), compares_types);
     const MakeScopeItem make = [&](size_t slot, const std::vector<ScopeItem>& made) {
         TableRef& ref = slot < commas ? stmt.from_clause[slot] : stmt.joins[slot - commas].right_table;
         ScopeItem item;

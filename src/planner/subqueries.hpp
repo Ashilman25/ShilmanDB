@@ -125,8 +125,9 @@ void FinishPull(PulledTerms& pulled, const Schema& outputs);
 // inside a subquery's query.
 void ForEachSubquery(const Expression* expr, const std::function<void(const SubqueryExpr&)>& visit);
 
-// Drops what EXISTS never reads, as Postgres does: the select list, GROUP BY, WINDOW, DISTINCT,
-// ORDER BY and a positive LIMIT, unless an aggregate, HAVING or OFFSET decides the rows.
+// Drops what EXISTS never reads: the select list, GROUP BY, WINDOW, DISTINCT, ORDER BY and a
+// positive LIMIT, unless an aggregate, HAVING or OFFSET decides the rows. Postgres still runs
+// the window calls among them; I don't, since their values can't change the answer.
 void SimplifyExistsQuery(QueryStatement& query);
 
 // Turns each subquery of a resolved level, its left operand's first, into a join.
