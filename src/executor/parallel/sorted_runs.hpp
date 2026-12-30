@@ -96,6 +96,9 @@ struct SortLayout {
     }
 };
 
+// Throws past the most rows one sort takes: row numbers are 32 bits.
+void CheckSortRows(size_t rows);
+
 // Row numbers in output order, cut at the limit. NULL flags are read
 // only when some column keeps them, decided once per call.
 [[nodiscard]] std::vector<uint32_t> SortedOrder(const SortLayout& layout, const SortColumns& cols, size_t rows);
@@ -274,8 +277,7 @@ struct MergedRuns {
     std::vector<Run> runs;
 };
 
-// Merges groups of runs that fit the room into new runs, in a new file.
-// One slot of room, and one of fan_in, goes to the output block.
+// One pass: merges groups of runs that fit the room into new runs, in a new file.
 [[nodiscard]] std::unique_ptr<MergedRuns> MergeOnce(const SortLayout& layout, const std::vector<const Run*>& runs, size_t room, size_t fan_in, const SpillPlace& place);
 
 }  // namespace shilmandb::parallel

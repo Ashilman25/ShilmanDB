@@ -88,6 +88,9 @@ void Extend(ColumnBuffer& to, ColumnBuffer&& from);
 // NULL flags come along when either buffer has them.
 void CopyRows(const ColumnBuffer& from, ValueArray a, const uint32_t* rows, size_t n, ColumnBuffer& to, StringArena& arena);
 
+// The same, but strings keep pointing where from's do.
+void AppendRows(const ColumnBuffer& from, ValueArray a, const uint32_t* rows, size_t n, ColumnBuffer& to);
+
 // Room for n values in the array a's values sit in.
 void Reserve(ColumnBuffer& b, ValueArray a, size_t n);
 

@@ -706,6 +706,8 @@ public:
         return &in.slots[slot_];
     }
 
+    std::optional<uint32_t> Slot() const override { return slot_; }
+
     // Copies the rows' values and NULL flags; strings come out plain.
     void Evaluate(const Batch& in, const Selection& rows, Vector& out, EvalScratch&) const override {
         CheckOut(out);

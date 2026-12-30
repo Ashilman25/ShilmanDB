@@ -154,11 +154,16 @@ bool SortLayout::Before(const SortColumns& x, uint32_t a, const SortColumns& y, 
 }
 
 // Built only here: in this file the comparisons above inline as the sort needs them to.
-template bool SortLayout::Before<false>(const SortColumns& x, uint32_t a, const SortColumns& y, uint32_t b) const;
-template bool SortLayout::Before<true>(const SortColumns& x, uint32_t a, const SortColumns& y, uint32_t b) const;
+// Hidden, or macOS's linker sends each call through a stub.
+template __attribute__((visibility("hidden"))) bool SortLayout::Before<false>(const SortColumns& x, uint32_t a, const SortColumns& y, uint32_t b) const;
+template __attribute__((visibility("hidden"))) bool SortLayout::Before<true>(const SortColumns& x, uint32_t a, const SortColumns& y, uint32_t b) const;
+
+void CheckSortRows(size_t rows) {
+    if (rows > std::numeric_limits<uint32_t>::max()) throw DatabaseException(sqlstate::kProgramLimitExceeded, "the parallel executor can't sort more than 4294967295 rows");
+}
 
 std::vector<uint32_t> SortedOrder(const SortLayout& layout, const SortColumns& cols, size_t rows) {
-    if (rows > std::numeric_limits<uint32_t>::max()) throw DatabaseException(sqlstate::kProgramLimitExceeded, "the parallel executor can't sort more than 4294967295 rows");
+    CheckSortRows(rows);
     std::vector<uint32_t> order(rows);
     std::iota(order.begin(), order.end(), 0u);
     if (layout.NullColumns(cols) > 0) {
@@ -317,6 +322,7 @@ void GatherPicks(const RunMerge& merge, size_t c, ValueArray a, const std::vecto
 }
 
 std::unique_ptr<MergedRuns> MergeOnce(const SortLayout& layout, const std::vector<const Run*>& runs, size_t room, size_t fan_in, const SpillPlace& place) {
+    assert(fan_in >= 2 && "a merge reads at least two runs");
     room -= std::min(room, kRunBlockBytes);
     const size_t most = std::max<size_t>(2, fan_in - 1);
 

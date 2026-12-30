@@ -1,4 +1,5 @@
 #pragma once
+#include "executor/parallel/batch.hpp"
 #include "executor/parallel/vector.hpp"
 #include <cmath>
 #include <cstddef>
@@ -71,6 +72,10 @@ inline constexpr uint64_t kNullKeyBits = 0x6e756c6c2d6b6579ULL;
     for (size_t e = 0; e < entries.size(); ++e) out[e] = HashBytes(View(entries[e]));
     return true;
 }
+
+// Folds the first n rows of sel's key values into hashes[0..n), every NULL alike.
+// A small dictionary's entries are hashed once each, into entry_hashes.
+void HashKey(const Vector& v, const Selection& sel, uint32_t n, uint64_t* hashes, std::vector<uint64_t>& entry_hashes);
 
 }  // namespace detail
 

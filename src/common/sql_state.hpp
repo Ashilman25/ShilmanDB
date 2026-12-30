@@ -57,6 +57,8 @@ inline constexpr SqlState kWindowingError{"42P20"};
 inline constexpr SqlState kUndefinedObject{"42704"};
 inline constexpr SqlState kWrongObjectType{"42809"};
 inline constexpr SqlState kAmbiguousFunction{"42725"};
+inline constexpr SqlState kInvalidNtileArgument{"22014"};
+inline constexpr SqlState kInvalidNthValueArgument{"22016"};
 
 }  // namespace sqlstate
 

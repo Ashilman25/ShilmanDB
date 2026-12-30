@@ -1,5 +1,6 @@
 #include "executor/parallel/hash_aggregate.hpp"
 #include "common/exception.hpp"
+#include "executor/parallel/aggregate_state.hpp"
 #include "executor/parallel/batch.hpp"
 #include "executor/parallel/column_buffer.hpp"
 #include "executor/parallel/decimal.hpp"
@@ -47,23 +48,6 @@ size_t test_merge_groups = 0;
 
 // Tables written out by any aggregate sink; read only by tests.
 std::atomic<uint64_t> table_spills{0};
-
-// How an aggregate keeps its state.
-enum class StateKind : uint8_t { COUNT, SUM_EXACT, SUM_DOUBLE, AVG_EXACT, AVG_DOUBLE, MIN, MAX, NOT_NUMERIC };
-
-// The state kind for func over an argument of type arg.
-StateKind StateKindOf(Aggregate::Func func, const VType& arg) {
-    const bool exact = arg.kind == Kind::DECIMAL || arg.kind == Kind::INTEGER;
-    switch (func) {
-        case Aggregate::Func::COUNT:
-        case Aggregate::Func::SUM_COUNTS: return StateKind::COUNT;
-        case Aggregate::Func::SUM: return exact ? StateKind::SUM_EXACT : (arg.kind == Kind::DOUBLE ? StateKind::SUM_DOUBLE : StateKind::NOT_NUMERIC);
-        case Aggregate::Func::AVG: return exact ? StateKind::AVG_EXACT : (arg.kind == Kind::DOUBLE ? StateKind::AVG_DOUBLE : StateKind::NOT_NUMERIC);
-        case Aggregate::Func::MIN: return StateKind::MIN;
-        case Aggregate::Func::MAX: return StateKind::MAX;
-    }
-    throw DatabaseException(sqlstate::kInternalError, "Unknown aggregate function");
-}
 
 // One aggregate: how it keeps state, its argument's type, what it emits.
 struct AggInfo {
@@ -122,13 +106,7 @@ struct GroupTable {
     size_t size{0};
 };
 
-//  Hashing
-
-using detail::DoubleBits;
-using detail::FoldKey;
-using detail::HashBytes;
-using detail::kNullKeyBits;
-using detail::WideBits;
+//  Keys
 
 // Equal as group keys: by value, NaN equal to NaN.
 inline bool SameDouble(double a, double b) {
@@ -145,78 +123,6 @@ inline bool SameKey(StringRef a, StringRef b) { return View(a) == View(b); }
 // -0.0 over +0.0, the NaN with the smallest bits. Any merge order agrees.
 inline void KeepSmallerKey(double& kept, double seen) {
     if (TotalOrder(seen, kept) < 0) kept = seen;
-}
-
-// HashKey for a key with NULL rows: a NULL folds kNullKeyBits, never its placeholder,
-// so every NULL hashes alike and a coded NULL never takes entry 0's hash.
-void HashNullableKey(const Vector& v, const Selection& sel, uint32_t n, uint64_t* hashes, std::vector<uint64_t>& entry_hashes) {
-    const uint8_t* nulls = v.Nulls();
-    const auto fold = [&](auto bits) {
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t row = sel[i];
-            hashes[i] = FoldKey(hashes[i], nulls[row] != 0 ? kNullKeyBits : bits(row));
-        }
-    };
-
-    switch (ArrayOf(v.Type())) {
-        case ValueArray::I64: {
-            const int64_t* a = v.I64();
-            fold([a](uint32_t row) { return static_cast<uint64_t>(a[row]); });
-            break;
-        }
-        case ValueArray::I128: {
-            const __int128* a = v.I128();
-            fold([a](uint32_t row) { return WideBits(a[row]); });
-            break;
-        }
-        case ValueArray::F64: {
-            const double* a = v.F64();
-            fold([a](uint32_t row) { return DoubleBits(a[row]); });
-            break;
-        }
-        case ValueArray::STR:
-            if (detail::HashEntries(v, n, entry_hashes)) {
-                const uint32_t* codes = v.Codes();
-                fold([&entry_hashes, codes](uint32_t row) { return entry_hashes[codes[row]]; });
-                break;
-            }
-            fold([&v](uint32_t row) { return HashBytes(View(v.StrAt(row))); });
-            break;
-    }
-}
-
-// Folds key k of every active row into hashes[0..n).
-// A small dictionary's entries are hashed once each.
-void HashKey(const Vector& v, const Selection& sel, uint32_t n, uint64_t* hashes, std::vector<uint64_t>& entry_hashes) {
-    if (v.Nulls() != nullptr) {
-        HashNullableKey(v, sel, n, hashes, entry_hashes);
-        return;
-    }
-    switch (ArrayOf(v.Type())) {
-        case ValueArray::I64: {
-            const int64_t* a = v.I64();
-            for (uint32_t i = 0; i < n; ++i) hashes[i] = FoldKey(hashes[i], static_cast<uint64_t>(a[sel[i]]));
-            break;
-        }
-        case ValueArray::I128: {
-            const __int128* a = v.I128();
-            for (uint32_t i = 0; i < n; ++i) hashes[i] = FoldKey(hashes[i], WideBits(a[sel[i]]));
-            break;
-        }
-        case ValueArray::F64: {
-            const double* a = v.F64();
-            for (uint32_t i = 0; i < n; ++i) hashes[i] = FoldKey(hashes[i], DoubleBits(a[sel[i]]));
-            break;
-        }
-        case ValueArray::STR:
-            if (detail::HashEntries(v, n, entry_hashes)) {
-                const uint32_t* codes = v.Codes();
-                for (uint32_t i = 0; i < n; ++i) hashes[i] = FoldKey(hashes[i], entry_hashes[codes[sel[i]]]);
-                break;
-            }
-            for (uint32_t i = 0; i < n; ++i) hashes[i] = FoldKey(hashes[i], HashBytes(View(v.StrAt(sel[i]))));
-            break;
-    }
 }
 
 //  Cells
@@ -299,12 +205,6 @@ void PushRow(ColumnBuffer& to, const Vector& v, uint32_t row, StringArena& arena
         PushValue(to, v, row, arena);
     }
 }
-
-// MIN / MAX order: Value's < for integers and decimals, a total order for doubles,
-// so -0.0 against +0.0 and NaNs end the same in any merge order.
-inline bool ExtremeLess(int64_t a, int64_t b) { return a < b; }
-inline bool ExtremeLess(__int128 a, __int128 b) { return a < b; }
-inline bool ExtremeLess(double a, double b) { return TotalOrder(a, b) < 0; }
 
 // True when a's value x comes before b's value y in MIN / MAX order.
 bool CellLess(const ColumnBuffer& a, uint32_t x, const ColumnBuffer& b, uint32_t y, const VType& t) {
@@ -1417,7 +1317,7 @@ private:
             assert((shape_->key_nullable[k] != 0 || l.key_vectors[k]->Nulls() == nullptr) && "a NULL in a key that can't be NULL");
         }
         std::fill(l.hashes.begin(), l.hashes.begin() + n, 0);
-        for (const Vector* v : l.key_vectors) HashKey(*v, in.sel, n, l.hashes.data(), l.entry_hashes);
+        for (const Vector* v : l.key_vectors) detail::HashKey(*v, in.sel, n, l.hashes.data(), l.entry_hashes);
 
         GroupTable& t = l.table;
         const GroupShape& shape = *shape_;
@@ -1490,7 +1390,7 @@ private:
         Vector& v = l.arg_values[a];
         spec_.args[a]->Evaluate(in, in.sel, v, l.scratch);
         assert((info.nullable || v.Nulls() == nullptr) && "a NULL in an argument that can't be NULL");
-        if (info.kind == StateKind::NOT_NUMERIC) throw DatabaseException(sqlstate::kUndefinedFunction, "Cannot aggregate non-numeric type");
+        if (info.kind == StateKind::NOT_NUMERIC) ThrowNotNumeric();
         const Selection* rows = &in.sel;
         if (v.Nulls() != nullptr) {
             n = KeepValues(v.Nulls(), in.sel, n, group, l.with_value, l.value_group_of.data());
@@ -1891,20 +1791,14 @@ private:
                 break;
             }
             case StateKind::AVG_EXACT: {
-                const uint8_t scale = info.arg.kind == Kind::DECIMAL ? info.arg.scale : 0;
+                const uint8_t scale = SumScale(info.arg);
                 double* o = out.F64();
-                for (uint32_t i = 0; i < n; ++i) {
-                    const int64_t count = s.count[first + i];
-                    o[i] = count > 0 ? DecimalToDouble(s.exact[first + i], scale) / static_cast<double>(count) : 0.0;
-                }
+                for (uint32_t i = 0; i < n; ++i) o[i] = AverageOf(s.exact[first + i], scale, s.count[first + i]);
                 break;
             }
             case StateKind::AVG_DOUBLE: {
                 double* o = out.F64();
-                for (uint32_t i = 0; i < n; ++i) {
-                    const int64_t count = s.count[first + i];
-                    o[i] = count > 0 ? s.real[first + i] / static_cast<double>(count) : 0.0;
-                }
+                for (uint32_t i = 0; i < n; ++i) o[i] = AverageOf(s.real[first + i], s.count[first + i]);
                 break;
             }
             case StateKind::MIN:
