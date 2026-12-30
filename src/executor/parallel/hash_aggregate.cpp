@@ -2,6 +2,7 @@
 #include "common/exception.hpp"
 #include "executor/parallel/aggregate_state.hpp"
 #include "executor/parallel/batch.hpp"
+#include "executor/parallel/buckets.hpp"
 #include "executor/parallel/column_buffer.hpp"
 #include "executor/parallel/decimal.hpp"
 #include "executor/parallel/memory_budget.hpp"
@@ -655,12 +656,7 @@ inline size_t PartitionOf(uint64_t h, int bits) {
 template <typename PartitionOfHash>
 Buckets BucketBy(const GroupTable& t, size_t partitions, PartitionOfHash partition_of) {
     Buckets b;
-    b.offsets.assign(partitions + 1, 0);
-    for (uint32_t g = 0; g < t.size; ++g) ++b.offsets[partition_of(t.hashes[g]) + 1];
-    for (size_t p = 0; p < partitions; ++p) b.offsets[p + 1] += b.offsets[p];
-    std::vector<size_t> next(b.offsets.begin(), b.offsets.end() - 1);
-    b.order.resize(t.size);
-    for (uint32_t g = 0; g < t.size; ++g) b.order[next[partition_of(t.hashes[g])]++] = g;
+    SortIntoBuckets(t.size, partitions, [&](size_t g) { return partition_of(t.hashes[g]); }, [](size_t g) { return static_cast<uint32_t>(g); }, b.offsets, b.order);
     return b;
 }
 

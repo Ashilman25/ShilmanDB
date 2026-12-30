@@ -166,12 +166,16 @@ std::vector<uint32_t> SortedOrder(const SortLayout& layout, const SortColumns& c
     CheckSortRows(rows);
     std::vector<uint32_t> order(rows);
     std::iota(order.begin(), order.end(), 0u);
+    return SortedOrder(layout, cols, std::move(order));
+}
+
+std::vector<uint32_t> SortedOrder(const SortLayout& layout, const SortColumns& cols, std::vector<uint32_t> rows) {
     if (layout.NullColumns(cols) > 0) {
-        SortRows(order, layout.limit, [&](uint32_t a, uint32_t b) { return layout.Before<true>(cols, a, cols, b); });
+        SortRows(rows, layout.limit, [&](uint32_t a, uint32_t b) { return layout.Before<true>(cols, a, cols, b); });
     } else {
-        SortRows(order, layout.limit, [&](uint32_t a, uint32_t b) { return layout.Before<false>(cols, a, cols, b); });
+        SortRows(rows, layout.limit, [&](uint32_t a, uint32_t b) { return layout.Before<false>(cols, a, cols, b); });
     }
-    return order;
+    return rows;
 }
 
 // The sort is stable, so sampled rows alike in every column stay in the order they're kept.

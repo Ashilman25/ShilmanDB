@@ -72,6 +72,7 @@ Needs NeedsOf(const WalkCall& c) {
 WindowWalk::WindowWalk(std::vector<WalkCall> calls) : rows_(kBatchSize), picked_(kBatchSize), missing_(kBatchSize) {
     constexpr VType kWhole{};
     (void)GroupsOf(0, false);
+    size_t slot = 0;
 
     for (WalkCall& spec : calls) {
         Call c;
@@ -95,6 +96,8 @@ WindowWalk::WindowWalk(std::vector<WalkCall> calls) : rows_(kBatchSize), picked_
             default: break;
         }
         c.spec = std::move(spec);
+        c.slot = slot;
+        slot += c.spec.flags_default ? 2 : 1;
         calls_.push_back(std::move(c));
     }
 }
@@ -116,6 +119,7 @@ size_t WindowWalk::GroupsOf(size_t keys, bool reads_end) {
 void WindowWalk::Reset(SortedPiece& piece, uint64_t end) {
     piece_ = &piece;
     end_ = end;
+    located_from_ = located_ = 0;
     for (Call& c : calls_) {
         for (std::optional<Reader>* r : {&c.value, &c.count, &c.best}) {
             if (*r) (*r)->held = 0;
@@ -158,27 +162,59 @@ void WindowWalk::Resume(Call& c, const CallState& state) {
     }
 }
 
-void WindowWalk::Fill(size_t first, uint32_t n, Batch& out, size_t slot) {
+// The calls go in their written order, which decides whose error shows. Only where a batch may end early do the
+// texts from anywhere go first, since the other calls remember what they've passed.
+uint32_t WindowWalk::Fill(size_t first, uint32_t n, Batch& out, size_t slot) {
     assert(piece_ != nullptr && first + n <= end_ && "a batch past the walk's rows");
     strings_.Clear();
-    for (Groups& g : groups_) Locate(g, first, n);
-    for (Call& c : calls_) {
-        Vector& values = out.slots[slot++];
-        switch (c.spec.func) {
-            case WindowFunc::ROW_NUMBER:
-            case WindowFunc::RANK:
-            case WindowFunc::DENSE_RANK:
-            case WindowFunc::PERCENT_RANK:
-            case WindowFunc::CUME_DIST: FillRanks(c, first, n, values); break;
-            case WindowFunc::NTILE: FillNtile(c, first, n, values); break;
-            case WindowFunc::LAG:
-            case WindowFunc::LEAD: FillNeighbor(c, first, n, values, c.spec.flags_default ? &out.slots[slot++] : nullptr); break;
-            case WindowFunc::FIRST_VALUE:
-            case WindowFunc::LAST_VALUE:
-            case WindowFunc::NTH_VALUE: FillFrameValue(c, first, n, values); break;
-            case WindowFunc::AGGREGATE: FillAggregate(c, first, n, values); break;
+    n = LocateAll(first, n);
+    const bool texts_first = piece_->StopsEarly();
+    if (texts_first) {
+        for (Call& c : calls_) {
+            if (c.RoamsText()) n = Answer(c, first, n, out, slot);
         }
     }
+    for (Call& c : calls_) {
+        if (!texts_first || !c.RoamsText()) n = Answer(c, first, n, out, slot);
+    }
+    return n;
+}
+
+uint32_t WindowWalk::Answer(Call& c, size_t first, uint32_t n, Batch& out, size_t slot) {
+    Vector& values = out.slots[slot + c.slot];
+    switch (c.spec.func) {
+        case WindowFunc::ROW_NUMBER:
+        case WindowFunc::RANK:
+        case WindowFunc::DENSE_RANK:
+        case WindowFunc::PERCENT_RANK:
+        case WindowFunc::CUME_DIST: FillRanks(c, first, n, values); break;
+        case WindowFunc::NTILE: FillNtile(c, first, n, values); break;
+        case WindowFunc::LAG:
+        case WindowFunc::LEAD: return FillNeighbor(c, first, n, values, c.spec.flags_default ? &out.slots[slot + c.slot + 1] : nullptr);
+        case WindowFunc::FIRST_VALUE:
+        case WindowFunc::LAST_VALUE:
+        case WindowFunc::NTH_VALUE: return FillFrameValue(c, first, n, values);
+        case WindowFunc::AGGREGATE: FillAggregate(c, first, n, values); break;
+    }
+    return n;
+}
+
+// Finding a group again would look for its end again, however far that is.
+uint32_t WindowWalk::LocateAll(size_t first, uint32_t n) {
+    if (first >= located_) {
+        for (Groups& g : groups_) Locate(g, first, n);
+        located_from_ = first;
+        located_ = first + n;
+        return n;
+    }
+    
+    const auto from = static_cast<std::ptrdiff_t>(first - located_from_);
+    const auto to = static_cast<std::ptrdiff_t>(located_ - located_from_);
+    for (Groups& g : groups_) {
+        for (std::vector<uint64_t>* rows : {&g.starts, &g.ends, &g.numbers}) std::move(rows->begin() + from, rows->begin() + to, rows->begin());
+    }
+    located_from_ = first;
+    return static_cast<uint32_t>(std::min<uint64_t>(n, located_ - first));
 }
 
 // When ends are read, the last one found is where the next group starts.
@@ -203,6 +239,7 @@ void WindowWalk::Locate(Groups& g, size_t first, uint32_t n) {
 
 void WindowWalk::Load(Reader& r, uint64_t first, uint32_t n) {
     std::iota(rows_.begin(), rows_.begin() + n, first);
+    n = piece_->Stretch(rows_.data(), n, r.values.Type().kind == Kind::STRING);
     r.strings.Clear();
     piece_->Gather(r.column, rows_.data(), n, r.values, r.strings);
     r.first = first;
@@ -222,6 +259,12 @@ void WindowWalk::GatherPicked(size_t column, uint32_t n, Vector& out) {
         if (missing_[i] != 0) SetNull(out, i);
     }
     any_missing_ = false;
+}
+
+uint32_t WindowWalk::GatherPickedOf(const Call& c, uint32_t n, Vector& out) {
+    if (c.RoamsText()) n = piece_->AtOnce(picked_.data(), n);
+    GatherPicked(c.spec.args[0], n, out);
+    return n;
 }
 
 void WindowWalk::FillRanks(const Call& c, size_t first, uint32_t n, Vector& out) {
@@ -292,7 +335,7 @@ void WindowWalk::FillNtile(Call& c, size_t first, uint32_t n, Vector& out) {
 }
 
 // Distances are compared, never added to a row, so no offset overflows.
-void WindowWalk::FillNeighbor(Call& c, size_t first, uint32_t n, Vector& out, Vector* flag) {
+uint32_t WindowWalk::FillNeighbor(Call& c, size_t first, uint32_t n, Vector& out, Vector* flag) {
     const Groups& partition = groups_[0];
     int64_t* flags = flag != nullptr ? flag->I64() : nullptr;
 
@@ -319,11 +362,11 @@ void WindowWalk::FillNeighbor(Call& c, size_t first, uint32_t n, Vector& out, Ve
         }
         if (flags != nullptr) flags[i] = no_offset || there ? 0 : 1;
     }
-    GatherPicked(c.spec.args[0], n, out);
+    return GatherPickedOf(c, n, out);
 }
 
 // The default frame runs from the partition's first row to the row's last tie.
-void WindowWalk::FillFrameValue(Call& c, size_t first, uint32_t n, Vector& out) {
+uint32_t WindowWalk::FillFrameValue(Call& c, size_t first, uint32_t n, Vector& out) {
     const Groups& partition = groups_[0];
     const Groups& ties = groups_[c.groups];
     for (uint32_t i = 0; i < n; ++i) {
@@ -350,7 +393,7 @@ void WindowWalk::FillFrameValue(Call& c, size_t first, uint32_t n, Vector& out) 
             PickNull(i, last);
         }
     }
-    GatherPicked(c.spec.args[0], n, out);
+    return GatherPickedOf(c, n, out);
 }
 
 // Inlined, since a walk over short ties comes here for every row or two.

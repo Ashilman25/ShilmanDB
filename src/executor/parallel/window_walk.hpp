@@ -28,6 +28,23 @@ public:
     // True on a partition's first row.
     [[nodiscard]] bool StartsPartition(size_t row) { return StartsTies(row, 0); }
 
+    // How many of rows[0..n), at least one, to read strings of at a time: all of them, unless
+    // the piece has to copy them and they'd take too much.
+    [[nodiscard]] virtual uint32_t AtOnce(const uint64_t* rows, uint32_t n) {
+        (void)rows;
+        return n;
+    }
+
+    // The same for n rows next to each other, of which every column may be read, strings only with texts.
+    [[nodiscard]] virtual uint32_t Stretch(const uint64_t* rows, uint32_t n, bool texts) {
+        (void)rows;
+        (void)texts;
+        return n;
+    }
+
+    // True when AtOnce may say fewer than it's asked for.
+    [[nodiscard]] virtual bool StopsEarly() const { return false; }
+
     // out's rows 0..n-1 = the column at rows[0..n). Strings must last as long as the piece
     // and `strings` both do, so a piece that drops rows as it goes copies them there.
     virtual void Gather(size_t column, const uint64_t* rows, uint32_t n, Vector& out, StringArena& strings) = 0;
@@ -111,9 +128,9 @@ public:
     // Throws when a row before it ends the walk with an error.
     void Start(SortedPiece& piece, const WalkPoint& from, const WalkPoint& to);
 
-    // Answers the n rows from first on, the next in order: a slot per call from `slot` on, then
-    // its flag's. Strings stay valid until the next Fill.
-    void Fill(size_t first, uint32_t n, Batch& out, size_t slot);
+    // Answers rows from first on, the next in order: a slot per call from `slot` on, then its flag's.
+    // Returns how many: n, or fewer when their strings would take too much. Strings stay valid until the next Fill.
+    uint32_t Fill(size_t first, uint32_t n, Batch& out, size_t slot);
 
     // Reads rows [first, end) for Chain. It never throws a sum's or a bucket count's error.
     [[nodiscard]] RangeSum AddUp(SortedPiece& piece, uint64_t first, uint64_t end);
@@ -160,9 +177,14 @@ private:
         StringRef best_text;            // best_row's bytes, where value holds them,
         std::optional<Reader> best;     // or here once value has moved on
         const CallState* after{nullptr};  // the state past the walk's last row, when its ties go on there
+        size_t slot{0};                   // its values' slot, counted from the first call's
 
         // True for an aggregate whose rows have to be added up.
         [[nodiscard]] bool Adds() const { return value && kind != StateKind::NOT_NUMERIC; }
+
+        // True when each row's answer may be another row's text, however far off. The other calls' texts
+        // are the batch's own rows', or one or two for them all.
+        [[nodiscard]] bool RoamsText() const { return spec.value.kind == Kind::STRING && (spec.func == WindowFunc::LAG || spec.func == WindowFunc::LEAD || spec.func == WindowFunc::NTH_VALUE); }
     };
 
     // Which groups_ entry holds the ties of the first `keys` order keys; adds it if it's new.
@@ -173,6 +195,10 @@ private:
 
     // Goes on from a state, or throws the error it ends in.
     void Resume(Call& c, const CallState& state);
+
+    // Finds the groups of the batch's rows, but for those the last batch found and left unanswered.
+    // Returns how many rows it knows them for, n or fewer.
+    [[nodiscard]] uint32_t LocateAll(size_t first, uint32_t n);
 
     // Finds each batch row's group, and where it ends if some call asks.
     void Locate(Groups& g, size_t first, uint32_t n);
@@ -185,10 +211,14 @@ private:
     // Where row sits in the reader's values, read on from there when it isn't held.
     [[nodiscard]] uint32_t PlaceOf(Reader& r, uint64_t row);
 
+    // Answers one call; returns how many rows, fewer than n only for texts from anywhere.
+    uint32_t Answer(Call& c, size_t first, uint32_t n, Batch& out, size_t slot);
+
     void FillRanks(const Call& c, size_t first, uint32_t n, Vector& out);
     void FillNtile(Call& c, size_t first, uint32_t n, Vector& out);
-    void FillNeighbor(Call& c, size_t first, uint32_t n, Vector& out, Vector* flag);
-    void FillFrameValue(Call& c, size_t first, uint32_t n, Vector& out);
+    // These two return how many rows they answered, fewer than n only for text.
+    uint32_t FillNeighbor(Call& c, size_t first, uint32_t n, Vector& out, Vector* flag);
+    uint32_t FillFrameValue(Call& c, size_t first, uint32_t n, Vector& out);
     void FillAggregate(Call& c, size_t first, uint32_t n, Vector& out);
 
     // Calls add(place in c.value) for each value from the last one added up to row end.
@@ -228,19 +258,25 @@ private:
         missing_[i] = 0;
     }
 
-    // near is a row the walk reads about now, so that reading it costs nothing.
+    // A NULL reads the same row as the answer before it, so that it costs nothing; the first one
+    // reads near, a row the walk is at about now.
     void PickNull(uint32_t i, uint64_t near) {
-        picked_[i] = near;
+        picked_[i] = i > 0 ? picked_[i - 1] : near;
         missing_[i] = 1;
         any_missing_ = true;
     }
 
     void GatherPicked(size_t column, uint32_t n, Vector& out);
 
+    // GatherPicked for a call that may stop early; returns how many rows it read.
+    uint32_t GatherPickedOf(const Call& c, uint32_t n, Vector& out);
+
     std::vector<Groups> groups_;  // the partitions first
     std::vector<Call> calls_;
     SortedPiece* piece_{nullptr};
     uint64_t end_{0};                // the row after the walk's last
+    uint64_t located_from_{0};       // the rows whose groups groups_ holds
+    uint64_t located_{0};
     StringArena strings_;            // the batch's
     std::vector<uint64_t> rows_;     // a stretch of row numbers to read
     std::vector<uint64_t> picked_;   // per row of the batch

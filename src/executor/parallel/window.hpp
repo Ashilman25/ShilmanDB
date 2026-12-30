@@ -49,7 +49,7 @@ struct WindowSpec {
 };
 
 // The source hands up the kept columns, then each call's value and flag, in several
-// morsels and no set order. Rows past the memory limit are an error for now.
+// morsels and no set order. Rows past the memory limit go to disk, a partition bigger than it too.
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Source>> MakeWindow(WindowSpec spec);
 
 // The type of a call's values; an aggregate's are typed as in a GROUP BY.
@@ -71,10 +71,15 @@ void SetWindowSizesForTest(WindowSizes sizes);
 struct WindowInfo {
     size_t pieces{0};  // pieces holding any row
     size_t ranges{0};  // what the big ones were cut into, together
-    size_t spilled_partitions{0};
-    size_t splits{0};
-    size_t disk_pieces{0};
+    size_t spilled_partitions{0};  // spill partitions with rows on disk
+    size_t splits{0};              // pieces parted again, since they didn't fit
+    size_t disk_pieces{0};         // pieces sorted and walked on disk
+    size_t block_writes{0};        // blocks those were written in,
+    size_t block_reads{0};         // and blocks read back while walking them
 };
 [[nodiscard]] WindowInfo InspectWindow(const Source& window_source);
+
+// Tests only: the most rows in a block of a piece on disk, for windows read after this; 0 turns it off.
+void SetWindowBlockRowsForTest(size_t rows);
 
 }  // namespace shilmandb::parallel

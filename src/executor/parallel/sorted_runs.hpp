@@ -103,6 +103,9 @@ void CheckSortRows(size_t rows);
 // only when some column keeps them, decided once per call.
 [[nodiscard]] std::vector<uint32_t> SortedOrder(const SortLayout& layout, const SortColumns& cols, size_t rows);
 
+// The same for just these rows.
+[[nodiscard]] std::vector<uint32_t> SortedOrder(const SortLayout& layout, const SortColumns& cols, std::vector<uint32_t> rows);
+
 // Where a row is kept: a worker's store and its row there.
 struct RowPlace {
     uint32_t store;
