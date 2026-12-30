@@ -73,6 +73,9 @@ void Append(const Vector& v, const Selection& sel, ColumnBuffer& buf, StringAren
 // NULL flags come along; out has none when buf has none.
 void Gather(const ColumnBuffer& buf, const uint32_t* rows, uint32_t n, Vector& out);
 
+// The same into out's rows from `at` on, keeping those before; at 0 out starts with no NULLs.
+void GatherMore(const ColumnBuffer& buf, const uint32_t* rows, uint32_t n, Vector& out, uint32_t at);
+
 // The same from a batch's vector: rows index from, plain or dictionary.
 // Strings come out plain, pointing where from's strings point; a NULL one is empty.
 void Gather(const Vector& from, const uint32_t* rows, uint32_t n, Vector& out);

@@ -2,7 +2,10 @@
 #include "common/exception.hpp"
 #include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <limits>
 #include <numeric>
+#include <string_view>
 #include <utility>
 
 namespace shilmandb::parallel {
@@ -28,6 +31,15 @@ template <typename T>
 void WriteRun(Vector& flags, T* out, uint32_t i, uint32_t m, T value, bool null) {
     std::fill_n(out + i, m, null ? T{} : value);
     if (null) std::fill_n(flags.MutableNulls() + i, m, uint8_t{1});
+}
+
+[[noreturn]] void ThrowBadBuckets() {
+    throw DatabaseException(sqlstate::kInvalidNtileArgument, "argument of ntile must be greater than zero");
+}
+
+// Every NaN as one: which of several a sum ends with is up to the compiler.
+double OneNaN(double d) {
+    return std::isnan(d) ? std::numeric_limits<double>::quiet_NaN() : d;
 }
 
 // What a call reads besides its own partition's first row and its own row.
@@ -101,10 +113,9 @@ size_t WindowWalk::GroupsOf(size_t keys, bool reads_end) {
     return at;
 }
 
-// Every partition starts its calls' states over, so only the groups and readers are reset here.
-void WindowWalk::Start(SortedPiece& piece) {
+void WindowWalk::Reset(SortedPiece& piece, uint64_t end) {
     piece_ = &piece;
-    for (Groups& g : groups_) g.start = g.end = g.number = 0;
+    end_ = end;
     for (Call& c : calls_) {
         for (std::optional<Reader>* r : {&c.value, &c.count, &c.best}) {
             if (*r) (*r)->held = 0;
@@ -112,8 +123,43 @@ void WindowWalk::Start(SortedPiece& piece) {
     }
 }
 
+// Every partition starts its calls' states over, so only the groups and readers are reset here.
+void WindowWalk::Start(SortedPiece& piece) {
+    Reset(piece, piece.Rows());
+    for (Groups& g : groups_) {
+        g.start = g.end = g.number = 0;
+        g.last_end = end_;
+    }
+}
+
+void WindowWalk::Start(SortedPiece& piece, const WalkPoint& from, const WalkPoint& to) {
+    Reset(piece, to.row);
+    for (size_t g = 0; g < groups_.size(); ++g) {
+        groups_[g].start = from.groups[g].start;
+        groups_[g].end = from.groups[g].end;
+        groups_[g].number = from.groups[g].number;
+        groups_[g].last_end = to.groups[g].end;
+    }
+    for (size_t i = 0; i < calls_.size(); ++i) {
+        calls_[i].after = &to.calls[i];
+        Resume(calls_[i], from.calls[i]);
+    }
+}
+
+void WindowWalk::Resume(Call& c, const CallState& state) {
+    static_cast<CallState&>(c) = state;
+    if (c.failed) {
+        if (c.spec.func == WindowFunc::NTILE) ThrowBadBuckets();
+        detail::ThrowTooWide();
+    }
+    if (c.best && c.values > 0) {
+        Load(*c.best, c.best_row, 1);
+        c.best_text = c.best->values.StrAt(0);
+    }
+}
+
 void WindowWalk::Fill(size_t first, uint32_t n, Batch& out, size_t slot) {
-    assert(piece_ != nullptr && first + n <= piece_->Rows() && "a batch past the piece's rows");
+    assert(piece_ != nullptr && first + n <= end_ && "a batch past the walk's rows");
     strings_.Clear();
     for (Groups& g : groups_) Locate(g, first, n);
     for (Call& c : calls_) {
@@ -143,8 +189,8 @@ void WindowWalk::Locate(Groups& g, size_t first, uint32_t n) {
         if (g.reads_end ? row == g.end : piece_->StartsTies(row, g.keys)) {
             g.start = row;
             if (g.reads_end) {
-                const uint64_t rows = piece_->Rows();
-                for (g.end = row + 1; g.end < rows && !piece_->StartsTies(g.end, g.keys);) ++g.end;
+                for (g.end = row + 1; g.end < end_ && !piece_->StartsTies(g.end, g.keys);) ++g.end;
+                if (g.end == end_) g.end = g.last_end;
             }
             g.number = g.keys == 0 || row == partition_starts[i] ? 1 : g.number + 1;
         }
@@ -164,7 +210,8 @@ void WindowWalk::Load(Reader& r, uint64_t first, uint32_t n) {
 }
 
 uint32_t WindowWalk::PlaceOf(Reader& r, uint64_t row) {
-    if (!Holds(r, row)) Load(r, row, static_cast<uint32_t>(std::min<uint64_t>(kBatchSize, piece_->Rows() - row)));
+    assert(row < end_ && "a row past the walk's last read forward");
+    if (!Holds(r, row)) Load(r, row, static_cast<uint32_t>(std::min<uint64_t>(kBatchSize, end_ - row)));
     return static_cast<uint32_t>(row - r.first);
 }
 
@@ -231,7 +278,7 @@ void WindowWalk::FillNtile(Call& c, size_t first, uint32_t n, Vector& out) {
                 continue;
             }
             const int64_t buckets = c.count->values.I64()[at];
-            if (buckets <= 0) throw DatabaseException(sqlstate::kInvalidNtileArgument, "argument of ntile must be greater than zero");
+            if (buckets <= 0) ThrowBadBuckets();
             c.buckets = static_cast<uint64_t>(buckets);
             c.dealt_from = row;
         }
@@ -306,12 +353,30 @@ void WindowWalk::FillFrameValue(Call& c, size_t first, uint32_t n, Vector& out) 
     GatherPicked(c.spec.args[0], n, out);
 }
 
+// Inlined, since a walk over short ties comes here for every row or two.
+template <typename Add>
+__attribute__((always_inline)) inline void WindowWalk::AddUntil(Call& c, uint64_t end, Add add) {
+    Reader& r = *c.value;
+    while (c.added < end) {
+        if (c.best && !Holds(r, c.added)) KeepBestText(c);
+        const uint32_t from = PlaceOf(r, c.added);
+        const auto to = static_cast<uint32_t>(std::min<uint64_t>(end - r.first, r.held));
+        const uint8_t* nulls = r.values.Nulls();
+        for (uint32_t at = from; at < to; ++at) {
+            if (nulls != nullptr && nulls[at] != 0) continue;
+            add(at);
+            ++c.values;
+        }
+        c.added = r.first + to;
+    }
+}
+
+// Ties that go on past the walk's last row are added up already.
 template <typename Add, typename Write>
 void WindowWalk::OverTies(Call& c, size_t first, uint32_t n, Add add, Write write) {
     const Groups& partition = groups_[0];
     const Groups& ties = groups_[c.groups];
-    Reader& r = *c.value;
-    
+
     for (uint32_t i = 0; i < n;) {
         const uint64_t row = first + i;
         const uint64_t end = ties.ends[i];
@@ -321,33 +386,34 @@ void WindowWalk::OverTies(Call& c, size_t first, uint32_t n, Add add, Write writ
             c.exact = 0;
             c.real = 0.0;
         }
-        while (c.added < end) {
-            if (c.best && !Holds(r, c.added)) KeepBestText(c);
-            const uint32_t from = PlaceOf(r, c.added);
-            const auto to = static_cast<uint32_t>(std::min<uint64_t>(end - r.first, r.held));
-            const uint8_t* nulls = r.values.Nulls();
-            for (uint32_t at = from; at < to; ++at) {
-                if (nulls != nullptr && nulls[at] != 0) continue;
-                add(at);
-                ++c.values;
-            }
-            c.added = r.first + to;
-        }
+        if (end > end_ && c.added < end) Resume(c, *c.after);
+        AddUntil(c, end, add);
         const auto m = static_cast<uint32_t>(std::min<uint64_t>(end - row, n - i));
         write(i, m);
         i += m;
     }
 }
 
+// The first of equal values stays.
+template <typename T>
+auto WindowWalk::KeepBest(Call& c, const T* values, T& best) {
+    return [&c, &best, values, min = c.kind == StateKind::MIN](uint32_t at) {
+        if (c.values == 0 || (min ? ExtremeLess(values[at], best) : ExtremeLess(best, values[at]))) best = values[at];
+    };
+}
+
+auto WindowWalk::KeepBestString(Call& c) {
+    return [&c, min = c.kind == StateKind::MIN](uint32_t at) {
+        const StringRef x = c.value->values.StrAt(at);
+        if (c.values > 0 && !(min ? View(x) < View(c.best_text) : View(c.best_text) < View(x))) return;
+        c.best_row = c.value->first + at;
+        c.best_text = x;
+    };
+}
+
 template <typename T>
 void WindowWalk::FillExtreme(Call& c, size_t first, uint32_t n, const T* values, T& best, T* out, Vector& flags) {
-    const bool min = c.kind == StateKind::MIN;
-    OverTies(
-        c, first, n,
-        [&](uint32_t at) {
-            if (c.values == 0 || (min ? ExtremeLess(values[at], best) : ExtremeLess(best, values[at]))) best = values[at];
-        },
-        [&](uint32_t i, uint32_t m) { WriteRun(flags, out, i, m, best, c.values == 0); });
+    OverTies(c, first, n, KeepBest(c, values, best), [&](uint32_t i, uint32_t m) { WriteRun(flags, out, i, m, best, c.values == 0); });
 }
 
 // Nothing to do without a best yet, or when its bytes were kept already.
@@ -359,25 +425,15 @@ void WindowWalk::KeepBestText(Call& c) {
 
 // The answers are read by the best string's row; its bytes are only for comparing.
 void WindowWalk::FillTextExtreme(Call& c, size_t first, uint32_t n, Vector& out) {
-    const bool min = c.kind == StateKind::MIN;
-    const Reader& r = *c.value;
-    OverTies(
-        c, first, n,
-        [&](uint32_t at) {
-            const StringRef x = r.values.StrAt(at);
-            if (c.values > 0 && !(min ? View(x) < View(c.best_text) : View(c.best_text) < View(x))) return;
-            c.best_row = r.first + at;
-            c.best_text = x;
-        },
-        [&](uint32_t i, uint32_t m) {
-            for (uint32_t k = i; k < i + m; ++k) {
-                if (c.values == 0) {
-                    PickNull(k, first + k);
-                } else {
-                    Pick(k, c.best_row);
-                }
+    OverTies(c, first, n, KeepBestString(c), [&](uint32_t i, uint32_t m) {
+        for (uint32_t k = i; k < i + m; ++k) {
+            if (c.values == 0) {
+                PickNull(k, first + k);
+            } else {
+                Pick(k, c.best_row);
             }
-        });
+        }
+    });
     GatherPicked(c.spec.args[0], n, out);
 }
 
@@ -405,7 +461,7 @@ void WindowWalk::FillAggregate(Call& c, size_t first, uint32_t n, Vector& out) {
     const auto real = [&](auto value) {
         const double* x = v.F64();
         double* o = out.F64();
-        OverTies(c, first, n, [&](uint32_t at) { c.real += x[at]; }, [&](uint32_t i, uint32_t m) { WriteRun(out, o, i, m, value(), c.values == 0); });
+        OverTies(c, first, n, [&](uint32_t at) { c.real += x[at]; }, [&](uint32_t i, uint32_t m) { WriteRun(out, o, i, m, OneNaN(value()), c.values == 0); });
     };
 
     switch (c.kind) {
@@ -429,6 +485,248 @@ void WindowWalk::FillAggregate(Call& c, size_t first, uint32_t n, Vector& out) {
             break;
         case StateKind::NOT_NUMERIC: ThrowNotNumeric();
     }
+}
+
+// ---- Ranges ----
+
+size_t WindowWalk::PointBytes(size_t calls, size_t ranges) {
+    return (ranges + 1) * (sizeof(WalkPoint) + (calls + 1) * sizeof(WalkPoint::Group) + calls * sizeof(CallState));
+}
+
+size_t WindowWalk::SumBytes(size_t calls, size_t ranges) {
+    return ranges * (sizeof(RangeSum) + (calls + 1) * sizeof(RangeSum::Group) + calls * sizeof(RangeSum::Call));
+}
+
+// An exact sum may wrap here where the whole one doesn't, or pass the limit only on the way.
+RangeSum::Part WindowWalk::PartOf(Call& c, uint64_t from, uint64_t end) {
+    static_cast<CallState&>(c) = CallState{};
+    c.added = from;
+    RangeSum::Part part;
+    const Vector& v = c.value->values;
+    const auto exact = [&](const auto* x) {
+        AddUntil(c, end, [&](uint32_t at) {
+            if (__builtin_add_overflow(c.exact, static_cast<__int128>(x[at]), &c.exact)) part.by_row = true;
+            part.low = std::min(part.low, c.exact);
+            part.high = std::max(part.high, c.exact);
+        });
+    };
+
+    switch (c.kind) {
+        case StateKind::COUNT: AddUntil(c, end, [](uint32_t) {}); break;
+        case StateKind::SUM_EXACT:
+        case StateKind::AVG_EXACT:
+            if (ArrayOf(c.spec.value) == ValueArray::I128) {
+                exact(v.I128());
+            } else {
+                exact(v.I64());
+            }
+            break;
+        case StateKind::SUM_DOUBLE:
+        case StateKind::AVG_DOUBLE: AddUntil(c, end, [&c, x = v.F64()](uint32_t at) { c.real += x[at]; }); break;
+        case StateKind::MIN:
+        case StateKind::MAX:
+            switch (ArrayOf(c.spec.value)) {
+                case ValueArray::I64: AddUntil(c, end, KeepBest(c, v.I64(), c.best_i64)); break;
+                case ValueArray::I128: AddUntil(c, end, KeepBest(c, v.I128(), c.best_i128)); break;
+                case ValueArray::F64: AddUntil(c, end, KeepBest(c, v.F64(), c.best_f64)); break;
+                case ValueArray::STR: AddUntil(c, end, KeepBestString(c)); break;
+            }
+            break;
+        case StateKind::NOT_NUMERIC: break;
+    }
+    static_cast<CallState&>(part) = c;
+    return part;
+}
+
+// A bad count fails the rows after it; the walk that reads it throws.
+RangeSum::Part WindowWalk::CountIn(Call& c, uint64_t from, uint64_t end) {
+    RangeSum::Part part;
+    for (uint64_t row = from; row < end; ++row) {
+        const uint32_t at = PlaceOf(*c.count, row);
+        if (c.count->values.IsNullAt(at)) continue;
+        const int64_t buckets = c.count->values.I64()[at];
+        part.failed = buckets <= 0;
+        part.buckets = part.failed ? 0 : static_cast<uint64_t>(buckets);
+        part.dealt_from = row;
+        break;
+    }
+    return part;
+}
+
+RangeSum WindowWalk::AddUp(SortedPiece& piece, uint64_t first, uint64_t end) {
+    Reset(piece, end);
+    RangeSum sum;
+    sum.first = first;
+    sum.end = end;
+    for (const Groups& g : groups_) {
+        RangeSum::Group group;
+        group.next = end;
+        for (uint64_t row = first + 1; row < end; ++row) {
+            if (!piece.StartsTies(row, g.keys)) continue;
+            if (group.last == 0) group.next = row;
+            group.last = row;
+            group.count = piece.StartsPartition(row) ? 1 : group.count + 1;
+        }
+        sum.groups.push_back(group);
+    }
+
+    const uint64_t partition = sum.groups[0].last;  // the last one to start after the first row, or 0
+    const bool goes_on = end < piece.Rows() && !piece.StartsPartition(end);
+    for (Call& c : calls_) {
+        RangeSum::Call call;
+        if (c.spec.func == WindowFunc::NTILE) {
+            if (goes_on) call.tail = CountIn(c, partition > 0 ? partition : first, end);
+        } else if (c.Adds()) {
+            const bool real = c.kind == StateKind::SUM_DOUBLE || c.kind == StateKind::AVG_DOUBLE;
+            const uint64_t next = piece.StartsTies(first, groups_[c.groups].keys) ? first : sum.groups[c.groups].next;
+            if (next > first) {
+                if (real) {
+                    call.head.by_row = true;
+                } else {
+                    call.head = PartOf(c, first, next);
+                }
+            }
+            call.split = partition > 0 ? partition : next;
+            if (goes_on && call.split < end) {
+                if (real && partition == 0 && !piece.StartsPartition(first)) {
+                    call.tail.by_row = true;
+                } else {
+                    call.tail = PartOf(c, call.split, end);
+                }
+            }
+        }
+        sum.calls.push_back(std::move(call));
+    }
+    return sum;
+}
+
+void WindowWalk::Join(Call& c, CallState& state, const RangeSum::Part& part, uint64_t from, uint64_t end) {
+    if (state.failed) return;
+    if (c.spec.func == WindowFunc::NTILE) {
+        if (state.buckets == 0) state = part;
+        return;
+    }
+    if (part.by_row) {
+        static_cast<CallState&>(c) = state;
+        c.added = from;
+        const Vector& v = c.value->values;
+        if (v.Type().kind == Kind::DOUBLE) {
+            AddUntil(c, end, [&c, x = v.F64()](uint32_t at) { c.real += x[at]; });
+        } else {
+            assert(ArrayOf(v.Type()) == ValueArray::I128 && "a 64-bit sum wrapped");
+            AddUntil(c, end, [&c, x = v.I128()](uint32_t at) {
+                if (!c.failed) c.failed = __builtin_add_overflow(c.exact, x[at], &c.exact) || !detail::FitsDecimal(c.exact);
+            });
+        }
+        state = c;
+        return;
+    }
+    if (part.values == 0) return;
+
+    const bool min = c.kind == StateKind::MIN;
+    const auto extreme = [&](auto best) {
+        if (state.values == 0 || (min ? ExtremeLess(part.*best, state.*best) : ExtremeLess(state.*best, part.*best))) state.*best = part.*best;
+    };
+    switch (c.kind) {
+        case StateKind::SUM_EXACT:
+        case StateKind::AVG_EXACT: {
+            // The sums on the way from here run from exact + low to exact + high.
+            __int128 low = 0;
+            __int128 high = 0;
+            if (__builtin_add_overflow(state.exact, part.low, &low) || __builtin_add_overflow(state.exact, part.high, &high) || !detail::FitsDecimal(low) || !detail::FitsDecimal(high)) {
+                state.failed = true;
+                return;
+            }
+            state.exact += part.exact;
+            break;
+        }
+        case StateKind::SUM_DOUBLE:
+        case StateKind::AVG_DOUBLE:
+            assert(state.values == 0 && "a double sum joined out of order");
+            state.real = part.real;
+            break;
+        case StateKind::MIN:
+        case StateKind::MAX:
+            switch (ArrayOf(c.spec.value)) {
+                case ValueArray::I64: extreme(&CallState::best_i64); break;
+                case ValueArray::I128: extreme(&CallState::best_i128); break;
+                case ValueArray::F64: extreme(&CallState::best_f64); break;
+                case ValueArray::STR: {
+                    bool better = state.values == 0;
+                    if (!better) {
+                        Load(*c.best, state.best_row, 1);
+                        Load(*c.value, part.best_row, 1);
+                        const std::string_view old = View(c.best->values.StrAt(0));
+                        const std::string_view found = View(c.value->values.StrAt(0));
+                        better = min ? found < old : old < found;
+                    }
+                    if (better) state.best_row = part.best_row;
+                    break;
+                }
+            }
+            break;
+        case StateKind::COUNT:
+        case StateKind::NOT_NUMERIC: break;
+    }
+    state.values += part.values;
+}
+
+// Starts, numbers and states go from the first range to the last, ends from the last to the first.
+std::vector<WalkPoint> WindowWalk::Chain(SortedPiece& piece, const std::vector<RangeSum>& ranges) {
+    Reset(piece, piece.Rows());
+    std::vector<WalkPoint> points(ranges.size() + 1);
+    for (WalkPoint& p : points) {
+        p.groups.resize(groups_.size());
+        p.calls.resize(calls_.size());
+    }
+
+    for (size_t r = 0; r < ranges.size(); ++r) {
+        const RangeSum& range = ranges[r];
+        WalkPoint& at = points[r];
+        WalkPoint& after = points[r + 1];
+        after.row = range.end;
+        const bool new_partition = piece.StartsPartition(range.first);
+        const bool starts_partition = range.groups[0].last > 0;
+        for (size_t g = 0; g < groups_.size(); ++g) {
+            const RangeSum::Group& sum = range.groups[g];
+            const bool starts = piece.StartsTies(range.first, groups_[g].keys);
+            const uint64_t number = new_partition ? 1 : at.groups[g].number + (starts ? 1 : 0);
+            after.groups[g].start = sum.last > 0 ? sum.last : (starts ? range.first : at.groups[g].start);
+            after.groups[g].number = (starts_partition ? 0 : number) + sum.count;
+        }
+        for (size_t i = 0; i < calls_.size(); ++i) {
+            Call& c = calls_[i];
+            const RangeSum::Call& sum = range.calls[i];
+            CallState state = new_partition ? CallState{} : at.calls[i];
+            Join(c, state, sum.head, range.first, range.groups[c.groups].next);
+            at.calls[i] = state;
+            if (starts_partition) state = CallState{};
+            Join(c, state, sum.tail, sum.split, range.end);
+            after.calls[i] = state;
+        }
+    }
+
+    for (WalkPoint::Group& g : points.back().groups) g.end = piece.Rows();
+    for (size_t r = ranges.size(); r-- > 0;) {
+        const RangeSum& range = ranges[r];
+        WalkPoint& at = points[r];
+        const WalkPoint& after = points[r + 1];
+        for (size_t g = 0; g < groups_.size(); ++g) {
+            const RangeSum::Group& sum = range.groups[g];
+            if (piece.StartsTies(range.first, groups_[g].keys)) {
+                at.groups[g].end = range.first;
+            } else {
+                at.groups[g].end = sum.last > 0 ? sum.next : after.groups[g].end;
+            }
+        }
+        for (size_t i = 0; i < calls_.size(); ++i) {
+            if (!calls_[i].Adds()) continue;
+            const uint64_t end = at.groups[calls_[i].groups].end;
+            if (end > range.end) at.calls[i] = after.calls[i];
+            at.calls[i].added = end;
+        }
+    }
+    return points;
 }
 
 }  // namespace shilmandb::parallel

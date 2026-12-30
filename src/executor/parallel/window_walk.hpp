@@ -43,6 +43,60 @@ struct WalkCall {
     bool flags_default{false};                          // lag, lead: a 0 / 1 INTEGER after the value
 };
 
+// What a call has worked out so far of the partition it's in.
+struct CallState {
+    uint64_t buckets{0};  // ntile: how many, 0 until a row gives a number
+    uint64_t dealt_from{0};
+
+    uint64_t added{0};    // an aggregate: the row after the last one added
+    int64_t values{0};    // how many added rows weren't NULL
+    __int128 exact{0};    // an exact sum
+    double real{0.0};     // a double sum
+    int64_t best_i64{0};  // MIN / MAX, in its type's own
+    __int128 best_i128{0};
+    double best_f64{0.0};
+    uint64_t best_row{0};  // text: the row that holds it
+
+    bool failed{false};  // a row before this one ends the walk with the call's error
+};
+
+// What a walk knows just before one row, so that another can start or stop there.
+struct WalkPoint {
+    // The last group to start before the row. Its end is the row itself when a new one starts there.
+    struct Group {
+        uint64_t start{0}, end{0}, number{0};
+    };
+
+    uint64_t row{0};
+    std::vector<Group> groups;     // per set of tie keys
+    // Per call; an aggregate has added up to the end of the row's ties if those started before it.
+    std::vector<CallState> calls;
+};
+
+// What a range of rows comes to by itself, whatever is ahead of it.
+struct RangeSum {
+    // Where the groups after the range's first row start.
+    struct Group {
+        uint64_t next{0};   // the first of them, or the range's end
+        uint64_t last{0};   // the last, 0 for none
+        uint64_t count{0};  // how many, from the last partition to start there on
+    };
+    // An aggregate of some of the rows. by_row: only adding them again after those before gives it.
+    struct Part : CallState {
+        __int128 low{0}, high{0};  // an exact sum's least and greatest on the way, or 0
+        bool by_row{false};
+    };
+    struct Call {
+        Part head;          // the ties of the first row, when they started before it
+        Part tail;          // the rows after, or from the last partition to start on
+        uint64_t split{0};  // tail's first row
+    };
+
+    uint64_t first{0}, end{0};
+    std::vector<Group> groups;  // per set of tie keys
+    std::vector<Call> calls;
+};
+
 // Works out every call for a sorted piece's rows, a batch at a time and in order.
 // What it knows of a partition carries over from batch to batch, so each row is
 // looked at a fixed number of times however long its partition or ties are.
@@ -53,9 +107,24 @@ public:
     // Starts over at the first row of piece, which must stay until the walk is done with it.
     void Start(SortedPiece& piece);
 
+    // Starts at one of Chain's points, to stop at a later one.
+    // Throws when a row before it ends the walk with an error.
+    void Start(SortedPiece& piece, const WalkPoint& from, const WalkPoint& to);
+
     // Answers the n rows from first on, the next in order: a slot per call from `slot` on, then
     // its flag's. Strings stay valid until the next Fill.
     void Fill(size_t first, uint32_t n, Batch& out, size_t slot);
+
+    // Reads rows [first, end) for Chain. It never throws a sum's or a bucket count's error.
+    [[nodiscard]] RangeSum AddUp(SortedPiece& piece, uint64_t first, uint64_t end);
+
+    // The points between a piece's ranges, its start and its end, from what each range adds up to.
+    // Only sums that depend on the order they're added in read rows again.
+    [[nodiscard]] std::vector<WalkPoint> Chain(SortedPiece& piece, const std::vector<RangeSum>& ranges);
+
+    // About what the points and sums of so many ranges take.
+    [[nodiscard]] static size_t PointBytes(size_t calls, size_t ranges);
+    [[nodiscard]] static size_t SumBytes(size_t calls, size_t ranges);
 
 private:
     // Rows alike in the partition keys and the first `keys` order keys; with none, partitions.
@@ -65,6 +134,7 @@ private:
         uint64_t start{0};      // the group the walk is in: its first row,
         uint64_t end{0};        // the row after its last (only if reads_end),
         uint64_t number{0};     // and its place in the partition, from 1
+        uint64_t last_end{0};   // where the group of the walk's last row ends
         std::vector<uint64_t> starts, ends, numbers;  // the same for each row of the batch
     };
 
@@ -80,30 +150,29 @@ private:
     };
 
     // One call and what it knows of the current partition.
-    struct Call {
+    struct Call : CallState {
         WalkCall spec;
         size_t groups{0};             // its ties, in groups_
         std::optional<Reader> value;  // an aggregate's argument
         std::optional<Reader> count;  // the number ntile, lag, lead or nth_value is given
 
-        uint64_t buckets{0};  // ntile: how many, 0 until a row gives a number
-        uint64_t dealt_from{0};
-
         StateKind kind{StateKind::COUNT};
-        uint64_t added{0};              // the row after the last one added
-        int64_t values{0};              // how many added rows weren't NULL
-        __int128 exact{0};              // an exact sum
-        double real{0.0};               // a double sum
-        int64_t best_i64{0};            // MIN / MAX, in its type's own
-        __int128 best_i128{0};
-        double best_f64{0.0};
-        uint64_t best_row{0};           // text: the row that holds it
-        StringRef best_text;            // and its bytes, where value holds them,
+        StringRef best_text;            // best_row's bytes, where value holds them,
         std::optional<Reader> best;     // or here once value has moved on
+        const CallState* after{nullptr};  // the state past the walk's last row, when its ties go on there
+
+        // True for an aggregate whose rows have to be added up.
+        [[nodiscard]] bool Adds() const { return value && kind != StateKind::NOT_NUMERIC; }
     };
 
     // Which groups_ entry holds the ties of the first `keys` order keys; adds it if it's new.
     [[nodiscard]] size_t GroupsOf(size_t keys, bool reads_end);
+
+    // Forgets the last piece; rows from end on aren't this walk's to read forward.
+    void Reset(SortedPiece& piece, uint64_t end);
+
+    // Goes on from a state, or throws the error it ends in.
+    void Resume(Call& c, const CallState& state);
 
     // Finds each batch row's group, and where it ends if some call asks.
     void Locate(Groups& g, size_t first, uint32_t n);
@@ -121,6 +190,24 @@ private:
     void FillNeighbor(Call& c, size_t first, uint32_t n, Vector& out, Vector* flag);
     void FillFrameValue(Call& c, size_t first, uint32_t n, Vector& out);
     void FillAggregate(Call& c, size_t first, uint32_t n, Vector& out);
+
+    // Calls add(place in c.value) for each value from the last one added up to row end.
+    template <typename Add>
+    void AddUntil(Call& c, uint64_t end, Add add);
+
+    // What adds the value at a place of c.value, for the kinds that can't fail.
+    template <typename T>
+    [[nodiscard]] static auto KeepBest(Call& c, const T* values, T& best);
+    [[nodiscard]] static auto KeepBestString(Call& c);
+
+    // The aggregate of rows [from, end) alone.
+    [[nodiscard]] RangeSum::Part PartOf(Call& c, uint64_t from, uint64_t end);
+
+    // ntile's count: the first row of [from, end) that has one.
+    [[nodiscard]] RangeSum::Part CountIn(Call& c, uint64_t from, uint64_t end);
+
+    // Takes part, which is rows [from, end), into the state of the rows before them.
+    void Join(Call& c, CallState& state, const RangeSum::Part& part, uint64_t from, uint64_t end);
 
     // Per group of ties: add(place in c.value) for each value that joins the frame,
     // then write(i, m) for the batch's m rows from i on that share it.
@@ -153,6 +240,7 @@ private:
     std::vector<Groups> groups_;  // the partitions first
     std::vector<Call> calls_;
     SortedPiece* piece_{nullptr};
+    uint64_t end_{0};                // the row after the walk's last
     StringArena strings_;            // the batch's
     std::vector<uint64_t> rows_;     // a stretch of row numbers to read
     std::vector<uint64_t> picked_;   // per row of the batch

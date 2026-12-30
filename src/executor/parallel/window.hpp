@@ -17,6 +17,14 @@ inline constexpr size_t kWindowPieceRows = 32768;
 // The most pieces a window's rows are cut into.
 inline constexpr size_t kMaxWindowPieces = 1024;
 
+// With two workers or more, a piece of more rows than this is cut into ranges,
+// so that one big partition keeps every core busy.
+inline constexpr size_t kWindowSplitRows = 131072;
+
+// About how many rows a range holds, and the most ranges a piece is cut into.
+inline constexpr size_t kWindowRangeRows = 32768;
+inline constexpr size_t kMaxWindowRanges = 1024;
+
 // One window call over the default frame.
 struct WindowCallSpec {
     WindowFunc func{WindowFunc::ROW_NUMBER};
@@ -62,7 +70,7 @@ void SetWindowSizesForTest(WindowSizes sizes);
 // Throws when the source isn't a window's.
 struct WindowInfo {
     size_t pieces{0};  // pieces holding any row
-    size_t ranges{0};
+    size_t ranges{0};  // what the big ones were cut into, together
     size_t spilled_partitions{0};
     size_t splits{0};
     size_t disk_pieces{0};

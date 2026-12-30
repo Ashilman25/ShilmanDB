@@ -174,6 +174,66 @@ std::vector<uint32_t> SortedOrder(const SortLayout& layout, const SortColumns& c
     return order;
 }
 
+// The sort is stable, so sampled rows alike in every column stay in the order they're kept.
+RangeCuts CutsFrom(const SortLayout& layout, const std::vector<ColumnBuffer>& sample, const std::vector<RowPlace>& places, size_t ranges) {
+    assert(ranges > 0 && ranges <= places.size() && "fewer sampled rows than ranges");
+    const std::vector<uint32_t> order = SortedOrder(layout, layout.Columns(sample), places.size());
+    std::vector<uint32_t> picked;
+    RangeCuts cuts;
+    for (size_t r = 1; r < ranges; ++r) {
+        picked.push_back(order[r * order.size() / ranges]);
+        cuts.places.push_back(places[picked.back()]);
+    }
+
+    cuts.rows.resize(sample.size());
+    for (size_t c = 0; c < sample.size(); ++c) AppendRows(sample[c], layout.arrays[c], picked.data(), picked.size(), cuts.rows[c]);
+
+    const SortColumns cols = layout.Columns(cuts.rows);
+    const bool nulls = layout.NullColumns(cols) > 0;
+    for (uint32_t c = 0; c < picked.size(); ++c) {
+        const bool alike = c > 0 && !(nulls ? layout.Before<true>(cols, c - 1, cols, c) : layout.Before<false>(cols, c - 1, cols, c));
+        cuts.alike_from.push_back(alike ? cuts.alike_from[c - 1] : c);
+    }
+    return cuts;
+}
+
+void FindRanges(const SortLayout& layout, const RangeCuts& cuts, const SortColumns& from, uint32_t store, const uint32_t* rows, size_t n, uint32_t* out) {
+    const SortColumns cols = layout.Columns(cuts.rows);
+    const auto count = static_cast<uint32_t>(cuts.places.size());
+    // The first of cuts [low, high) that passes, or high; those after it pass too.
+    const auto first_of = [](uint32_t low, uint32_t high, auto passes) {
+        while (low < high) {
+            const uint32_t mid = low + (high - low) / 2;
+            if (passes(mid)) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        return low;
+    };
+    
+    const auto find = [&](auto before) {
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t row = rows[i];
+            uint32_t range = first_of(0, count, [&](uint32_t c) { return before(from, row, cols, c); });
+            // The cuts just passed may be alike with the row: then where they're kept decides.
+            if (range > 0 && !before(cols, range - 1, from, row)) {
+                range = first_of(cuts.alike_from[range - 1], range, [&](uint32_t c) {
+                    const RowPlace& p = cuts.places[c];
+                    return store != p.store ? store < p.store : row < p.row;
+                });
+            }
+            out[i] = range;
+        }
+    };
+    if (layout.NullColumns(from) + layout.NullColumns(cols) > 0) {
+        find([&layout](const SortColumns& x, uint32_t a, const SortColumns& y, uint32_t b) { return layout.Before<true>(x, a, y, b); });
+    } else {
+        find([&layout](const SortColumns& x, uint32_t a, const SortColumns& y, uint32_t b) { return layout.Before<false>(x, a, y, b); });
+    }
+}
+
 size_t RunsThatFit(const std::vector<const Run*>& runs, size_t first, size_t room, size_t most) {
     size_t n = 0;
     for (size_t bytes = 0; first + n < runs.size() && n < most; ++n) {

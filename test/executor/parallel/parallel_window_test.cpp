@@ -26,6 +26,7 @@
 #include "engine/database.hpp"
 #include "executor/parallel/batch.hpp"
 #include "executor/parallel/column_buffer.hpp"
+#include "executor/parallel/decimal.hpp"
 #include "executor/parallel/expression.hpp"
 #include "executor/parallel/hash_aggregate.hpp"
 #include "executor/parallel/memory_budget.hpp"
@@ -395,9 +396,11 @@ std::string Difference(const std::vector<Row>& got, const std::vector<Row>& want
 // Sets the window's sizes while alive; the defaults again afterwards.
 class SizesScope {
 public:
-    explicit SizesScope(size_t piece_rows) {
+    explicit SizesScope(size_t piece_rows, size_t split_rows = 0, size_t range_rows = 0) {
         WindowSizes sizes;
         sizes.piece_rows = piece_rows;
+        sizes.split_rows = split_rows;
+        sizes.range_rows = range_rows;
         SetWindowSizesForTest(sizes);
     }
     ~SizesScope() { SetWindowSizesForTest(WindowSizes{}); }
@@ -405,13 +408,21 @@ public:
     SizesScope& operator=(const SizesScope&) = delete;
 };
 
-// How to run one window. No rows a piece means the default size.
+// How to run one window. A size of 0 means the default.
 struct Way {
     unsigned threads{1};
     size_t piece_rows{0};
     size_t morsels{40};
     uint32_t seed{1};
+    size_t split_rows{0};
+    size_t range_rows{0};
 };
+
+std::string NameOf(const Way& way) {
+    std::string text = std::to_string(way.threads) + " threads, " + std::to_string(way.piece_rows) + " rows a piece";
+    if (way.split_rows > 0) text += ", ranges of " + std::to_string(way.range_rows) + " past " + std::to_string(way.split_rows);
+    return text;
+}
 
 // What run throws, as "code: text"; "" when it doesn't.
 template <typename Fn>
@@ -424,7 +435,8 @@ std::string MessageOf(Fn&& run) {
     return "";
 }
 
-const Way kWays[] = {{1, 0, 3, 1}, {1, 64, 40, 2}, {2, 64, 40, 3}, {18, 0, 40, 4}, {18, 64, 40, 5}};
+// The last three cut big pieces into ranges; the last one also leaves small pieces whole beside them.
+const Way kWays[] = {{1, 0, 3, 1}, {1, 64, 40, 2}, {2, 64, 40, 3}, {18, 0, 40, 4}, {18, 64, 40, 5}, {2, 0, 40, 6, 1000, 100}, {18, 0, 40, 7, 500, 77}, {18, 64, 40, 8, 100, 33}};
 
 class ParallelWindowTest : public ::testing::Test {
 protected:
@@ -436,7 +448,7 @@ protected:
 
     // Runs the window through two pipelines, as a query would, and returns its rows.
     static std::vector<Row> Run(const HandTable& t, const Window& w, const Way& way, WindowInfo* info = nullptr, MemoryBudget* budget = nullptr) {
-        SizesScope sizes(way.piece_rows);
+        SizesScope sizes(way.piece_rows, way.split_rows, way.range_rows);
         HandInput input(t, way.morsels, way.seed);
         auto made = MakeWindow(SpecOf(w, LayoutOf(t)));
         Collect out;
@@ -454,7 +466,22 @@ protected:
     static void ExpectByHand(const HandTable& t, const Window& w) {
         const std::vector<Row> want = ByHand(t, w);
         for (const Way& way : kWays) {
-            EXPECT_EQ(Difference(Run(t, w, way), want, w.kept.size()), "") << way.threads << " threads, " << way.piece_rows << " rows a piece";
+            EXPECT_EQ(Difference(Run(t, w, way), want, w.kept.size()), "") << NameOf(way);
+        }
+    }
+
+    // The window answers as one worker does with whole pieces, to the last bit, and each way cuts something.
+    static void ExpectAsUncut(const HandTable& t, const Window& w, const std::vector<Way>& ways) {
+        const auto bits = [](const std::vector<Row>& rows) { return Texts(rows, rows.empty() ? 0 : rows[0].size()); };
+        const std::vector<std::string> want = bits(Run(t, w, Way{1}));
+        ASSERT_EQ(want.size(), t.rows.size());
+        for (const Way& way : ways) {
+            WindowInfo info;
+            const std::vector<std::string> got = bits(Run(t, w, way, &info));
+            EXPECT_GT(info.ranges, 1u) << NameOf(way);
+            ASSERT_EQ(got.size(), want.size()) << NameOf(way);
+            const auto differ = std::mismatch(got.begin(), got.end(), want.begin());
+            EXPECT_TRUE(differ.first == got.end()) << NameOf(way) << "\n     got " << *differ.first << "\nexpected " << *differ.second;
         }
     }
 
@@ -468,7 +495,7 @@ protected:
             std::vector<Value> answers;
             for (const Row& row : rows) answers.push_back(flag ? row.back() : row[w.kept.size()]);
             if (first.empty()) first = answers;
-            EXPECT_EQ(TextOf(answers), TextOf(first)) << way.threads << " threads, " << way.piece_rows << " rows a piece";
+            EXPECT_EQ(TextOf(answers), TextOf(first)) << NameOf(way);
         }
         return first;
     }
@@ -676,7 +703,7 @@ HandTable Aggregable(bool nulls) {
     std::mt19937_64 rng(7);
     return Partitioned({kInt, kInt, kBig, kMoney, kWide, kDouble, kDate, kStr}, {2100, 40, 9, 3, 1, 1}, [&rng, nulls](size_t p, size_t k) {
         const auto small = static_cast<int32_t>(rng() % 2000001) - 1000000;
-        const auto big = static_cast<int64_t>(rng() >> 2) * (rng() % 4 == 0 ? -1 : 3);
+        const auto big = static_cast<int64_t>((rng() >> 2) * (rng() % 4 == 0 ? ~uint64_t{0} : 3));  // unsigned, since it may wrap
         const __int128 wide = static_cast<__int128>(big) * 1000000007;
         Row row{I(small), B(big), S(test::hand::WriteNumeric(big / 100, 2)), S(test::hand::WriteNumeric(wide, 3)), D(small / 10.0), Value::MakeDate(small / 100),
                 S("s" + std::to_string(small % 1000))};
@@ -971,6 +998,397 @@ TEST_F(ParallelWindowTest, KeptBytesAreCounted) {
     }
 }
 
+// ---- Big pieces, cut into ranges ----
+
+// Two and eighteen workers, ranges far smaller than the partitions below.
+const std::vector<Way> kCuts = {{18, 0, 40, 11, 1000, 100}, {2, 0, 7, 12, 1000, 333}};
+
+// A row of every kind of value after id and p: o from order(p, k), then an INTEGER, NUMERIC narrow and wide,
+// a DOUBLE, a VARCHAR, a distance and a count. One in seven is NULL, and a partition's first 150 counts are.
+HandTable EveryKind(const std::vector<size_t>& sizes, const std::function<size_t(size_t, size_t)>& order) {
+    std::mt19937_64 rng(31);
+    return Partitioned({kInt, kInt, kMoney, kWide, kDouble, kStr, kInt, kInt}, sizes, [&](size_t p, size_t k) {
+        const auto v = static_cast<int32_t>(rng() % 2001) - 1000;
+        const auto far = static_cast<int32_t>(rng() % 6001) - 3000;
+        Row row{I(v), S(test::hand::WriteNumeric(v * 37, 2)), S(test::hand::WriteNumeric((__int128{1} << 70) * v, 3)), D(std::ldexp(v / 3.0, static_cast<int>(rng() % 40))),
+                S("s" + std::to_string(v % 100)), I(far), I(static_cast<int32_t>(3 + p % 5))};
+        for (Value& cell : row) {
+            if (rng() % 7 == 0) cell = Value();
+        }
+        if (k < 150) row.back() = Value();
+        row.insert(row.begin(), I(static_cast<int32_t>(order(p, k))));
+        return row;
+    });
+}
+
+// Every function over EveryKind's columns, each aggregate running and whole.
+std::vector<Call> EveryCall() {
+    std::vector<Call> calls;
+    for (const WindowFunc f : {WindowFunc::ROW_NUMBER, WindowFunc::RANK, WindowFunc::DENSE_RANK, WindowFunc::PERCENT_RANK, WindowFunc::CUME_DIST}) calls.push_back(Call{f, {}, 1});
+    calls.push_back(Call{WindowFunc::NTILE, {9}, 1});
+    for (const WindowFunc f : {WindowFunc::LAG, WindowFunc::LEAD}) {
+        calls.push_back(Call{f, {7}, 1});
+        calls.push_back(Call{f, {3, 8}, 1, Func::COUNT, true});
+    }
+    calls.push_back(Call{WindowFunc::FIRST_VALUE, {7}, 1});
+    calls.push_back(Call{WindowFunc::LAST_VALUE, {7}, 1});
+    calls.push_back(Call{WindowFunc::NTH_VALUE, {7, 9}, 1});
+    for (const size_t keys : {size_t{0}, size_t{1}}) {
+        calls.push_back(Agg(Func::COUNT, {}, keys));
+        calls.push_back(Agg(Func::COUNT, {3}, keys));
+        for (const size_t c : {size_t{3}, size_t{4}, size_t{5}, size_t{6}}) calls.push_back(Agg(Func::SUM, {c}, keys));
+        for (const size_t c : {size_t{5}, size_t{6}}) calls.push_back(Agg(Func::AVG, {c}, keys));
+        for (const size_t c : {size_t{3}, size_t{5}, size_t{6}, size_t{7}}) {
+            calls.push_back(Agg(Func::MIN, {c}, keys));
+            calls.push_back(Agg(Func::MAX, {c}, keys));
+        }
+    }
+    return calls;
+}
+
+TEST_F(ParallelWindowTest, RangesMatchPieces) {
+    // Ties of 3 rows, then one of 900 from row 5,000 on, longer than several ranges, and none at the end.
+    const auto order = [](size_t, size_t k) { return k < 5000 ? k / 3 : (k < 5900 ? 2000 : k); };
+    const Window by_p{{1}, {{2, false, true}}, EveryCall(), {0, 1}};
+    ExpectAsUncut(EveryKind({100000}, order), Window{{}, {{2, true, false}}, EveryCall(), {0}}, kCuts);
+
+    std::vector<size_t> sizes{9000, 7000, 12000};
+    sizes.insert(sizes.end(), 1000, 3);
+    const HandTable huge = EveryKind(sizes, order);
+    ExpectAsUncut(huge, by_p, kCuts);
+    ExpectAsUncut(huge, by_p, {{18, 64, 40, 13, 1000, 100}});
+    // All of one partition tied, then partitions with no order at all.
+    ExpectAsUncut(EveryKind({6000, 6000}, [](size_t p, size_t k) { return p == 0 ? 0 : k / 700; }), by_p, kCuts);
+    Window unordered{{1}, {}, EveryCall(), {0}};
+    for (Call& call : unordered.calls) call.order_keys = 0;
+    ExpectAsUncut(huge, unordered, kCuts);
+}
+
+TEST_F(ParallelWindowTest, AlikeRowsStillSplit) {
+    // No column at all, at the usual sizes.
+    constexpr size_t kRows = 200000;
+    const HandTable t{{}, std::vector<Row>(kRows)};
+    for (const Way& way : {Way{18}, Way{2, 0, 1, 1}}) {
+        WindowInfo info;
+        const std::vector<Row> rows = Run(t, Window{{}, {}, {Agg(Func::COUNT, {}, 0), Call{WindowFunc::ROW_NUMBER, {}, 0}}, {}}, way, &info);
+        EXPECT_GE(info.ranges, 4u);
+        EXPECT_EQ(info.pieces, 1u);
+        ASSERT_EQ(rows.size(), kRows);
+        std::vector<uint8_t> seen(kRows, 0);
+        for (const Row& row : rows) {
+            ASSERT_EQ(row[0].bigint_, static_cast<int64_t>(kRows));
+            ++seen[static_cast<size_t>(row[1].bigint_ - 1)];
+        }
+        EXPECT_EQ(std::count(seen.begin(), seen.end(), 1), static_cast<std::ptrdiff_t>(kRows));
+    }
+    // At or under the size a piece is cut from, and with one worker, it stays whole.
+    WindowInfo info;
+    (void)Run(HandTable{{}, std::vector<Row>(1000)}, Window{{}, {}, {Agg(Func::COUNT, {}, 0)}, {}}, Way{18, 0, 40, 1, 1000, 100}, &info);
+    EXPECT_EQ(info.ranges, 0u);
+    (void)Run(t, Window{{}, {}, {Agg(Func::COUNT, {}, 0)}, {}}, Way{1}, &info);
+    EXPECT_EQ(info.ranges, 0u);
+    // Far more rows than ranges allowed.
+    (void)Run(HandTable{{}, std::vector<Row>(5000)}, Window{{}, {}, {Agg(Func::COUNT, {}, 0)}, {}}, Way{18, 0, 40, 1, 1, 1}, &info);
+    EXPECT_EQ(info.ranges, 1024u);
+}
+
+TEST_F(ParallelWindowTest, DoubleSumsDontDependOnCuts) {
+    // Numbers of very different sizes, so another order or another grouping changes the last bits.
+    std::mt19937_64 rng(32);
+    HandTable t = Partitioned({kDouble, kInt}, {30000}, [&rng](size_t, size_t k) {
+        const double v = std::ldexp(1.0 / static_cast<double>(1 + rng() % 1000), static_cast<int>(rng() % 80)) * (rng() % 2 == 0 ? 1 : -1);
+        return Row{rng() % 50 == 0 ? kNull : D(v), I(static_cast<int32_t>(k / 6000))};
+    });
+    std::vector<Value> running, whole;
+    double sum = 0.0;
+    for (const Row& row : t.rows) {
+        if (!row[2].IsNull()) sum += row[2].decimal_;
+        running.push_back(D(sum));
+    }
+    whole.assign(t.rows.size(), D(sum));
+    for (const unsigned threads : {1u, 2u, 18u}) {
+        for (const size_t range_rows : {size_t{100}, size_t{777}, size_t{5000}}) {
+            const Way way{threads, 0, 40, static_cast<uint32_t>(range_rows), 1000, range_rows};
+            SCOPED_TRACE(NameOf(way));
+            WindowInfo info;
+            std::vector<Row> rows = Run(t, Window{{}, kById, {Agg(Func::SUM, {2}, 1), Agg(Func::SUM, {2}, 0)}, {0}}, way, &info);
+            EXPECT_EQ(info.ranges > 1, threads > 1);
+            ASSERT_EQ(rows.size(), t.rows.size());
+            size_t wrong = 0;
+            for (const Row& row : rows) {
+                const auto id = static_cast<size_t>(row[0].integer_);
+                wrong += CellText(row[1], true) == CellText(running[id], true) && CellText(row[2], true) == CellText(whole[id], true) ? 0 : 1;
+            }
+            EXPECT_EQ(wrong, 0u);
+        }
+    }
+    // Partitions that begin and end inside ranges, tied in twos.
+    for (Row& row : t.rows) row[1] = I(row[0].integer_ / 2);
+    ExpectAsUncut(t, Window{{3}, {{1, true, false}}, {Agg(Func::SUM, {2}, 1), Agg(Func::AVG, {2}, 1), Agg(Func::AVG, {2}, 0)}, {0}}, {{2, 0, 40, 14, 1000, 100}, {18, 0, 40, 15, 1000, 777}, {18, 0, 40, 16, 1000, 5000}});
+
+    // NaNs of different signs and payloads: a few, many, and one made by adding infinities. The last column stays infinite.
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    const HandTable odd = Partitioned({kDouble, kDouble, kDouble, kDouble, kInt}, {1000}, [&rng](size_t, size_t k) {
+        const double v = 1.5 + static_cast<double>(k % 9);
+        const double nan = rng() % 2 == 0 ? NaNOf(rng() % 100) : -NaNOf(rng() % 100);
+        return Row{D(k == 3 ? -NaNOf(3) : (k == 5 ? NaNOf(5) : v)), rng() % 10 == 0 ? D(nan) : D(v), D(k == 10 ? kInf : (k == 700 ? -kInf : (k == 800 ? -NaNOf(8) : v))), D(k % 100 == 50 ? -kInf : v),
+                   I(static_cast<int32_t>(k / 150))};
+    });
+    for (const std::vector<size_t>& partition : {std::vector<size_t>{}, std::vector<size_t>{6}}) {
+        Window w{partition, kById, {}, {0}};
+        for (const size_t keys : {size_t{0}, size_t{1}}) {
+            for (size_t c = 2; c < 6; ++c) {
+                w.calls.push_back(Agg(Func::SUM, {c}, keys));
+                w.calls.push_back(Agg(Func::AVG, {c}, keys));
+            }
+        }
+        const std::vector<Way> ways = {{18, 0, 40, 17, 1, 1}, {2, 0, 40, 18, 1, 4}, {18, 0, 40, 19, 1, 77}};
+        ExpectAsUncut(odd, w, ways);
+        for (const Way& way : ways) EXPECT_EQ(Difference(Run(odd, w, way), ByHand(odd, w), 1), "") << NameOf(way);
+    }
+}
+
+TEST_F(ParallelWindowTest, ErrorsInOneRange) {
+    const std::string too_wide = "22003: NUMERIC result is too wide";
+    // 38 digits, three of them decimals: two of these are too many, and too many for 128 bits.
+    const std::string most = "9" + std::string(34, '0') + ".000";
+    const auto table = [](size_t n, const std::function<std::string(size_t)>& value) {
+        HandTable t{{kInt, kWide, kInt}, {}};
+        for (size_t i = 0; i < n; ++i) t.rows.push_back({I(static_cast<int32_t>(i)), S(value(i)), I(static_cast<int32_t>(i / 1000))});
+        return t;
+    };
+    const auto windows = [] {
+        std::vector<Window> all;
+        for (const Func f : {Func::SUM, Func::AVG}) {
+            for (const size_t keys : {size_t{0}, size_t{1}}) {
+                all.push_back(Window{{}, kById, {Agg(f, {1}, keys)}, {0}});
+                all.push_back(Window{{2}, kById, {Agg(f, {1}, keys)}, {0}});
+            }
+        }
+        return all;
+    };
+    const Way cut{18, 0, 40, 17, 1000, 100};
+    const Way ways[] = {{1}, {2, 0, 40, 18, 1000, 777}, cut};
+
+    // Past 38 digits in the middle range, for good or for one row; both ways round.
+    for (const std::string& sign : {std::string(), std::string("-")}) {
+        const std::string back = sign.empty() ? "-" : "";
+        const HandTable middle = table(5000, [&](size_t i) { return i == 2500 || i == 2520 ? sign + most : "1.000"; });
+        // Too many for 128 bits on the way, then only for 38 digits.
+        const HandTable passing = table(5000, [&](size_t i) { return i == 2500 || i == 2501 ? sign + most : (i == 2502 || i == 2503 ? back + most : "1.000"); });
+        const std::string less = "6" + most.substr(1);
+        const HandTable just_passing = table(5000, [&](size_t i) { return i == 2500 || i == 2501 ? sign + less : (i == 2502 || i == 2503 ? back + less : "1.000"); });
+        for (const Window& w : windows()) {
+            for (const Way& way : ways) {
+                EXPECT_EQ(ErrorOf(middle, w, way), too_wide) << NameOf(way);
+                EXPECT_EQ(ErrorOf(passing, w, way), too_wide) << NameOf(way);
+                EXPECT_EQ(ErrorOf(just_passing, w, way), too_wide) << NameOf(way);
+            }
+        }
+        // Rows 2,501 to 2,600 alone come to twice as much as fits, yet no running sum does.
+        const HandTable swings = table(5000, [&](size_t i) { return i == 2050 ? sign + most : (i == 2530 || i == 2531 ? back + most : (i == 2900 ? sign + most : "0.000")); });
+        for (const Window& w : windows()) {
+            if (!w.partition.empty()) continue;
+            const std::vector<Row> want = ByHand(swings, w);
+            for (const Way& way : ways) EXPECT_EQ(Difference(Run(swings, w, way), want, 1), "") << NameOf(way);
+        }
+    }
+
+    // No worker is left running: the same pool answers at once.
+    WindowInfo info;
+    EXPECT_EQ(Run(table(5000, [](size_t) { return "1.000"; }), windows()[0], cut, &info).size(), 5000u);
+    EXPECT_GT(info.ranges, 1u);
+
+    // Numbers near the edge at random: cut anywhere, the same rows or the same error.
+    std::mt19937 rng(33);
+    size_t failed = 0;
+    for (int round = 0; round < 60; ++round) {
+        const HandTable t = [&] {
+            const std::string half = "4" + std::string(34, '9') + ".000";
+            const std::string values[] = {"0.000", "1.000", "-1.000", half, "-" + half, most, "-" + most};
+            const uint32_t kinds = round % 3 == 0 ? 7 : 5;
+            HandTable made = table(1200, [&](size_t) { return rng() % 200 == 0 ? values[rng() % kinds] : values[rng() % 3]; });
+            for (Row& row : made.rows) {
+                if (rng() % 9 == 0) row[1] = kNull;
+                row[2] = I(static_cast<int32_t>(rng() % 3));
+            }
+            return made;
+        }();
+        const Window w = windows()[rng() % 8];
+        const std::string want = ErrorOf(t, w, Way{1});
+        failed += want.empty() ? 0 : 1;
+        for (const size_t range_rows : {size_t{1}, size_t{10}, size_t{150}}) {
+            const Way way{18, 0, 40, static_cast<uint32_t>(rng()), 10, range_rows};
+            ASSERT_EQ(ErrorOf(t, w, way), want) << "round " << round << ", " << NameOf(way);
+            if (want.empty()) ASSERT_EQ(Difference(Run(t, w, way), Run(t, w, Way{1}), 1), "") << "round " << round << ", " << NameOf(way);
+        }
+    }
+    EXPECT_GT(failed, 5u);
+    EXPECT_LT(failed, 55u);
+
+    // A bad count is read on the partition's first row that has one, ranges before the rows it's for.
+    for (const int32_t bad : {0, -7}) {
+        HandTable t = table(5000, [](size_t) { return "1.000"; });
+        for (size_t i = 0; i < t.rows.size(); ++i) t.rows[i][2] = i < 450 ? kNull : (i == 450 ? I(bad) : I(4));
+        for (const Way& way : ways) EXPECT_EQ(ErrorOf(t, Window{{}, kById, {Call{WindowFunc::NTILE, {2}, 1}}, {0}}, way), "22014: argument of ntile must be greater than zero") << NameOf(way);
+        t.rows[450][2] = I(4);
+        t.rows[451][2] = I(bad);  // nobody reads this one
+        for (const Way& way : ways) EXPECT_EQ(ErrorOf(t, Window{{}, kById, {Call{WindowFunc::NTILE, {2}, 1}}, {0}}, way), "") << NameOf(way);
+    }
+}
+
+TEST_F(ParallelWindowTest, CutAtEveryRow) {
+    // A range for each row: every partition and tie group ends exactly at a cut, and those of two rows or more go on over whole ranges.
+    const HandTable t = EveryKind({300, 1, 2, 250, 1, 1, 170}, [](size_t p, size_t k) { return p == 3 ? 0 : (k < 40 ? 0 : k / 3); });
+    const std::vector<Window> windows = {{{1}, {{2, true, false}}, EveryCall(), {0}}, {{}, {{2, false, false}}, EveryCall(), {7, 0}}, {{}, {{1, true, false}, {2, true, true}}, EveryCall(), {0, 6}}};
+    for (const Window& w : windows) {
+        const std::vector<Row> want = ByHand(t, w);
+        for (const size_t range_rows : {size_t{1}, size_t{2}, size_t{7}}) {
+            for (const unsigned threads : {2u, 18u}) {
+                const Way way{threads, 0, 40, threads, 1, range_rows};
+                WindowInfo info;
+                EXPECT_EQ(Difference(Run(t, w, way, &info), want, w.kept.size()), "") << NameOf(way);
+                EXPECT_EQ(info.ranges, (t.rows.size() + range_rows - 1) / range_rows);
+            }
+        }
+    }
+}
+
+TEST_F(ParallelWindowTest, KeysAtACut) {
+    // Few keys, so cuts fall among NaNs of different bits, both zeros and NULLs, and calls that tie by one, two or three of them.
+    const Value doubles[] = {D(NaNOf(1)), D(NaNOf(2)), D(-NaNOf(3)), D(-0.0), D(0.0), kNull, D(1.5)};
+    const Value words[] = {kNull, S(""), S("a"), S("ab")};
+    std::mt19937 rng(34);
+    HandTable t{{kInt, kDouble, kStr, kInt, kDouble}, {}};
+    for (int32_t i = 0; i < 900; ++i) t.rows.push_back({I(i), doubles[rng() % 7], words[rng() % 4], rng() % 4 == 0 ? kNull : I(static_cast<int32_t>(rng() % 3)), doubles[rng() % 7]});
+    std::vector<Call> calls;
+    for (const size_t keys : {size_t{3}, size_t{1}, size_t{0}, size_t{2}}) {
+        for (const WindowFunc f : {WindowFunc::RANK, WindowFunc::DENSE_RANK, WindowFunc::CUME_DIST}) calls.push_back(Call{f, {}, keys});
+        calls.push_back(Call{WindowFunc::LAST_VALUE, {0}, keys});
+        for (const Func f : {Func::COUNT, Func::MIN, Func::MAX}) calls.push_back(Agg(f, {4}, keys));
+        calls.push_back(Agg(Func::SUM, {0}, keys));
+    }
+    for (const bool ascending : {true, false}) {
+        for (const std::vector<size_t>& partition : {std::vector<size_t>{}, std::vector<size_t>{1}, std::vector<size_t>{2, 4}}) {
+            const Window w{partition, {{1, ascending, true}, {2, !ascending, false}, {3, ascending, ascending}}, calls, {0, 1}};
+            const std::vector<Row> want = ByHand(t, w);
+            for (const size_t range_rows : {size_t{1}, size_t{25}}) {
+                WindowInfo info;
+                const Way way{18, 0, 40, 19, 20, range_rows};
+                EXPECT_EQ(Difference(Run(t, w, way, &info), want, 2), "") << NameOf(way);
+                EXPECT_GT(info.ranges, 1u);
+            }
+        }
+    }
+}
+
+TEST_F(ParallelWindowTest, RandomWindowsInRanges) {
+    const std::vector<Call> every = EveryCall();
+    for (uint32_t seed = 0; seed < 40; ++seed) {
+        std::mt19937 rng(1000 + seed);
+        const auto pick = [&rng](size_t n) { return static_cast<size_t>(rng() % n); };
+        std::vector<size_t> sizes;
+        for (size_t p = 1 + pick(6); p > 0; --p) sizes.push_back(pick(3) == 0 ? 1 + pick(4) : 1 + pick(500));
+        const size_t spread = 1 + pick(60);
+        const HandTable t = EveryKind(sizes, [&](size_t, size_t) { return pick(spread); });
+        Window w{{}, {{2, pick(2) == 0, pick(2) == 0}, {3, pick(2) == 0, pick(2) == 0}}, {}, {0}};
+        if (pick(3) > 0) w.partition.push_back(1);
+        if (pick(4) == 0) w.partition.push_back(7);
+        if (pick(2) == 0) w.kept.push_back(6);
+        for (size_t c = 1 + pick(8); c > 0; --c) {
+            w.calls.push_back(every[pick(every.size())]);
+            w.calls.back().order_keys = pick(3);
+        }
+        const Way way{pick(2) == 0 ? 2u : 18u, pick(2) == 0 ? size_t{0} : 1 + pick(200), 1 + pick(40), seed, 1 + pick(100), 1 + pick(60)};
+        ASSERT_EQ(Difference(Run(t, w, way), ByHand(t, w), w.kept.size()), "") << "seed " << seed << ", " << NameOf(way);
+    }
+}
+
+TEST_F(ParallelWindowTest, OnePartHoldsNearlyAllRows) {
+    // One morsel, so one worker keeps every row: the usual sizes, more rows than one worker looks up at a time.
+    std::mt19937 rng(35);
+    HandTable t{{kInt, kInt}, {}};
+    for (int32_t i = 0; i < 140000; ++i) t.rows.push_back({I(i), I(static_cast<int32_t>(rng() % 50000))});
+    ExpectAsUncut(t, Window{{}, {{1, true, false}}, {Call{WindowFunc::RANK, {}, 1}, Agg(Func::SUM, {0}, 1)}, {0}}, {{18, 0, 1, 1}});
+}
+
+TEST_F(ParallelWindowTest, RangesAreCounted) {
+    const HandTable t = Partitioned({kInt, kInt, kInt}, {60000}, [](size_t, size_t k) {
+        const Value v = k % 3 == 0 ? kNull : I(static_cast<int32_t>(k));
+        return Row{v, v, v};
+    });
+    const Window w{{}, {{2, true, false}}, {Call{WindowFunc::RANK, {}, 1}}, {0, 2, 3, 4}};
+    const Way cut{18, 0, 40, 1, 1000, 1000};
+    const std::vector<Row> want = Run(t, w, Way{1});
+    {
+        // Nothing beyond the floors: the piece stays whole, and one worker still answers.
+        MemoryBudget budget(18 * kWorkerMinimumBytes, 18);
+        WindowInfo info;
+        EXPECT_EQ(Difference(Run(t, w, cut, &info, &budget), want, 4), "");
+        EXPECT_EQ(info.ranges, 0u);
+        EXPECT_EQ(budget.HeldBytes(), 0u);
+    }
+    {
+        MemoryBudget budget(18 * kWorkerMinimumBytes + (size_t{64} << 20), 18);
+        WindowInfo info;
+        EXPECT_EQ(Difference(Run(t, w, cut, &info, &budget), want, 4), "");
+        EXPECT_EQ(info.ranges, 60u);
+        EXPECT_EQ(budget.HeldBytes(), 0u);
+    }
+    // 48 bytes a row for the workers' rows, one grant, and while they're cut 56 for the ranges: a key, four kept
+    // columns, a row number, a mark, four NULL flags and a second row number. Past the floors there are two grants,
+    // so at 75,000 rows the ranges are refused, and one byte a row less would fit. Once cut only the ranges are left.
+    for (const size_t n : {size_t{74500}, size_t{75000}}) {
+        SCOPED_TRACE(n);
+        const HandTable ints = Partitioned({kInt, kInt, kInt}, {n}, [](size_t, size_t k) {
+            const Value v = k % 3 == 0 ? kNull : I(static_cast<int32_t>(k));
+            return Row{v, v, v};
+        });
+        MemoryBudget budget(2 * kWorkerMinimumBytes + 2 * kGrantBytes, 2);
+        const SizesScope sizes(0, 1000, 20000);
+        HandInput input(ints, 40, 1);
+        auto made = MakeWindow(SpecOf(w, LayoutOf(ints)));
+        Collect out;
+        QueryContext ctx{nullptr, nullptr, 2, &Pool()};
+        ctx.budget = &budget;
+        Pipeline in{&input, {}, made.first.get(), {}};
+        Pipeline read{made.second.get(), {}, &out, {0}};
+        RunPipeline(in, ctx);
+        EXPECT_EQ(budget.HeldBytes(), kGrantBytes);
+        RunPipeline(read, ctx);
+        EXPECT_EQ(InspectWindow(*made.second).ranges, n == 74500 ? 4u : 0u);
+        EXPECT_EQ(out.rows.size(), n);
+        EXPECT_EQ(budget.HeldBytes(), 0u);
+    }
+    {
+        // The workers' strings stay, and stay counted.
+        const HandTable words = Partitioned({kStr}, {30000}, [](size_t, size_t k) { return Row{S(std::string(200, static_cast<char>('a' + k % 26)))}; });
+        const Window kept{{}, kById, {Agg(Func::MAX, {2}, 1)}, {0, 2}};
+        MemoryBudget budget(18 * kWorkerMinimumBytes + (size_t{64} << 20), 18);
+        const SizesScope sizes(0, 1000, 1000);
+        HandInput input(words, 40, 1);
+        auto made = MakeWindow(SpecOf(kept, LayoutOf(words)));
+        Collect out;
+        QueryContext ctx{nullptr, nullptr, 18, &Pool()};
+        ctx.budget = &budget;
+        Pipeline in{&input, {}, made.first.get(), {}};
+        Pipeline read{made.second.get(), {}, &out, {0}};
+        RunPipeline(in, ctx);
+        EXPECT_EQ(budget.HeldBytes(), 3 * kGrantBytes);  // 6,000,000 bytes of strings, and the ranges
+        RunPipeline(read, ctx);
+        EXPECT_EQ(Difference(out.rows, Run(words, kept, Way{1}), 2), "");
+        EXPECT_EQ(budget.HeldBytes(), 0u);
+    }
+    {
+        // An error in one range gives everything back.
+        MemoryBudget budget(18 * kWorkerMinimumBytes + (size_t{64} << 20), 18);
+        HandTable bad = t;
+        bad.rows[30000][2] = I(-5);
+        EXPECT_EQ(ErrorOf(bad, Window{{}, kById, {Call{WindowFunc::NTH_VALUE, {0, 2}, 1}}, {0}}, cut, &budget), "22016: argument of nth_value must be greater than zero");
+        EXPECT_EQ(budget.HeldBytes(), 0u);
+    }
+}
+
 // ---- Types and errors ----
 
 TEST_F(ParallelWindowTest, OutputTypesAndNulls) {
@@ -1198,6 +1616,122 @@ TEST_F(ParallelWindowTest, TheWalkOnlyMovesForward) {
     }
 }
 
+// Rows 0 to n - 1, in partitions and ties of these sizes. Its column is the row's number, as a double or an INTEGER,
+// or 10^37 as a wide NUMERIC. Counts what it's asked for.
+class CountedPiece : public SortedPiece {
+public:
+    CountedPiece(size_t rows, size_t partition, size_t ties) : rows_(rows), partition_(partition), ties_(ties) {}
+
+    size_t Rows() const override { return rows_; }
+    bool StartsTies(size_t row, size_t order_keys) override {
+        ++marks;
+        return row % partition_ == 0 || (order_keys > 0 && row % ties_ == 0);
+    }
+    void Gather(size_t, const uint64_t* rows, uint32_t n, Vector& out, StringArena&) override {
+        values += n;
+        out.ClearNulls();
+        for (uint32_t i = 0; i < n; ++i) {
+            if (out.Type().kind == Kind::DOUBLE) {
+                out.F64()[i] = static_cast<double>(rows[i]);
+            } else if (out.Type().kind == Kind::DECIMAL) {
+                out.I128()[i] = Pow10(37);
+            } else {
+                out.I64()[i] = static_cast<int64_t>(rows[i]);
+            }
+        }
+    }
+
+    size_t marks{0};   // looked at
+    size_t values{0};  // read
+
+private:
+    size_t rows_;
+    size_t partition_;
+    size_t ties_;
+};
+
+TEST_F(ParallelWindowTest, RangesHandOverWhatTheyKnow) {
+    constexpr size_t kRows = 200000;
+    constexpr size_t kRanges = 2000;
+    // One partition with no order, one all tied, one of ties longer than many ranges, one without ties, and partitions that end at cuts.
+    struct Shape {
+        size_t partition;
+        size_t ties;
+        size_t keys;
+    };
+    for (const Shape& shape : {Shape{kRows, 1, 0}, Shape{kRows, kRows, 1}, Shape{kRows, 30000, 1}, Shape{kRows, 1, 1}, Shape{1000, 50, 1}, Shape{70000, 333, 1}}) {
+        for (const bool real : {false, true}) {
+            for (const Func f : {Func::SUM, Func::MAX, Func::COUNT}) {
+                SCOPED_TRACE(std::to_string(shape.partition) + " / " + std::to_string(shape.ties) + ", keys " + std::to_string(shape.keys) + (real ? ", doubles " : " ") + std::to_string(static_cast<int>(f)));
+                WalkCall call;
+                call.func = WindowFunc::AGGREGATE;
+                call.aggregate = f;
+                call.args = {0};
+                call.value = real ? kDouble : kInt;
+                call.order_keys = shape.keys;
+                WindowWalk walk({call});
+                CountedPiece piece(kRows, shape.partition, shape.ties);
+                const auto first = [](size_t r) { return kRows * r / kRanges; };
+                std::vector<RangeSum> sums;
+                for (size_t r = 0; r < kRanges; ++r) sums.push_back(walk.AddUp(piece, first(r), first(r + 1)));
+                const std::vector<WalkPoint> points = walk.Chain(piece, sums);
+                ASSERT_EQ(points.size(), kRanges + 1);
+
+                size_t wrong = 0;
+                Batch out;
+                for (size_t r = kRanges; r-- > 0;) {  // in any order
+                    walk.Start(piece, points[r], points[r + 1]);
+                    const auto n = static_cast<uint32_t>(first(r + 1) - first(r));
+                    ShapeBatch(out, {f == Func::SUM ? (real ? kDouble : VType{Kind::DECIMAL, 0, true, TypeId::DECIMAL}) : (f == Func::MAX ? call.value : kBig)});
+                    out.Reset(n);
+                    walk.Fill(first(r), n, out, 0);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const uint64_t row = first(r) + i;
+                        const uint64_t from = row / shape.partition * shape.partition;
+                        const uint64_t end = std::min<uint64_t>({kRows, from + shape.partition, shape.keys == 0 ? kRows : (row / shape.ties + 1) * shape.ties});
+                        const uint64_t want = f == Func::SUM ? (from + end - 1) * (end - from) / 2 : (f == Func::MAX ? end - 1 : end - from);
+                        const Vector& v = out.slots[0];
+                        const auto got = v.Type().kind == Kind::DOUBLE ? static_cast<uint64_t>(v.F64()[i]) : (ArrayOf(v.Type()) == ValueArray::I128 ? static_cast<uint64_t>(v.I128()[i]) : static_cast<uint64_t>(v.I64()[i]));
+                        wrong += got == want ? 0 : 1;
+                    }
+                }
+                EXPECT_EQ(wrong, 0u);
+                // At most once to add a range up, to chain it and to walk it, however many ranges a tie group covers.
+                EXPECT_LE(piece.values, 3 * kRows);
+                EXPECT_LE(piece.marks, 8 * kRows);
+                // One total for every row: nobody adds it up again to answer.
+                if (shape.partition == kRows && (shape.keys == 0 || shape.ties == kRows)) EXPECT_LE(piece.values, kRows + kRows / 10);
+            }
+        }
+    }
+}
+
+TEST_F(ParallelWindowTest, RangesPastAnErrorFailToo) {
+    // Row 9 is one too many for 38 digits, and row 0's count is 0. The ranges after them can't answer, but the next partition can.
+    WalkCall sum;
+    sum.func = WindowFunc::AGGREGATE;
+    sum.aggregate = Func::SUM;
+    sum.args = {0};
+    sum.value = VType{Kind::DECIMAL, 0, true, TypeId::DECIMAL};
+    sum.order_keys = 1;
+    WalkCall ntile;
+    ntile.func = WindowFunc::NTILE;
+    ntile.args = {0};
+    ntile.value = kInt;
+    const std::pair<WalkCall, std::string> cases[] = {{sum, "22003: NUMERIC result is too wide"}, {ntile, "22014: argument of ntile must be greater than zero"}};
+    for (const auto& [call, error] : cases) {
+        WindowWalk walk({call});
+        CountedPiece piece(35, 30, 1);
+        std::vector<RangeSum> sums;
+        for (size_t first = 0; first < 35; first += 5) sums.push_back(walk.AddUp(piece, first, first + 5));
+        const std::vector<WalkPoint> points = walk.Chain(piece, sums);
+        for (size_t r = 0; r < 7; ++r) {
+            const bool past = r > 0 && r < 6 && (call.func == WindowFunc::NTILE || r > 1);
+            EXPECT_EQ(MessageOf([&] { walk.Start(piece, points[r], points[r + 1]); }), past ? error : "") << "range " << r;
+        }
+    }
+}
+
 // ---- A stored table of 40 row groups ----
 
 TEST_F(ParallelWindowTest, FortyRowGroups) {
@@ -1301,12 +1835,12 @@ public:
     SqlTables(const SqlTables&) = delete;
     SqlTables& operator=(const SqlTables&) = delete;
 
-    // The last column of each row, in one line: the same at 1 and 18 threads, spilled, and in
-    // pieces of 2 rows.
+    // The last column of each row, in one line: the same at 1 and 18 threads, spilled, in
+    // pieces of 2 rows, and with a range for each row.
     [[nodiscard]] std::string Last(const std::string& sql) const {
         std::string first;
-        for (int way = 0; way < 4; ++way) {
-            const SizesScope sizes(way == 3 ? 2 : 0);
+        for (int way = 0; way < 5; ++way) {
+            const SizesScope sizes(way == 3 ? 2 : 0, way == 4 ? 1 : 0, way == 4 ? 1 : 0);
             QueryOptions options;
             options.threads = way == 0 ? 1 : 18;
             options.spill_everything = way == 2;

@@ -103,6 +103,28 @@ void CheckSortRows(size_t rows);
 // only when some column keeps them, decided once per call.
 [[nodiscard]] std::vector<uint32_t> SortedOrder(const SortLayout& layout, const SortColumns& cols, size_t rows);
 
+// Where a row is kept: a worker's store and its row there.
+struct RowPlace {
+    uint32_t store;
+    uint32_t row;
+};
+
+// The rows that cut a sorted whole into ranges, in order: each starts a range.
+// Rows alike in every column go by where they're kept, so they can be cut apart too.
+struct RangeCuts {
+    std::vector<ColumnBuffer> rows;    // keys, then kept
+    std::vector<RowPlace> places;      // per cut
+    std::vector<uint32_t> alike_from;  // per cut: the first cut alike in every column
+};
+
+// Cuts for `ranges` ranges of about as many rows, from a sample of the rows. The sample comes
+// in the order its rows are kept, holds each once, and is at least as long as `ranges`.
+[[nodiscard]] RangeCuts CutsFrom(const SortLayout& layout, const std::vector<ColumnBuffer>& sample, const std::vector<RowPlace>& places, size_t ranges);
+
+// out[i] = the range that row rows[i] of a store falls in. The NULL-aware order
+// is used only when the store or a cut keeps NULL flags.
+void FindRanges(const SortLayout& layout, const RangeCuts& cuts, const SortColumns& from, uint32_t store, const uint32_t* rows, size_t n, uint32_t* out);
+
 // One block of a run: where it starts and its rows.
 struct RunBlock {
     uint64_t offset;

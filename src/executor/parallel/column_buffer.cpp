@@ -184,6 +184,22 @@ void Gather(const ColumnBuffer& buf, const uint32_t* rows, uint32_t n, Vector& o
     }
 }
 
+// Flags come up all zero when they're first used, so rows from buffers without any stay unflagged.
+void GatherMore(const ColumnBuffer& buf, const uint32_t* rows, uint32_t n, Vector& out, uint32_t at) {
+    assert(at + n <= kBatchSize && "gathered more rows than a vector holds");
+    if (at == 0) out.ClearNulls();
+    switch (ArrayOf(out.Type())) {
+        case ValueArray::STR:
+            out.SetDictionary(nullptr);
+            GatherArray(buf.str.data(), buf.str.size(), rows, n, out.Str() + at);
+            break;
+        case ValueArray::F64: GatherArray(buf.f64.data(), buf.f64.size(), rows, n, out.F64() + at); break;
+        case ValueArray::I128: GatherArray(buf.i128.data(), buf.i128.size(), rows, n, out.I128() + at); break;
+        case ValueArray::I64: GatherArray(buf.i64.data(), buf.i64.size(), rows, n, out.I64() + at); break;
+    }
+    if (!buf.nulls.empty()) GatherArray(buf.nulls.data(), buf.nulls.size(), rows, n, out.MutableNulls() + at);
+}
+
 // Reads strings through StrAt, so a dictionary vector gives plain strings.
 void Gather(const Vector& from, const uint32_t* rows, uint32_t n, Vector& out) {
     assert(n <= kBatchSize && "gathered more rows than a vector holds");
