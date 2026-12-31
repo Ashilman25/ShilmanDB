@@ -3021,3 +3021,583 @@ SELECT id FROM (SELECT id, f * 2 AS d FROM x) q WHERE d >= 3
 6
 7
 8
+
+# NaNs of both signs tie as sort keys, so the next key decides among them.
+
+query o ORDER BY: a NaN of either sign, then id
+SELECT id FROM x ORDER BY f, id
+---- 1
+1
+2
+3
+4
+5
+12
+13
+6
+7
+8
+10
+14
+9
+11
+
+query o ORDER BY: DESC
+SELECT id FROM x ORDER BY f DESC, id
+---- 1
+9
+11
+7
+8
+10
+14
+6
+13
+5
+12
+3
+4
+2
+1
+
+query o ORDER BY: a NOT NULL key
+SELECT id, f FROM x ORDER BY g, id
+---- 2
+12|1.5000000000000000
+1|-inf
+3|-0.0000000000000000
+4|0.0000000000000000
+11|\N
+5|1.5000000000000000
+10|nan
+13|7.0000000000000000
+8|nan
+2|-1.5000000000000000
+6|inf
+7|nan
+9|\N
+14|nan
+
+query o ORDER BY: NULLS FIRST
+SELECT id FROM x ORDER BY f NULLS FIRST, id
+---- 1
+9
+11
+1
+2
+3
+4
+5
+12
+13
+6
+7
+8
+10
+14
+
+query o ORDER BY: DESC NULLS LAST, id DESC
+SELECT id FROM x ORDER BY f DESC NULLS LAST, id DESC
+---- 1
+14
+10
+8
+7
+6
+13
+12
+5
+4
+3
+2
+1
+11
+9
+
+query o ORDER BY: two double keys
+SELECT id FROM x ORDER BY f, g, id
+---- 1
+1
+2
+3
+4
+12
+5
+13
+6
+10
+8
+7
+14
+11
+9
+
+query o ORDER BY: the second DESC
+SELECT id FROM x ORDER BY f, g DESC, id
+---- 1
+1
+2
+3
+4
+5
+12
+13
+6
+7
+14
+8
+10
+9
+11
+
+query o ORDER BY: the first DESC, the second NULLS FIRST
+SELECT id FROM x ORDER BY g DESC, f NULLS FIRST, id
+---- 1
+9
+2
+6
+7
+14
+8
+13
+5
+10
+11
+1
+3
+4
+12
+
+query o ORDER BY: an INTEGER between a double and id
+SELECT id FROM x ORDER BY g, k DESC, id
+---- 1
+12
+11
+3
+4
+1
+5
+10
+13
+8
+9
+6
+7
+2
+14
+
+query o ORDER BY: a LIMIT before the NaNs end
+SELECT id FROM x ORDER BY f, id LIMIT 11
+---- 1
+1
+2
+3
+4
+5
+12
+13
+6
+7
+8
+10
+
+query o ORDER BY: a LIMIT past the NaNs
+SELECT id FROM x ORDER BY f, id LIMIT 13
+---- 1
+1
+2
+3
+4
+5
+12
+13
+6
+7
+8
+10
+14
+9
+
+query o ORDER BY: a LIMIT behind a filter
+SELECT id FROM x WHERE f > 7 ORDER BY f, id LIMIT 3
+---- 1
+6
+7
+8
+
+query o ORDER BY: DESC, a LIMIT among the NaNs
+SELECT id FROM x ORDER BY f DESC, id LIMIT 4
+---- 1
+9
+11
+7
+8
+
+query o ORDER BY: an OFFSET among the NaNs
+SELECT id FROM x ORDER BY f, id OFFSET 10
+---- 1
+10
+14
+9
+11
+
+query o ORDER BY: a page inside the NaNs
+SELECT id FROM x ORDER BY f, id LIMIT 2 OFFSET 9
+---- 1
+8
+10
+
+query o ORDER BY: DESC, a page inside the NaNs
+SELECT id FROM x ORDER BY f DESC, id LIMIT 2 OFFSET 3
+---- 1
+8
+10
+
+query o ORDER BY: FETCH FIRST
+SELECT id FROM x ORDER BY g DESC NULLS LAST, id DESC FETCH FIRST 3 ROWS ONLY
+---- 1
+14
+9
+7
+
+query o DISTINCT ON a double
+SELECT DISTINCT ON (f) f, id FROM x ORDER BY f, id
+---- 2
+-inf|1
+-1.5000000000000000|2
+-0.0000000000000000|3
+1.5000000000000000|5
+7.0000000000000000|13
+inf|6
+nan|7
+\N|9
+
+query o DISTINCT ON, DESC
+SELECT DISTINCT ON (f) f, id FROM x ORDER BY f DESC, id DESC
+---- 2
+\N|11
+nan|14
+inf|6
+7.0000000000000000|13
+1.5000000000000000|12
+0.0000000000000000|4
+-1.5000000000000000|2
+-inf|1
+
+query o DISTINCT ON a key it doesn't show
+SELECT DISTINCT ON (f) id FROM x ORDER BY f NULLS FIRST, id
+---- 1
+9
+1
+2
+3
+5
+13
+6
+7
+
+query o DISTINCT ON, then another double
+SELECT DISTINCT ON (f) f, g, id FROM x ORDER BY f, g DESC, id
+---- 3
+-inf|0.0000000000000000|1
+-1.5000000000000000|nan|2
+-0.0000000000000000|0.0000000000000000|3
+1.5000000000000000|1.5000000000000000|5
+7.0000000000000000|7.0000000000000000|13
+inf|nan|6
+nan|nan|7
+\N|nan|9
+
+query o DISTINCT ON two doubles
+SELECT DISTINCT ON (f, g) f, g, id FROM x ORDER BY f, g, id
+---- 3
+-inf|0.0000000000000000|1
+-1.5000000000000000|nan|2
+-0.0000000000000000|0.0000000000000000|3
+1.5000000000000000|-1.5000000000000000|12
+1.5000000000000000|1.5000000000000000|5
+7.0000000000000000|7.0000000000000000|13
+inf|nan|6
+nan|1.5000000000000000|10
+nan|inf|8
+nan|nan|7
+\N|0.0000000000000000|11
+\N|nan|9
+
+query o DISTINCT ON two doubles, DESC
+SELECT DISTINCT ON (g, f) g, f, id FROM x ORDER BY g DESC, f, id DESC
+---- 3
+nan|-1.5000000000000000|2
+nan|inf|6
+nan|nan|14
+nan|\N|9
+inf|nan|8
+7.0000000000000000|7.0000000000000000|13
+1.5000000000000000|1.5000000000000000|5
+1.5000000000000000|nan|10
+0.0000000000000000|-inf|1
+-0.0000000000000000|0.0000000000000000|4
+0.0000000000000000|\N|11
+-1.5000000000000000|1.5000000000000000|12
+
+query o DISTINCT ON an INTEGER and a double
+SELECT DISTINCT ON (k, g) k, g, id FROM x ORDER BY k, g, id
+---- 3
+1|0.0000000000000000|1
+1|nan|2
+2|0.0000000000000000|3
+3|nan|6
+4|inf|8
+4|nan|9
+5|-1.5000000000000000|12
+5|1.5000000000000000|10
+7|7.0000000000000000|13
+\N|0.0000000000000000|11
+\N|1.5000000000000000|5
+
+query o DISTINCT ON with a page
+SELECT DISTINCT ON (f) f, id FROM x ORDER BY f, id LIMIT 2 OFFSET 6
+---- 2
+nan|7
+\N|9
+
+query o DISTINCT ON a worked-out key
+SELECT DISTINCT ON (-f) id FROM x ORDER BY -f, id
+---- 1
+6
+13
+5
+3
+2
+1
+7
+9
+
+query o DISTINCT ON a sum
+SELECT DISTINCT ON (f + g) id FROM x ORDER BY f + g, id
+---- 1
+1
+3
+5
+13
+2
+9
+
+query o ORDER BY: a negated key
+SELECT id FROM x WHERE id IN (1, 6, 7, 8) ORDER BY -f, id
+---- 1
+6
+1
+7
+8
+
+query o ORDER BY: a negated key, DESC
+SELECT id FROM x ORDER BY -g DESC, id
+---- 1
+2
+6
+7
+9
+14
+12
+1
+3
+4
+11
+5
+10
+13
+8
+
+query o ORDER BY: a sum
+SELECT id FROM x ORDER BY f + 0, id
+---- 1
+1
+2
+3
+4
+5
+12
+13
+6
+7
+8
+10
+14
+9
+11
+
+query o ORDER BY: NaNs worked out
+SELECT id FROM x ORDER BY f - f, id
+---- 1
+2
+3
+4
+5
+12
+13
+1
+6
+7
+8
+10
+14
+9
+11
+
+query o ORDER BY: a CASE
+SELECT id FROM x ORDER BY CASE WHEN id > 7 THEN f ELSE -f END, id
+---- 1
+6
+5
+3
+4
+2
+12
+13
+1
+7
+8
+10
+14
+9
+11
+
+query o ORDER BY: an output's name
+SELECT id, -f AS n FROM x ORDER BY n, id
+---- 2
+6|-inf
+13|-7.0000000000000000
+5|-1.5000000000000000
+12|-1.5000000000000000
+3|0.0000000000000000
+4|-0.0000000000000000
+2|1.5000000000000000
+1|inf
+7|nan
+8|nan
+10|nan
+14|nan
+9|\N
+11|\N
+
+query o ORDER BY: a top n in a derived table
+SELECT id FROM (SELECT id, f FROM x ORDER BY f DESC, id LIMIT 5) q ORDER BY f, id
+---- 1
+7
+8
+10
+9
+11
+
+query o ORDER BY: a top n in an IN list
+SELECT id FROM x WHERE id IN (SELECT id FROM y ORDER BY f DESC, id LIMIT 4) ORDER BY id
+---- 1
+1
+2
+5
+8
+
+query o ORDER BY: a top one as a value
+SELECT id, (SELECT y.id FROM y WHERE y.f > 7 ORDER BY y.f DESC, y.id LIMIT 1) AS top FROM x WHERE f > 7 ORDER BY f, id
+---- 2
+6|1
+7|1
+8|1
+10|1
+14|1
+
+query o ORDER BY: over a join
+SELECT x.id, y.id FROM x JOIN y ON x.k = y.k ORDER BY x.f, y.f DESC, x.id, y.id
+---- 2
+1|1
+1|8
+2|1
+2|8
+3|2
+4|2
+3|9
+4|9
+12|6
+6|4
+6|3
+8|5
+14|1
+14|8
+7|4
+10|6
+7|3
+8|10
+9|5
+9|10
+
+query o ORDER BY: over a LEFT join
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.f = y.f AND y.id < 3 ORDER BY y.f, x.f, x.id, y.id
+---- 2
+7|1
+7|2
+8|1
+8|2
+10|1
+10|2
+14|1
+14|2
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+12|\N
+13|\N
+6|\N
+9|\N
+11|\N
+
+query o ORDER BY: over a set operation
+SELECT id, f FROM x UNION ALL SELECT id + 20, f FROM y ORDER BY 2, 1
+---- 2
+1|-inf
+30|-inf
+2|-1.5000000000000000
+27|-1.5000000000000000
+3|-0.0000000000000000
+4|0.0000000000000000
+23|0.0000000000000000
+5|1.5000000000000000
+12|1.5000000000000000
+29|2.5000000000000000
+13|7.0000000000000000
+26|7.0000000000000000
+6|inf
+24|inf
+7|nan
+8|nan
+10|nan
+14|nan
+21|nan
+22|nan
+28|nan
+9|\N
+11|\N
+25|\N
+
+query o ORDER BY: over groups
+SELECT k, max(f) FROM x GROUP BY k ORDER BY 2, 1
+---- 2
+2|0.0000000000000000
+\N|1.5000000000000000
+7|7.0000000000000000
+1|nan
+3|nan
+4|nan
+5|nan
+
+query o ORDER BY: beside a window
+SELECT id, rank() OVER (ORDER BY f) FROM x ORDER BY f DESC, id LIMIT 6
+---- 2
+9|13
+11|13
+7|9
+8|9
+10|9
+14|9

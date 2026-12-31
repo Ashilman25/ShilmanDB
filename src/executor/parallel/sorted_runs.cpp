@@ -1,8 +1,8 @@
 #include "executor/parallel/sorted_runs.hpp"
 #include "common/exception.hpp"
 #include "executor/parallel/sort.hpp"
+#include "types/double_order.hpp"
 #include <cassert>
-#include <cmath>
 #include <functional>
 #include <iterator>
 #include <numeric>
@@ -20,9 +20,12 @@ int Order(const T& a, const T& b) {
     return a < b ? -1 : (b < a ? 1 : 0);
 }
 
-// Doubles as Value compares them, but NaNs go by their bits among themselves.
+// Doubles as Value compares them, every NaN tied. Numbers that differ
+// settle on < alone, so looking for a NaN costs them nothing.
 int OrderDoubles(double a, double b) {
-    return std::isnan(a) || std::isnan(b) ? TotalOrder(a, b) : Order(a, b);
+    if (a < b) return -1;
+    if (b < a) return 1;
+    return SameDouble(a, b) ? 0 : TotalOrder(a, b);
 }
 
 // True when x's row a or y's row b is NULL, their order in c:

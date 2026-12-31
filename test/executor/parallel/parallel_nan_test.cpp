@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -12,11 +13,15 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "engine/database.hpp"
+#include "executor/parallel/batch.hpp"
 #include "executor/parallel/compiler.hpp"
+#include "executor/parallel/distinct_on.hpp"
+#include "executor/parallel/expression.hpp"
 #include "executor/parallel/hash_join.hpp"
 #include "executor/parallel/memory_budget.hpp"
 #include "executor/parallel/parallel_executor.hpp"
@@ -87,16 +92,19 @@ std::vector<std::string> Sorted(std::vector<std::string> rows) {
     return rows;
 }
 
-// A result's rows as text, sorted.
-std::vector<std::string> RowsOf(const QueryResult& r) {
+// A result's rows as text, in their order.
+std::vector<std::string> OrderedRowsOf(const QueryResult& r) {
     std::vector<std::string> rows;
     for (const Tuple& t : r.tuples) {
         std::string row;
         for (uint32_t c = 0; c < r.schema.GetColumnCount(); ++c) row += (c > 0 ? "|" : "") + (t.IsNull(c) ? "NULL" : t.GetValue(r.schema, c).ToString());
         rows.push_back(std::move(row));
     }
-    return Sorted(std::move(rows));
+    return rows;
 }
+
+// The same, sorted.
+std::vector<std::string> RowsOf(const QueryResult& r) { return Sorted(OrderedRowsOf(r)); }
 
 // Forces the side every hash join builds while alive, then puts the old one back.
 class BuildSideScope {
@@ -438,6 +446,129 @@ TEST_F(ParallelNaNTest, ANaNLiteralInAnInList) {
     auto not_in = Parser("SELECT id FROM one WHERE f NOT IN (7, 1.5)").Parse();
     MakeNaN(*static_cast<BinaryOp&>(*not_in->where_clause).left, kNaN);
     EXPECT_EQ(CountRows(*PlanOf(std::move(*not_in))), 5u);
+}
+
+// big's NaNs, of both signs in turn, are five batches of one key: id alone orders them, a page
+// can start and end among them, and DISTINCT ON keeps one, within a batch and past its edge.
+TEST_F(ParallelNaNTest, SortKeysAndDistinctOnTieEveryNaN) {
+    ASSERT_NO_FATAL_FAILURE(LoadBig());
+    // The NaNs, the NULLs and a few numbers, out of four row groups.
+    const std::string from = " FROM big WHERE f > 5490 OR f IS NULL ORDER BY ";
+    // Their ids by f, then id, written by hand.
+    const auto sorted = [](bool descending, bool nulls_first, bool id_descending) {
+        std::vector<std::pair<std::optional<double>, uint32_t>> rows;
+        for (uint32_t id = 0; id < kBigRows; ++id) {
+            const std::optional<double> f = BigF(id);
+            if (!f || Holds(">", f, 5490.0)) rows.emplace_back(f, id);
+        }
+        std::sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
+            if (a.first.has_value() != b.first.has_value()) return a.first.has_value() != nulls_first;
+            const int c = a.first ? Order(*a.first, *b.first) : 0;
+            if (c != 0) return descending ? c > 0 : c < 0;
+            return id_descending ? a.second > b.second : a.second < b.second;
+        });
+        return rows;
+    };
+    const auto check = [](const std::string& sql, const std::vector<std::string>& want) {
+        SCOPED_TRACE(sql);
+        for (const bool spill : {false, true}) {
+            for (const unsigned threads : {1u, kThreads}) {
+                QueryOptions options;
+                options.threads = threads;
+                options.spill_everything = spill;
+                const std::vector<std::string> got = OrderedRowsOf(db_->ExecuteSQL(sql, options));
+                EXPECT_TRUE(got == want) << threads << " threads" << (spill ? ", spilled" : "") << ": " << got.size() << " rows, expected " << want.size();
+                if (spill) EXPECT_GT(db_->LastParallelStats().spill_bytes_written, 0u) << threads << " threads";
+            }
+        }
+    };
+    for (const auto& [order, descending, nulls_first, id_descending] : std::vector<std::tuple<std::string, bool, bool, bool>>{
+             {"f, id", false, false, false},
+             {"f DESC, id", true, true, false},
+             {"f NULLS FIRST, id DESC", false, true, true},
+             {"f DESC NULLS LAST, id DESC", true, false, true}}) {
+        const auto rows = sorted(descending, nulls_first, id_descending);
+        const auto is_nan = [](const auto& row) { return row.first && std::isnan(*row.first); };
+        const auto first = static_cast<size_t>(std::find_if(rows.begin(), rows.end(), is_nan) - rows.begin());
+        const auto nans = static_cast<size_t>(std::count_if(rows.begin(), rows.end(), is_nan));
+        ASSERT_GT(nans, 5u * 2048u);
+
+        // The whole order, then pages: up to a NaN, from one to another, and from one to the end.
+        const auto page = [&](size_t from, size_t to) {
+            std::vector<std::string> ids;
+            for (size_t i = from; i < to; ++i) ids.push_back(std::to_string(rows[i].second));
+            return ids;
+        };
+        const std::string sql = "SELECT id" + from + order;
+        check(sql, page(0, rows.size()));
+        check(sql + " LIMIT " + std::to_string(first + 3000), page(0, first + 3000));
+        check(sql + " LIMIT 5000 OFFSET " + std::to_string(first + 101), page(first + 101, first + 5101));
+        check(sql + " OFFSET " + std::to_string(first + 2049), page(first + 2049, rows.size()));
+
+        // A row for each f, and one for each pair of f and a quotient of id.
+        std::vector<std::string> one, two;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const bool same = i > 0 && rows[i].first.has_value() == rows[i - 1].first.has_value() && (!rows[i].first || Order(*rows[i].first, *rows[i - 1].first) == 0);
+            const std::string id = std::to_string(rows[i].second);
+            if (!same) one.push_back(id);
+            if (!same || rows[i].second / 1000 != rows[i - 1].second / 1000) two.push_back(id);
+        }
+        check("SELECT DISTINCT ON (f) id" + from + order, one);
+        const size_t comma = order.rfind(", ");
+        const std::string quotient = ", id / 1000" + std::string(id_descending ? " DESC" : "");
+        check("SELECT DISTINCT ON (f, id / 1000) id" + from + order.substr(0, comma) + quotient + order.substr(comma), two);
+    }
+}
+
+// NaNs of any bits are one DISTINCT ON key, within a batch and from one batch to the next.
+TEST_F(ParallelNaNTest, DistinctOnTakesNaNsOfAnyBits) {
+    const auto nan = [](uint64_t bits) {
+        double d = 0.0;
+        std::memcpy(&d, &bits, sizeof(d));
+        return d;
+    };
+    const double a = nan(0x7FF8000000000000ULL), b = nan(0xFFF8000000000000ULL), c = nan(0x7FF8000000000003ULL);
+    const parallel::VType real{parallel::Kind::DOUBLE, 0, false, TypeId::DECIMAL};
+    parallel::InputLayout layout;
+    layout.slot_of_column = {0, 1};
+    layout.slot_types = {real, parallel::VType{}};
+    layout.slot_precision = {0, 0};
+    layout.slot_nullable = {1, 0};
+    std::vector<std::unique_ptr<parallel::CompiledExpr>> keys;
+    for (const size_t slot : {size_t{0}, size_t{1}}) {
+        ColumnRef ref;
+        ref.column_name = "c" + std::to_string(slot);
+        ref.bound_index = slot;
+        keys.push_back(parallel::CompiledExpr::Compile(ref, layout));
+    }
+    const parallel::DistinctOnOperator distinct(std::move(keys));
+    const auto local = distinct.MakeLocal();
+
+    // Each batch's rows as (f, k), and the places it should keep.
+    using Rows = std::vector<std::pair<std::optional<double>, int64_t>>;
+    const std::vector<std::pair<Rows, std::vector<uint16_t>>> batches = {
+        {{{1.5, 1}, {kInf, 1}, {a, 1}, {b, 1}, {c, 1}}, {0, 1, 2}},
+        {{{b, 1}, {a, 1}, {c, 2}, {a, 2}}, {2}},
+        {{{c, 2}}, {}},
+        {{{b, 2}, {b, 3}, {std::nullopt, 3}}, {1, 2}},
+        {{{std::nullopt, 3}, {a, 3}}, {1}},
+    };
+    for (size_t n = 0; n < batches.size(); ++n) {
+        const auto& [rows, want] = batches[n];
+        parallel::Batch in, out;
+        parallel::ShapeBatch(in, layout.slot_types);
+        in.Reset(static_cast<uint32_t>(rows.size()));
+        uint8_t* nulls = in.slots[0].MutableNulls();
+        for (size_t i = 0; i < rows.size(); ++i) {
+            nulls[i] = rows[i].first ? 0 : 1;
+            in.slots[0].F64()[i] = rows[i].first.value_or(c);
+            in.slots[1].I64()[i] = rows[i].second;
+        }
+        ASSERT_EQ(distinct.Execute(in, out, local.get()), parallel::OpResult::NEED_INPUT);
+        std::vector<uint16_t> kept;
+        for (uint32_t i = 0; i < out.Active(); ++i) kept.push_back(out.sel[i]);
+        EXPECT_EQ(kept, want) << "batch " << n;
+    }
 }
 
 // The answers a group, a DISTINCT, a set operation and a window give agree with a join's key.
