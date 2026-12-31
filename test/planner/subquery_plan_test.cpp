@@ -967,6 +967,56 @@ TEST_F(SubqueryPlanTest, CorrelatedRefusals) {
     EXPECT_EQ(EveryWay("SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.k = t.k AND u.qty > t.id) > 1"), Sorted({"1", "2"}));
 }
 
+// A grouped level inside is checked as it's written, before its keys join its groups and its
+// ORDER BY goes: Postgres's text names the first column outside, in its order.
+TEST_F(SubqueryPlanTest, UngroupedColumnsAsWritten) {
+    const auto level = [](const std::string& column) { return "42803 column \"" + column + "\" must appear in the GROUP BY clause or be used in an aggregate function"; };
+    const auto outer = [](const std::string& column) { return "42803 subquery uses ungrouped column \"" + column + "\" from outer query"; };
+    const auto in_t = [](const std::string& sub) { return ErrorOf("SELECT t.id, (" + sub + ") FROM t"); };
+    // The ORDER BY of one group, by the keys and through the domain, and of groups.
+    EXPECT_EQ(in_t("SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty"), level("u.qty"));
+    EXPECT_EQ(in_t("SELECT count(*) FROM u WHERE u.k > t.k ORDER BY sum(u.qty), u.price, u.qty"), level("u.price"));
+    EXPECT_EQ(in_t("SELECT count(*) FROM u x WHERE x.k = t.k GROUP BY x.name ORDER BY x.qty"), level("x.qty"));
+    // A key the WHERE compares is no group key.
+    EXPECT_EQ(in_t("SELECT u.k FROM u WHERE u.k = t.k GROUP BY u.name"), level("u.k"));
+    EXPECT_EQ(in_t("SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.name HAVING u.k > 1"), level("u.k"));
+    EXPECT_EQ(in_t("SELECT k FROM u a FULL JOIN u b USING (k) WHERE k = t.k GROUP BY a.name"), level("a.k"));
+    EXPECT_EQ(in_t("SELECT k FROM u a FULL JOIN u b USING (k) WHERE k = t.k GROUP BY a.k"), level("b.k"));
+    EXPECT_EQ(in_t("SELECT count(*) FROM u a FULL JOIN u b USING (k) WHERE k = t.k HAVING k > 1"), level("a.k"));
+    // The outputs come first, then the sort keys, a window's keys and HAVING.
+    EXPECT_EQ(in_t("SELECT rank() OVER (ORDER BY u.id) FROM u WHERE u.k = t.k GROUP BY u.name HAVING u.price > 1 ORDER BY u.qty"), level("u.qty"));
+    EXPECT_EQ(in_t("SELECT rank() OVER (ORDER BY u.id) FROM u WHERE u.k = t.k GROUP BY u.name HAVING u.price > 1"), level("u.id"));
+    EXPECT_EQ(in_t("SELECT count(*) FROM u WHERE u.k = t.k HAVING u.price > 1 ORDER BY u.qty"), level("u.qty"));
+    // The subquery inside comes before the one around it.
+    EXPECT_EQ(in_t("SELECT count(*) FROM u WHERE u.k = t.k AND u.qty > (SELECT count(*) FROM v WHERE v.k = u.k ORDER BY v.s) ORDER BY u.qty"), level("v.s"));
+    // A FULL join's merged column is both its sides to a subquery, left first.
+    EXPECT_EQ(ErrorOf("SELECT k, (SELECT count(*) FROM p WHERE p.grp = k) FROM t FULL JOIN u USING (k) GROUP BY k"), outer("t.k"));
+    EXPECT_EQ(ErrorOf("SELECT k, (SELECT count(*) FROM p WHERE p.grp = k) FROM t FULL JOIN u USING (k) GROUP BY k, t.k"), outer("u.k"));
+    EXPECT_EQ(ErrorOf("SELECT count(*), (SELECT count(*) FROM p WHERE p.grp = k) FROM t FULL JOIN u USING (k) FULL JOIN v USING (k) GROUP BY k, t.k, u.k"), outer("v.k"));
+
+    // The merged column needn't be a key: nothing above the groups has it then.
+    EXPECT_EQ(in_t("SELECT k FROM u a FULL JOIN u b USING (k) WHERE a.id = t.id GROUP BY a.k"), level("b.k"));
+    EXPECT_EQ(in_t("SELECT count(*) FROM u a FULL JOIN u b USING (k) WHERE a.id = t.id GROUP BY a.k HAVING k > 1"), level("b.k"));
+
+    // Types are checked once a query is planned, so their errors come later, with or without a row.
+    EXPECT_EQ(in_t("SELECT count(*) FROM u WHERE u.k = t.k AND u.name + 1 = 2 ORDER BY u.qty"), level("u.qty"));
+    EXPECT_EQ(in_t("SELECT sum(u.name) FROM u WHERE u.k = t.k ORDER BY u.qty"), level("u.qty"));
+    EXPECT_EQ(in_t("SELECT sum(u.name) FROM u WHERE u.k = t.k AND u.id > 100 ORDER BY u.qty"), level("u.qty"));
+    // So does what only a row or a plan would show.
+    EXPECT_EQ(ErrorOf("SELECT (SELECT u.name FROM u WHERE u.k = t.k), (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty) FROM t"), level("u.qty"));
+    EXPECT_EQ(ErrorOf("SELECT 1 / 0, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty) FROM t LIMIT -1"), level("u.qty"));
+    EXPECT_THROW((void)db_->ExplainJoinOrder("SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty) FROM t"), DatabaseException);
+
+    // A window no call uses, its key a group key that reads out.
+    EXPECT_EQ(EveryWay("SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.k + t.id WINDOW w AS (ORDER BY u.k + t.id)) FROM t"),
+              EveryWay("SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.k + t.id) FROM t"));
+    // An ORDER BY over its groups alone changes neither the plan nor the rows.
+    const std::string counts = "SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k) AS n FROM t";
+    const std::string sorted = "SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY sum(u.qty), 1, t.id) AS n FROM t";
+    EXPECT_EQ(EveryWay(sorted), EveryWay(counts));
+    EXPECT_EQ(PlanFor("SELECT t.id, (SELECT u.k FROM u WHERE u.k = t.k GROUP BY u.k ORDER BY u.k + 1, u.k) FROM t").dump, PlanFor("SELECT t.id, (SELECT u.k FROM u WHERE u.k = t.k GROUP BY u.k) FROM t").dump);
+}
+
 // Correlated other than by equalities: the FROM's rows go into a buffer, the join
 // back reads it as the outer rows, and the subquery's plan reads it for the distinct
 // outer values it joins with, all under one Materialize.

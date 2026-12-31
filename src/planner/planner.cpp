@@ -601,6 +601,7 @@ std::unique_ptr<PlanNode> KeepDomainValues(std::unique_ptr<PlanNode> join, const
 struct LookIn {
     bool window_keys{true};  // what a window call's OVER holds
     bool subqueries{true};   // a subquery's own query; its left operand always counts
+    bool aggregates{true};   // an aggregate's argument
 };
 
 // The first column in expr, left to right and CASE branches included, that `pick` takes.
@@ -626,7 +627,7 @@ auto FirstColumn(const Expression* expr, const std::function<bool(const ColumnRe
         case ExprType::IS_NULL:
             return first_of({static_cast<const NullTest*>(expr)->operand.get()});
         case ExprType::AGGREGATE:
-            return first_of({static_cast<const Aggregate*>(expr)->arg.get()});
+            return in.aggregates ? first_of({static_cast<const Aggregate*>(expr)->arg.get()}) : nullptr;
         case ExprType::CASE: {
             const auto* ce = static_cast<const CaseExpression*>(expr);
             for (const auto& [cond, result] : ce->when_clauses) {
@@ -1499,7 +1500,7 @@ void CollectPlanReads(PlanNode* node, ReadSet& reads, std::vector<PlanNode*>& sc
 // A correlated subquery's own level: its WHERE and inner ON terms reading out move into
 // pulled, and the inner columns they read become outputs at the end (an aggregate's
 // level becomes its keys' columns and its aggregates, grouped by the keys).
-void PullCorrelatedTerms(SelectStatement& stmt, PulledTerms& pulled, const ScanColumns& ids, const std::vector<ScopeItem>& scope, uint32_t& next_id) {
+void PullCorrelatedTerms(SelectStatement& stmt, PulledTerms& pulled, uint32_t& next_id) {
     std::vector<std::pair<uint32_t, std::string>> inner;
     const auto pull = [&](std::unique_ptr<Expression>& expr) {
         std::vector<std::unique_ptr<Expression>> kept;
@@ -1556,15 +1557,12 @@ void PullCorrelatedTerms(SelectStatement& stmt, PulledTerms& pulled, const ScanC
         return;
     }
 
-    // Each aggregate of the value and HAVING becomes a placeholder; what reads a FROM
-    // column outside them is ungrouped, as Postgres says.
+    // Each aggregate of the value and HAVING becomes a placeholder. A FROM column read outside
+    // one is UngroupedColumn's, and the level is refused for it.
     AggregateOutputs aggs;
     std::unique_ptr<Expression> value = std::move(stmt.select_list[0].expr);
     ExtractAggregates(value, aggs, next_id);
     ExtractAggregates(stmt.having, aggs, next_id);
-    CheckGrouped(value.get(), ids, scope);
-    DropUnusedWindows(stmt, [](auto&) {}, ids, scope, next_id);
-    CheckGrouped(stmt.having.get(), ids, scope);
 
     pulled.value = std::move(value);
     pulled.having = std::move(stmt.having);
@@ -1600,8 +1598,8 @@ struct OuterColumn {
     std::string type_name;
 };
 
-// The column of a level's items with this id, its type as that level has it; none when it isn't there.
-std::optional<OuterColumn> ColumnOf(const std::vector<ScopeItem>& level, uint32_t id) {
+// The column of a level's items with this id, its type as that level has it.
+OuterColumn ColumnOf(const std::vector<ScopeItem>& level, uint32_t id) {
     for (const ScopeItem& item : level) {
         const auto& columns = item.columns.GetColumns();
         for (size_t c = 0; c < columns.size(); ++c) {
@@ -1615,7 +1613,7 @@ std::optional<OuterColumn> ColumnOf(const std::vector<ScopeItem>& level, uint32_
             return OuterColumn{std::move(column), m.type_name};
         }
     }
-    return std::nullopt;
+    throw DatabaseException(sqlstate::kInternalError, "a correlated column isn't in the level around its subquery");
 }
 
 // The columns of the level around a subquery its own level reads, each once, in the
@@ -1626,10 +1624,7 @@ std::vector<OuterColumn> DomainColumns(const SelectStatement& stmt, const std::v
         if (part == nullptr) continue;
         ForEachColumnRef(*part, [&](const ColumnRef& col, uint32_t depth) {
             if (depth != 0 || col.outer_level != 1) return;
-            if (std::any_of(out.begin(), out.end(), [&](const OuterColumn& c) { return c.column.id == col.column_id; })) return;
-            std::optional<OuterColumn> column = ColumnOf(around, col.column_id);
-            if (!column) throw DatabaseException(sqlstate::kInternalError, "a correlated column isn't in the level around its subquery");
-            out.push_back(std::move(*column));
+            if (std::none_of(out.begin(), out.end(), [&](const OuterColumn& c) { return c.column.id == col.column_id; })) out.push_back(ColumnOf(around, col.column_id));
         });
     }
     return out;
@@ -1708,7 +1703,7 @@ void ForEachLevelColumn(Expression* expr, const std::function<void(ColumnRef&)>&
 // the domain's instead, and the domain's columns become outputs at the end, each keyed
 // outer column = domain column. An aggregate's level is grouped by them; its value and
 // HAVING go to the asking level over the aggregates, still reading the outer columns.
-void JoinDomain(SelectStatement& stmt, PulledTerms& pulled, const std::vector<OuterColumn>& outer, const Schema& domain, const ScanColumns& ids, const std::vector<ScopeItem>& scope, uint32_t& next_id) {
+void JoinDomain(SelectStatement& stmt, PulledTerms& pulled, const std::vector<OuterColumn>& outer, const Schema& domain, uint32_t& next_id) {
     if (outer.empty()) throw DatabaseException(sqlstate::kInternalError, "a domain join reads no outer column");
     std::unordered_map<uint32_t, uint32_t> to;
     for (size_t k = 0; k < outer.size(); ++k) {
@@ -1746,22 +1741,13 @@ void JoinDomain(SelectStatement& stmt, PulledTerms& pulled, const std::vector<Ou
             stmt.group_by_output.resize(stmt.group_by.size());
         }
     } else {
-        // Each aggregate of the value and HAVING becomes a placeholder; what reads a FROM
-        // column outside them is ungrouped, as Postgres says. EXISTS reads no value, but
-        // each of its outputs is checked the same.
+        // Each aggregate of the value and HAVING becomes a placeholder. A FROM column read outside
+        // one is UngroupedColumn's, and the level is refused for it.
         AggregateOutputs aggs;
         std::unique_ptr<Expression> value = std::move(stmt.select_list[0].expr);
         ExtractAggregates(value, aggs, next_id);
-        CheckGrouped(value.get(), ids, scope);
-
-        for (size_t i = 1; i < stmt.select_list.size(); ++i) {
-            ExtractAggregates(stmt.select_list[i].expr, aggs, next_id);
-            CheckGrouped(stmt.select_list[i].expr.get(), ids, scope);
-        }
-
-        DropUnusedWindows(stmt, [](auto&) {}, ids, scope, next_id);
+        for (size_t i = 1; i < stmt.select_list.size(); ++i) ExtractAggregates(stmt.select_list[i].expr, aggs, next_id);
         ExtractAggregates(stmt.having, aggs, next_id);
-        CheckGrouped(stmt.having.get(), ids, scope);
         // The asking level reads them, so their outer columns are its own.
         const auto own = [](ColumnRef& col) {
             if (col.outer_level == 1) col.outer_level = 0;
@@ -1833,16 +1819,16 @@ std::vector<const Expression*> AndTerms(const Expression* expr) {
 
 // True when a column may be a double in the executor. DECIMAL is the planner's type for
 // doubles and numerics alike, and only a table's own NUMERIC keeps its storage type.
-bool MayBeDouble(const std::optional<OuterColumn>& c) {
-    return !c || (c->column.type == TypeId::DECIMAL && c->column.storage_type.id != ColumnTypeId::NUMERIC);
+bool MayBeDouble(const Column& c) {
+    return c.type == TypeId::DECIMAL && c.storage_type.id != ColumnTypeId::NUMERIC;
 }
 
 // True when a double may blur a column's numbers. A table's own double is grouped as it's
 // compared, but any other DECIMAL is marked DOUBLE too, whatever worked it out.
-bool MayPassDouble(const std::optional<OuterColumn>& c, bool of_table) {
-    if (!c || c->column.type == TypeId::BIGINT) return true;
-    if (c->column.type != TypeId::DECIMAL) return false;
-    if (c->column.storage_type.id == ColumnTypeId::NUMERIC) return c->column.storage_type.precision > kExactDoubleDigits;
+bool MayPassDouble(const Column& c, bool of_table) {
+    if (c.type == TypeId::BIGINT) return true;
+    if (c.type != TypeId::DECIMAL) return false;
+    if (c.storage_type.id == ColumnTypeId::NUMERIC) return c.storage_type.precision > kExactDoubleDigits;
     return !of_table;
 }
 
@@ -1867,7 +1853,7 @@ bool KeysNeedDomain(const SelectStatement& stmt, const PulledTerms& pulled, cons
         const auto* inner = static_cast<const ColumnRef*>(eq.left.get());
         const auto* outer = static_cast<const ColumnRef*>(eq.right.get());
         if (inner->outer_level != 0) std::swap(inner, outer);
-        return MayBeDouble(ColumnOf(around, outer->column_id)) && MayPassDouble(ColumnOf(scope, inner->column_id), of_table(inner->column_id));
+        return MayBeDouble(ColumnOf(around, outer->column_id).column) && MayPassDouble(ColumnOf(scope, inner->column_id).column, of_table(inner->column_id));
     });
 }
 
@@ -1922,27 +1908,99 @@ bool FirstOutputHoldsSubquery(const QueryStatement& query) {
     return false;
 }
 
+// Each GROUP BY key: the expression, or the output its position or alias names.
+std::vector<const Expression*> GroupKeys(const SelectStatement& stmt) {
+    std::vector<const Expression*> keys;
+    for (size_t i = 0; i < stmt.group_by.size(); ++i) {
+        const auto& output = i < stmt.group_by_output.size() ? stmt.group_by_output[i] : std::nullopt;
+        keys.push_back(output ? stmt.select_list[*output].expr.get() : stmt.group_by[i].get());
+    }
+    return keys;
+}
+
+// The ids of the keys that are plain columns.
+std::unordered_set<uint32_t> PlainKeys(const SelectStatement& stmt) {
+    std::unordered_set<uint32_t> ids;
+    for (const Expression* key : GroupKeys(stmt)) {
+        if (key != nullptr && key->type == ExprType::COLUMN_REF) ids.insert(static_cast<const ColumnRef*>(key)->column_id);
+    }
+    return ids;
+}
+
+// The first FROM column that reading column `id` reads outside the plain keys, or 0. A FULL
+// join's merged column reads both its sides, as in Postgres, so a key of its name covers neither.
+uint32_t FirstOutsideKeys(uint32_t id, const std::unordered_set<uint32_t>& keys, const std::vector<ScopeItem>& scope) {
+    for (const ScopeItem& item : scope) {
+        for (const MergedColumn& m : item.merged) {
+            if (m.id != id || !IsFullMerge(m)) continue;
+            const uint32_t left = FirstOutsideKeys(m.left_id, keys, scope);
+            return left != 0 ? left : FirstOutsideKeys(m.right_id, keys, scope);
+        }
+    }
+    return keys.count(id) != 0 ? 0 : id;
+}
+
+// A FROM item's column as Postgres's errors name it, "t.k"; empty for any other.
+std::string QualifiedName(uint32_t id, const std::vector<ScopeItem>& scope) {
+    for (const ScopeItem& item : scope) {
+        for (const Column& column : item.columns.GetColumns()) {
+            if (column.id == id) return item.range_name + "." + column.name;
+        }
+    }
+    return "";
+}
+
+// Postgres's 42803 for a grouped level as written: its first column outside every key and
+// aggregate, or null.
+std::exception_ptr UngroupedColumn(const SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
+    if (!IsGrouped(stmt)) return nullptr;
+    const std::unordered_set<uint32_t> plain = PlainKeys(stmt);
+    std::vector<ExpressionKey> keys;
+    for (const Expression* key : GroupKeys(stmt)) keys.push_back(ExpressionKey{key, "key", 0});
+
+    // In Postgres's order: the outputs and sort keys but for their windows' keys, the unused
+    // windows, those keys, then HAVING. PlanSelect checks any other level in the same order.
+    std::vector<std::pair<const Expression*, LookIn>> parts;
+    const auto add_outputs = [&](bool window_keys) {
+        for (const SelectItem& item : stmt.select_list) parts.push_back({item.expr.get(), LookIn{window_keys, false, false}});
+        for (const OrderByItem& item : stmt.order_by) {
+            if (!item.output) parts.push_back({item.expr.get(), LookIn{window_keys, false, false}});
+        }
+    };
+    add_outputs(false);
+    for (const NamedWindow& window : stmt.windows) ForEachWindowKey(window.def, [&](const auto& key) { parts.push_back({key.get(), LookIn{true, false, false}}); });
+    add_outputs(true);
+    parts.push_back({stmt.having.get(), LookIn{true, false, false}});
+
+    for (const auto& [part, look_in] : parts) {
+        if (part == nullptr) continue;
+        std::unique_ptr<Expression> rest = part->Clone();
+        ReadExpressionKeys(rest, keys);
+        std::string outside;
+        const auto is_outside = [&](const ColumnRef& col) {
+            // An outer query's column, and a key read just above, have no name here.
+            outside = QualifiedName(FirstOutsideKeys(col.column_id, plain, scope), scope);
+            return !outside.empty();
+        };
+        if (FirstColumn(rest.get(), is_outside, look_in) == nullptr) continue;
+        return std::make_exception_ptr(DatabaseException(sqlstate::kGroupingError, "column \"" + outside + "\" must appear in the GROUP BY clause or be used in an aggregate function"));
+    }
+    return nullptr;
+}
+
 // Postgres's 42803 for a subquery of a grouped level that reads a column of this level
 // that isn't a group key. Such a subquery works on the group rows: in the select list,
 // ORDER BY or DISTINCT ON outside an aggregate's argument, or in HAVING.
 void CheckSubqueriesGrouped(const SelectStatement& stmt, const std::vector<ScopeItem>& scope) {
     if (!IsGrouped(stmt)) return;
+    const std::unordered_set<uint32_t> keys = PlainKeys(stmt);
 
-    // A key that is a plain column, named, by position or by alias.
-    std::unordered_set<uint32_t> keys;
-    for (size_t i = 0; i < stmt.group_by.size(); ++i) {
-        const auto& output = i < stmt.group_by_output.size() ? stmt.group_by_output[i] : std::nullopt;
-        const Expression* key = output ? stmt.select_list[*output].expr.get() : stmt.group_by[i].get();
-        if (key != nullptr && key->type == ExprType::COLUMN_REF) keys.insert(static_cast<const ColumnRef*>(key)->column_id);
-    }
-
-    const auto ungrouped = [&](const ColumnRef& col) {
-        std::string name = col.table_name ? *col.table_name + "." + col.column_name : col.column_name;
-        for (const ScopeItem& item : scope) {
-            for (const Column& column : item.columns.GetColumns()) {
-                if (column.id == col.column_id) name = item.range_name + "." + column.name;
-            }
-        }
+    // Refuses col unless it's a key, and every FROM column it reads is one.
+    const auto check_column = [&](const ColumnRef& col) {
+        const uint32_t outside = FirstOutsideKeys(col.column_id, keys, scope);
+        if (outside == 0 && keys.count(col.column_id) != 0) return;
+        std::string name = QualifiedName(outside, scope);
+        if (name.empty()) name = col.table_name ? *col.table_name + "." + col.column_name : col.column_name;
         throw DatabaseException(sqlstate::kGroupingError, "subquery uses ungrouped column \"" + name + "\" from outer query");
     };
 
@@ -1957,7 +2015,7 @@ void CheckSubqueriesGrouped(const SelectStatement& stmt, const std::vector<Scope
                 std::unordered_set<const ColumnRef*> operand;
                 if (lhs != nullptr) ForEachColumnRef(*lhs, [&](const ColumnRef& col, uint32_t) { operand.insert(&col); });
                 ForEachColumnRef(*expr, [&](const ColumnRef& col, uint32_t depth) {
-                    if (depth > 0 && col.outer_level == depth && operand.count(&col) == 0 && keys.find(col.column_id) == keys.end()) ungrouped(col);
+                    if (depth > 0 && col.outer_level == depth && operand.count(&col) == 0) check_column(col);
                 });
                 return;
             }
@@ -2532,6 +2590,9 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
     if (names_only_ > 0) return NamesOnly(std::move(stmt), scope, enclosing);
     RefuseCorrelatedSubqueries(stmt);
 
+    // A correlated level is checked as it was written, before its keys join its groups and its ORDER BY goes.
+    const std::exception_ptr ungrouped = pull != nullptr ? UngroupedColumn(stmt, scope) : nullptr;
+
     // A subquery correlated any other way joins the distinct outer values it reads (its
     // domain) as a FROM item no name reaches: first in the chain of joins, so a join's
     // ON can read it, else the last comma item. Its outer columns then read the domain's.
@@ -2588,10 +2649,12 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
         }
     }
     if (pull != nullptr && pull->domain) {
-        JoinDomain(stmt, *pull, domain_outer, domain_columns, ids, scope, next_id);
+        JoinDomain(stmt, *pull, domain_outer, domain_columns, next_id);
     } else if (pull != nullptr) {
-        PullCorrelatedTerms(stmt, *pull, ids, scope, next_id);
+        PullCorrelatedTerms(stmt, *pull, next_id);
     }
+    // Its unused windows are checked by now, and their keys may no longer match the pulled groups.
+    if (pull != nullptr) stmt.windows.clear();
 
     // HAVING groups the query as Postgres does, even with no aggregate; so does an aggregate
     // in the select list, ORDER BY, a DISTINCT ON key (which sorts too) or a window.
@@ -2654,6 +2717,8 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
             renamed.push_back(false);
         }
     }
+    // After the subqueries inside it, whose errors Postgres gives first.
+    if (ungrouped) std::rethrow_exception(ungrouped);
     // The subquery joins that are slots, by slot.
     std::unordered_map<int, size_t> slot_join;
     for (size_t j = 0; j < subs.joins.size(); ++j) {
@@ -3544,7 +3609,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
 
         // What still reads a FROM item is outside every key and aggregate, checked in
         // Postgres's order: the select list and sort keys but for their windows' keys, the
-        // unused windows, those keys, then HAVING.
+        // unused windows, those keys, then HAVING. UngroupedColumn holds the same order.
         const auto check_outputs = [&](bool window_keys) {
             for (const auto& item : stmt.select_list) CheckGrouped(item.expr.get(), ids, scope, window_keys);
             for (const auto& item : stmt.order_by) {
