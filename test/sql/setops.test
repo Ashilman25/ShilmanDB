@@ -1659,3 +1659,35 @@ SELECT DISTINCT ON (k) k, s FROM (SELECT k, s FROM v UNION SELECT k, s FROM w) x
 4|\N
 5|e
 \N|d
+
+# A NULL gets through INTERSECT only when both sides have one, and through EXCEPT only from
+# the left. t.k has NULLs and u.k can't; what reads the rows above agrees.
+
+query o count and sum over an INTERSECT with a side that has no NULLs
+SELECT count(a), sum(a), count(*), min(a), max(a) FROM (SELECT k + 1 AS a FROM (SELECT k FROM t INTERSECT SELECT k FROM u) q) z ORDER BY 1
+---- 5
+5|20|5|2|6
+
+query o the same each way round, with ALL and under EXCEPT
+SELECT 1 AS o, count(a), sum(a), count(*) FROM (SELECT k + 1 AS a FROM (SELECT k FROM t INTERSECT ALL SELECT k FROM u) q) z UNION ALL SELECT 2, count(a), sum(a), count(*) FROM (SELECT k + 1 AS a FROM (SELECT k FROM u INTERSECT ALL SELECT k FROM t) q) z UNION ALL SELECT 3, count(a), sum(a), count(*) FROM (SELECT k + 1 AS a FROM (SELECT k FROM u EXCEPT ALL SELECT k FROM t) q) z UNION ALL SELECT 4, count(a), sum(a), count(*) FROM (SELECT k + 1 AS a FROM (SELECT k FROM t EXCEPT ALL SELECT k FROM u) q) z UNION ALL SELECT 5, count(a), sum(a), count(*) FROM (SELECT k + 1 AS a FROM (SELECT k FROM t EXCEPT SELECT k FROM u) q) z UNION ALL SELECT 6, count(a), sum(a), count(*) FROM (SELECT k + 1 AS a FROM (SELECT k FROM t INTERSECT SELECT k FROM v) q) z ORDER BY 1
+---- 4
+1|8|29|8
+2|8|29|8
+3|2|15|2
+4|2|8|4
+5|0|\N|1
+6|4|14|5
+
+query o groups, windows and joins over such rows
+SELECT q.k, count(q.k) AS n, sum(count(q.k)) OVER (ORDER BY q.k) AS r, max(w.s) AS s FROM (SELECT k FROM t INTERSECT ALL SELECT k FROM u) q LEFT JOIN w ON w.k = q.k GROUP BY q.k ORDER BY q.k
+---- 4
+1|2|2|a
+2|4|6|x
+3|2|8|\N
+4|1|9|\N
+5|1|10|e
+
+query o one column of two
+SELECT count(id), count(k), count(name), count(*) FROM (SELECT id, k, name FROM t EXCEPT SELECT id, k, name FROM u) q ORDER BY 1
+---- 4
+10|8|8|10

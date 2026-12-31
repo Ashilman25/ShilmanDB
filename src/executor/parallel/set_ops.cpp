@@ -2,6 +2,7 @@
 #include "common/exception.hpp"
 #include "executor/parallel/column_buffer.hpp"
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <utility>
 
@@ -65,6 +66,17 @@ OpResult RepeatOperator::Execute(Batch& in, Batch& out, LocalState* local) const
     for (size_t k = 0; k < types_.size(); ++k) Gather(in.slots[k], l.rows.data(), n, out.slots[k]);
     if (l.next < in.Active()) return OpResult::HAVE_MORE_OUTPUT;
     l.started = false;
+    return OpResult::NEED_INPUT;
+}
+
+OpResult NoNullsLeftOperator::Execute(Batch& in, Batch& out, LocalState*) const {
+    for (const uint32_t slot : slots_) {
+#ifndef NDEBUG
+        for (uint32_t i = 0; i < in.Active(); ++i) assert(!in.slots[slot].IsNullAt(in.sel[i]) && "a NULL got through a set operation the plan says keeps none");
+#endif
+        in.slots[slot].ClearNulls();
+    }
+    std::swap(in, out);
     return OpResult::NEED_INPUT;
 }
 

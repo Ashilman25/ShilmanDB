@@ -2361,6 +2361,8 @@ CommonColumn CompileCommonColumn(uint32_t column, const std::vector<const InputL
                     break;
                 case Kind::DECIMAL:
                     n = ToDecimal(std::move(n), out.type.scale, out.type.wide);
+                    // An integer at scale 0 comes back as it was, but what I hand up must be a decimal.
+                    if (n->Type() != out.type) n = std::make_unique<CastNode>(CastOp::TO_DECIMAL, std::move(n), out.type, out.precision);
                     break;
                 case Kind::INTEGER: {
                     // INTEGER and BIGINT share their storage: the slot is read as the wider one.

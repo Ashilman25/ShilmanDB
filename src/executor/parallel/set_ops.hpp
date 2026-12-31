@@ -2,7 +2,9 @@
 #include "executor/parallel/expression.hpp"
 #include "executor/parallel/pipeline.hpp"
 #include "executor/parallel/vector.hpp"
+#include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace shilmandb::parallel {
@@ -23,6 +25,19 @@ public:
 private:
     std::unique_ptr<CompiledExpr> count_;
     std::vector<VType> types_;
+};
+
+// Puts some slots' NULL arrays out of use, once every row that was NULL there is gone.
+// Readers of a column that can't be NULL expect none.
+class NoNullsLeftOperator : public Operator {
+public:
+    explicit NoNullsLeftOperator(std::vector<uint32_t> slots) : slots_(std::move(slots)) {}
+
+    // Hands the batch on by swapping. Debug checks that no active row is NULL in the slots.
+    OpResult Execute(Batch& in, Batch& out, LocalState* local) const override;
+
+private:
+    std::vector<uint32_t> slots_;
 };
 
 }  // namespace shilmandb::parallel
