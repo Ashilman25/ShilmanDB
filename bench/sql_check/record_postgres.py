@@ -27,6 +27,8 @@ PAGING = re.compile(r"\b(LIMIT|OFFSET|FETCH)\b", re.IGNORECASE)
 DISTINCT_ON = re.compile(r"\bDISTINCT\s+ON\b", re.IGNORECASE)
 WINDOW = re.compile(r"\b(OVER|WINDOW)\b", re.IGNORECASE)
 STRING = re.compile(r"'(?:[^']|'')*'")
+# Whichever starts first: a -- inside a string is no comment, and a quote in a comment opens nothing.
+STRING_OR_COMMENT = re.compile(STRING.pattern + r"|--[^\n]*")
 # How many times window blocks also run over the tables in a random row order. Three tied
 # rows read the same backwards in the middle, so the reversed run alone misses such a tie.
 SHUFFLES = 3
@@ -160,9 +162,17 @@ def _closing(text: str, start: int) -> int:
     return -1
 
 
-# A query without the brackets and semicolons around the whole of it, and its outermost level:
-# the same text with its strings and everything inside brackets blanked, each character in place.
+# The query with every comment blanked, each other character in place.
+def without_comments(sql: str) -> str:
+    return STRING_OR_COMMENT.sub(lambda m: m.group() if m.group()[0] == "'" else " " * len(m.group()), sql)
+
+
+# A query without its comments and the brackets and semicolons around the whole of it, and its
+# outermost level: the same text with its strings and everything inside brackets blanked, each
+# character in place.
 def outer_level(sql: str) -> Tuple[str, str]:
+    sql = without_comments(sql)
+
     def trim(text: str, blanked: str) -> Tuple[str, str]:
         kept = blanked.rstrip().rstrip(";").rstrip()
         start = len(kept) - len(kept.lstrip())
@@ -182,9 +192,9 @@ def outer_level(sql: str) -> Tuple[str, str]:
     return text, "".join(out)
 
 
-# True when a query calls a window function or names a window, outside its strings.
+# True when a query calls a window function or names a window, outside its strings and comments.
 def has_window(sql: str) -> bool:
-    return bool(WINDOW.search(STRING.sub(" ", sql)))
+    return bool(WINDOW.search(STRING.sub(" ", without_comments(sql))))
 
 
 # True when a block's rows could depend on the order rows are stored in.

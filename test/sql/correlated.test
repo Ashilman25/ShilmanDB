@@ -1966,18 +1966,18 @@ SELECT o.id, 3 IN (SELECT x.v FROM (VALUES (9007199254740992.0, 1, 1), (90071992
 11|0|1
 12|0|0
 
-query o INTEGER against BIGINT
-SELECT t.id, (SELECT count(*) FROM t i WHERE i.b = t.k) AS n, (SELECT sum(u.qty) FROM u WHERE u.id = t.b) AS s FROM t ORDER BY t.id
----- 3
-1|0|\N
-2|0|\N
-3|0|\N
-4|0|\N
-5|0|\N
-6|0|\N
-7|0|\N
-8|0|\N
-9|0|\N
-10|0|\N
-11|0|4
-12|0|\N
+query o INTEGER against BIGINT, several rows a key
+SELECT o.id, (SELECT count(*) FROM (SELECT id, k + b - b AS b FROM t) i WHERE i.b = o.k) AS n, (SELECT sum(i.id) FROM (SELECT id, k + b - b AS b FROM t) i WHERE i.b = o.k) AS ids, (SELECT sum(u.qty) FROM u WHERE u.k = o.b) AS s FROM (SELECT id, k, k + b - b AS b FROM t) o ORDER BY o.id
+---- 4
+1|2|3|9
+2|2|3|9
+3|2|15|\N
+4|2|15|11
+5|2|12|10
+6|0|\N|\N
+7|2|12|10
+8|1|8|6
+9|0|\N|\N
+10|1|10|12
+11|2|15|11
+12|1|8|\N

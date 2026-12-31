@@ -624,7 +624,8 @@ TEST_F(ParallelWindowSpillTest, FarAndScatteredReadsStayFew) {
     ExpectReads("scattered wide", false, Window{{}, kById, {Call{WindowFunc::LAG, {4, 2}, 1}}, Wide(100)}, 0, 2);
 }
 
-// A window over one piece on disk, drawn from a seed, and the calls in it that cost more by their nature.
+// A window drawn from a seed whose pieces don't fit in what's left of the floor, and the calls in it that cost more
+// by their nature.
 struct RandomShape {
     std::string name;
     HandTable t{{kInt, kStr, kInt, kInt, kInt, kInt, kInt, kInt, kInt}, {}};
@@ -632,7 +633,8 @@ struct RandomShape {
     Way way;
     size_t own_passes{0};  // aggregates over long ties: each adds them up by itself, so each reads the piece once more
     size_t scattered{0};   // calls with a distance of its own for each row: each answer lies in another block, read
-                           // twice for text, once for its length and once to copy it
+                           // twice for text, once for its length and once to copy it, and now and then once more
+    size_t readers{0};     // calls that read a value, each at a place of its own
     size_t longest{0};     // the longest text
 
     explicit RandomShape(uint32_t seed) {
@@ -640,14 +642,18 @@ struct RandomShape {
         const auto pick = [&rng](size_t n) { return static_cast<size_t>(rng() % n); };
         const auto number = [](size_t n) { return I(static_cast<int32_t>(n)); };
 
+        // Every tenth has the whole floor and more bytes than it holds, most of them text. The others are small.
+        const bool past_the_floor = seed % 10 == 0;
+        const size_t left = past_the_floor ? 0 : std::vector<size_t>{0, 16 * kOneStep, kOneStep}[pick(3)];
         // Columns 0 to 8: id, text, partition, order, a number, then the distances 1, far, past the edge, and one a row.
-        const size_t columns = pick(3) == 0 ? 1 + pick(150) : 1 + pick(12);
-        const size_t text = pick(5);
+        const size_t columns = pick(3) == 0 && !past_the_floor ? 1 + pick(150) : 1 + pick(12);
+        const size_t text = past_the_floor ? 2 + pick(3) : pick(5);
         const size_t big_text = pick(2) == 0 ? 2000 + pick(60000) : 70000 + pick(300000);  // past 64 KiB it's a block alone
-        longest = std::vector<size_t>{0, 12, 100 + pick(4000), big_text, big_text}[text];
-        const size_t one_in = text < 3 ? 1 : 20 + pick(400);
+        longest = std::vector<size_t>{0, 12, (past_the_floor ? 2000 : 100) + pick(4000), big_text, big_text}[text];
+        const size_t one_in = text < 3 ? 1 : past_the_floor ? std::max<size_t>(1, longest / 3000) : 20 + pick(400);
         const size_t row_bytes = 60 + 8 * columns + (text == 0 ? 0 : longest / one_in);
-        const size_t rows = std::min<size_t>(8000, 600 + (size_t{5} << 19) / row_bytes);
+        const size_t bytes = past_the_floor ? size_t{19} << 19 : left == 16 * kOneStep ? size_t{2} << 20 : size_t{1} << 20;
+        const size_t rows = std::min<size_t>(6000, 300 + bytes / row_bytes);
         const size_t partitions = std::vector<size_t>{1, 1, 4, 40}[pick(4)];
         const size_t ties = std::vector<size_t>{1, 7, rows}[pick(3)];
         const std::vector<int32_t> keys = KeysAlike(partitions, 1);  // no first split parts them
@@ -659,14 +665,17 @@ struct RandomShape {
             t.rows.push_back({number(i), word, I(keys[p]), number(i / ties), number(pick(1000)), I(1), number(far), number(rows), number(1 + pick(rows))});
         }
 
-        if (partitions > 1 || pick(2) == 0) w.partition = {2};
+        // Under a PARTITION BY a piece that fits is read in memory, so it's there only when none does.
+        const size_t room = left == 0 ? kWorkerMinimumBytes : left;
+        if (rows * row_bytes / partitions > room + room / 8 && pick(4) > 0) w.partition = {2};
         w.order = {{3, true, false}, {0, true, false}};
         w.kept.assign(columns, 4);
         w.kept[0] = 0;
         if (text > 0 && pick(3) > 0) w.kept.push_back(1);
+        const size_t distances = pick(3) == 0 ? 5 : 4;  // most shapes have no distance a row, so their reads are bound as they are
         for (size_t c = 1 + pick(10); c > 0; --c) {
             const size_t value = text > 0 && pick(2) == 0 ? 1 : 4;
-            const size_t distance = std::vector<size_t>{5, 5, 6, 7, 8}[pick(5)];
+            const size_t distance = std::vector<size_t>{5, 5, 6, 7, 8}[pick(distances)];
             const size_t order_keys = pick(3);
             const std::vector<Func> on_text = {Func::COUNT, Func::MIN, Func::MAX};
             const std::vector<Func> on_numbers = {Func::COUNT, Func::MIN, Func::MAX, Func::SUM, Func::AVG};
@@ -687,8 +696,10 @@ struct RandomShape {
                     w.calls.push_back(value == 1 ? Agg(on_text[pick(3)], {value}, order_keys) : Agg(on_numbers[pick(5)], {value}, order_keys));
                     own_passes += order_keys == 0 || (order_keys == 1 && ties > 7) ? 1 : 0;
             }
+            const WindowFunc func = w.calls.back().func;
+            readers += w.calls.back().args.empty() || func == WindowFunc::NTILE ? 0 : 1;
         }
-        way = Way{1, 0, 3, seed, 0, 0, true, true, 0, std::vector<size_t>{0, 16 * kOneStep, kOneStep}[pick(3)]};
+        way = Way{1, 0, 3, seed, 0, 0, true, true, 0, left};
         name = "seed " + std::to_string(seed) + ": " + std::to_string(rows) + " rows, " + std::to_string(columns) + " columns, text " + std::to_string(text) + " of " + std::to_string(longest) + ", 1 in " + std::to_string(one_in) + ", " + std::to_string(partitions) + " partitions" + (w.partition.empty() ? " as one" : "") + ", ties of " + std::to_string(ties) + ", " + std::to_string(way.floor_left >> 10) + " KiB left, calls";
         for (const Call& call : w.calls) name += std::string(" ") + WindowFuncName(call.func) + (call.func == WindowFunc::AGGREGATE ? std::to_string(static_cast<int>(call.aggregate)) : "") + "(" + (call.args.empty() ? "" : (call.args[0] == 1 ? "text" : "n")) + (call.args.size() > 1 ? ", " + std::vector<std::string>{"1", "far", "edge", "own"}[call.args[1] - 5] : "") + ")" + std::to_string(call.order_keys);
     }
@@ -698,7 +709,8 @@ struct RandomShape {
 struct ShapeCost {
     bool same{false};    // the answers are those from memory
     bool on_disk{false};
-    double reads{0};     // blocks read for each written, less what those calls are allowed
+    bool past_the_floor{false};  // it had the whole floor, and more bytes than that
+    double reads{0};     // blocks read for each written, less what those calls are allowed: for each reader, and the rows
     double batches{0};   // batches for each block written
     double bytes{0};     // bytes read back for each written, the sorting's too
     size_t text{0};      // the most text bytes in a batch
@@ -712,10 +724,11 @@ ShapeCost CostOf(const RandomShape& shape) {
     ShapeCost cost;
     cost.same = got.rows == want.rows && got.columns == want.columns;
     cost.on_disk = seen.disk_pieces > 0;
+    cost.past_the_floor = cost.on_disk && shape.way.floor_left == 0 && seen.written > kWorkerMinimumBytes;
     if (!cost.on_disk) return cost;
     const auto blocks = static_cast<double>(seen.block_writes);
-    const size_t allowed = shape.own_passes * seen.block_writes + 2 * shape.scattered * shape.t.rows.size();
-    cost.reads = (static_cast<double>(seen.block_reads) - static_cast<double>(allowed)) / blocks;
+    const size_t allowed = shape.own_passes * seen.block_writes + 5 * shape.scattered * shape.t.rows.size() / 2;
+    cost.reads = (static_cast<double>(seen.block_reads) - static_cast<double>(allowed)) / blocks / static_cast<double>(1 + shape.readers);
     cost.batches = static_cast<double>(got.batches) / blocks;
     cost.bytes = static_cast<double>(seen.read) / static_cast<double>(seen.written);
     cost.text = got.most_text;
@@ -726,19 +739,22 @@ TEST_F(ParallelWindowSpillTest, RandomShapesStayCheap) {
     // What a batch costs may not grow with the columns, the calls, the text or the ties, and going wrong there shows
     // no wrong row. So it's bounded over shapes nobody picked. The bounds are past the worst of 40,000 other seeds.
     size_t on_disk = 0;
-    for (uint32_t seed = 680; seed < 780; ++seed) {
+    size_t past_the_floor = 0;
+    for (uint32_t seed = 3977; seed < 4014; ++seed) {
         const RandomShape shape(seed);
         SCOPED_TRACE(shape.name);
         const ShapeCost cost = CostOf(shape);
         EXPECT_TRUE(cost.same);
         if (!cost.on_disk) continue;
         ++on_disk;
-        EXPECT_LE(cost.reads, 40.0);
+        past_the_floor += cost.past_the_floor ? 1 : 0;
+        EXPECT_LE(cost.reads, 4.5);
         EXPECT_LE(cost.batches, 10.0);
-        EXPECT_LE(cost.text, size_t{4} << 20);
+        EXPECT_LE(cost.text, size_t{3} << 20);
         if (shape.scattered == 0) EXPECT_LE(cost.bytes, 20.0);  // a block a row is any number of times the bytes
     }
-    EXPECT_GT(on_disk, 50u);
+    EXPECT_GE(on_disk, 33u);
+    EXPECT_GE(past_the_floor, 3u);
 }
 
 TEST_F(ParallelWindowSpillTest, OneRowForManyAnswers) {

@@ -573,6 +573,30 @@ def test_a_blocks_outputs_go_after_its_own_sort_keys():
     assert rec.tie_broken(f"SELECT DISTINCT ON (k) {window[7:]} ORDER BY k, id LIMIT 3", 2, True) == f"SELECT DISTINCT ON (k) {window[7:]} ORDER BY k, id, k, 1 DESC, 2 DESC LIMIT 3"
 
 
+def test_a_comment_hides_neither_a_tie_nor_the_keys_that_break_it():
+    # The keys go after the query's own, never into a comment behind them.
+    assert rec.tie_broken(f"{RANKED} ORDER BY k -- id", 2, False) == f"{RANKED} ORDER BY k, 1, 2"
+    assert " ".join(rec.tie_broken(f"{RANKED} ORDER BY k -- by key\nLIMIT 1 -- one", 2, True).split()) == f"{RANKED} ORDER BY k, 1 DESC, 2 DESC LIMIT 1"
+    assert " ".join(rec.tie_broken(f"({RANKED} -- ORDER BY k\n) -- LIMIT 2", 2, False).split()) == f"{RANKED} ORDER BY 1, 2"
+    # A -- inside a string is text, and a quote in a comment opens no string.
+    assert rec.tie_broken(f"{RANKED} WHERE name <> '-- LIMIT 1' ORDER BY k", 1, False) == f"{RANKED} WHERE name <> '-- LIMIT 1' ORDER BY k, 1"
+    assert " ".join(rec.tie_broken(f"{RANKED} -- it's by k\nORDER BY k -- can't tie", 1, False).split()) == f"{RANKED} ORDER BY k, 1"
+    assert rec.has_window("SELECT id -- don't\n, rank() OVER () FROM t -- it's one")
+    assert not rec.has_window("SELECT id FROM t -- OVER here")
+
+    rows = ([INT4, INT8], [["7", "1"]])
+    same = lambda _: rows
+    # Only the run with the outputs added answers another way, so they must reach Postgres.
+    for sql in (f"{RANKED} ORDER BY k -- id", f"{RANKED} -- first by k's order\nORDER BY k -- isn't total"):
+        items = sf.parse(f"query o\n{sql}\n", "w.test")
+        run = lambda asked: ([INT4, INT8], [["7", "2"]]) if rec.without_comments(asked).endswith("2 DESC") else rows
+        with pytest.raises(rec.Stop, match="so its ORDER BY isn't a total order"):
+            rec.record_items(run, items, "w.test", same, [same])
+    # An ORDER BY that's only in a comment orders nothing.
+    with pytest.raises(rec.Stop, match="a 'query o' block needs an ORDER BY"):
+        rec.record_items(same, sf.parse(f"query o\n{RANKED} -- ORDER BY k\n", "w.test"), "w.test", same, [same])
+
+
 def test_a_query_whose_ties_cant_be_broken_stops():
     # Brackets that don't match hide where the outermost level ends.
     with pytest.raises(rec.Stop, match="can't find where its outermost level ends"):
