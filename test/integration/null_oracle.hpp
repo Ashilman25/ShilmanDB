@@ -227,11 +227,19 @@ struct Cell {
     return "";
 }
 
+// -1, 0 or 1; every NaN is one number above infinity, as Postgres has it.
+[[nodiscard]] inline int NumberOrder(double a, double b) {
+    if (std::isnan(a) || std::isnan(b)) return static_cast<int>(std::isnan(a)) - static_cast<int>(std::isnan(b));
+    return static_cast<int>(a > b) - static_cast<int>(a < b);
+}
+
 // True when a result cell agrees with the answer's cell. An integer answer below 2^53
 // compares exactly; other numbers within half a unit or 1e-12 relative, the larger.
+// An infinity or a NaN agrees with itself alone.
 [[nodiscard]] inline bool Agree(Kind kind, const Cell& got, const Cell& want) {
     if (got.null || want.null) return got.null && want.null;
     if (kind != Kind::kNumber) return got.text == want.text;
+    if (!std::isfinite(got.number) || !std::isfinite(want.number)) return NumberOrder(got.number, want.number) == 0;
     const bool integer = want.text.find_first_of(".eE") == std::string::npos;
     if (integer && std::abs(want.number) < 9007199254740992.0) return got.number == want.number;
     const double diff = std::abs(got.number - want.number);
@@ -315,7 +323,7 @@ struct Cell {
             for (size_t col = 0; col < cols; ++col) {
                 if (kinds[col] != Kind::kNumber) continue;
                 if (a[col].null != b[col].null) return b[col].null;
-                if (a[col].number != b[col].number) return a[col].number < b[col].number;
+                if (const int c = oracle_detail::NumberOrder(a[col].number, b[col].number); c != 0) return c < 0;
             }
             return false;
         };

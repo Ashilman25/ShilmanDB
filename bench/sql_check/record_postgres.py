@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SQL_DIR = REPO / "test" / "sql"
 FIXTURES = SQL_DIR / "fixtures"
+DOUBLES = SQL_DIR / "doubles"  # for files whose tables line names doubles
 TPCH_DIR = REPO / "bench" / "tpch_data" / "sf0.01"  # for files whose tables line names tpch_sf0.01 or tpch_sf0.01_all
 ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
 PAGING = re.compile(r"\b(LIMIT|OFFSET|FETCH)\b", re.IGNORECASE)
@@ -62,9 +63,9 @@ TPCH_TYPES = {"INTEGER": "INTEGER", "DECIMAL(15,2)": "NUMERIC(15,2)", "DATE": "D
 PARTSUPP_COLUMNS = [("ps_partkey", "INTEGER"), ("ps_suppkey", "INTEGER"), ("ps_availqty", "INTEGER"),
                     ("ps_supplycost", "NUMERIC(15,2)"), ("ps_comment", "VARCHAR")]
 # Each table set's scratch database names start sql_check_<pid> and end with this.
-DATABASE_SUFFIX = {"fixtures": "", "tpch_sf0.01": "_tpch", "tpch_sf0.01_all": "_tpch_all"}
+DATABASE_SUFFIX = {"fixtures": "", "doubles": "_doubles", "tpch_sf0.01": "_tpch", "tpch_sf0.01_all": "_tpch_all"}
 # Settings each table set's two databases get before any block runs.
-SESSION_SETTINGS = {"fixtures": [], "tpch_sf0.01": [TPCH_STATEMENT_TIMEOUT], "tpch_sf0.01_all": [TPCH_STATEMENT_TIMEOUT]}
+SESSION_SETTINGS = {"fixtures": [], "doubles": [], "tpch_sf0.01": [TPCH_STATEMENT_TIMEOUT], "tpch_sf0.01_all": [TPCH_STATEMENT_TIMEOUT]}
 
 
 class Stop(Exception):
@@ -136,7 +137,7 @@ def read_tpch_tables(directory: Path, with_partsupp: bool = False) -> List:
 def read_tables(name: str) -> List:
     if name in ("tpch_sf0.01", "tpch_sf0.01_all"):
         return read_tpch_tables(TPCH_DIR, with_partsupp=name == "tpch_sf0.01_all")
-    return read_fixtures()
+    return read_fixtures(DOUBLES if name == "doubles" else FIXTURES)
 
 
 # The fixtures with every table's rows in reverse order.

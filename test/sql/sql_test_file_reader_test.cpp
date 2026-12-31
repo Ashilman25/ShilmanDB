@@ -190,13 +190,14 @@ TEST(SqlTestFileReaderTest, ReadsTheTablesLine) {
     }
 
     // Named before the first block, after comments and blank lines.
-    for (const std::string& name : {kFixtureTables, kTpchTables, kTpchAllTables}) {
+    for (const std::string& name : {kFixtureTables, kDoubleTables, kTpchTables, kTpchAllTables}) {
         const TempTestFile file("# TPC-H\ntables " + name + "\n\n" + block);
         const std::vector<SqlCase> cases = ReadSqlTestFile(file.Path(), &tables);
         ASSERT_EQ(cases.size(), 1U);
         EXPECT_EQ(cases[0].line, 4);
         EXPECT_EQ(tables, name);
     }
+    EXPECT_EQ(kDoubleTables, "doubles");
     EXPECT_EQ(kTpchTables, "tpch_sf0.01");
     EXPECT_EQ(kTpchAllTables, "tpch_sf0.01_all");
 

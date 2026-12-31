@@ -668,7 +668,7 @@ def test_a_tables_line_names_the_tables_a_file_runs_over():
     assert sf.tables_of(sf.parse("tables tpch_sf0.01\nquery u\nSELECT 1 FROM customer\n")) == "tpch_sf0.01"
     assert sf.tables_of(sf.parse("tables fixtures\n\nquery u\nSELECT 1 FROM t\n")) == "fixtures"
     assert sf.tables_of(sf.parse(SAMPLE)) == "fixtures"
-    assert sf.TABLE_SETS == ("fixtures", "tpch_sf0.01", "tpch_sf0.01_all")
+    assert sf.TABLE_SETS == ("fixtures", "doubles", "tpch_sf0.01", "tpch_sf0.01_all")
     assert sf.tables_of(sf.parse("tables tpch_sf0.01_all\n\nquery u\nSELECT 1 FROM partsupp\n")) == "tpch_sf0.01_all"
 
 
@@ -728,7 +728,7 @@ def test_all_tpch_tables_add_partsupp(tmp_path):
         assert [t.name for t in rec.read_tables("tpch_sf0.01_all")] == TPCH_TABLES + ["partsupp"]
     finally:
         rec.TPCH_DIR = monkey_dir
-    assert rec.DATABASE_SUFFIX == {"fixtures": "", "tpch_sf0.01": "_tpch", "tpch_sf0.01_all": "_tpch_all"}
+    assert rec.DATABASE_SUFFIX == {"fixtures": "", "doubles": "_doubles", "tpch_sf0.01": "_tpch", "tpch_sf0.01_all": "_tpch_all"}
     # Without partsupp's file the 7 still read, and all 8 stop on it.
     _tiny_tpch(tmp_path / "seven")
     assert len(rec.read_tpch_tables(tmp_path / "seven")) == 7

@@ -36,7 +36,7 @@
 // Mark and single joins and NULL-safe keys. A mark join hands up each left row
 // once with a 1 / 0 / NULL mark, as IN and EXISTS give values; a single join is a
 // LEFT join that raises 21000 when a left row finds a second match, as a scalar
-// subquery does. NULL-safe keys meet NULL with NULL and NaN with NaN. Hand-fed
+// subquery does. NULL-safe keys meet NULL with NULL. Hand-fed
 // sides through the hash and nested-loop joins, unspilled, spilled, squeezed and
 // with loads capped, on 1 and 18 threads, against answers worked out here; then
 // plans built by hand through the compiler.
@@ -327,14 +327,14 @@ bool KeyIsNull(const JoinRow& r, uint32_t slot) {
     return (r.nulls >> slot & 1) != 0;
 }
 
-// What a row's key slot joins on; nullopt when it matches nothing (NULL or NaN).
+// What a row's key slot joins on, every NaN alike; nullopt when it matches nothing (NULL).
 std::optional<std::string> KeyText(const JoinRow& r, uint32_t slot) {
     if (KeyIsNull(r, slot)) return std::nullopt;
     const auto bytes = [](const auto& x) { return std::string(reinterpret_cast<const char*>(&x), sizeof(x)); };
     switch (slot) {
         case 0: return "n" + bytes(static_cast<__int128>(r.k) * 1000);
         case 1: return "s" + r.s;
-        case 3: return std::isnan(r.f) ? std::nullopt : std::optional<std::string>("f" + bytes(r.f == 0.0 ? 0.0 : r.f));
+        case 3: return std::isnan(r.f) ? std::string("nan") : "f" + bytes(r.f == 0.0 ? 0.0 : r.f);
         default: return "n" + bytes(r.w);
     }
 }
@@ -610,10 +610,9 @@ std::string Where(const JoinCase& c, const JoinSpillConfig& cfg) {
            (c.null_safe ? ", NULL-safe" : "") + (c.build_left ? ", build left, " : ", build right, ") + ConfigName(cfg);
 }
 
-// A slot's key under NULL-safe keys: NULL meets NULL and NaN meets NaN.
+// A slot's key under NULL-safe keys: NULL meets NULL.
 std::optional<std::string> SafeKeyText(const JoinRow& r, uint32_t slot) {
     if (KeyIsNull(r, slot)) return std::string("null");
-    if (slot == 3 && std::isnan(r.f)) return std::string("nan");
     return KeyText(r, slot);
 }
 

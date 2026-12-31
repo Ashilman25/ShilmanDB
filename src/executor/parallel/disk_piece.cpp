@@ -1,9 +1,9 @@
 #include "executor/parallel/disk_piece.hpp"
 #include "common/exception.hpp"
 #include "executor/parallel/memory_budget.hpp"
+#include "types/double_order.hpp"
 #include <algorithm>
 #include <cassert>
-#include <cmath>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -35,7 +35,7 @@ void MarkChanges(const ColumnBuffer& key, const VType& type, const std::vector<u
     switch (ArrayOf(type)) {
         case ValueArray::I64: compare([&](uint32_t a, uint32_t b) { return key.i64[a] == key.i64[b]; }); break;
         case ValueArray::I128: compare([&](uint32_t a, uint32_t b) { return key.i128[a] == key.i128[b]; }); break;
-        case ValueArray::F64: compare([&](uint32_t a, uint32_t b) { return key.f64[a] == key.f64[b] || (std::isnan(key.f64[a]) && std::isnan(key.f64[b])); }); break;
+        case ValueArray::F64: compare([&](uint32_t a, uint32_t b) { return SameDouble(key.f64[a], key.f64[b]); }); break;
         case ValueArray::STR: compare([&](uint32_t a, uint32_t b) { return View(key.str[a]) == View(key.str[b]); }); break;
     }
 }

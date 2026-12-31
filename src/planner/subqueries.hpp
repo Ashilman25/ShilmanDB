@@ -40,7 +40,6 @@ struct PulledTerms {
     // Correlated any other way: the subquery's level joins the distinct outer values
     // (the domain) in as a FROM item, and the keys are outer column = domain column.
     bool domain{false};
-    std::vector<TypeId> key_types;  // a domain join's keys' types, one per key
     bool exists{false};        // asked for by EXISTS: only whether it has a row matters
     bool splits_by_key{false};  // as in Correlation. Its level alone knows its keys' types, so it turns domain on itself
     double domain_rows{1.0};   // how many outer values, as the asking level estimates them
@@ -115,9 +114,9 @@ struct Correlation {
 // True for `inner column = outer column`, either way round, at a subquery's own level.
 [[nodiscard]] bool IsCorrelationKey(const Expression& term);
 
-// l = r OR (l IS NULL AND r IS NULL), and OR (l <> l AND r <> r) when type can hold a
-// NaN: a domain value meets itself, NULL and NaN included, as a NULL-safe key does.
-[[nodiscard]] std::unique_ptr<Expression> NullSafeEqual(std::unique_ptr<Expression> left, std::unique_ptr<Expression> right, TypeId type);
+// l = r OR (l IS NULL AND r IS NULL): a domain value meets itself, NULL included, as a
+// NULL-safe key does.
+[[nodiscard]] std::unique_ptr<Expression> NullSafeEqual(std::unique_ptr<Expression> left, std::unique_ptr<Expression> right);
 
 // Marks every outer column in a pulled term as the asking level's own.
 void BringOut(Expression& term);

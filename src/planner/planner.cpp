@@ -1719,7 +1719,6 @@ void JoinDomain(SelectStatement& stmt, PulledTerms& pulled, const std::vector<Ou
         eq->left = ReferTo(outer[k].column.name, outer[k].column.id);
         eq->right = ReferTo(value.name, value.id);
         pulled.keys.push_back(std::move(eq));
-        pulled.key_types.push_back(outer[k].column.type);
         pulled.inner_ids.push_back(value.id);
     }
 
@@ -3298,7 +3297,7 @@ auto Planner::PlanSelect(SelectStatement stmt, const CteScope& ctes, const std::
                         const Column& left_value = domain_columns.GetColumn(c);
                         const Column& right_value = values->output_schema.GetColumn(c);
                         domain_sides.emplace_back(left_value, right_value);
-                        terms.push_back(NullSafeEqual(ReferTo(left_value.name, left_value.id), ReferTo(right_value.name, right_value.id), left_value.type));
+                        terms.push_back(NullSafeEqual(ReferTo(left_value.name, left_value.id), ReferTo(right_value.name, right_value.id)));
                     }
                     auto crossed = std::make_unique<NestedLoopJoinPlanNode>(BuildJoinSchema(scans[new_idx]->output_schema, values->output_schema), nullptr);
                     crossed->est_left_rows = est_new;

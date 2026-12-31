@@ -5,9 +5,11 @@
 #include "integration/null_oracle.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -159,6 +161,16 @@ TEST_F(NullOracleReaderTest, ComparesNumbersByTheRule) {
     const OracleCase n4{"n4", "SELECT a AS o1 FROM t ORDER BY o1 DESC", true, false};
     EXPECT_EQ(CompareOracleRows(n4, {{Value(int64_t{5})}, {Value(int64_t{-3000000000})}}, Dir()), "");
     EXPECT_NE(CompareOracleRows(n4, {{Value(6)}, {Value(int64_t{-3000000000})}}, Dir()), "");
+
+    // An infinity agrees with itself alone, a NaN with any NaN, and unordered rows holding them still pair up.
+    const double nan = std::nan("");
+    const double inf = std::numeric_limits<double>::infinity();
+    WriteAnswer("n7", "nan\ninf\n-inf\n1.5000000000000000\n");
+    const OracleCase n7{"n7", "SELECT a AS o1 FROM t", false, false};
+    EXPECT_EQ(CompareOracleRows(n7, {{Value(1.5)}, {Value(-nan)}, {Value(inf)}, {Value(-inf)}}, Dir()), "");
+    EXPECT_NE(CompareOracleRows(n7, {{Value(1.5)}, {Value(nan)}, {Value(nan)}, {Value(-inf)}}, Dir()), "");
+    EXPECT_NE(CompareOracleRows(n7, {{Value(1.5)}, {Value(nan)}, {Value(1e308)}, {Value(-inf)}}, Dir()), "");
+    EXPECT_NE(CompareOracleRows(n7, {{Value(nan)}, {Value(nan)}, {Value(inf)}, {Value(-inf)}}, Dir()), "");
 
     // Dates and text exactly.
     WriteAnswer("d1", "2024-02-29|a b\n");

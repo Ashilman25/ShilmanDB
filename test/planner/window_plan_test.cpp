@@ -617,8 +617,8 @@ TEST_F(WindowPlanTest, CorrelatedKeysOfTwoTypes) {
     // One type: the key's own column is enough, and zeros of both signs are one outer value.
     EXPECT_EQ(count("i.b = o.b"), "1 2 2 NULL NULL 2");
     EXPECT_EQ(count("i.n = o.n"), "1 2 2 NULL NULL 1");
-    // A NaN key meets nothing here, as in any join of this build; Postgres has 1 for the fourth.
-    EXPECT_EQ(count("i.f = o.f"), "2 2 2 NULL NULL 2");
+    // A NaN meets a NaN, a NULL nothing.
+    EXPECT_EQ(count("i.f = o.f"), "2 2 2 1 NULL 2");
     // Through the domain a NaN, a NULL and the two zeros are one outer value each.
     EXPECT_EQ(count("i.v > 2 AND (o.f IS NULL OR o.f <> 0)"), "6 NULL NULL 6 6 6");
 

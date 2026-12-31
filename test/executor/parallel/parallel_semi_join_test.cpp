@@ -322,14 +322,14 @@ bool KeyIsNull(const JoinRow& r, uint32_t slot) {
     return (r.nulls >> slot & 1) != 0;
 }
 
-// What a row's key slot joins on; nullopt when it matches nothing (NULL or NaN).
+// What a row's key slot joins on, every NaN alike; nullopt when it matches nothing (NULL).
 std::optional<std::string> KeyText(const JoinRow& r, uint32_t slot) {
     if (KeyIsNull(r, slot)) return std::nullopt;
     const auto bytes = [](const auto& x) { return std::string(reinterpret_cast<const char*>(&x), sizeof(x)); };
     switch (slot) {
         case 0: return "n" + bytes(static_cast<__int128>(r.k) * 1000);
         case 1: return "s" + r.s;
-        case 3: return std::isnan(r.f) ? std::nullopt : std::optional<std::string>("f" + bytes(r.f == 0.0 ? 0.0 : r.f));
+        case 3: return std::isnan(r.f) ? std::string("nan") : "f" + bytes(r.f == 0.0 ? 0.0 : r.f);
         default: return "n" + bytes(r.w);
     }
 }
@@ -727,9 +727,9 @@ TEST_F(ParallelSemiJoinTest, SemiEmitsEachRowOnce) {
 }
 
 TEST_F(ParallelSemiJoinTest, AntiKeepsNullKeys) {
-    // A plain anti join keeps outer rows whose key matches nothing: NULL keys and
-    // NaN keys among them, whatever the inner side holds. Inner sides: keys with
-    // NULLs, empty, and every key NULL. A semi join keeps none of those.
+    // A plain anti join keeps outer rows whose key matches nothing, NULL keys among
+    // them, whatever the inner side holds; a NaN key matches a NaN. Inner sides: keys
+    // with NULLs, empty, and every key NULL. A semi join keeps none of those.
     enum class Inner { kKeys, kEmpty, kEveryKeyNull };
     for (const uint32_t key : {0u, 3u}) {
         for (const Inner inner : {Inner::kKeys, Inner::kEmpty, Inner::kEveryKeyNull}) {
@@ -860,8 +860,8 @@ TEST_F(ParallelSemiJoinTest, NullAwareAntiFollowsTheTable) {
     // S holding a NULL keeps none; otherwise rows with a non-NULL x and no match.
     // The NULL in S sits first, in the middle or last, so it arrives in any morsel;
     // no row may go out before every row of S is seen. Outer sides with NULL keys and
-    // with every key NULL; int keys, and double keys whose NaN matches nothing
-    // (never NULL). Every row of the table on each build side, spilled and chunked.
+    // with every key NULL; int keys, and double keys with NaNs, which match each
+    // other and are never NULL. Every row of the table on each build side, spilled and chunked.
     enum class Inner { kEmpty, kNullFirst, kNullMiddle, kNullLast, kNoNull };
     for (const uint32_t key : {0u, 3u}) {
         for (const bool every_outer_null : {false, true}) {

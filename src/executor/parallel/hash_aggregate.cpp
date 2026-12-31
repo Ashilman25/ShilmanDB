@@ -9,11 +9,11 @@
 #include "executor/parallel/spill_partitions.hpp"
 #include "executor/parallel/temp_file.hpp"
 #include "storage/columnar/string_arena.hpp"
+#include "types/double_order.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
-#include <cmath>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -108,11 +108,6 @@ struct GroupTable {
 };
 
 //  Keys
-
-// Equal as group keys: by value, NaN equal to NaN.
-inline bool SameDouble(double a, double b) {
-    return a == b || (std::isnan(a) && std::isnan(b));
-}
 
 // Group key equality for each value array; strings compare by bytes.
 inline bool SameKey(int64_t a, int64_t b) { return a == b; }

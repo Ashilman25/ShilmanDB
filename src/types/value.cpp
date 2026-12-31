@@ -1,5 +1,7 @@
 #include "types/value.hpp"
 #include "common/exception.hpp"
+#include "types/double_order.hpp"
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <iomanip>
@@ -130,7 +132,7 @@ bool Value::operator==(const Value& other) const {
         case TypeId::BIGINT:
             return bigint_ == other.bigint_;
         case TypeId::DECIMAL:
-            return decimal_ == other.decimal_;
+            return SameDouble(decimal_, other.decimal_);
         case TypeId::VARCHAR:
             return varchar_ == other.varchar_;
         case TypeId::DATE:
@@ -161,7 +163,7 @@ bool Value::operator<(const Value& other) const {
         case TypeId::BIGINT:
             return bigint_ < other.bigint_;
         case TypeId::DECIMAL:
-            return decimal_ < other.decimal_;
+            return DoubleBefore(decimal_, other.decimal_);
         case TypeId::VARCHAR:
             return varchar_ < other.varchar_;
         case TypeId::DATE:
@@ -345,7 +347,7 @@ size_t Value::Hash() const {
         case TypeId::BIGINT:
             return std::hash<uint8_t>{}(static_cast<uint8_t>(type_)) ^ std::hash<int64_t>{}(bigint_);
         case TypeId::DECIMAL:
-            return std::hash<uint8_t>{}(static_cast<uint8_t>(type_)) ^ std::hash<double>{}(decimal_);
+            return std::hash<uint8_t>{}(static_cast<uint8_t>(type_)) ^ std::hash<double>{}(std::isnan(decimal_) ? std::numeric_limits<double>::quiet_NaN() : decimal_);
         case TypeId::VARCHAR:
             return std::hash<uint8_t>{}(static_cast<uint8_t>(type_)) ^ std::hash<std::string>{}(varchar_);
         case TypeId::DATE:

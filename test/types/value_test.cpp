@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 #include "types/value.hpp"
 #include "common/exception.hpp"
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace shilmandb {
 
@@ -269,6 +272,57 @@ TEST(ValueTest, HashWorksInUnorderedSet) {
 }
 
 // --- GetFixedLength ---
+
+// Every double from the least up, as Postgres orders them; values on one line are equal.
+const std::vector<std::vector<double>> kDoublesInOrder = {
+    {-std::numeric_limits<double>::infinity()},
+    {-1.5},
+    {-0.0, 0.0},
+    {1.5},
+    {std::numeric_limits<double>::infinity()},
+    {std::nan(""), -std::nan(""), std::nan("7"), -std::nan("9")},
+};
+
+TEST(ValueTest, DoublesHaveOneTotalOrder) {
+    for (size_t i = 0; i < kDoublesInOrder.size(); ++i) {
+        for (size_t j = 0; j < kDoublesInOrder.size(); ++j) {
+            for (const double x : kDoublesInOrder[i]) {
+                for (const double y : kDoublesInOrder[j]) {
+                    const Value a(x), b(y);
+                    const std::string pair = std::to_string(x) + " and " + std::to_string(y);
+                    EXPECT_EQ(a == b, i == j) << pair;
+                    EXPECT_EQ(a != b, i != j) << pair;
+                    EXPECT_EQ(a < b, i < j) << pair;
+                    EXPECT_EQ(a <= b, i <= j) << pair;
+                    EXPECT_EQ(a > b, i > j) << pair;
+                    EXPECT_EQ(a >= b, i >= j) << pair;
+                    if (i == j) EXPECT_EQ(a.Hash(), b.Hash()) << pair;
+                }
+            }
+        }
+    }
+}
+
+TEST(ValueTest, NaNIsAboveEveryInteger) {
+    for (const Value& nan : {Value(std::nan("")), Value(-std::nan(""))}) {
+        for (const Value& number : {Value(std::numeric_limits<int32_t>::max()), Value(std::numeric_limits<int64_t>::max()), Value(int32_t{-1})}) {
+            EXPECT_TRUE(number < nan && nan > number && number <= nan && nan >= number && number != nan);
+            EXPECT_FALSE(nan < number || number > nan || nan <= number || number >= nan || nan == number);
+        }
+    }
+}
+
+TEST(ValueTest, NaNIsOneKeyOfASetAndSorts) {
+    const std::unordered_set<Value> keys = {Value(std::nan("")), Value(-std::nan("")), Value(1.5), Value(std::nan("7")), Value(-0.0), Value(0.0)};
+    EXPECT_EQ(keys.size(), 3u);
+
+    std::vector<Value> values;
+    for (int i = 0; i < 300; ++i) values.emplace_back(i % 5 == 0 ? (i % 2 == 0 ? std::nan("") : -std::nan("")) : static_cast<double>((i * 7919) % 101) - 50.0);
+    std::sort(values.begin(), values.end());
+    EXPECT_TRUE(std::is_sorted(values.begin(), values.begin() + 240, [](const Value& a, const Value& b) { return a.decimal_ < b.decimal_; }));
+    EXPECT_TRUE(std::none_of(values.begin(), values.begin() + 240, [](const Value& v) { return std::isnan(v.decimal_); }));
+    EXPECT_TRUE(std::all_of(values.begin() + 240, values.end(), [](const Value& v) { return std::isnan(v.decimal_); }));
+}
 
 TEST(ValueTest, GetFixedLength) {
     EXPECT_EQ(Value(static_cast<int32_t>(0)).GetFixedLength(), 4u);

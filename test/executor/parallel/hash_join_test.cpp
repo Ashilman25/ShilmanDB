@@ -1237,8 +1237,8 @@ TEST_F(ParallelHashJoinTest, DictionaryAndPlainKeysPairAlike) {
     }
 }
 
-TEST_F(ParallelHashJoinTest, NanKeysNeverMatch) {
-    // Hand-fed doubles: a NaN equals nothing, as Value's == says, whatever its bits.
+TEST_F(ParallelHashJoinTest, NanKeysMeet) {
+    // Hand-fed doubles: a NaN equals every NaN, as Value's == says, whatever its bits.
     const VType kDouble{Kind::DOUBLE, 0, false, TypeId::DECIMAL};
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const InputLayout two = LayoutOf({kDouble, kInt});
@@ -1265,20 +1265,20 @@ TEST_F(ParallelHashJoinTest, NanKeysNeverMatch) {
     made.first->Consume(build, *build_local);
     made.first->Combine(std::move(build_local));
     made.first->Finalize(ctx);
-    EXPECT_EQ(InspectHashJoin(*made.second)->build_rows, 2u);  // the NaN rows can never match
+    EXPECT_EQ(InspectHashJoin(*made.second)->build_rows, 4u);
 
     Batch probe = doubles({nan, 1.5, -nan, 2.0, -0.0}, 10);
     auto local = made.second->MakeLocal();
     auto got = Drain(*made.second, probe, local.get());
     std::sort(got.begin(), got.end());
-    EXPECT_EQ(got, (std::vector<std::pair<int64_t, int64_t>>{{11, 1}, {13, 3}}));
+    EXPECT_EQ(got, (std::vector<std::pair<int64_t, int64_t>>{{10, 0}, {10, 2}, {11, 1}, {12, 0}, {12, 2}, {13, 3}}));
 
-    // Through SQL, against today's executor, which never matches a NaN either.
+    // Through SQL, against the reference, which compares by Value too: 3 NaNs meet 2, as in Postgres.
     Load("na", Schema({Column("na_f", ColumnType::Double()), Column("na_i", ColumnType::Integer())}), "nan|0\n1.5|1\nNaN|2\n-nan|3\n");
     Load("nb", Schema({Column("nb_f", ColumnType::Double()), Column("nb_i", ColumnType::Integer())}), "nan|0\n1.5|1\nNAN|2\n");
     const std::string sql = "SELECT na_i, nb_i FROM na JOIN nb ON na_f = nb_f";
-    EXPECT_EQ(Reference(sql).tuples.size(), 1u);
-    EXPECT_EQ(Check(sql), 1u);
+    EXPECT_EQ(Reference(sql).tuples.size(), 7u);
+    EXPECT_EQ(Check(sql), 7u);
 }
 
 //  TPC-H shapes
@@ -2506,7 +2506,7 @@ TEST_F(ParallelHashJoinSpillTest, BuildStaysInMemoryOffTheFloor) {
 }
 
 TEST_F(ParallelHashJoinSpillTest, SpilledKeysOfEveryForm) {
-    // Keys: strings (some multibyte), doubles (-0.0 and +0.0 meet; NaN meets nothing),
+    // Keys: strings (some multibyte), doubles (-0.0 and +0.0 meet, and so do NaNs),
     // wide decimals, and integers against wide decimals.
     const auto make = [](uint32_t i, uint32_t keys) {
         const uint32_t k = i % keys;
@@ -3116,7 +3116,7 @@ void AppendSide(const JoinRow& r, std::string& out) {
     cell(4, &r.w, sizeof(r.w));
 }
 
-// What a row's key slot joins on; nullopt when it matches nothing (NULL or NaN).
+// What a row's key slot joins on, every NaN alike; nullopt when it matches nothing (NULL).
 // k and w meet as thousandths, as an INTEGER key meets a NUMERIC(30,3) one.
 std::optional<std::string> KeyText(const JoinRow& r, uint32_t slot) {
     if ((r.nulls >> slot & 1) != 0) return std::nullopt;
@@ -3124,7 +3124,7 @@ std::optional<std::string> KeyText(const JoinRow& r, uint32_t slot) {
     switch (slot) {
         case 0: return "n" + bytes(static_cast<__int128>(r.k) * 1000);
         case 1: return "s" + r.s;
-        case 3: return std::isnan(r.f) ? std::nullopt : std::optional<std::string>("f" + bytes(r.f == 0.0 ? 0.0 : r.f));
+        case 3: return std::isnan(r.f) ? std::string("nan") : "f" + bytes(r.f == 0.0 ? 0.0 : r.f);
         default: return "n" + bytes(r.w);
     }
 }

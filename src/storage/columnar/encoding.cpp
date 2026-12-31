@@ -173,8 +173,8 @@ void IntegerStats(const ColumnVector& v, Stats& s, Get get) {
     if (s.nulls == 0 && s.constant) s.value = Scalar(lo);
 }
 
-// Doubles count as equal only by their bits. Any NaN means no min or max,
-// since Value's <= and >= treat NaN as matching every value.
+// Doubles count as equal only by their bits. Any NaN means no min or max: it is above
+// every number, so no range of numbers says when such a chunk can be skipped.
 void DoubleStats(const ColumnVector& v, Stats& s) {
     bool any = false, any_number = false, any_nan = false, same_bits = true;
     uint64_t first_bits = 0;

@@ -1,0 +1,9 @@
+x|id|INTEGER|0
+x|f|DOUBLE|1
+x|g|DOUBLE|0
+x|k|INTEGER|1
+y|id|INTEGER|0
+y|f|DOUBLE|1
+y|g|DOUBLE|0
+y|k|INTEGER|1
+y|m|NUMERIC(6,2)|1

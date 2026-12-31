@@ -63,7 +63,7 @@ struct HashJoinPlanNode : PlanNode {
     // With null_aware, NULL also when the right side has rows and the left key or one of its keys is NULL.
     // SINGLE is LEFT with at most one passing pair per left row; a second raises 21000.
     std::unique_ptr<Expression> mark_null_predicate;
-    bool null_safe_key{false};    // the key meets NULL with NULL and NaN with NaN, as group keys do
+    bool null_safe_key{false};    // the key meets NULL with NULL, as group keys do
     double est_left_rows{-1.0};   // the planner's row estimate for children[0]; -1 when unknown
     double est_right_rows{-1.0};  // the same for children[1]
     bool tie_builds_left{false};  // on an exact estimate tie, the left side reads fewer base-table rows

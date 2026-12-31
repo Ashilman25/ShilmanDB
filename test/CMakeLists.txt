@@ -199,6 +199,7 @@ shilmandb_add_test(parallel_semi_join_test executor/parallel/parallel_semi_join_
 shilmandb_add_test(parallel_mark_join_test executor/parallel/parallel_mark_join_test.cpp)
 shilmandb_add_test(parallel_domain_join_test executor/parallel/parallel_domain_join_test.cpp)
 target_compile_definitions(parallel_domain_join_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}")
+shilmandb_add_test(parallel_nan_test executor/parallel/parallel_nan_test.cpp)
 shilmandb_add_test(parallel_window_test executor/parallel/parallel_window_test.cpp)
 shilmandb_add_test(parallel_window_spill_test executor/parallel/parallel_window_spill_test.cpp)
 

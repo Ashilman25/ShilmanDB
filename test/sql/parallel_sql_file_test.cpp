@@ -111,10 +111,11 @@ std::vector<SqlRun> SqlRuns() {
     return runs;
 }
 
-// The fixture tables, loaded once for the suite; TPC-H's, once a file asks for them.
+// The fixture tables, loaded once for the suite; the others, once a file asks for them.
 class ParallelSqlFileTest : public ::testing::TestWithParam<SqlRun> {
 protected:
     static std::unique_ptr<Database> db_;
+    static std::unique_ptr<Database> doubles_db_;
     static std::unique_ptr<Database> tpch_db_;
     static std::unique_ptr<Database> tpch_all_db_;  // the 7 and partsupp
     static std::string file_;
@@ -127,15 +128,29 @@ protected:
         LoadSqlFixtures(*db_, kSqlDir + "/fixtures");
     }
 
-    // Also runs when the setup threw part way, so either database may be empty.
+    // Also runs when the setup threw part way, so any database may be empty.
     static void TearDownTestSuite() {
         db_.reset();
+        doubles_db_.reset();
         tpch_db_.reset();
         tpch_all_db_.reset();
-        for (const std::string& name : {file_, file_ + "_tpch", file_ + "_tpch_all"}) {
+        for (const std::string& name : {file_, file_ + "_doubles", file_ + "_tpch", file_ + "_tpch_all"}) {
             std::filesystem::remove(name);
             std::filesystem::remove_all(name + "_spill");
         }
+    }
+
+    // The tables in test/sql/doubles, loaded on first use.
+    static Database& DoublesDatabase() {
+        if (!doubles_db_) {
+            const std::string name = file_ + "_doubles";
+            std::filesystem::remove(name);
+            auto db = std::make_unique<Database>(name, 1024);
+            db->SetTempDirectory(name + "_spill");
+            LoadSqlFixtures(*db, kSqlDir + "/doubles");
+            doubles_db_ = std::move(db);
+        }
+        return *doubles_db_;
     }
 
     // SF=0.01's TPC-H tables through the database's own loader, built on first use:
@@ -158,6 +173,7 @@ protected:
 };
 
 std::unique_ptr<Database> ParallelSqlFileTest::db_;
+std::unique_ptr<Database> ParallelSqlFileTest::doubles_db_;
 std::unique_ptr<Database> ParallelSqlFileTest::tpch_db_;
 std::unique_ptr<Database> ParallelSqlFileTest::tpch_all_db_;
 std::string ParallelSqlFileTest::file_;
@@ -178,7 +194,7 @@ TEST_P(ParallelSqlFileTest, MatchesPostgres) {
     std::string tables;
     const std::vector<SqlCase> cases = ReadSqlTestFile(kSqlDir + "/" + file, &tables);
     ASSERT_FALSE(cases.empty()) << file << " has no cases";
-    Database* db = db_.get();
+    Database* db = tables == kDoubleTables ? &DoublesDatabase() : db_.get();
     if (tables == kTpchTables || tables == kTpchAllTables) {
         const bool with_partsupp = tables == kTpchAllTables;
         if (!std::filesystem::exists(kTpchDir + (with_partsupp ? "/partsupp.tbl" : "/lineitem.tbl"))) {

@@ -5,12 +5,14 @@ Queries with Postgres 17's answers, recorded from a real server and committed. `
 ## Files
 
 - `<topic>.test`: hand-written cases, one topic a file (`errors.test`: errors a query can reach). The join files: `using_natural.test` (`JOIN ... USING` and `NATURAL JOIN`: merged columns and their errors), `outer_joins.test` (`RIGHT`, `FULL` and `CROSS` joins, chains, and the keyless joins still refused) and `join_order.test` (outer joins simplified by strict terms and reordered: answers that move under a wrong order). The subquery files (12d's PR 3): `subqueries_scalar.test` (scalar subqueries, 21000), `subqueries_in.test` (`IN`, `NOT IN` and its NULL rules, `= ANY`, `<> ALL`), `exists.test` (`EXISTS` and `NOT EXISTS`), `any_all.test` (`ANY`, `SOME`, `ALL` with each comparison), all uncorrelated, and `correlated.test` (correlated subqueries of every shape: keyed joins, grouped derived tables and the COUNT bug, the domain join, outer joins inside, and the refusals still marked `differs 12e` and `differs 12-later`). The window files: `windows.test` (where a window call may stand, over joins, groups, set operations and subqueries, inside correlated subqueries, and what works on its value after), `window_functions.test` (each function over the default frame: ties, NULLs, keys, defaults and types), `window_names.test` (`OVER w`, copies and the `WINDOW` clause) and `window_errors.test` (every refusal, and the calls Postgres answers and ShilmanDB doesn't yet).
+- `nan.test`: how two doubles compare in every kind of query (filters, joins on a key and beside one, subqueries, groups, set operations, windows), over the tables of doubles (below).
 - `generated/<topic>.test`: seeded cases from `bench/sql_check/generate.py`, recorded like any file.
 - `tpch_q13.test`: TPC-H Q13 in its own text and its inner query, over SF=0.01's TPC-H tables (below).
 - `tpch_subqueries.test`: TPC-H's nine queries with subqueries (Q2, Q4, Q11, Q15, Q16, Q17, Q18, Q20, Q21), labelled by tag, over all 8 TPC-H tables. `tpch::SubqueryQueries()` holds the same texts (a test checks it), and `bench/tpch/record_tpch_answers.py` reads them from here to record SQLite's answers for `ParallelTpchSubqueryTest`.
 - `tpch_windows.test`: ten window queries over SF=0.01's 7 TPC-H tables, labelled `w01` to `w11` (`w04` waits for written frames), from many small partitions to one of every row; each adds its rows up into one, so a wrong value anywhere moves the answer.
 - `tpch_q17_check.test`: Q17's arithmetic over SF=0.01's 7 tables, with parameters some lines pass (`Brand#44` / `WRAP CAN`, and grouped by container), since with its own parameters no line passes at this scale and Q17 answers one NULL.
 - `fixtures/`: the tables every case runs over unless its file names others, in the NULL oracle's formats. `schemas.txt` has one line per column (`<table>|<column>|<TYPE>|<nullable 0/1>`); `<table>.tbl` has one line per row, `|` after every field, `\N` for NULL.
+- `doubles/`: two more tables in the same formats, for files that name them (below).
 
 ## The fixtures
 
@@ -24,6 +26,10 @@ Six tables, at most 40 rows each, so each is one row group.
 | `w` | 6 | `k` INTEGER, `s` VARCHAR(4) | overlaps `v`, for set operations |
 | `e` | 0 | `k` INTEGER, `s` VARCHAR(4), `id` INTEGER NOT NULL, `b` BIGINT, `m` NUMERIC(10,2), `f` DOUBLE, `d` DATE | empty |
 | `p` | 40 | `id` INTEGER NOT NULL, `grp` INTEGER NOT NULL, `amt` NUMERIC(8,2), `tag` VARCHAR(6), `dt` DATE | the biggest: groups, ties in `amt`, a few NULLs |
+
+## The tables of doubles
+
+A file with the line `tables doubles` before its first block runs over the two tables in `doubles/` instead of the fixtures: `x` (14 rows: `id` INTEGER and `g` DOUBLE, NOT NULL; `f` DOUBLE and `k` INTEGER) and `y` (10 rows, the same and `m` NUMERIC(6,2)). About a third of the doubles are NaNs, of both signs, beside both infinities, both zeros and NULLs, since SQL here can't write a NaN. They aren't among the fixtures because the generated files are drawn from every fixture table, so one more would change them all.
 
 ## TPC-H's tables
 
@@ -66,8 +72,8 @@ SELECT m / 0 FROM t
 - **A label** after the flags names the case in messages.
 - **A block ends** at a blank line or the end of the file. Its SQL can take several lines.
 - **`---- <n>`** gives the answer's column count (the recorder writes it on every `query` block), then the **rows** follow, one a line, cells split by `|`, each row exactly `<n>` cells. `\N` is NULL. A row that is one empty string is `\E`, since a blank line would end the block; an empty cell in a wider row is just empty.
-- **Cells** are written as 8b's NULL oracle writes them (`format_cell`): booleans as 1 / 0, doubles with 17 significant digits, `NUMERIC` and dates as Postgres prints them.
-- **What's compared:** the column count, on every case (even one with no rows), then the rows under the NULL oracle's rule: NULL equals only NULL; text, dates and integers below 2^53 exactly; other numbers within half a unit of the answer's last decimal place or 1e-12 relative, the larger.
+- **Cells** are written as 8b's NULL oracle writes them (`format_cell`): booleans as 1 / 0, doubles with 17 significant digits (`nan`, `inf` and `-inf` as words), `NUMERIC` and dates as Postgres prints them.
+- **What's compared:** the column count, on every case (even one with no rows), then the rows under the NULL oracle's rule: NULL equals only NULL; text, dates and integers below 2^53 exactly; other numbers within half a unit of the answer's last decimal place or 1e-12 relative, the larger; an infinity equals only itself, and a NaN any NaN.
 
 ### `differs`
 

@@ -26,8 +26,8 @@ struct DistinctOnLocal : LocalState {
     bool has_last{false};
 };
 
-// Doubles as the sort orders them: NaNs by their bits, 0 and -0 alike.
-bool SameDouble(double a, double b) {
+// Doubles that tie in the sort: NaNs only by their bits, 0 and -0 alike.
+bool TiesInSort(double a, double b) {
     return std::isnan(a) || std::isnan(b) ? TotalOrder(a, b) == 0 : a == b;
 }
 
@@ -38,7 +38,7 @@ bool SameRows(const Vector& v, uint32_t a, uint32_t b) {
     if (a_null || b_null) return a_null == b_null;
     switch (v.Type().kind) {
         case Kind::STRING: return View(v.StrAt(a)) == View(v.StrAt(b));
-        case Kind::DOUBLE: return SameDouble(v.F64()[a], v.F64()[b]);
+        case Kind::DOUBLE: return TiesInSort(v.F64()[a], v.F64()[b]);
         case Kind::DECIMAL: return v.Type().wide ? v.I128()[a] == v.I128()[b] : v.I64()[a] == v.I64()[b];
         case Kind::INTEGER:
         case Kind::DATE: return v.I64()[a] == v.I64()[b];
@@ -52,7 +52,7 @@ bool SameAsLast(const Vector& v, uint32_t r, const LastKey& key) {
     if (null || key.null) return null == key.null;
     switch (v.Type().kind) {
         case Kind::STRING: return View(v.StrAt(r)) == key.str;
-        case Kind::DOUBLE: return SameDouble(v.F64()[r], key.f64);
+        case Kind::DOUBLE: return TiesInSort(v.F64()[r], key.f64);
         case Kind::DECIMAL: return v.Type().wide ? v.I128()[r] == key.i128 : v.I64()[r] == key.i64;
         case Kind::INTEGER:
         case Kind::DATE: return v.I64()[r] == key.i64;

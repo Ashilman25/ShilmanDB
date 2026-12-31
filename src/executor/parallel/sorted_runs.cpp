@@ -20,8 +20,7 @@ int Order(const T& a, const T& b) {
     return a < b ? -1 : (b < a ? 1 : 0);
 }
 
-// Doubles as Value compares them, except a NaN: after every number, NaNs by bits.
-// So the sorts always get a strict weak order.
+// Doubles as Value compares them, but NaNs go by their bits among themselves.
 int OrderDoubles(double a, double b) {
     return std::isnan(a) || std::isnan(b) ? TotalOrder(a, b) : Order(a, b);
 }
