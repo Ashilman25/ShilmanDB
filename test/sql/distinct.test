@@ -745,6 +745,254 @@ SELECT DISTINCT ON (b) k FROM t GROUP BY k
 error 42803 an output not grouped
 SELECT DISTINCT ON (k) k FROM t GROUP BY id
 
+# An ORDER BY item that comes again says nothing new, whatever its direction: Postgres drops it
+
+query o a key again after another item
+SELECT DISTINCT ON (k) k, id FROM u ORDER BY k, qty, k, id
+---- 2
+1|7
+2|2
+3|4
+4|10
+5|5
+6|6
+7|9
+
+query o a key again by position
+SELECT DISTINCT ON (k) k, id FROM u ORDER BY k, qty DESC, 1, id
+---- 2
+1|1
+2|3
+3|8
+4|10
+5|5
+6|6
+7|9
+
+query o a key again by its alias
+SELECT DISTINCT ON (k) k AS x, id FROM u ORDER BY k, qty, x, id
+---- 2
+1|7
+2|2
+3|4
+4|10
+5|5
+6|6
+7|9
+
+query o an alias again by its column
+SELECT DISTINCT ON (x) k AS x, id FROM u ORDER BY x, qty DESC, k, id
+---- 2
+1|1
+2|3
+3|8
+4|10
+5|5
+6|6
+7|9
+
+query o a key again with its table
+SELECT DISTINCT ON (k) k, id FROM u ORDER BY k, qty, u.k, id
+---- 2
+1|7
+2|2
+3|4
+4|10
+5|5
+6|6
+7|9
+
+query o a key again, not selected
+SELECT DISTINCT ON (k) id FROM u ORDER BY k, qty DESC, k, id
+---- 1
+1
+3
+8
+10
+5
+6
+9
+
+query o an expression key again
+SELECT DISTINCT ON (k / 2) id, k FROM u ORDER BY k / 2, qty, k / 2, id
+---- 2
+7|1
+4|3
+10|4
+6|6
+
+query o a key again, descending
+SELECT DISTINCT ON (k) k, id FROM t ORDER BY k, b, k DESC, id
+---- 2
+1|2
+2|11
+3|7
+4|8
+5|10
+\N|6
+
+query o a descending key again, ascending
+SELECT DISTINCT ON (k) k, id FROM t ORDER BY k DESC, b DESC, k, id
+---- 2
+\N|9
+5|10
+4|12
+3|5
+2|3
+1|1
+
+query o a key again, NULLs first
+SELECT DISTINCT ON (k) k, id FROM t ORDER BY k, b DESC, k NULLS FIRST, id
+---- 2
+1|1
+2|3
+3|5
+4|12
+5|10
+\N|9
+
+query o a key first with NULLs first, again with them last
+SELECT DISTINCT ON (k) k, id FROM t ORDER BY k NULLS FIRST, b, k NULLS LAST, id
+---- 2
+\N|6
+1|2
+2|11
+3|7
+4|8
+5|10
+
+query o a key and another item, each again
+SELECT DISTINCT ON (k) k, id FROM u ORDER BY k, qty, qty DESC, k, id, k, qty
+---- 2
+1|7
+2|2
+3|4
+4|10
+5|5
+6|6
+7|9
+
+query o two keys, both again
+SELECT DISTINCT ON (grp, tag) grp, tag, id FROM p WHERE grp < 3 ORDER BY tag, grp, amt DESC, grp, tag DESC, id
+---- 3
+1|blue|24
+1|gold|30
+2|gold|37
+1|green|18
+2|green|25
+1|red|36
+2|red|7
+1|teal|6
+2|teal|13
+2|\N|31
+
+query o two keys, one again
+SELECT DISTINCT ON (grp, tag) grp, tag, id FROM p WHERE grp < 3 ORDER BY grp, tag, id DESC, grp
+---- 3
+1|blue|24
+1|gold|30
+1|green|18
+1|red|36
+1|teal|6
+2|gold|37
+2|green|25
+2|red|7
+2|teal|13
+2|\N|31
+
+query o a key again over groups
+SELECT DISTINCT ON (k) k, qty, count(*) FROM u GROUP BY k, qty ORDER BY k, count(*), k, qty DESC
+---- 3
+1|5|1
+2|8|1
+3|9|1
+4|6|1
+5|12|1
+6|0|1
+7|2|1
+
+query o a key again over a join
+SELECT DISTINCT ON (t.k) t.k, t.id, u.id FROM t JOIN u ON t.k = u.k ORDER BY t.k, u.id DESC, t.k, t.id
+---- 3
+1|1|7
+2|3|3
+3|5|8
+4|8|10
+5|10|5
+
+query o a merged key again
+SELECT DISTINCT ON (k) k, t.id, u.id FROM t JOIN u USING (k) ORDER BY k, t.id DESC, k, u.id
+---- 3
+1|2|1
+2|11|2
+3|7|4
+4|12|10
+5|10|5
+
+query o a key again in a derived table
+SELECT id FROM (SELECT DISTINCT ON (k) id, k FROM u ORDER BY k, qty DESC, k, id) q ORDER BY id
+---- 1
+1
+3
+5
+6
+8
+9
+10
+
+query o a key again with LIMIT and OFFSET
+SELECT DISTINCT ON (k) k, id FROM u ORDER BY k, qty, k, id LIMIT 3 OFFSET 1
+---- 2
+2|2
+3|4
+4|10
+
+query o the same column under a second alias is another item
+SELECT DISTINCT ON (k) id, k AS a, k AS b FROM u ORDER BY a, qty, b, a, id
+---- 3
+7|1|1
+2|2|2
+4|3|3
+10|4|4
+5|5|5
+6|6|6
+9|7|7
+
+query o DISTINCT may order by an output again
+SELECT DISTINCT k, qty FROM u ORDER BY k, qty DESC, k DESC, 2
+---- 2
+1|5
+1|4
+2|8
+2|3
+3|9
+3|1
+4|6
+5|12
+6|0
+7|2
+
+error 42P10 a repeat isn't the key ORDER BY leaves out
+SELECT DISTINCT ON (k, qty) id, k FROM u ORDER BY k, id, k
+
+error 42P10 a second key after another item
+SELECT DISTINCT ON (k, qty) id, k FROM u ORDER BY k, id, qty
+
+error 42P10 a second key after another item and a repeat
+SELECT DISTINCT ON (k, qty) id, k FROM u ORDER BY k, id, k, qty
+
+error 42P10 a second key after another item twice
+SELECT DISTINCT ON (k, qty) id, k FROM u ORDER BY k, id, id, qty
+
+error 42P10 the key only under its second alias
+SELECT DISTINCT ON (k) id, k AS a, k AS b FROM u ORDER BY b, qty, id
+
+error 42P10 the key after another item, which comes again
+SELECT DISTINCT ON (k) id, k FROM u ORDER BY qty, k, qty, id
+
+error 42P10 DISTINCT with an unselected item again
+SELECT DISTINCT k FROM u ORDER BY k, qty, k
+
 # A distinct aggregate as a DISTINCT ON key counts distinct values, never runs as a plain aggregate
 
 query u a distinct aggregate as the key

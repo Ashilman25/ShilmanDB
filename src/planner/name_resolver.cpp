@@ -1072,10 +1072,12 @@ void CheckDistinctOrder(SelectStatement& stmt) {
         throw DatabaseException(sqlstate::kInvalidColumnReference, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions");
     };
     bool skipped = false;
-    for (const auto& item : stmt.order_by) {
-        if (!IsDistinctOnKey(stmt, item.expr.get(), item.output)) {
+    for (auto it = stmt.order_by.begin(); it != stmt.order_by.end(); ++it) {
+        // An item that comes again says nothing new, whatever its direction.
+        const auto same = [&](const OrderByItem& earlier) { return SameSortKey(earlier.expr.get(), earlier.output, it->expr.get(), it->output); };
+        if (!IsDistinctOnKey(stmt, it->expr.get(), it->output)) {
             skipped = true;
-        } else if (skipped) {
+        } else if (skipped && std::none_of(stmt.order_by.begin(), it, same)) {
             mismatch();
         }
     }
