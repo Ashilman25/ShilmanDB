@@ -13,6 +13,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <set>
 #include <string>
@@ -632,8 +633,8 @@ struct RandomShape {
     Window w;
     Way way;
     size_t own_passes{0};  // aggregates over long ties: each adds them up by itself, so each reads the piece once more
-    size_t scattered{0};   // calls with a distance of its own for each row: each answer lies in another block, read
-                           // twice for text, once for its length and once to copy it, and now and then once more
+    size_t scattered{0};   // calls with a distance of its own for each row: each answer may lie in another block, but
+                           // a batch's rows share the blocks, so it's far from one a row
     size_t readers{0};     // calls that read a value, each at a place of its own
     size_t longest{0};     // the longest text
 
@@ -727,7 +728,7 @@ ShapeCost CostOf(const RandomShape& shape) {
     cost.past_the_floor = cost.on_disk && shape.way.floor_left == 0 && seen.written > kWorkerMinimumBytes;
     if (!cost.on_disk) return cost;
     const auto blocks = static_cast<double>(seen.block_writes);
-    const size_t allowed = shape.own_passes * seen.block_writes + 5 * shape.scattered * shape.t.rows.size() / 2;
+    const size_t allowed = shape.own_passes * seen.block_writes + shape.scattered * shape.t.rows.size() / 2;
     cost.reads = (static_cast<double>(seen.block_reads) - static_cast<double>(allowed)) / blocks / static_cast<double>(1 + shape.readers);
     cost.batches = static_cast<double>(got.batches) / blocks;
     cost.bytes = static_cast<double>(seen.read) / static_cast<double>(seen.written);
@@ -736,11 +737,14 @@ ShapeCost CostOf(const RandomShape& shape) {
 }
 
 TEST_F(ParallelWindowSpillTest, RandomShapesStayCheap) {
-    // What a batch costs may not grow with the columns, the calls, the text or the ties, and going wrong there shows
-    // no wrong row. So it's bounded over shapes nobody picked. The bounds are past the worst of 40,000 other seeds.
+    // What a batch costs may not grow with the columns, the text or the ties, and going wrong there shows no wrong
+    // row. So it's bounded over shapes nobody picked. The bounds are for these seeds: 16 of 21,000 others read more.
     size_t on_disk = 0;
     size_t past_the_floor = 0;
-    for (uint32_t seed = 3977; seed < 4014; ++seed) {
+    std::vector<uint32_t> seeds(37);
+    std::iota(seeds.begin(), seeds.end(), 3977u);
+    seeds.push_back(4511);  // with a distance a row that shows when a batch goes back to a block for each of its rows
+    for (const uint32_t seed : seeds) {
         const RandomShape shape(seed);
         SCOPED_TRACE(shape.name);
         const ShapeCost cost = CostOf(shape);
@@ -748,12 +752,12 @@ TEST_F(ParallelWindowSpillTest, RandomShapesStayCheap) {
         if (!cost.on_disk) continue;
         ++on_disk;
         past_the_floor += cost.past_the_floor ? 1 : 0;
-        EXPECT_LE(cost.reads, 4.5);
+        EXPECT_LE(cost.reads, shape.scattered == 0 ? 2.5 : 4.5);
         EXPECT_LE(cost.batches, 10.0);
         EXPECT_LE(cost.text, size_t{3} << 20);
         if (shape.scattered == 0) EXPECT_LE(cost.bytes, 20.0);  // a block a row is any number of times the bytes
     }
-    EXPECT_GE(on_disk, 33u);
+    EXPECT_GE(on_disk, 34u);
     EXPECT_GE(past_the_floor, 3u);
 }
 
@@ -1013,6 +1017,36 @@ struct Shapes {
         }
     }
 };
+
+TEST_F(ParallelWindowSpillTest, APieceStaysCountedWhileItsWalked) {
+    // Every row is in one piece, so it's the same whichever worker walks it. The bounds are what the rows can't do without.
+    const std::string text(200, 'x');
+    const Window w{{1}, {{2, true, false}}, {Call{WindowFunc::RANK, {}, 1}}, {0, 2, 3}};
+    const size_t kept = 8 + 8 + sizeof(StringRef);
+    const size_t taken = 8 + 8 + kept + text.size() + sizeof(uint32_t);  // the sink's: both keys and a row number too
+    const size_t sorted = kept + 2 * sizeof(uint32_t);                   // the piece's: a row number and a mark
+    for (const bool spilled : {false, true}) {
+        // What the sink holds may stay on one worker's floor. From disk the text alone takes more than the spare
+        // grant, so it shows when either half of the piece isn't counted.
+        const size_t n = spilled ? 60000 : 15000;
+        const size_t needed = n * (spilled ? sorted + text.size() : taken + sorted);
+        const HandTable t = Partitioned({kInt, kStr}, {n}, [&text](size_t, size_t k) { return Row{I(static_cast<int32_t>(k % 100)), S(text)}; });
+        ASSERT_TRUE(spilled ? needed > kGrantBytes : n * taken < kKeptFloorBytes);
+        for (const unsigned threads : {1u, 4u}) {
+            const Way way{threads, 0, 40, 5, 0, 0, spilled};
+            SCOPED_TRACE(NameOf(way));
+            MemoryBudget budget(threads * kWorkerMinimumBytes + (spilled ? 4 * kGrantBytes : 0), threads);
+            size_t least = std::numeric_limits<size_t>::max();
+            Watch out([&](const Batch&) { least = std::min(least, budget.HeldBytes()); });
+            Seen seen;
+            RunInto(t, w, way, out, &seen, &budget);
+            EXPECT_EQ(out.rows.size(), n);
+            EXPECT_EQ(seen.disk_pieces, 0u);
+            EXPECT_EQ(seen.written > 0, spilled);
+            EXPECT_GE(least, needed);
+        }
+    }
+}
 
 TEST_F(ParallelWindowSpillTest, NothingLeaks) {
     const Shapes shapes;

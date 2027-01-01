@@ -325,8 +325,8 @@ TEST_F(WindowNamesTest, NoResolvedSubqueryDiesBeforeItsLevel) {
     // The resolver knows a subquery's type by its address, so while it works on a level none
     // it resolved may be freed: another expression could take the address, and the type.
     // a is used only through b, so no call and no definition left over keeps a's keys.
+    int freed = 0;  // outlives the query: its marks write here when it's freed
     auto query = Parser("SELECT rank() OVER b, rank() OVER d FROM g WINDOW a AS (PARTITION BY (SELECT 1)), b AS (a), c AS (PARTITION BY (SELECT 2)), d AS (c), e AS (ORDER BY (SELECT 3))").ParseQuery();
-    int freed = 0;
     int resolved = 0;
     const MakeScopeItem make = [&](size_t, const std::vector<ScopeItem>&) {
         ScopeItem item;

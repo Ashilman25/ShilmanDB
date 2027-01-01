@@ -879,6 +879,10 @@ SELECT t.id, (SELECT count(*) FROM u WHERE u.qty > (SELECT count(*) FROM w WHERE
 8|8
 9|9
 
+error 42883 a type error in the ORDER BY of one group
+differs 12a answers: the one row needs no order, so its ORDER BY goes with its types unchecked
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY max(u.name) + 1) FROM t
+
 # ANY and ALL
 
 query u > ALL over a group, vacuous over none

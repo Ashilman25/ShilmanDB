@@ -1311,6 +1311,63 @@ SELECT t.id, (SELECT DISTINCT CASE WHEN count(*) OVER () > 1 THEN sum(u.qty) OVE
 11|111
 12|-1
 
+query o a correlated window tested for NULL
+SELECT t.id FROM t WHERE 1 = ALL (SELECT CASE WHEN lag(u.qty) OVER (ORDER BY u.id) IS NULL THEN 1 ELSE 0 END FROM u WHERE u.k = t.k) ORDER BY t.id
+---- 1
+6
+8
+9
+10
+12
+
+query o a correlated window under a minus
+SELECT t.id, (SELECT DISTINCT -sum(u.qty) OVER () FROM u WHERE u.k = t.k) AS n FROM t ORDER BY t.id
+---- 2
+1|-9
+2|-9
+3|-11
+4|-11
+5|-10
+6|\N
+7|-10
+8|-6
+9|\N
+10|-12
+11|-11
+12|-6
+
+query o a correlated window under NOT
+SELECT t.id, (SELECT DISTINCT NOT count(*) OVER () > 1 FROM u WHERE u.k = t.k) AS n FROM t ORDER BY t.id
+---- 2
+1|0
+2|0
+3|0
+4|0
+5|0
+6|\N
+7|0
+8|1
+9|\N
+10|1
+11|0
+12|1
+
+query o a correlated window in a CASE's ELSE
+SELECT t.id, (SELECT DISTINCT CASE WHEN u.qty < 0 THEN 0 ELSE sum(u.qty) OVER () END FROM u WHERE u.k = t.k) AS n FROM t ORDER BY t.id
+---- 2
+1|9
+2|9
+3|11
+4|11
+5|10
+6|\N
+7|10
+8|6
+9|\N
+10|12
+11|11
+12|6
+
 query o correlated lag and lead with defaults
 SELECT t.id, (SELECT lag(u.qty, 1, -1) OVER (ORDER BY u.id) + lead(u.qty, 1, 0) OVER (ORDER BY u.id) FROM u WHERE u.k = t.k AND u.id = t.id) AS x FROM t ORDER BY t.id
 ---- 2

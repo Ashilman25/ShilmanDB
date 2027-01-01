@@ -112,6 +112,18 @@ TEST(ColumnUsageTest, ColumnsReadByProjectionAndSort) {
     EXPECT_EQ(ColumnsReadBy(*sort), Cols({2}));
 }
 
+TEST(ColumnUsageTest, ColumnsReadByWindow) {
+    // Its partition key, its sort key and every call's argument are each a column of their own.
+    auto window = std::make_unique<WindowPlanNode>(TestSchema());
+    window->partition_by.push_back(MakeColRef("d"));
+    window->order_by.push_back(OrderByItem{MakeColRef("a"), true});
+    window->calls.resize(2);
+    window->calls[0].args.push_back(MakeColRef("c"));
+    window->calls[1].args.push_back(MakeColRef("b"));
+    window->children.push_back(Scan());
+    EXPECT_EQ(ColumnsReadBy(*window), Cols({0, 1, 2, 3}));
+}
+
 TEST(ColumnUsageTest, ColumnsReadByJoinUsesOwnSchema) {
     Schema joined({Column("x", TypeId::INTEGER), Column("y", TypeId::INTEGER)});
     auto join = std::make_unique<HashJoinPlanNode>(
