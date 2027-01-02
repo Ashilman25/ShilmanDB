@@ -8,6 +8,20 @@ Every number below is a result of the project's own runs (*measured*), recorded 
 
 ## [Unreleased]
 
+### SQL
+
+- Window functions: `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value` and `nth_value`, and `count`, `sum`, `avg`, `min` and `max` with `OVER (PARTITION BY ... ORDER BY ...)`, `OVER name` and the `WINDOW` clause. Answers are checked against Postgres 17's recorded ones, and refusals carry its error codes, with a few listed gaps. A frame written out (`ROWS`, `RANGE` or `GROUPS`) is still refused with 0A000, so every window uses Postgres's default frame. (#57)
+- Windows use every core, also when one partition holds most of the table, and spill to disk past the memory limit. On ten window queries over TPC-H at SF=1 they take 0.37 to 4.00 times DuckDB's time (geometric mean 1.30) and 0.017 to 0.043 of Postgres's (*measured*). (#57)
+- `WINDOW` is a reserved word now, as in Postgres, and `OVER` can't name an output without `AS`. `SELECT SUM(x) OVER FROM t`, which used to run with a column named `OVER`, is a syntax error. (#57)
+
+### Fixed
+
+- A correlated subquery that compares a `BIGINT` or a wide `NUMERIC` with a `DOUBLE` could give outer rows twice, with no error, or fail with 21000 when several of its values round to the same double. (#57)
+- `NaN` follows Postgres's order everywhere: equal to itself, whatever its sign, and above every other number. Before, `f <= 1.5` kept a `NaN`, a join on equal `NaN`s found nothing, and `ORDER BY` and `DISTINCT ON` told some `NaN`s apart. **An index on a `DOUBLE` column that holds a `NaN`, built before this change, is out of order on disk and can miss rows: make the index again, or load its table again.** (#57)
+- An ungrouped column in the `ORDER BY`, or elsewhere, of a correlated subquery is refused with 42803, as in Postgres. Some such queries used to answer. (#57)
+- `ORDER BY` may repeat a `DISTINCT ON` key (`SELECT DISTINCT ON (k) ... ORDER BY k, qty, k, id`), which was refused with 42P10. (#57)
+- Debug builds no longer stop on some set operations over columns of different number types, or over columns whose `NULL`s the operation drops. Release builds answered those right. (#57)
+
 ### App
 
 - A first slice of the app in `app/`, started with `.venv-ai/bin/python -m app`: one local Python process, serving on `127.0.0.1` only, holds the engine (through the analyst check's bridge) and the local model (`gemma4-26b` through MLX), with a TypeScript page and no framework.
