@@ -736,6 +736,126 @@ TEST_F(ParallelSetOpTest, TypesUnifyExactly) {
     }
 }
 
+// A small table of whole numbers in five columns, NULLs in all but n_id, a value past 32 bits
+// in n_b and n_d, loaded the first time a test asks. Returns each column's values, counted.
+const std::map<std::string, Counts>& LoadNumbers(Database& db, const std::string& path) {
+    static std::map<std::string, Counts> columns;
+    if (db.GetCatalog()->GetTable("nums") != nullptr) return columns;
+    columns.clear();
+    std::ofstream out(path, std::ios::binary);
+    for (int64_t r = 0; r < 2500; ++r) {
+        const auto value = [&](int64_t step, int64_t null_every) {
+            return r % null_every == 0 ? std::string("\\N") : std::to_string(r * step % 80 - 40);
+        };
+        const std::vector<std::pair<std::string, std::string>> cells = {
+            {"n_id", std::to_string(r % 60)}, {"n_i", value(3, 7)}, {"n_b", r % 11 == 0 ? "5000000000" : value(7, 9)}, {"n_d", r % 13 == 0 ? "5000000000" : value(9, 5)}, {"n_w", value(1, 6)}};
+        for (const auto& [name, cell] : cells) {
+            out << cell << '|';
+            ++columns[name][cell == "\\N" ? "NULL" : cell];
+        }
+        out << '\n';
+    }
+    out.close();
+    LoadOptions options;
+    options.null_text = "\\N";
+    db.LoadTable("nums",
+                 Schema({Column("n_id", TypeId::INTEGER), Column("n_i", TypeId::INTEGER, true), Column("n_b", TypeId::BIGINT, true), Column("n_d", ColumnType::Numeric(16, 0), true),
+                         Column("n_w", ColumnType::Numeric(30, 0), true)}),
+                 path, options);
+    std::filesystem::remove(path);
+    return columns;
+}
+
+// Rows of whole numbers as a DECIMAL column prints them.
+std::vector<std::string> AsDecimals(std::vector<std::string> rows) {
+    for (std::string& row : rows) row += row == "NULL" ? "" : ".0";
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+// count(x), count(*), sum(x), min(x) and max(x) over a set operation's rows of whole numbers.
+std::string AggregatesOver(const std::vector<std::string>& rows) {
+    int64_t sum = 0;
+    std::vector<int64_t> values;
+    for (const std::string& row : rows) {
+        if (row != "NULL") values.push_back(std::stoll(row));
+    }
+    for (const int64_t v : values) sum += v;
+    const std::string counts = std::to_string(values.size()) + "|" + std::to_string(rows.size()) + "|";
+    if (values.empty()) return counts + "NULL|NULL|NULL";
+    const auto [least, greatest] = std::minmax_element(values.begin(), values.end());
+    return counts + std::to_string(sum) + ".0|" + std::to_string(*least) + ".0|" + std::to_string(*greatest) + ".0";
+}
+
+// An integer beside a NUMERIC with no decimals is handed up as a NUMERIC like the other
+// branch's, in both orders, and everything above reads it as one.
+TEST_F(ParallelSetOpTest, IntegersMeetNumericsOfScaleZero) {
+    const std::map<std::string, Counts>& columns = LoadNumbers(*db_, file_ + "_n.tbl");
+    for (const auto& [left, right] : std::vector<std::pair<std::string, std::string>>{{"n_i", "n_d"}, {"n_d", "n_i"}, {"n_d", "n_id"}, {"n_b", "n_d"}, {"n_d", "n_b"}, {"n_i", "n_w"}, {"n_w", "n_b"}}) {
+        for (const SetOpKind kind : {SetOpKind::UNION, SetOpKind::INTERSECT, SetOpKind::EXCEPT}) {
+            for (const bool all : {false, true}) {
+                const std::string rows = "SELECT " + left + " AS x FROM nums " + KindName(kind) + (all ? " ALL" : "") + " SELECT " + right + " FROM nums";
+                SCOPED_TRACE(rows);
+                const std::vector<std::string> want = SetOf(kind, all, columns.at(left), columns.at(right));
+                for (const RunConfig& config : Configs()) {
+                    if (config.squeezed || config.name == "18 threads") continue;  // too small to squeeze, and spilled runs 18 too
+                    SCOPED_TRACE(config.name);
+                    const auto run = [&](const std::string& sql) {
+                        const QueryResult result = db_->ExecuteSQL(sql, config.options);
+                        return TextRows(result.tuples, result.schema);
+                    };
+                    EXPECT_EQ(run(rows), AsDecimals(want));
+                    EXPECT_EQ(run("SELECT count(x), count(*), sum(x), min(x), max(x) FROM (" + rows + ") q"), std::vector<std::string>{AggregatesOver(want)});
+                }
+            }
+        }
+    }
+    // A chain takes the wider form from any of its branches.
+    Counts all = columns.at("n_i");
+    for (const char* more : {"n_id", "n_d", "n_b"}) {
+        for (const auto& [row, n] : columns.at(more)) all[row] += n;
+    }
+    ExpectEverywhere("SELECT n_i FROM nums UNION SELECT n_id FROM nums UNION SELECT n_d FROM nums UNION SELECT n_b FROM nums", AsDecimals(SetOf(SetOpKind::UNION, false, all, {})), false, false);
+    ExpectEverywhere("SELECT count(*) FROM (SELECT n_i FROM nums UNION ALL SELECT n_id FROM nums UNION ALL SELECT n_d FROM nums) q", {"7500"}, false, false);
+}
+
+// INTERSECT's rows are on both sides and EXCEPT's on the left, so a NULL gets through only
+// where every one of those sides may hold one. The plan, the layout and the rows agree.
+TEST_F(ParallelSetOpTest, NullableOnlyWhereANullGetsThrough) {
+    (void)LoadNumbers(*db_, file_ + "_n.tbl");
+    for (const auto& [left, right] : std::vector<std::pair<std::string, std::string>>{{"n_id", "n_id"}, {"n_id", "n_i"}, {"n_i", "n_id"}, {"n_i", "n_b"}}) {
+        for (const SetOpKind kind : {SetOpKind::UNION, SetOpKind::INTERSECT, SetOpKind::EXCEPT}) {
+            for (const bool all : {false, true}) {
+                const std::string rows = "SELECT " + left + " AS x FROM nums " + KindName(kind) + (all ? " ALL" : "") + " SELECT " + right + " FROM nums WHERE n_id < 20";
+                SCOPED_TRACE(rows);
+                const bool l = left != "n_id";
+                const bool r = right != "n_id";
+                const bool nullable = kind == SetOpKind::UNION ? l || r : kind == SetOpKind::INTERSECT ? l && r : l;
+                EXPECT_EQ(PlanFor(rows)->output_schema.GetColumn(0).nullable, nullable);
+                for (const RunConfig& config : Configs()) {
+                    if (config.squeezed || config.name == "18 threads") continue;  // too small to squeeze, and spilled runs 18 too
+                    SCOPED_TRACE(config.name);
+                    const auto run = [&](const std::string& sql) {
+                        const QueryResult result = db_->ExecuteSQL(sql, config.options);
+                        return TextRows(result.tuples, result.schema);
+                    };
+                    const std::vector<std::string> got = run(rows);
+                    if (!nullable) EXPECT_EQ(std::count(got.begin(), got.end(), "NULL"), 0);
+                    // Each reader takes the no-NULL path when the column can't hold one.
+                    const std::string from = " FROM (SELECT x + 1 AS a FROM (" + rows + ") q) z";
+                    const std::string size = std::to_string(got.size());
+                    const std::string values = std::to_string(got.size() - static_cast<size_t>(std::count(got.begin(), got.end(), "NULL")));
+                    EXPECT_EQ(run("SELECT count(a), count(*)" + from), std::vector<std::string>{values + "|" + size});
+                    EXPECT_EQ(run("SELECT count(a), count(total), count(low)" + std::string(" FROM (SELECT a, sum(a) AS total, min(a) AS low") + from + " GROUP BY a) g"),
+                              run("SELECT count(a), count(a), count(a)" + std::string(" FROM (SELECT DISTINCT a") + from + ") g"));
+                    EXPECT_EQ(run("SELECT count(a), sum(a)" + from).front().substr(0, values.size() + 1), values + "|");
+                    EXPECT_EQ(run("SELECT count(c), count(s) FROM (SELECT count(a) OVER () AS c, sum(a) OVER (ORDER BY a) AS s" + from + ") w"), std::vector<std::string>{size + "|" + size});
+                }
+            }
+        }
+    }
+}
+
 // A 42804 names each side's type as Postgres 17 does: a table's own varchar
 // or double column, read straight through, keeps that name; others go by type.
 TEST_F(ParallelSetOpTest, MismatchTextNamesEachSidesType) {

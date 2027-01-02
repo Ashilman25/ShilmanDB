@@ -1,6 +1,5 @@
 #include "executor/parallel/distinct_on.hpp"
-#include "executor/parallel/column_buffer.hpp"
-#include <cmath>
+#include "types/double_order.hpp"
 #include <string>
 #include <utility>
 
@@ -25,11 +24,6 @@ struct DistinctOnLocal : LocalState {
     std::vector<LastKey> last;
     bool has_last{false};
 };
-
-// Doubles as the sort orders them: NaNs by their bits, 0 and -0 alike.
-bool SameDouble(double a, double b) {
-    return std::isnan(a) || std::isnan(b) ? TotalOrder(a, b) == 0 : a == b;
-}
 
 // True when rows a and b of v hold one key.
 bool SameRows(const Vector& v, uint32_t a, uint32_t b) {

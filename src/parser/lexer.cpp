@@ -73,6 +73,16 @@ static const std::unordered_map<std::string, TokenType> kKeywords = {
     {"EXISTS", TokenType::EXISTS},
     {"ANY", TokenType::ANY},
     {"SOME", TokenType::SOME},
+    {"OVER", TokenType::OVER},
+    {"WINDOW", TokenType::WINDOW},
+    {"PARTITION", TokenType::PARTITION},
+    {"RANGE", TokenType::RANGE},
+    {"GROUPS", TokenType::GROUPS},
+    {"UNBOUNDED", TokenType::UNBOUNDED},
+    {"PRECEDING", TokenType::PRECEDING},
+    {"FOLLOWING", TokenType::FOLLOWING},
+    {"CURRENT", TokenType::CURRENT},
+    {"EXCLUDE", TokenType::EXCLUDE},
 };
 
 Lexer::Lexer(const std::string& input) : input_(input) {}

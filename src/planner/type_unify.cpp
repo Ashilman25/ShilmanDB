@@ -46,13 +46,16 @@ bool AllDigits(const std::string& s) {
     return true;
 }
 
+// Postgres's error for a text that isn't a value of the type.
+[[noreturn]] void RefuseText(const std::string& text, const std::string& type_name) {
+    throw DatabaseException(sqlstate::kInvalidTextRepresentation, "invalid input syntax for type " + type_name + ": \"" + text + "\"");
+}
+
 // A whole number with an optional sign, as Postgres reads an integer or a bigint.
 int64_t ReadWhole(const std::string& text, const char* type_name, int64_t low, int64_t high) {
     const std::string t = Trimmed(text);
     const size_t start = !t.empty() && (t[0] == '+' || t[0] == '-') ? 1 : 0;
-    if (!AllDigits(t.substr(start))) {
-        throw DatabaseException(sqlstate::kInvalidTextRepresentation, std::string("invalid input syntax for type ") + type_name + ": \"" + text + "\"");
-    }
+    if (!AllDigits(t.substr(start))) RefuseText(text, type_name);
 
     errno = 0;
     const long long value = std::strtoll(t.c_str(), nullptr, 10);
@@ -115,7 +118,8 @@ Value ReadDate(const std::string& text) {
 }
 
 // Reads a string literal as `type`, as Postgres reads an unknown literal.
-void ReadAs(Literal& lit, TypeId type) {
+// decimal_name: the name its error gives a DECIMAL.
+void ReadAs(Literal& lit, TypeId type, const std::string& decimal_name = "numeric") {
     const std::string text = lit.value.varchar_;
     switch (type) {
         case TypeId::INTEGER:
@@ -126,7 +130,7 @@ void ReadAs(Literal& lit, TypeId type) {
             return;
         case TypeId::DECIMAL: {
             const std::optional<std::string> number = NumericText(text);
-            if (!number) throw DatabaseException(sqlstate::kInvalidTextRepresentation, "invalid input syntax for type numeric: \"" + text + "\"");
+            if (!number) RefuseText(text, decimal_name);
             lit.value = Value(std::strtod(number->c_str(), nullptr));
             lit.text = *number;
             return;
@@ -138,6 +142,20 @@ void ReadAs(Literal& lit, TypeId type) {
         case TypeId::INVALID:
             return;
     }
+}
+
+// Reads a string literal as TRUE or FALSE, from any spelling Postgres takes.
+void ReadBoolean(Literal& lit) {
+    std::string word = Trimmed(lit.value.varchar_);
+    for (char& c : word) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    // Any start of a word that no other word shares: "o" could be on or off.
+    const auto starts = [&](const std::string& full, size_t least) { return word.size() >= least && full.compare(0, word.size(), word) == 0; };
+    const bool yes = starts("true", 1) || starts("yes", 1) || starts("on", 2) || word == "1";
+    const bool no = starts("false", 1) || starts("no", 1) || starts("off", 2) || word == "0";
+    if (!yes && !no) RefuseText(lit.value.varchar_, "boolean");
+    lit.value = Value(yes ? 1 : 0);
+    lit.text = yes ? "true" : "false";
 }
 
 }  // namespace
@@ -181,6 +199,16 @@ TypeId UnifyColumn(std::vector<ColumnInput>& inputs, const std::string& context)
         if (lit != nullptr && lit->value.type_ == TypeId::VARCHAR) ReadAs(*lit, type);
     }
     return type;
+}
+
+void ReadUnknownLiteral(Expression& expr, TypeId type, const std::string& type_name) {
+    auto* lit = dynamic_cast<Literal*>(&expr);
+    if (lit == nullptr || lit->value.type_ != TypeId::VARCHAR) return;
+    if (type_name == "boolean") {
+        ReadBoolean(*lit);
+    } else {
+        ReadAs(*lit, type, type_name);
+    }
 }
 
 }  // namespace shilmandb

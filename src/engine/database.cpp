@@ -63,6 +63,7 @@ namespace {
             const auto* op = static_cast<const SetOpPlanNode*>(node);
             return std::string("SetOp ") + SetOpName(op->kind) + (op->all ? " ALL" : "");
         }
+        case PlanNodeType::WINDOW: return "Window";
     }
     return "Unknown";
 }

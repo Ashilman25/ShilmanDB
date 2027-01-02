@@ -1,8 +1,10 @@
 #include "executor/parallel/expression.hpp"
 #include "common/exception.hpp"
 #include "executor/parallel/decimal.hpp"
+#include "types/double_order.hpp"
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -455,30 +457,55 @@ constexpr VType MakeType(Kind kind, TypeId result, uint8_t scale = 0, bool wide 
 constexpr VType kBoolType = MakeType(Kind::INTEGER, TypeId::INTEGER);
 constexpr VType kDoubleType = MakeType(Kind::DOUBLE, TypeId::DECIMAL);
 
-// The comparison operators, written with < and == only, as Value does (NaN included).
+// The two comparisons the operators are made of; doubles go by their one order, as in Value.
+template <typename T>
+bool Same(T a, T b) { return a == b; }
+template <typename T>
+bool Before(T a, T b) { return a < b; }
+// Two types don't compile: a big integer beside a double would silently lose digits.
+template <typename A, typename B>
+bool Same(A, B) = delete;
+template <typename A, typename B>
+bool Before(A, B) = delete;
+// SameDouble with no branch: a filter's answers are too hard to guess for one.
+inline bool Same(double a, double b) { return (a == b) | ((a != a) & (b != b)); }
+inline bool Before(double a, double b) { return DoubleBefore(a, b); }
+
+// A double that isn't a NaN, such as most constants: one plain compare then gives that order.
+struct Number {
+    double v;
+};
+inline bool Same(double a, Number b) { return a == b.v; }
+inline bool Same(Number a, double b) { return a.v == b; }
+inline bool Same(Number a, Number b) { return a.v == b.v; }
+inline bool Before(double a, Number b) { return a < b.v; }
+inline bool Before(Number a, double b) { return !(a.v >= b); }  // a NaN is above it
+inline bool Before(Number a, Number b) { return a.v < b.v; }
+
+// The comparison operators, written with those two only.
 struct CmpEq {
-    template <typename T>
-    bool operator()(T a, T b) const { return a == b; }
+    template <typename A, typename B>
+    bool operator()(A a, B b) const { return Same(a, b); }
 };
 struct CmpNe {
-    template <typename T>
-    bool operator()(T a, T b) const { return !(a == b); }
+    template <typename A, typename B>
+    bool operator()(A a, B b) const { return !Same(a, b); }
 };
 struct CmpLt {
-    template <typename T>
-    bool operator()(T a, T b) const { return a < b; }
+    template <typename A, typename B>
+    bool operator()(A a, B b) const { return Before(a, b); }
 };
 struct CmpGt {
-    template <typename T>
-    bool operator()(T a, T b) const { return b < a; }
+    template <typename A, typename B>
+    bool operator()(A a, B b) const { return Before(b, a); }
 };
 struct CmpLe {
-    template <typename T>
-    bool operator()(T a, T b) const { return !(b < a); }
+    template <typename A, typename B>
+    bool operator()(A a, B b) const { return !Before(b, a); }
 };
 struct CmpGe {
-    template <typename T>
-    bool operator()(T a, T b) const { return !(a < b); }
+    template <typename A, typename B>
+    bool operator()(A a, B b) const { return !Before(a, b); }
 };
 
 // Calls fn with the functor for a comparison operator.
@@ -705,6 +732,8 @@ public:
         assert(StorageOf(in.slots[slot_].Type()) == StorageOf(Type()) && "slot holds another type");
         return &in.slots[slot_];
     }
+
+    std::optional<uint32_t> Slot() const override { return slot_; }
 
     // Copies the rows' values and NULL flags; strings come out plain.
     void Evaluate(const Batch& in, const Selection& rows, Vector& out, EvalScratch&) const override {
@@ -950,6 +979,26 @@ void WithArgs(const Node& l, const Node& r, const Batch& in, const Selection& ro
     TempVector hr(s);
     WithArg<T>(l, in, rows, s, hl, ln, [&](const auto& a) {
         WithArg<T>(r, in, rows, s, hr, rn, [&](const auto& b) { fn(a, b); });
+    });
+}
+
+// Calls fn with a double child's values; a constant that isn't a NaN goes as a Number.
+template <typename Fn>
+void AsNumber(const VecArg<double>& a, Fn&& fn) { fn(a); }
+template <typename Fn>
+void AsNumber(const ConstArg<double>& a, Fn&& fn) {
+    if (std::isnan(a.v)) {
+        fn(a);
+    } else {
+        fn(ConstArg<Number>{Number{a.v}});
+    }
+}
+
+// WithArgs for comparing two doubles.
+template <typename Fn>
+void WithDoubles(const Node& l, const Node& r, const Batch& in, const Selection& rows, EvalScratch& s, const uint8_t*& ln, const uint8_t*& rn, Fn&& fn) {
+    WithArgs<double>(l, r, in, rows, s, ln, rn, [&](const auto& a, const auto& b) {
+        AsNumber(a, [&](const auto& x) { AsNumber(b, [&](const auto& y) { fn(x, y); }); });
     });
 }
 
@@ -1270,9 +1319,9 @@ public:
                 });
                 break;
             case Domain::F64:
-                WithArgs<double>(*l_, *r_, in, rows, s, ln, rn, [&](const auto& a, const auto& b) {
+                WithDoubles(*l_, *r_, in, rows, s, ln, rn, [&](const auto& a, const auto& b) {
                     RunStrict(rows, ln, rn, out, s, [&](const Selection& on) {
-                        WithCmp(op_, [&](auto cmp) { Map2(on, a, b, o, [cmp](double x, double y) -> int64_t { return cmp(x, y) ? 1 : 0; }); });
+                        WithCmp(op_, [&](auto cmp) { Map2(on, a, b, o, [cmp](auto x, auto y) -> int64_t { return cmp(x, y) ? 1 : 0; }); });
                     });
                 });
                 break;
@@ -1306,7 +1355,7 @@ private:
                 });
                 break;
             case Domain::F64:
-                WithArgs<double>(*l_, *r_, in, sel, s, ln, rn, [&](const auto& a, const auto& b) {
+                WithDoubles(*l_, *r_, in, sel, s, ln, rn, [&](const auto& a, const auto& b) {
                     WithCmp(op_, [&](auto cmp) { KeepRows(sel, ln, rn, want, [&](uint32_t i) { return cmp(a[i], b[i]); }); });
                 });
                 break;
@@ -1502,7 +1551,7 @@ private:
     NodePtr operand_;
     Domain domain_;
     std::vector<int64_t> ints_;  // sorted
-    std::vector<double> doubles_;
+    std::vector<double> doubles_;  // none a NaN, so a plain == is enough
     std::vector<std::string> strings_;
     bool has_null_;  // the list holds a NULL
 };
@@ -1945,6 +1994,9 @@ public:
             case ExprType::SUBQUERY:
                 // The planner turns every subquery into a join first.
                 throw DatabaseException(sqlstate::kInternalError, "the parallel executor can't run a subquery in an expression");
+            case ExprType::WINDOW:
+                // Nor a window call: the planner reads its value from a column instead.
+                throw DatabaseException(sqlstate::kInternalError, "a window call reached the executor");
             case ExprType::AGGREGATE:
             case ExprType::STAR:
                 break;
@@ -2069,6 +2121,7 @@ private:
                     ints.push_back(c.I64());
                     break;
                 case Domain::F64:
+                    if (std::isnan(c.F64())) return nullptr;  // the list's == never finds one
                     doubles.push_back(c.F64());
                     break;
                 default:
@@ -2226,6 +2279,8 @@ void Collect(const Expression& e, std::vector<uint32_t>& out) {
             if (sub.lhs) Collect(*sub.lhs, out);
             break;
         }
+        case ExprType::WINDOW:
+            throw DatabaseException(sqlstate::kInternalError, "a window call reached the executor");
         case ExprType::LITERAL:
         case ExprType::STAR:
             break;
@@ -2306,6 +2361,8 @@ CommonColumn CompileCommonColumn(uint32_t column, const std::vector<const InputL
                     break;
                 case Kind::DECIMAL:
                     n = ToDecimal(std::move(n), out.type.scale, out.type.wide);
+                    // An integer at scale 0 comes back as it was, but what I hand up must be a decimal.
+                    if (n->Type() != out.type) n = std::make_unique<CastNode>(CastOp::TO_DECIMAL, std::move(n), out.type, out.precision);
                     break;
                 case Kind::INTEGER: {
                     // INTEGER and BIGINT share their storage: the slot is read as the wider one.

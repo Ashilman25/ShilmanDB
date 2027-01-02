@@ -34,13 +34,14 @@ struct JoinSpec {
     JoinMode mode{JoinMode::PAIRS};
     bool null_aware{false};                   // ANTI or MARK for IN / NOT IN, keyed alone, with no residual: see MakeHashJoin
     std::unique_ptr<CompiledExpr> mark_null;  // MARK: a pair passing this makes the mark NULL, unless another pair passes; may be null
-    bool null_safe{false};                    // the keys meet NULL with NULL and NaN with NaN
+    bool null_safe{false};                    // the keys meet NULL with NULL
 };
 
 // The sink keeps each worker's keys and payload, strings copied; Finalize builds one
 // table by hash partition. The operator pairs probe rows with matching build rows.
-// Keys compare by value: integers and decimals exactly, doubles as doubles. Other mixes
-// throw "the parallel executor can't join keys of types <left> and <right>".
+// Keys compare by value: integers and decimals exactly, doubles as doubles, where a
+// NaN meets every NaN. Other mixes throw "the parallel executor can't join keys of types
+// <left> and <right>".
 // A NULL key matches nothing, so its build rows join no table;
 // NULL payloads come along.
 // An outer join keeping its probe side sends each probe row no pair kept
@@ -59,7 +60,7 @@ struct JoinSpec {
 // when a pair passes mark_null or, null-aware, when the right side has rows and the
 // row's key or one of its keys is NULL, else 0. SINGLE runs as LEFT, and a left row's
 // second passing pair raises 21000, across a spilled piece's chunks too.
-// NULL-safe keys meet NULL with NULL and NaN with NaN, so no such row matches nothing.
+// NULL-safe keys meet NULL with NULL, so no such row matches nothing.
 [[nodiscard]] std::pair<std::unique_ptr<Sink>, std::unique_ptr<Operator>> MakeHashJoin(JoinSpec spec);
 
 // Partitions for this many build rows: 1 up to kJoinRowsPerPartition, else a power of two.
@@ -80,7 +81,7 @@ struct HashJoinInfo {
     size_t loads{0};               // build tables the spill phase loaded: one per piece or chunk
     int deepest_level{0};          // the deepest split level a piece of the spill phase reached
     uint64_t probe_rows_diverted{0};  // probe rows sent to disk for the spill phase
-    uint64_t probe_rows_invalid{0};   // probe rows whose key matches nothing: NULL, NaN, too wide once rescaled
+    uint64_t probe_rows_invalid{0};   // probe rows whose key matches nothing: NULL, too wide once rescaled
     uint64_t probe_rows_padded{0};    // probe rows that went out with NULL build slots
     uint64_t build_rows_padded{0};    // build rows that went out with NULL probe slots
     size_t unmatchable_rows{0};       // a kept build side's rows whose key matches nothing, kept aside

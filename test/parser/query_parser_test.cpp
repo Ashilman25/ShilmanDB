@@ -727,6 +727,9 @@ TEST(QueryParserTest, ParseRefusesShapesTheReferenceCannotPlan) {
         {"SELECT * FROM t CROSS JOIN u", "0A000 Parse error at line 1, column 17: CROSS JOIN isn't supported yet"},
         {"SELECT * FROM t JOIN u USING (a)", "0A000 Parse error at line 1, column 17: USING isn't supported yet"},
         {"SELECT * FROM t NATURAL JOIN u", "0A000 Parse error at line 1, column 17: NATURAL JOIN isn't supported yet"},
+        {"SELECT a, rank() OVER (ORDER BY a) FROM t", "0A000 Parse error at line 1, column 11: window functions aren't supported yet"},
+        {"SELECT count(*) OVER () FROM t", "0A000 Parse error at line 1, column 8: window functions aren't supported yet"},
+        {"SELECT a FROM t WINDOW w AS (ORDER BY a)", "0A000 Parse error at line 1, column 17: window functions aren't supported yet"},
     };
     for (const auto& [sql, error] : cases) EXPECT_EQ(ParseError(sql), error) << sql;
 }

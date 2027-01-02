@@ -28,6 +28,7 @@ public:
     // A zero, empty string or day 0 of the given type; INVALID gives Value().
     [[nodiscard]] static Value DefaultFor(TypeId type);
 
+    // Doubles go by their one order (double_order.hpp): a NaN equals a NaN, above infinity.
     bool operator==(const Value& other) const;
     bool operator!=(const Value& other) const;
     bool operator<(const Value& other) const;

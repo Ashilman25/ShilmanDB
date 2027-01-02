@@ -62,12 +62,11 @@ std::unique_ptr<Expression> ZeroWhenNull(std::unique_ptr<Expression> count) {
 }
 
 // A domain join's keys: the first is its NULL-safe hash key, the others meet NULL with
-// NULL and NaN with NaN, as that key does.
-void NullSafeKeys(std::vector<std::unique_ptr<Expression>>& keys, const std::vector<TypeId>& types) {
-    if (types.size() != keys.size()) throw DatabaseException(sqlstate::kInternalError, "a domain join's keys and their types differ in number");
+// NULL as that key does.
+void NullSafeKeys(std::vector<std::unique_ptr<Expression>>& keys) {
     for (size_t i = 1; i < keys.size(); ++i) {
         auto& eq = static_cast<BinaryOp&>(*keys[i]);
-        keys[i] = NullSafeEqual(std::move(eq.left), std::move(eq.right), types[i]);
+        keys[i] = NullSafeEqual(std::move(eq.left), std::move(eq.right));
     }
 }
 
@@ -130,6 +129,8 @@ bool HoldsOrOrCase(const Expression* expr) {
             return true;
         case ExprType::SUBQUERY:
             return HoldsOrOrCase(static_cast<const SubqueryExpr*>(expr)->lhs.get());
+        case ExprType::WINDOW:
+            return AnyWindowPart(static_cast<const WindowCall&>(*expr), HoldsOrOrCase);
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -175,6 +176,9 @@ void Repoint(Expression* expr, const std::unordered_map<uint32_t, uint32_t>& to)
         case ExprType::SUBQUERY:
             Repoint(static_cast<SubqueryExpr*>(expr)->lhs.get(), to);
             return;
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { Repoint(part.get(), to); });
+            return;
         case ExprType::LITERAL:
         case ExprType::STAR:
             return;
@@ -213,6 +217,9 @@ void FillPlaceholders(std::unique_ptr<Expression>& expr, const std::unordered_ma
             FillPlaceholders(ce.else_clause, outputs);
             return;
         }
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { FillPlaceholders(part, outputs); });
+            return;
         case ExprType::AGGREGATE:
         case ExprType::SUBQUERY:
         case ExprType::LITERAL:
@@ -352,6 +359,10 @@ public:
                 Value(ce.else_clause, group_level);
                 return;
             }
+            case ExprType::WINDOW:
+                // A window works on the rows its level's outputs do, groups when there are any.
+                ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { Value(part, group_level); });
+                return;
             case ExprType::COLUMN_REF:
             case ExprType::LITERAL:
             case ExprType::STAR:
@@ -394,9 +405,8 @@ private:
         const bool in = sub.kind == Kind::IN || (sub.kind == Kind::ANY && sub.op == Op::EQ);
         const bool not_in = sub.kind == Kind::ALL && sub.op == Op::NEQ;
         if (!exists && !in && !not_in) return false;
-        // One group per outer row through the domain: its answer is a value, filtered as one.
-        const Correlation correlation = CorrelationOf(sub);
-        if (correlation.domain && correlation.shape == CorrelatedShape::AGGREGATED) return false;
+        // One group per outer row: its answer is a value, filtered as one.
+        if (CorrelationOf(sub).shape == CorrelatedShape::AGGREGATED) return false;
 
         Value(sub.lhs, group_level);
         SubqueryJoin join;
@@ -432,8 +442,7 @@ private:
 
     // A subquery as a value: a scalar, a mark, or the CASE an ordering ANY or ALL reads.
     std::unique_ptr<Expression> AsValue(SubqueryExpr& sub, bool group_level) {
-        const Correlation correlation = CorrelationOf(sub);
-        if (correlation.domain && correlation.shape == CorrelatedShape::AGGREGATED) return OneGroupValue(sub, group_level);
+        if (CorrelationOf(sub).shape == CorrelatedShape::AGGREGATED) return OneGroupValue(sub, group_level);
         SubqueryJoin join;
         join.group_level = group_level;
         const bool quantified = (sub.kind == Kind::ANY && sub.op != Op::EQ) || (sub.kind == Kind::ALL && sub.op != Op::NEQ);
@@ -505,7 +514,7 @@ private:
             on.push_back(std::move(key));
         }
 
-        if (pulled.domain) NullSafeKeys(on, pulled.key_types);
+        if (pulled.domain) NullSafeKeys(on);
         const size_t key_count = columns.size();
         columns.emplace_back("min_" + s.name, s.type, true);
         columns.emplace_back("max_" + s.name, s.type, true);
@@ -572,6 +581,7 @@ private:
 
         pulled.shape = correlation.shape;
         pulled.domain = correlation.domain;
+        pulled.splits_by_key = correlation.splits_by_key;
         pulled.exists = exists;
 
         SubqueryPlan planned = plan_(sub, exists, &pulled);
@@ -589,12 +599,12 @@ private:
     // The keys a join takes from its pulled terms; a domain join's made NULL-safe.
     static std::vector<std::unique_ptr<Expression>> TakeKeys(PulledTerms& pulled) {
         std::vector<std::unique_ptr<Expression>> keys = std::move(pulled.keys);
-        if (pulled.domain) NullSafeKeys(keys, pulled.key_types);
+        if (pulled.domain) NullSafeKeys(keys);
         return keys;
     }
 
-    // A subquery whose level is one group per outer row, through the domain: its row,
-    // when HAVING keeps it, is the aggregates of a table grouped by the outer values,
+    // A subquery whose level is one group per outer row: its row, when HAVING keeps it, is
+    // the aggregates of a table grouped by the keys, or by the domain's outer values, and
     // joined on them, counts reading 0 where no group matched. Each kind reads that row:
     //   scalar: CASE WHEN having THEN value END; EXISTS: having; x op ANY / ALL / IN:
     //   CASE WHEN having THEN x op value ELSE <ANY: 0, ALL: 1> END.
@@ -695,44 +705,12 @@ private:
         return true;
     }
 
-    // A correlated subquery as a value: a SINGLE join on the keys for a scalar (over a
-    // table grouped by the keys when it aggregates), a MARK for EXISTS and IN.
+    // A correlated subquery as a value: a SINGLE join on the keys for a scalar, a MARK for
+    // EXISTS and IN. One that aggregates to one group is OneGroupValue's.
     std::unique_ptr<Expression> CorrelatedValue(SubqueryExpr& sub, SubqueryJoin join, PulledTerms pulled) {
         std::vector<std::unique_ptr<Expression>> on = TakeKeys(pulled);
         if (sub.kind == Kind::SCALAR) {
             join.type = JoinType::SINGLE;
-            if (pulled.shape == CorrelatedShape::AGGREGATED) {
-                // CASE WHEN having THEN value END, over the aggregates after the keys.
-                join.derived = true;
-                join.on = Combine(std::move(on));
-                const std::vector<uint32_t> reads = OuterReads(join);
-                const Schema& outputs = join.plan->output_schema;
-                const size_t first = pulled.inner_ids.size();
-                std::unique_ptr<Expression> value = std::move(pulled.value);
-
-                if (pulled.having) {
-                    auto guarded = std::make_unique<CaseExpression>();
-                    guarded->when_clauses.emplace_back(std::move(pulled.having), std::move(value));
-                    value = std::move(guarded);
-                }
-
-                if (first == outputs.GetColumnCount()) {
-                    // HAVING with no aggregate: the value reads nothing of the join.
-                    join.result = next_id_++;
-                    Add(std::move(join), reads);
-                    return value;
-                }
-
-                join.result = outputs.GetColumn(static_cast<uint32_t>(first)).id;
-                const size_t index = Add(std::move(join), reads);
-                for (size_t c = first + 1; c < outputs.GetColumnCount(); ++c) {
-                    const uint32_t id = out_.joins[index].plan->output_schema.GetColumn(static_cast<uint32_t>(c)).id;
-                    out_.join_of[id] = index;
-                    ids_.via[id] = reads;
-                }
-                return value;
-            }
-
             for (auto& rest : pulled.residual) on.push_back(std::move(rest));
             join.on = Combine(std::move(on));
             const Column value = join.plan->output_schema.GetColumn(0);
@@ -823,9 +801,22 @@ private:
         return Binary(Op::EQ, std::move(x), Ref(s.name, s.id));
     }
 
+    // True when join's condition holds a window call, or reads the column of a join whose does.
+    bool ReadsWindow(const SubqueryJoin& join) const {
+        for (const Expression* on : {join.on.get(), join.mark_null_on.get()}) {
+            if (HoldsWindow(on)) return true;
+            for (const uint32_t id : ColumnIds(on)) {
+                const auto found = out_.join_of.find(id);
+                if (found != out_.join_of.end() && out_.joins[found->second].reads_window) return true;
+            }
+        }
+        return false;
+    }
+
     // Keeps join; its result column lands where the columns in reads are.
     size_t Add(SubqueryJoin join, std::vector<uint32_t> reads) {
         const size_t index = out_.joins.size();
+        join.reads_window = ReadsWindow(join);
         if (join.result != 0) {
             out_.join_of[join.result] = index;
             ids_.via[join.result] = std::move(reads);
@@ -875,15 +866,10 @@ bool IsCorrelationKey(const Expression& term) {
     return bin.op == Op::EQ && a != nullptr && b != nullptr && (a->outer_level == 0) != (b->outer_level == 0) && a->outer_level <= 1 && b->outer_level <= 1;
 }
 
-std::unique_ptr<Expression> NullSafeEqual(std::unique_ptr<Expression> left, std::unique_ptr<Expression> right, TypeId type) {
-    auto same = Binary(Op::AND, IsNull(left->Clone()), IsNull(right->Clone()));
-    // Only a double holds NaN, and x <> x is true for NaN alone.
-    if (type == TypeId::DECIMAL) {
-        auto nan = Binary(Op::AND, Binary(Op::NEQ, left->Clone(), left->Clone()), Binary(Op::NEQ, right->Clone(), right->Clone()));
-        same = Binary(Op::OR, std::move(same), std::move(nan));
-    }
+std::unique_ptr<Expression> NullSafeEqual(std::unique_ptr<Expression> left, std::unique_ptr<Expression> right) {
+    auto nulls = Binary(Op::AND, IsNull(left->Clone()), IsNull(right->Clone()));
     // The equality stays the OR's left, where a domain key's column is looked for.
-    return Binary(Op::OR, Binary(Op::EQ, std::move(left), std::move(right)), std::move(same));
+    return Binary(Op::OR, Binary(Op::EQ, std::move(left), std::move(right)), std::move(nulls));
 }
 
 void BringOut(Expression& term) {
@@ -911,6 +897,9 @@ void BringOut(Expression& term) {
         case ExprType::CASE:
         case ExprType::SUBQUERY:
             throw DatabaseException(sqlstate::kInternalError, "a pulled correlated term holds a CASE or a subquery");
+        case ExprType::WINDOW:
+            // Terms come from WHERE and ON, where no window may stand.
+            throw DatabaseException(sqlstate::kInternalError, "a pulled correlated term holds a window call");
         case ExprType::LITERAL:
         case ExprType::STAR:
             return;
@@ -952,13 +941,12 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
 
     const auto waits = [&] {
         out.refusal = "a subquery in an expression isn't supported yet";
-        out.by_equalities = false;
+        out.refusal_order = 1;
         return out;
     };
 
     const auto domain = [&] {
         out.domain = true;
-        out.by_equalities = false;
         return out;
     };
 
@@ -982,14 +970,20 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
     if (body.kind != QueryBody::Kind::SELECT || !query->order_by.empty()) return waits();
     const SelectStatement& select = *body.select;
 
-    const auto any_aggregate = [](const auto& items, const auto& expr_of) { return std::any_of(items.begin(), items.end(), [&](const auto& item) { return HasAggregate(expr_of(item)); }); };
-    const bool aggregates = select.having != nullptr || any_aggregate(select.select_list, [](const SelectItem& item) { return item.expr.get(); }) || any_aggregate(select.order_by, [](const OrderByItem& item) { return item.expr.get(); });
-    out.shape = !select.group_by.empty() ? CorrelatedShape::GROUPED : aggregates ? CorrelatedShape::AGGREGATED : CorrelatedShape::PLAIN;
+    out.shape = !select.group_by.empty() ? CorrelatedShape::GROUPED : IsGrouped(select) ? CorrelatedShape::AGGREGATED : CorrelatedShape::PLAIN;
     // One group's value and HAVING are worked out in the asking level, which can't plan a subquery inside them.
     if (out.shape == CorrelatedShape::AGGREGATED) {
         bool nested = HoldsSubquery(select.having.get());
         for (const SelectItem& item : select.select_list) nested = nested || HoldsSubquery(item.expr.get());
         if (nested) return waits();
+    }
+    // A window among one group's outputs would see every outer row's group. One in its ORDER BY
+    // sorts a single row, and EXISTS reads no output, so those change nothing.
+    const bool windows = std::any_of(select.select_list.begin(), select.select_list.end(), [](const SelectItem& item) { return HoldsWindow(item.expr.get()); });
+    if (out.shape == CorrelatedShape::AGGREGATED && windows && subquery.kind != Kind::EXISTS) {
+        out.refusal = "a window function in a correlated one-group subquery isn't supported yet";
+        out.refusal_order = 2;
+        return out;
     }
     if (!query->with.empty()) return domain();
 
@@ -1014,6 +1008,7 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
         }
     }
 
+    // An outer column in a WINDOW definition no call uses doesn't count: nothing computes it.
     const auto reads = [](const Expression* expr) { return expr != nullptr && ReadsOuter(*expr); };
     bool elsewhere = reads(select.having.get());
     for (const SelectItem& item : select.select_list) elsewhere = elsewhere || reads(item.expr.get());
@@ -1028,6 +1023,8 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
         (IsCorrelationKey(*term) ? keyed : residual) = true;
     }
     if (!keyed) return domain();
+    // A residual filters above the level, after its windows; below them only the domain join can.
+    if (residual && windows) return domain();
 
     // Its kind decides what a residual or an aggregate allows.
     const bool scalar = subquery.kind == Kind::SCALAR;
@@ -1045,6 +1042,8 @@ Correlation CorrelationOf(const SubqueryExpr& subquery) {
             if (!scalar || residual) return domain();
             break;
     }
+    // IN and EXISTS ask only whether a row matches, so a DISTINCT there changes nothing.
+    out.splits_by_key = out.shape != CorrelatedShape::PLAIN || windows || quantified || (scalar && select.distinct);
     return out;
 }
 
@@ -1081,6 +1080,9 @@ void ForEachSubquery(const Expression* expr, const std::function<void(const Subq
             ForEachSubquery(ce.else_clause.get(), visit);
             return;
         }
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) { ForEachSubquery(part.get(), visit); });
+            return;
         case ExprType::COLUMN_REF:
         case ExprType::LITERAL:
         case ExprType::STAR:
@@ -1091,7 +1093,11 @@ void ForEachSubquery(const Expression* expr, const std::function<void(const Subq
 void SimplifyExistsQuery(QueryStatement& query) {
     if (!query.order_by.empty() || query.limit || query.offset || query.body->kind != QueryBody::Kind::SELECT) return;
     SelectStatement& select = *query.body->select;
-    const bool aggregates = select.having != nullptr || std::any_of(select.select_list.begin(), select.select_list.end(), [](const SelectItem& item) { return HasAggregate(item.expr.get()); }) || std::any_of(select.order_by.begin(), select.order_by.end(), [](const OrderByItem& item) { return HasAggregate(item.expr.get()); });
+    bool aggregates = select.having != nullptr || std::any_of(select.select_list.begin(), select.select_list.end(), [](const SelectItem& item) { return HasAggregate(item.expr.get()); }) || std::any_of(select.order_by.begin(), select.order_by.end(), [](const OrderByItem& item) { return HasAggregate(item.expr.get()); });
+    // An aggregate in the WINDOW clause groups the query too, used or not.
+    for (const NamedWindow& window : select.windows) {
+        ForEachWindowKey(window.def, [&](const auto& key) { aggregates = aggregates || HasAggregate(key.get()); });
+    }
     if (aggregates || select.offset) return;
     if (select.limit) {
         const auto* lit = dynamic_cast<const Literal*>(select.limit.get());
@@ -1102,6 +1108,7 @@ void SimplifyExistsQuery(QueryStatement& query) {
     select.select_list.emplace_back();
     select.select_list.back().expr = Int(1);
     select.group_by.clear();
+    select.windows.clear();
     select.distinct = false;
     select.distinct_on.clear();
     select.order_by.clear();

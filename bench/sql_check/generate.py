@@ -1617,6 +1617,227 @@ def outer_joins_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[Out
     return q, sql_file.Case("query", q.sql, ordered=q.ordered)
 
 
+# The windows topic: one or two window calls over a keyed fixture table, a join of two or a
+# grouped query, some filtered on in a derived table, some inside a correlated subquery.
+# A window whose function ties could change also sorts by each item's unique id; the others
+# keep their ties about half the time. Every ordered block sorts by every output, by position.
+
+RANKS = ("rank", "dense_rank", "percent_rank", "cume_dist")  # what ties don't change
+PLACES = ("row_number", "ntile")
+VALUES_AT = ("lag", "lead", "first_value", "last_value", "nth_value")
+WINDOW_FUNCS = RANKS + PLACES + VALUES_AT + ("count", "sum", "avg", "min", "max")
+WINDOW_WEIGHTS = {"t": 14, "u": 10, "p": 8, "e": 1}  # tables whose id is unique
+POSITIVE = {"t": "k", "u": "k", "p": "grp"}  # a bucket count or distance: over 0, t's NULL twice
+WINDOW_DEFAULTS = {"int": ("0", "-1", "99"), "num": ("0.5", "-1"), "dbl": ("0.5", "-1"), "str": ("'none'",), "date": ("DATE '2024-01-01'",)}
+
+
+@dataclass(frozen=True)
+class WindowItem:
+    name: str  # how a column of it is qualified; empty for a bare one
+    table: Table
+
+    def column(self, column: str) -> str:
+        return f"{self.name}.{column}" if self.name else column
+
+
+@dataclass(frozen=True)
+class WindowQuery:
+    sql: str
+    ordered: bool
+    outputs: int  # the top level's columns, which an ordered block sorts by
+
+
+# A column of one of the items, with its SQL; of the kinds asked, or any.
+def _window_column(rng: random.Random, items: Sequence[WindowItem], kinds: Sequence[str] = ()) -> Tuple[str, str]:
+    found = [(item.column(c.name), _kind(c)) for item in items for c in item.table.columns if not kinds or _kind(c) in kinds]
+    return rng.choice(found)
+
+
+# A call's function and arguments, and whether rows tied in its window could change it.
+def _window_call(rng: random.Random, items: Sequence[WindowItem], func: str) -> Tuple[str, bool]:
+    if func in RANKS or func == "row_number":
+        return f"{func}()", func not in RANKS
+    
+    positive = [item.column(POSITIVE[item.table.name]) for item in items if item.table.name in POSITIVE]
+    count = str(rng.choice((1, 2, 3, 4)))
+    if positive and rng.random() < 0.2:
+        count = rng.choice(positive)
+        
+    if func == "ntile":
+        return f"ntile({count})", True
+    
+    if func in VALUES_AT:
+        value, kind = _window_column(rng, items)
+        if func in ("first_value", "last_value"):
+            return f"{func}({value})", True
+        if func == "nth_value":
+            return f"nth_value({value}, {count})", True
+        
+        roll = rng.random()
+        if roll < 0.35:
+            return f"{func}({value})", True
+        return f"{func}({value}, {count}" + (f", {rng.choice(WINDOW_DEFAULTS[kind])})" if roll < 0.75 else ")"), True
+
+    if func == "count" and rng.random() < 0.5:
+        return "count(*)", False
+    
+    value, kind = _window_column(rng, items, ("int", "num", "dbl") if func in ("sum", "avg") else ())
+    if kind == "int" and rng.random() < 0.2:
+        value += rng.choice((" + 1", " * 2"))
+    return f"{func}({value})", kind == "dbl" and func in ("sum", "avg")  # doubles add up in the window's order
+
+
+# A window: up to two partition keys, up to two sort keys, and each item's id when ties matter.
+def _window_def(rng: random.Random, items: Sequence[WindowItem], ties_matter: bool) -> Tuple[str, str]:
+    keys = [_window_column(rng, items)[0] for _ in range(rng.choice((0, 1, 1, 1, 2)))]
+    partition = "PARTITION BY " + ", ".join(dict.fromkeys(keys)) if keys else ""
+    sorts = [_window_column(rng, items)[0] for _ in range(rng.choice((0, 1, 1, 1, 2) if ties_matter else (0, 1, 1, 1, 1, 2)))]
+    
+    if ties_matter or (sorts and rng.random() < 0.4):
+        sorts += [item.column("id") for item in items]
+    order = "ORDER BY " + ", ".join(f"{key}{_direction(rng)}" for key in dict.fromkeys(sorts)) if sorts else ""
+    return partition, order
+
+
+# One or two calls as select items, and the WINDOW clause they need: a window of their own, a
+# named one, or one that adds an order to a named partition.
+def _window_calls(rng: random.Random, items: Sequence[WindowItem], funcs: Sequence[str] = WINDOW_FUNCS) -> Tuple[List[str], str]:
+    made = [_window_call(rng, items, rng.choice(funcs)) for _ in range(rng.choice((1, 1, 2)))]
+    partition, order = _window_def(rng, items, any(ties for _, ties in made))
+    body = " ".join(part for part in (partition, order) if part)
+    roll = rng.random()
+    
+    if len(made) == 2 and roll < 0.5:
+        own = " ".join(part for part in _window_def(rng, items, made[1][1]) if part)
+        return [f"{made[0][0]} OVER ({body})", f"{made[1][0]} OVER ({own})"], ""
+    if roll < 0.75:
+        return [f"{call} OVER ({body})" for call, _ in made], ""
+    if partition and order and roll < 0.88:
+        return [f"{call} OVER (w {order})" for call, _ in made], f" WINDOW w AS ({partition})"
+    return [f"{call} OVER w" for call, _ in made], f" WINDOW w AS ({body})"
+
+
+# The items' columns shown beside the calls: ids first, then one more now and then.
+def _window_shown(rng: random.Random, items: Sequence[WindowItem]) -> List[str]:
+    shown = [item.column("id") for item in items]
+    if rng.random() < 0.5:
+        shown.append(_window_column(rng, items)[0])
+    return list(dict.fromkeys(shown))
+
+
+def _window_table(rng: random.Random, schemas: Dict[str, Table]) -> Table:
+    return schemas[rng.choice([n for n, w in WINDOW_WEIGHTS.items() for _ in range(w)])]
+
+
+# A filter below the windows, a third of the time.
+def _window_where(rng: random.Random, item: WindowItem) -> str:
+    if rng.random() > 0.33:
+        return ""
+    column = rng.choice(_sub_columns(item.table))
+    return f" WHERE {item.column(column.name)} {rng.choice(('<>', '<=', '>=', '>'))} {_literal(rng, item.table, column)}"
+
+
+# ORDER BY every position, or none a fifth of the time.
+def _window_query(rng: random.Random, sql: str, outputs: int) -> WindowQuery:
+    order, ordered = _sub_order(rng, outputs)
+    return WindowQuery(sql + order, ordered, outputs)
+
+
+# Calls over one table; now and then read inside an expression.
+def _window_plain_case(rng: random.Random, schemas: Dict[str, Table]) -> WindowQuery:
+    item = WindowItem("", _window_table(rng, schemas))
+    calls, clause = _window_calls(rng, [item])
+    if rng.random() < 0.15:
+        calls[0] = f"CASE WHEN {calls[0]} IS NULL THEN 'gap' ELSE 'value' END"
+        
+    outs = _window_shown(rng, [item]) + calls
+    return _window_query(rng, f"SELECT {', '.join(outs)} FROM {item.table.name}{_window_where(rng, item)}{clause}", len(outs))
+
+
+# Calls over two keyed tables, joined on columns whose values meet; a LEFT join pads with NULLs.
+def _window_join_case(rng: random.Random, schemas: Dict[str, Table]) -> WindowQuery:
+    a, b = WindowItem("a", _window_table(rng, schemas)), WindowItem("b", schemas[rng.choice(("t", "u"))])
+    x, _ = _meeting(rng, a.table, b.table, "int")
+    
+    calls, clause = _window_calls(rng, [a, b])
+    outs = _window_shown(rng, [a, b]) + calls
+    
+    join = rng.choice(("JOIN", "LEFT JOIN"))
+    sql = f"SELECT {', '.join(outs)} FROM {a.table.name} a {join} {b.table.name} b ON a.{x} = b.{rng.choice(('id', 'k'))}{_window_where(rng, a)}{clause}"
+    return _window_query(rng, sql, len(outs))
+
+
+# Calls over groups, their windows reading the key and the aggregates; the key breaks ties.
+def _window_grouped_case(rng: random.Random, schemas: Dict[str, Table]) -> WindowQuery:
+    table = _window_table(rng, schemas)
+    key = rng.choice([c for c in _sub_columns(table) if c.name != "id"]).name
+    number = rng.choice(_sub_columns(table, "int")).name
+    measure = rng.choice(("count(*)", f"sum({number})", f"max({number})", f"count({number})"))
+    
+    call = rng.choice((
+        "rank()", "dense_rank()", "row_number()", "ntile(2)", "percent_rank()", "cume_dist()", f"sum({measure})", f"max({measure})", f"min({measure})", f"count({key})",
+        f"lag({measure})", f"lead({measure}, 1)", f"first_value({key})", f"last_value({measure})", f"nth_value({key}, 2)",
+    ))
+    
+    order = f"ORDER BY {rng.choice((measure, 'count(*)', key))}{_direction(rng)}, {key}{_direction(rng)}"
+    window = rng.choice((order, order, order, f"PARTITION BY count(*) {order}"))
+    where = _window_where(rng, WindowItem("", table))
+    return _window_query(rng, f"SELECT {key}, {measure}, {call} OVER ({window}) FROM {table.name}{where} GROUP BY {key}", 3)
+
+
+# A derived table's rows kept by a window's value: the first few of each partition.
+def _window_top_case(rng: random.Random, schemas: Dict[str, Table]) -> WindowQuery:
+    item = WindowItem("", _window_table(rng, schemas))
+    shown = _window_shown(rng, [item])
+    call, ties = _window_call(rng, [item], rng.choice(RANKS[:2] + ("row_number", "row_number", "count", "ntile", "lag", "percent_rank")))
+    if call.startswith("ntile"):
+        call = f"ntile({rng.choice((2, 3, 4))})"
+        
+    body = " ".join(part for part in _window_def(rng, [item], ties) if part)
+    keep = "x.c IS NOT NULL" if call.startswith("lag") else "x.c < 0.6" if call.startswith("percent") else rng.choice(("x.c <= 2", "x.c <= 3", "x.c = 1", "x.c > 1"))
+    sql = f"SELECT {', '.join(f'x.{name}' for name in shown)}, x.c FROM (SELECT {', '.join(shown)}, {call} OVER ({body}) AS c FROM {item.table.name}{_window_where(rng, item)}) x WHERE {keep}"
+    return _window_query(rng, sql, len(shown) + 1)
+
+
+# A window inside a subquery correlated to the outer item o: each outer row's window holds
+# only the rows that row matches. IN, a quantified comparison, or one value a DISTINCT leaves.
+def _window_correlated_case(rng: random.Random, schemas: Dict[str, Table]) -> WindowQuery:
+    outer = schemas[rng.choice(("t", "t", "u", "p"))]
+    inner = WindowItem("i", schemas[rng.choice(("t", "u", "u", "p"))])
+    where = _where_sql(_correlation(rng, inner.table, outer, "o"))
+    roll = rng.random()
+    
+    if roll < 0.35:
+        call = rng.choice(("count(*)", f"count({_window_column(rng, [inner])[0]})", f"sum({_window_column(rng, [inner], ('int', 'num'))[0]})", f"min({_window_column(rng, [inner])[0]})", f"max({_window_column(rng, [inner])[0]})", f"avg({_window_column(rng, [inner], ('int',))[0]})"))
+        term = f"(SELECT DISTINCT {call} OVER () FROM {inner.table.name} i{where})"
+    else:
+        call, ties = _window_call(rng, [inner], rng.choice(("rank", "dense_rank", "row_number", "row_number", "ntile", "count")))
+        if rng.random() < 0.25:
+            call, ties = f"{rng.choice(VALUES_AT[:4])}(i.{_meeting(rng, inner.table, outer, 'int')[0]})", True
+            
+        body = " ".join(part for part in _window_def(rng, [inner], ties) if part)
+        column = _outer_column(rng, outer, ("int",)).name
+        how = rng.choice(("IN", "IN", "NOT IN", f"{rng.choice(SUB_OPS)} {rng.choice(QUANTIFIED)}"))
+        term = f"o.{column} {how} (SELECT {call} OVER ({body}) FROM {inner.table.name} i{where})"
+        
+        if rng.random() < 0.4:
+            shown = _window_shown(rng, [WindowItem("o", outer)])
+            return _window_query(rng, f"SELECT {', '.join(shown)} FROM {outer.name} o WHERE {term}", len(shown))
+    return _window_query(rng, f"SELECT o.id, {term} FROM {outer.name} o", 2)
+
+
+WINDOW_SHAPES: Tuple[Tuple[Callable[[random.Random, Dict[str, Table]], WindowQuery], int], ...] = (
+    (_window_plain_case, 34), (_window_join_case, 14), (_window_grouped_case, 14), (_window_top_case, 18), (_window_correlated_case, 20),
+)
+
+
+# One windows block: a query, ordered when it sorts.
+def windows_case(rng: random.Random, schemas: Dict[str, Table]) -> Tuple[WindowQuery, "sql_file.Case"]:
+    make = rng.choices([s for s, _ in WINDOW_SHAPES], weights=[w for _, w in WINDOW_SHAPES])[0]
+    q = make(rng, schemas)
+    return q, sql_file.Case("query", q.sql, ordered=q.ordered)
+
+
 # Each topic gives one (query, unrecorded case) per call from its generator.
 TOPICS: Dict[str, Callable[[random.Random, Dict[str, Table]], Tuple[object, "sql_file.Case"]]] = {
     "names": names_case,
@@ -1624,6 +1845,7 @@ TOPICS: Dict[str, Callable[[random.Random, Dict[str, Table]], Tuple[object, "sql
     "queries": queries_case,
     "subqueries": subqueries_case,
     "outer_joins": outer_joins_case,
+    "windows": windows_case,
 }
 
 

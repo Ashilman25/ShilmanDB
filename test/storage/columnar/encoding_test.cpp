@@ -507,7 +507,7 @@ TEST(EncodingTest, MinMaxSkipsNulls) {
     EXPECT_TRUE(SameValues(Decode(EncodeChunk(all_null), all_null.Type()), all_null));
 }
 
-// Value's <= and >= match NaN, so a chunk holding one must never be skipped.
+// A NaN is above every number, so a chunk holding one must never be skipped by its numbers.
 TEST(EncodingTest, NaNMeansNoMinMax) {
     ColumnVector with_nan(ColumnType::Double());
     for (double x : {10.0, 20.0, std::nan("")}) with_nan.AppendDouble(x);

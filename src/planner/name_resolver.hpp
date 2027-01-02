@@ -51,6 +51,9 @@ using MakeScopeItem = std::function<ScopeItem(size_t slot, const std::vector<Sco
 // Ties every column name in stmt to one scope item's column, as Postgres does.
 // ORDER BY, GROUP BY and DISTINCT ON positions and aliases name select outputs instead.
 // LIMIT and OFFSET must be able to be bigints and read no column.
+// Each window call holds its whole definition after, named by nothing; stmt.windows keeps
+// the ones no call uses, and window_groups says whether one of those holds an aggregate.
+// With a window in the select list every output has an alias after: its OutputNames name.
 void ResolveNames(SelectStatement& stmt, const std::vector<ScopeItem>& scope);
 
 // The same, making each FROM item as Postgres reaches it, so its errors come in
@@ -68,14 +71,30 @@ std::vector<ScopeItem> ResolveNames(SelectStatement& stmt, const MakeScopeItem& 
 // each row's length once it's read, as Postgres does.
 void ResolveValues(std::vector<std::vector<std::unique_ptr<Expression>>>& rows, const std::vector<ScopeItem>& outer, const EnclosingLevels& enclosing = {}, const PlanSubquery& plan_subquery = {});
 
-// An unaliased select item's output name: count_star, sum_<col>, a column's name, or expr.
+// An unaliased select item's output name: count_star, sum_<col>, a column's name, a window
+// function's, or expr. An aggregate over a window is named as the plain one.
 [[nodiscard]] std::string DeriveColumnName(const Expression* expr);
 
 // The output names the planner gives a resolved select list: each alias, else the derived
 [[nodiscard]] std::vector<std::string> OutputNames(const std::vector<SelectItem>& select_list);
 
 // True when an aggregate sits anywhere in expr; only agg(DISTINCT x) when distinct_only.
-[[nodiscard]] bool HasAggregate(const Expression* expr, bool distinct_only = false);
+// A window call isn't one, but its arguments may hold one, and its keys, unless window_keys is off.
+[[nodiscard]] bool HasAggregate(const Expression* expr, bool distinct_only = false, bool window_keys = true);
+
+// True when a resolved SELECT works on groups: it has a GROUP BY, a HAVING or an aggregate
+// anywhere in its outputs, its sort and DISTINCT ON keys, or its windows, used or not.
+[[nodiscard]] bool IsGrouped(const SelectStatement& stmt);
+
+// The type of a value function (lag, first_value, ...) from its arguments' types: its value's,
+// widened by lag's or lead's default. An untyped one (a NULL, a string) takes the other's.
+template <typename Type, typename Widen>
+[[nodiscard]] Type WindowValueType(const std::vector<Type>& args, Type untyped, const Widen& widen) {
+    const Type value = args.empty() ? untyped : args[0];
+    const Type otherwise = args.size() < 3 ? untyped : args[2];
+    if (value == untyped) return otherwise;
+    return otherwise == untyped ? value : widen(value, otherwise);
+}
 
 // SameExpression for pointers: both missing, or both there and the same.
 [[nodiscard]] bool ExpressionEquals(const Expression* a, const Expression* b);

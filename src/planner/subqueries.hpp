@@ -40,8 +40,8 @@ struct PulledTerms {
     // Correlated any other way: the subquery's level joins the distinct outer values
     // (the domain) in as a FROM item, and the keys are outer column = domain column.
     bool domain{false};
-    std::vector<TypeId> key_types;  // a domain join's keys' types, one per key
     bool exists{false};        // asked for by EXISTS: only whether it has a row matters
+    bool splits_by_key{false};  // as in Correlation. Its level alone knows its keys' types, so it turns domain on itself
     double domain_rows{1.0};   // how many outer values, as the asking level estimates them
     uint32_t buffer_id{0};     // the buffer the asking level's rows go into, set by the subquery's level
 };
@@ -55,6 +55,7 @@ struct SubqueryJoin {
     std::unique_ptr<Expression> mark_null_on;  // a MARK join's NULL condition; set only by a correlated IN (later), null for now
     bool null_aware{false};                    // IN's and NOT IN's NULL rules: a NULL on either side may decide
     bool group_level{false};                   // works on the group rows, above the aggregate
+    bool reads_window{false};                  // its condition reads a window call's value: it goes above the window nodes
     uint32_t result{0};                        // what the level reads: the value, the mark, or a filter's marker
     double rows{0.0};                          // the subquery's row estimate
     int slot{-1};                              // a keyed SEMI or ANTI from WHERE: its slot in the join search
@@ -92,8 +93,11 @@ struct Correlation {
     bool correlated{false};
     CorrelatedShape shape{CorrelatedShape::PLAIN};
     std::string refusal;  // empty when it plans
-    bool by_equalities{true};  // false: it needs the domain join
-    bool domain{false};        // planned through the domain join
+    int refusal_order{0};  // of a level's refused subqueries, the first with the least is named
+    bool domain{false};    // planned through the domain join
+    // By equalities, but its rows are grouped, picked or partitioned by the keys' inner
+    // columns: a key where one outer value equals several of those needs the domain join too.
+    bool splits_by_key{false};
 };
 
 // Reads a resolved subquery: correlated by equalities, through the domain join, or
@@ -110,9 +114,9 @@ struct Correlation {
 // True for `inner column = outer column`, either way round, at a subquery's own level.
 [[nodiscard]] bool IsCorrelationKey(const Expression& term);
 
-// l = r OR (l IS NULL AND r IS NULL), and OR (l <> l AND r <> r) when type can hold a
-// NaN: a domain value meets itself, NULL and NaN included, as a NULL-safe key does.
-[[nodiscard]] std::unique_ptr<Expression> NullSafeEqual(std::unique_ptr<Expression> left, std::unique_ptr<Expression> right, TypeId type);
+// l = r OR (l IS NULL AND r IS NULL): a domain value meets itself, NULL included, as a
+// NULL-safe key does.
+[[nodiscard]] std::unique_ptr<Expression> NullSafeEqual(std::unique_ptr<Expression> left, std::unique_ptr<Expression> right);
 
 // Marks every outer column in a pulled term as the asking level's own.
 void BringOut(Expression& term);
@@ -125,8 +129,9 @@ void FinishPull(PulledTerms& pulled, const Schema& outputs);
 // inside a subquery's query.
 void ForEachSubquery(const Expression* expr, const std::function<void(const SubqueryExpr&)>& visit);
 
-// Drops what EXISTS never reads, as Postgres does: the select list, GROUP BY, DISTINCT,
-// ORDER BY and a positive LIMIT, unless an aggregate, HAVING or OFFSET decides the rows.
+// Drops what EXISTS never reads: the select list, GROUP BY, WINDOW, DISTINCT, ORDER BY and a
+// positive LIMIT, unless an aggregate, HAVING or OFFSET decides the rows. Postgres still runs
+// the window calls among them; I don't, since their values can't change the answer.
 void SimplifyExistsQuery(QueryStatement& query);
 
 // Turns each subquery of a resolved level, its left operand's first, into a join.

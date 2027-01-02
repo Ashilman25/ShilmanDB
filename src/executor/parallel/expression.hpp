@@ -4,6 +4,7 @@
 #include "parser/ast.hpp"
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace shilmandb::parallel {
@@ -60,6 +61,9 @@ public:
 
     // A bare column's own batch vector, read in place; nullptr for computed expressions.
     [[nodiscard]] virtual const Vector* Direct(const Batch&) const { return nullptr; }
+
+    // The slot a bare column reads; none for computed expressions.
+    [[nodiscard]] virtual std::optional<uint32_t> Slot() const { return std::nullopt; }
 };
 
 // One column of several layouts, read in one form as CASE types results.

@@ -1,0 +1,3603 @@
+# Doubles as Postgres orders them: by value, -0 with 0, every NaN equal to every other
+# and above infinity. Each kind of query that compares two doubles asks here.
+tables doubles
+
+# Every pair, by a nested loop: the six comparisons, then their negations.
+
+query o every pair, the six as values
+SELECT a.id, b.id, a.f = b.f, a.f <> b.f, a.f < b.f, a.f <= b.f, a.f > b.f, a.f >= b.f
+FROM x a CROSS JOIN x b ORDER BY a.id, b.id
+---- 8
+1|1|1|0|0|1|0|1
+1|2|0|1|1|1|0|0
+1|3|0|1|1|1|0|0
+1|4|0|1|1|1|0|0
+1|5|0|1|1|1|0|0
+1|6|0|1|1|1|0|0
+1|7|0|1|1|1|0|0
+1|8|0|1|1|1|0|0
+1|9|\N|\N|\N|\N|\N|\N
+1|10|0|1|1|1|0|0
+1|11|\N|\N|\N|\N|\N|\N
+1|12|0|1|1|1|0|0
+1|13|0|1|1|1|0|0
+1|14|0|1|1|1|0|0
+2|1|0|1|0|0|1|1
+2|2|1|0|0|1|0|1
+2|3|0|1|1|1|0|0
+2|4|0|1|1|1|0|0
+2|5|0|1|1|1|0|0
+2|6|0|1|1|1|0|0
+2|7|0|1|1|1|0|0
+2|8|0|1|1|1|0|0
+2|9|\N|\N|\N|\N|\N|\N
+2|10|0|1|1|1|0|0
+2|11|\N|\N|\N|\N|\N|\N
+2|12|0|1|1|1|0|0
+2|13|0|1|1|1|0|0
+2|14|0|1|1|1|0|0
+3|1|0|1|0|0|1|1
+3|2|0|1|0|0|1|1
+3|3|1|0|0|1|0|1
+3|4|1|0|0|1|0|1
+3|5|0|1|1|1|0|0
+3|6|0|1|1|1|0|0
+3|7|0|1|1|1|0|0
+3|8|0|1|1|1|0|0
+3|9|\N|\N|\N|\N|\N|\N
+3|10|0|1|1|1|0|0
+3|11|\N|\N|\N|\N|\N|\N
+3|12|0|1|1|1|0|0
+3|13|0|1|1|1|0|0
+3|14|0|1|1|1|0|0
+4|1|0|1|0|0|1|1
+4|2|0|1|0|0|1|1
+4|3|1|0|0|1|0|1
+4|4|1|0|0|1|0|1
+4|5|0|1|1|1|0|0
+4|6|0|1|1|1|0|0
+4|7|0|1|1|1|0|0
+4|8|0|1|1|1|0|0
+4|9|\N|\N|\N|\N|\N|\N
+4|10|0|1|1|1|0|0
+4|11|\N|\N|\N|\N|\N|\N
+4|12|0|1|1|1|0|0
+4|13|0|1|1|1|0|0
+4|14|0|1|1|1|0|0
+5|1|0|1|0|0|1|1
+5|2|0|1|0|0|1|1
+5|3|0|1|0|0|1|1
+5|4|0|1|0|0|1|1
+5|5|1|0|0|1|0|1
+5|6|0|1|1|1|0|0
+5|7|0|1|1|1|0|0
+5|8|0|1|1|1|0|0
+5|9|\N|\N|\N|\N|\N|\N
+5|10|0|1|1|1|0|0
+5|11|\N|\N|\N|\N|\N|\N
+5|12|1|0|0|1|0|1
+5|13|0|1|1|1|0|0
+5|14|0|1|1|1|0|0
+6|1|0|1|0|0|1|1
+6|2|0|1|0|0|1|1
+6|3|0|1|0|0|1|1
+6|4|0|1|0|0|1|1
+6|5|0|1|0|0|1|1
+6|6|1|0|0|1|0|1
+6|7|0|1|1|1|0|0
+6|8|0|1|1|1|0|0
+6|9|\N|\N|\N|\N|\N|\N
+6|10|0|1|1|1|0|0
+6|11|\N|\N|\N|\N|\N|\N
+6|12|0|1|0|0|1|1
+6|13|0|1|0|0|1|1
+6|14|0|1|1|1|0|0
+7|1|0|1|0|0|1|1
+7|2|0|1|0|0|1|1
+7|3|0|1|0|0|1|1
+7|4|0|1|0|0|1|1
+7|5|0|1|0|0|1|1
+7|6|0|1|0|0|1|1
+7|7|1|0|0|1|0|1
+7|8|1|0|0|1|0|1
+7|9|\N|\N|\N|\N|\N|\N
+7|10|1|0|0|1|0|1
+7|11|\N|\N|\N|\N|\N|\N
+7|12|0|1|0|0|1|1
+7|13|0|1|0|0|1|1
+7|14|1|0|0|1|0|1
+8|1|0|1|0|0|1|1
+8|2|0|1|0|0|1|1
+8|3|0|1|0|0|1|1
+8|4|0|1|0|0|1|1
+8|5|0|1|0|0|1|1
+8|6|0|1|0|0|1|1
+8|7|1|0|0|1|0|1
+8|8|1|0|0|1|0|1
+8|9|\N|\N|\N|\N|\N|\N
+8|10|1|0|0|1|0|1
+8|11|\N|\N|\N|\N|\N|\N
+8|12|0|1|0|0|1|1
+8|13|0|1|0|0|1|1
+8|14|1|0|0|1|0|1
+9|1|\N|\N|\N|\N|\N|\N
+9|2|\N|\N|\N|\N|\N|\N
+9|3|\N|\N|\N|\N|\N|\N
+9|4|\N|\N|\N|\N|\N|\N
+9|5|\N|\N|\N|\N|\N|\N
+9|6|\N|\N|\N|\N|\N|\N
+9|7|\N|\N|\N|\N|\N|\N
+9|8|\N|\N|\N|\N|\N|\N
+9|9|\N|\N|\N|\N|\N|\N
+9|10|\N|\N|\N|\N|\N|\N
+9|11|\N|\N|\N|\N|\N|\N
+9|12|\N|\N|\N|\N|\N|\N
+9|13|\N|\N|\N|\N|\N|\N
+9|14|\N|\N|\N|\N|\N|\N
+10|1|0|1|0|0|1|1
+10|2|0|1|0|0|1|1
+10|3|0|1|0|0|1|1
+10|4|0|1|0|0|1|1
+10|5|0|1|0|0|1|1
+10|6|0|1|0|0|1|1
+10|7|1|0|0|1|0|1
+10|8|1|0|0|1|0|1
+10|9|\N|\N|\N|\N|\N|\N
+10|10|1|0|0|1|0|1
+10|11|\N|\N|\N|\N|\N|\N
+10|12|0|1|0|0|1|1
+10|13|0|1|0|0|1|1
+10|14|1|0|0|1|0|1
+11|1|\N|\N|\N|\N|\N|\N
+11|2|\N|\N|\N|\N|\N|\N
+11|3|\N|\N|\N|\N|\N|\N
+11|4|\N|\N|\N|\N|\N|\N
+11|5|\N|\N|\N|\N|\N|\N
+11|6|\N|\N|\N|\N|\N|\N
+11|7|\N|\N|\N|\N|\N|\N
+11|8|\N|\N|\N|\N|\N|\N
+11|9|\N|\N|\N|\N|\N|\N
+11|10|\N|\N|\N|\N|\N|\N
+11|11|\N|\N|\N|\N|\N|\N
+11|12|\N|\N|\N|\N|\N|\N
+11|13|\N|\N|\N|\N|\N|\N
+11|14|\N|\N|\N|\N|\N|\N
+12|1|0|1|0|0|1|1
+12|2|0|1|0|0|1|1
+12|3|0|1|0|0|1|1
+12|4|0|1|0|0|1|1
+12|5|1|0|0|1|0|1
+12|6|0|1|1|1|0|0
+12|7|0|1|1|1|0|0
+12|8|0|1|1|1|0|0
+12|9|\N|\N|\N|\N|\N|\N
+12|10|0|1|1|1|0|0
+12|11|\N|\N|\N|\N|\N|\N
+12|12|1|0|0|1|0|1
+12|13|0|1|1|1|0|0
+12|14|0|1|1|1|0|0
+13|1|0|1|0|0|1|1
+13|2|0|1|0|0|1|1
+13|3|0|1|0|0|1|1
+13|4|0|1|0|0|1|1
+13|5|0|1|0|0|1|1
+13|6|0|1|1|1|0|0
+13|7|0|1|1|1|0|0
+13|8|0|1|1|1|0|0
+13|9|\N|\N|\N|\N|\N|\N
+13|10|0|1|1|1|0|0
+13|11|\N|\N|\N|\N|\N|\N
+13|12|0|1|0|0|1|1
+13|13|1|0|0|1|0|1
+13|14|0|1|1|1|0|0
+14|1|0|1|0|0|1|1
+14|2|0|1|0|0|1|1
+14|3|0|1|0|0|1|1
+14|4|0|1|0|0|1|1
+14|5|0|1|0|0|1|1
+14|6|0|1|0|0|1|1
+14|7|1|0|0|1|0|1
+14|8|1|0|0|1|0|1
+14|9|\N|\N|\N|\N|\N|\N
+14|10|1|0|0|1|0|1
+14|11|\N|\N|\N|\N|\N|\N
+14|12|0|1|0|0|1|1
+14|13|0|1|0|0|1|1
+14|14|1|0|0|1|0|1
+
+query o every pair, negated
+SELECT a.id, b.id, NOT a.f = b.f, NOT a.f <> b.f, NOT a.f < b.f, NOT a.f <= b.f, NOT a.f > b.f, NOT a.f >= b.f
+FROM x a CROSS JOIN x b ORDER BY a.id, b.id
+---- 8
+1|1|0|1|1|0|1|0
+1|2|1|0|0|0|1|1
+1|3|1|0|0|0|1|1
+1|4|1|0|0|0|1|1
+1|5|1|0|0|0|1|1
+1|6|1|0|0|0|1|1
+1|7|1|0|0|0|1|1
+1|8|1|0|0|0|1|1
+1|9|\N|\N|\N|\N|\N|\N
+1|10|1|0|0|0|1|1
+1|11|\N|\N|\N|\N|\N|\N
+1|12|1|0|0|0|1|1
+1|13|1|0|0|0|1|1
+1|14|1|0|0|0|1|1
+2|1|1|0|1|1|0|0
+2|2|0|1|1|0|1|0
+2|3|1|0|0|0|1|1
+2|4|1|0|0|0|1|1
+2|5|1|0|0|0|1|1
+2|6|1|0|0|0|1|1
+2|7|1|0|0|0|1|1
+2|8|1|0|0|0|1|1
+2|9|\N|\N|\N|\N|\N|\N
+2|10|1|0|0|0|1|1
+2|11|\N|\N|\N|\N|\N|\N
+2|12|1|0|0|0|1|1
+2|13|1|0|0|0|1|1
+2|14|1|0|0|0|1|1
+3|1|1|0|1|1|0|0
+3|2|1|0|1|1|0|0
+3|3|0|1|1|0|1|0
+3|4|0|1|1|0|1|0
+3|5|1|0|0|0|1|1
+3|6|1|0|0|0|1|1
+3|7|1|0|0|0|1|1
+3|8|1|0|0|0|1|1
+3|9|\N|\N|\N|\N|\N|\N
+3|10|1|0|0|0|1|1
+3|11|\N|\N|\N|\N|\N|\N
+3|12|1|0|0|0|1|1
+3|13|1|0|0|0|1|1
+3|14|1|0|0|0|1|1
+4|1|1|0|1|1|0|0
+4|2|1|0|1|1|0|0
+4|3|0|1|1|0|1|0
+4|4|0|1|1|0|1|0
+4|5|1|0|0|0|1|1
+4|6|1|0|0|0|1|1
+4|7|1|0|0|0|1|1
+4|8|1|0|0|0|1|1
+4|9|\N|\N|\N|\N|\N|\N
+4|10|1|0|0|0|1|1
+4|11|\N|\N|\N|\N|\N|\N
+4|12|1|0|0|0|1|1
+4|13|1|0|0|0|1|1
+4|14|1|0|0|0|1|1
+5|1|1|0|1|1|0|0
+5|2|1|0|1|1|0|0
+5|3|1|0|1|1|0|0
+5|4|1|0|1|1|0|0
+5|5|0|1|1|0|1|0
+5|6|1|0|0|0|1|1
+5|7|1|0|0|0|1|1
+5|8|1|0|0|0|1|1
+5|9|\N|\N|\N|\N|\N|\N
+5|10|1|0|0|0|1|1
+5|11|\N|\N|\N|\N|\N|\N
+5|12|0|1|1|0|1|0
+5|13|1|0|0|0|1|1
+5|14|1|0|0|0|1|1
+6|1|1|0|1|1|0|0
+6|2|1|0|1|1|0|0
+6|3|1|0|1|1|0|0
+6|4|1|0|1|1|0|0
+6|5|1|0|1|1|0|0
+6|6|0|1|1|0|1|0
+6|7|1|0|0|0|1|1
+6|8|1|0|0|0|1|1
+6|9|\N|\N|\N|\N|\N|\N
+6|10|1|0|0|0|1|1
+6|11|\N|\N|\N|\N|\N|\N
+6|12|1|0|1|1|0|0
+6|13|1|0|1|1|0|0
+6|14|1|0|0|0|1|1
+7|1|1|0|1|1|0|0
+7|2|1|0|1|1|0|0
+7|3|1|0|1|1|0|0
+7|4|1|0|1|1|0|0
+7|5|1|0|1|1|0|0
+7|6|1|0|1|1|0|0
+7|7|0|1|1|0|1|0
+7|8|0|1|1|0|1|0
+7|9|\N|\N|\N|\N|\N|\N
+7|10|0|1|1|0|1|0
+7|11|\N|\N|\N|\N|\N|\N
+7|12|1|0|1|1|0|0
+7|13|1|0|1|1|0|0
+7|14|0|1|1|0|1|0
+8|1|1|0|1|1|0|0
+8|2|1|0|1|1|0|0
+8|3|1|0|1|1|0|0
+8|4|1|0|1|1|0|0
+8|5|1|0|1|1|0|0
+8|6|1|0|1|1|0|0
+8|7|0|1|1|0|1|0
+8|8|0|1|1|0|1|0
+8|9|\N|\N|\N|\N|\N|\N
+8|10|0|1|1|0|1|0
+8|11|\N|\N|\N|\N|\N|\N
+8|12|1|0|1|1|0|0
+8|13|1|0|1|1|0|0
+8|14|0|1|1|0|1|0
+9|1|\N|\N|\N|\N|\N|\N
+9|2|\N|\N|\N|\N|\N|\N
+9|3|\N|\N|\N|\N|\N|\N
+9|4|\N|\N|\N|\N|\N|\N
+9|5|\N|\N|\N|\N|\N|\N
+9|6|\N|\N|\N|\N|\N|\N
+9|7|\N|\N|\N|\N|\N|\N
+9|8|\N|\N|\N|\N|\N|\N
+9|9|\N|\N|\N|\N|\N|\N
+9|10|\N|\N|\N|\N|\N|\N
+9|11|\N|\N|\N|\N|\N|\N
+9|12|\N|\N|\N|\N|\N|\N
+9|13|\N|\N|\N|\N|\N|\N
+9|14|\N|\N|\N|\N|\N|\N
+10|1|1|0|1|1|0|0
+10|2|1|0|1|1|0|0
+10|3|1|0|1|1|0|0
+10|4|1|0|1|1|0|0
+10|5|1|0|1|1|0|0
+10|6|1|0|1|1|0|0
+10|7|0|1|1|0|1|0
+10|8|0|1|1|0|1|0
+10|9|\N|\N|\N|\N|\N|\N
+10|10|0|1|1|0|1|0
+10|11|\N|\N|\N|\N|\N|\N
+10|12|1|0|1|1|0|0
+10|13|1|0|1|1|0|0
+10|14|0|1|1|0|1|0
+11|1|\N|\N|\N|\N|\N|\N
+11|2|\N|\N|\N|\N|\N|\N
+11|3|\N|\N|\N|\N|\N|\N
+11|4|\N|\N|\N|\N|\N|\N
+11|5|\N|\N|\N|\N|\N|\N
+11|6|\N|\N|\N|\N|\N|\N
+11|7|\N|\N|\N|\N|\N|\N
+11|8|\N|\N|\N|\N|\N|\N
+11|9|\N|\N|\N|\N|\N|\N
+11|10|\N|\N|\N|\N|\N|\N
+11|11|\N|\N|\N|\N|\N|\N
+11|12|\N|\N|\N|\N|\N|\N
+11|13|\N|\N|\N|\N|\N|\N
+11|14|\N|\N|\N|\N|\N|\N
+12|1|1|0|1|1|0|0
+12|2|1|0|1|1|0|0
+12|3|1|0|1|1|0|0
+12|4|1|0|1|1|0|0
+12|5|0|1|1|0|1|0
+12|6|1|0|0|0|1|1
+12|7|1|0|0|0|1|1
+12|8|1|0|0|0|1|1
+12|9|\N|\N|\N|\N|\N|\N
+12|10|1|0|0|0|1|1
+12|11|\N|\N|\N|\N|\N|\N
+12|12|0|1|1|0|1|0
+12|13|1|0|0|0|1|1
+12|14|1|0|0|0|1|1
+13|1|1|0|1|1|0|0
+13|2|1|0|1|1|0|0
+13|3|1|0|1|1|0|0
+13|4|1|0|1|1|0|0
+13|5|1|0|1|1|0|0
+13|6|1|0|0|0|1|1
+13|7|1|0|0|0|1|1
+13|8|1|0|0|0|1|1
+13|9|\N|\N|\N|\N|\N|\N
+13|10|1|0|0|0|1|1
+13|11|\N|\N|\N|\N|\N|\N
+13|12|1|0|1|1|0|0
+13|13|0|1|1|0|1|0
+13|14|1|0|0|0|1|1
+14|1|1|0|1|1|0|0
+14|2|1|0|1|1|0|0
+14|3|1|0|1|1|0|0
+14|4|1|0|1|1|0|0
+14|5|1|0|1|1|0|0
+14|6|1|0|1|1|0|0
+14|7|0|1|1|0|1|0
+14|8|0|1|1|0|1|0
+14|9|\N|\N|\N|\N|\N|\N
+14|10|0|1|1|0|1|0
+14|11|\N|\N|\N|\N|\N|\N
+14|12|1|0|1|1|0|0
+14|13|1|0|1|1|0|0
+14|14|0|1|1|0|1|0
+
+query u every pair kept by =
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE a.f = b.f
+---- 2
+10|1
+10|2
+10|8
+13|6
+14|1
+14|2
+14|8
+1|10
+2|7
+3|3
+4|3
+6|4
+7|1
+7|2
+7|8
+8|1
+8|2
+8|8
+
+query u every pair dropped by =
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE NOT (a.f = b.g)
+---- 2
+10|1
+10|10
+10|3
+10|6
+10|7
+10|8
+10|9
+12|10
+12|2
+12|3
+12|4
+12|5
+12|6
+12|7
+12|8
+12|9
+13|1
+13|10
+13|2
+13|3
+13|4
+13|5
+13|7
+13|8
+13|9
+14|1
+14|10
+14|3
+14|6
+14|7
+14|8
+14|9
+1|1
+1|10
+1|2
+1|3
+1|4
+1|5
+1|6
+1|8
+1|9
+2|1
+2|10
+2|2
+2|3
+2|4
+2|5
+2|6
+2|7
+2|8
+2|9
+3|1
+3|10
+3|2
+3|4
+3|5
+3|6
+3|7
+3|9
+4|1
+4|10
+4|2
+4|4
+4|5
+4|6
+4|7
+4|9
+5|10
+5|2
+5|3
+5|4
+5|5
+5|6
+5|7
+5|8
+5|9
+6|1
+6|2
+6|3
+6|4
+6|5
+6|6
+6|7
+6|8
+6|9
+7|1
+7|10
+7|3
+7|6
+7|7
+7|8
+7|9
+8|1
+8|10
+8|3
+8|6
+8|7
+8|8
+8|9
+
+query u every pair kept by <>
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE a.f <> b.f
+---- 2
+10|10
+10|3
+10|4
+10|6
+10|7
+10|9
+12|1
+12|10
+12|2
+12|3
+12|4
+12|6
+12|7
+12|8
+12|9
+13|1
+13|10
+13|2
+13|3
+13|4
+13|7
+13|8
+13|9
+14|10
+14|3
+14|4
+14|6
+14|7
+14|9
+1|1
+1|2
+1|3
+1|4
+1|6
+1|7
+1|8
+1|9
+2|1
+2|10
+2|2
+2|3
+2|4
+2|6
+2|8
+2|9
+3|1
+3|10
+3|2
+3|4
+3|6
+3|7
+3|8
+3|9
+4|1
+4|10
+4|2
+4|4
+4|6
+4|7
+4|8
+4|9
+5|1
+5|10
+5|2
+5|3
+5|4
+5|6
+5|7
+5|8
+5|9
+6|1
+6|10
+6|2
+6|3
+6|6
+6|7
+6|8
+6|9
+7|10
+7|3
+7|4
+7|6
+7|7
+7|9
+8|10
+8|3
+8|4
+8|6
+8|7
+8|9
+
+query u every pair dropped by <>
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE NOT (a.f <> b.g)
+---- 2
+10|2
+10|4
+10|5
+12|1
+13|6
+14|2
+14|4
+14|5
+1|7
+3|3
+3|8
+4|3
+4|8
+5|1
+6|10
+7|2
+7|4
+7|5
+8|2
+8|4
+8|5
+
+query u every pair kept by <
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE a.f < b.f
+---- 2
+12|1
+12|2
+12|4
+12|6
+12|8
+12|9
+13|1
+13|2
+13|4
+13|8
+1|1
+1|2
+1|3
+1|4
+1|6
+1|7
+1|8
+1|9
+2|1
+2|2
+2|3
+2|4
+2|6
+2|8
+2|9
+3|1
+3|2
+3|4
+3|6
+3|8
+3|9
+4|1
+4|2
+4|4
+4|6
+4|8
+4|9
+5|1
+5|2
+5|4
+5|6
+5|8
+5|9
+6|1
+6|2
+6|8
+
+query u every pair dropped by <
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE NOT (a.f < b.g)
+---- 2
+10|1
+10|10
+10|2
+10|3
+10|4
+10|5
+10|6
+10|7
+10|8
+10|9
+12|1
+12|3
+12|7
+12|8
+13|1
+13|3
+13|6
+13|7
+13|8
+13|9
+14|1
+14|10
+14|2
+14|3
+14|4
+14|5
+14|6
+14|7
+14|8
+14|9
+1|7
+2|7
+3|3
+3|7
+3|8
+4|3
+4|7
+4|8
+5|1
+5|3
+5|7
+5|8
+6|1
+6|10
+6|3
+6|6
+6|7
+6|8
+6|9
+7|1
+7|10
+7|2
+7|3
+7|4
+7|5
+7|6
+7|7
+7|8
+7|9
+8|1
+8|10
+8|2
+8|3
+8|4
+8|5
+8|6
+8|7
+8|8
+8|9
+
+query u every pair kept by <=
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE a.f <= b.f
+---- 2
+10|1
+10|2
+10|8
+12|1
+12|2
+12|4
+12|6
+12|8
+12|9
+13|1
+13|2
+13|4
+13|6
+13|8
+14|1
+14|2
+14|8
+1|1
+1|10
+1|2
+1|3
+1|4
+1|6
+1|7
+1|8
+1|9
+2|1
+2|2
+2|3
+2|4
+2|6
+2|7
+2|8
+2|9
+3|1
+3|2
+3|3
+3|4
+3|6
+3|8
+3|9
+4|1
+4|2
+4|3
+4|4
+4|6
+4|8
+4|9
+5|1
+5|2
+5|4
+5|6
+5|8
+5|9
+6|1
+6|2
+6|4
+6|8
+7|1
+7|2
+7|8
+8|1
+8|2
+8|8
+
+query u every pair dropped by <=
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE NOT (a.f <= b.g)
+---- 2
+10|1
+10|10
+10|3
+10|6
+10|7
+10|8
+10|9
+12|3
+12|7
+12|8
+13|1
+13|3
+13|7
+13|8
+13|9
+14|1
+14|10
+14|3
+14|6
+14|7
+14|8
+14|9
+2|7
+3|7
+4|7
+5|3
+5|7
+5|8
+6|1
+6|3
+6|6
+6|7
+6|8
+6|9
+7|1
+7|10
+7|3
+7|6
+7|7
+7|8
+7|9
+8|1
+8|10
+8|3
+8|6
+8|7
+8|8
+8|9
+
+query u every pair kept by >
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE a.f > b.f
+---- 2
+10|10
+10|3
+10|4
+10|6
+10|7
+10|9
+12|10
+12|3
+12|7
+13|10
+13|3
+13|7
+13|9
+14|10
+14|3
+14|4
+14|6
+14|7
+14|9
+2|10
+3|10
+3|7
+4|10
+4|7
+5|10
+5|3
+5|7
+6|10
+6|3
+6|6
+6|7
+6|9
+7|10
+7|3
+7|4
+7|6
+7|7
+7|9
+8|10
+8|3
+8|4
+8|6
+8|7
+8|9
+
+query u every pair dropped by >
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE NOT (a.f > b.g)
+---- 2
+10|2
+10|4
+10|5
+12|1
+12|10
+12|2
+12|4
+12|5
+12|6
+12|9
+13|10
+13|2
+13|4
+13|5
+13|6
+14|2
+14|4
+14|5
+1|1
+1|10
+1|2
+1|3
+1|4
+1|5
+1|6
+1|7
+1|8
+1|9
+2|1
+2|10
+2|2
+2|3
+2|4
+2|5
+2|6
+2|8
+2|9
+3|1
+3|10
+3|2
+3|3
+3|4
+3|5
+3|6
+3|8
+3|9
+4|1
+4|10
+4|2
+4|3
+4|4
+4|5
+4|6
+4|8
+4|9
+5|1
+5|10
+5|2
+5|4
+5|5
+5|6
+5|9
+6|10
+6|2
+6|4
+6|5
+7|2
+7|4
+7|5
+8|2
+8|4
+8|5
+
+query u every pair kept by >=
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE a.f >= b.f
+---- 2
+10|1
+10|10
+10|2
+10|3
+10|4
+10|6
+10|7
+10|8
+10|9
+12|10
+12|3
+12|7
+13|10
+13|3
+13|6
+13|7
+13|9
+14|1
+14|10
+14|2
+14|3
+14|4
+14|6
+14|7
+14|8
+14|9
+1|10
+2|10
+2|7
+3|10
+3|3
+3|7
+4|10
+4|3
+4|7
+5|10
+5|3
+5|7
+6|10
+6|3
+6|4
+6|6
+6|7
+6|9
+7|1
+7|10
+7|2
+7|3
+7|4
+7|6
+7|7
+7|8
+7|9
+8|1
+8|10
+8|2
+8|3
+8|4
+8|6
+8|7
+8|8
+8|9
+
+query u every pair dropped by >=
+SELECT a.id, b.id FROM x a CROSS JOIN y b WHERE NOT (a.f >= b.g)
+---- 2
+12|10
+12|2
+12|4
+12|5
+12|6
+12|9
+13|10
+13|2
+13|4
+13|5
+1|1
+1|10
+1|2
+1|3
+1|4
+1|5
+1|6
+1|8
+1|9
+2|1
+2|10
+2|2
+2|3
+2|4
+2|5
+2|6
+2|8
+2|9
+3|1
+3|10
+3|2
+3|4
+3|5
+3|6
+3|9
+4|1
+4|10
+4|2
+4|4
+4|5
+4|6
+4|9
+5|10
+5|2
+5|4
+5|5
+5|6
+5|9
+6|2
+6|4
+6|5
+
+# One table: two columns, a column with itself, and with values.
+
+query u two columns =
+SELECT id FROM x WHERE f = g
+---- 1
+13
+14
+3
+4
+5
+7
+
+query u a column = itself
+SELECT id FROM x WHERE f = f
+---- 1
+1
+10
+12
+13
+14
+2
+3
+4
+5
+6
+7
+8
+
+query u f = 1.5
+SELECT id FROM x WHERE f = 1.5
+---- 1
+12
+5
+
+query u 1.5 = f
+SELECT id FROM x WHERE 1.5 = f
+---- 1
+12
+5
+
+query u NOT f = 0
+SELECT id FROM x WHERE NOT f = 0
+---- 1
+1
+10
+12
+13
+14
+2
+5
+6
+7
+8
+
+query u a NaN worked out = f
+SELECT id FROM x WHERE f - f = g AND id IN (1, 5, 6, 7, 8)
+---- 1
+6
+7
+
+query u an INTEGER = a double
+SELECT id FROM x WHERE k = f
+---- 1
+13
+
+query u a NUMERIC = a double
+SELECT id FROM y WHERE m = f
+---- 1
+3
+6
+7
+9
+
+query u two columns <>
+SELECT id FROM x WHERE f <> g
+---- 1
+1
+10
+12
+2
+6
+8
+
+query u a column <> itself
+SELECT id FROM x WHERE f <> f
+---- 1
+
+query u f <> 1.5
+SELECT id FROM x WHERE f <> 1.5
+---- 1
+1
+10
+13
+14
+2
+3
+4
+6
+7
+8
+
+query u 1.5 <> f
+SELECT id FROM x WHERE 1.5 <> f
+---- 1
+1
+10
+13
+14
+2
+3
+4
+6
+7
+8
+
+query u NOT f <> 0
+SELECT id FROM x WHERE NOT f <> 0
+---- 1
+3
+4
+
+query u a NaN worked out <> f
+SELECT id FROM x WHERE f - f <> g AND id IN (1, 5, 6, 7, 8)
+---- 1
+1
+5
+8
+
+query u an INTEGER <> a double
+SELECT id FROM x WHERE k <> f
+---- 1
+1
+10
+12
+14
+2
+3
+4
+6
+7
+8
+
+query u a NUMERIC <> a double
+SELECT id FROM y WHERE m <> f
+---- 1
+1
+10
+2
+4
+8
+
+query u two columns <
+SELECT id FROM x WHERE f < g
+---- 1
+1
+2
+6
+
+query u a column < itself
+SELECT id FROM x WHERE f < f
+---- 1
+
+query u f < 1.5
+SELECT id FROM x WHERE f < 1.5
+---- 1
+1
+2
+3
+4
+
+query u 1.5 < f
+SELECT id FROM x WHERE 1.5 < f
+---- 1
+10
+13
+14
+6
+7
+8
+
+query u NOT f < 0
+SELECT id FROM x WHERE NOT f < 0
+---- 1
+10
+12
+13
+14
+3
+4
+5
+6
+7
+8
+
+query u a NaN worked out < f
+SELECT id FROM x WHERE f - f < g AND id IN (1, 5, 6, 7, 8)
+---- 1
+5
+
+query u an INTEGER < a double
+SELECT id FROM x WHERE k < f
+---- 1
+10
+14
+6
+7
+8
+
+query u a NUMERIC < a double
+SELECT id FROM y WHERE m < f
+---- 1
+1
+2
+4
+8
+
+query u two columns <=
+SELECT id FROM x WHERE f <= g
+---- 1
+1
+13
+14
+2
+3
+4
+5
+6
+7
+
+query u a column <= itself
+SELECT id FROM x WHERE f <= f
+---- 1
+1
+10
+12
+13
+14
+2
+3
+4
+5
+6
+7
+8
+
+query u f <= 1.5
+SELECT id FROM x WHERE f <= 1.5
+---- 1
+1
+12
+2
+3
+4
+5
+
+query u 1.5 <= f
+SELECT id FROM x WHERE 1.5 <= f
+---- 1
+10
+12
+13
+14
+5
+6
+7
+8
+
+query u NOT f <= 0
+SELECT id FROM x WHERE NOT f <= 0
+---- 1
+10
+12
+13
+14
+5
+6
+7
+8
+
+query u a NaN worked out <= f
+SELECT id FROM x WHERE f - f <= g AND id IN (1, 5, 6, 7, 8)
+---- 1
+5
+6
+7
+
+query u an INTEGER <= a double
+SELECT id FROM x WHERE k <= f
+---- 1
+10
+13
+14
+6
+7
+8
+
+query u a NUMERIC <= a double
+SELECT id FROM y WHERE m <= f
+---- 1
+1
+2
+3
+4
+6
+7
+8
+9
+
+query u two columns >
+SELECT id FROM x WHERE f > g
+---- 1
+10
+12
+8
+
+query u a column > itself
+SELECT id FROM x WHERE f > f
+---- 1
+
+query u f > 1.5
+SELECT id FROM x WHERE f > 1.5
+---- 1
+10
+13
+14
+6
+7
+8
+
+query u 1.5 > f
+SELECT id FROM x WHERE 1.5 > f
+---- 1
+1
+2
+3
+4
+
+query u NOT f > 0
+SELECT id FROM x WHERE NOT f > 0
+---- 1
+1
+2
+3
+4
+
+query u a NaN worked out > f
+SELECT id FROM x WHERE f - f > g AND id IN (1, 5, 6, 7, 8)
+---- 1
+1
+8
+
+query u an INTEGER > a double
+SELECT id FROM x WHERE k > f
+---- 1
+1
+12
+2
+3
+4
+
+query u a NUMERIC > a double
+SELECT id FROM y WHERE m > f
+---- 1
+10
+
+query u two columns >=
+SELECT id FROM x WHERE f >= g
+---- 1
+10
+12
+13
+14
+3
+4
+5
+7
+8
+
+query u a column >= itself
+SELECT id FROM x WHERE f >= f
+---- 1
+1
+10
+12
+13
+14
+2
+3
+4
+5
+6
+7
+8
+
+query u f >= 1.5
+SELECT id FROM x WHERE f >= 1.5
+---- 1
+10
+12
+13
+14
+5
+6
+7
+8
+
+query u 1.5 >= f
+SELECT id FROM x WHERE 1.5 >= f
+---- 1
+1
+12
+2
+3
+4
+5
+
+query u NOT f >= 0
+SELECT id FROM x WHERE NOT f >= 0
+---- 1
+1
+2
+
+query u a NaN worked out >= f
+SELECT id FROM x WHERE f - f >= g AND id IN (1, 5, 6, 7, 8)
+---- 1
+1
+6
+7
+8
+
+query u an INTEGER >= a double
+SELECT id FROM x WHERE k >= f
+---- 1
+1
+12
+13
+2
+3
+4
+
+query u a NUMERIC >= a double
+SELECT id FROM y WHERE m >= f
+---- 1
+10
+3
+6
+7
+9
+
+query o BETWEEN
+SELECT id, f BETWEEN 0 AND 1.5, f NOT BETWEEN 0 AND 1.5, f BETWEEN g AND f, 7 BETWEEN g AND f, f BETWEEN 2 AND g FROM x ORDER BY id
+---- 6
+1|0|1|0|0|0
+2|0|1|0|0|0
+3|1|0|1|0|0
+4|1|0|1|0|0
+5|1|0|1|0|0
+6|0|1|0|0|1
+7|0|1|1|0|1
+8|0|1|1|0|0
+9|\N|\N|\N|0|\N
+10|0|1|1|1|0
+11|\N|\N|\N|\N|\N
+12|1|0|1|0|0
+13|0|1|1|1|1
+14|0|1|1|0|1
+
+query u BETWEEN filters
+SELECT id FROM x WHERE f BETWEEN -2 AND 8
+---- 1
+12
+13
+2
+3
+4
+5
+
+query u NOT BETWEEN filters
+SELECT id FROM x WHERE f NOT BETWEEN -2 AND 8
+---- 1
+1
+10
+14
+6
+7
+8
+
+query o IN
+SELECT id, f IN (1.5, 0, 7), f NOT IN (1.5, 0, 7), f IN (1.5, NULL), f NOT IN (1.5, NULL), f IN (g, 0), f NOT IN (g, k) FROM x ORDER BY id
+---- 7
+1|0|1|\N|\N|0|1
+2|0|1|\N|\N|0|1
+3|1|0|\N|\N|1|0
+4|1|0|\N|\N|1|0
+5|1|0|1|0|1|0
+6|0|1|\N|\N|0|1
+7|0|1|\N|\N|1|0
+8|0|1|\N|\N|0|1
+9|\N|\N|\N|\N|\N|\N
+10|0|1|\N|\N|0|1
+11|\N|\N|\N|\N|\N|\N
+12|1|0|1|0|0|1
+13|1|0|\N|\N|1|0
+14|0|1|\N|\N|1|0
+
+query u NOT IN filters
+SELECT id FROM x WHERE f NOT IN (1.5, 0, 7)
+---- 1
+1
+10
+14
+2
+6
+7
+8
+
+query o CASE
+SELECT id, CASE WHEN f > g THEN 'above' WHEN f = g THEN 'same' WHEN f < g THEN 'below' ELSE 'none' END FROM x ORDER BY id
+---- 2
+1|below
+2|below
+3|same
+4|same
+5|same
+6|below
+7|same
+8|above
+9|none
+10|above
+11|none
+12|above
+13|same
+14|same
+
+query u OR and AND
+SELECT id FROM x WHERE (f > 7 OR g < 0) AND NOT (f = g)
+---- 1
+10
+12
+6
+8
+
+# Joins: on the hash key, a second key, the residual, and with no key.
+
+query u inner
+SELECT x.id, y.id FROM x JOIN y ON x.f = y.f
+---- 2
+10|1
+10|2
+10|8
+13|6
+14|1
+14|2
+14|8
+1|10
+2|7
+3|3
+4|3
+6|4
+7|1
+7|2
+7|8
+8|1
+8|2
+8|8
+
+query u inner, NOT NULL keys
+SELECT x.id, y.id FROM x JOIN y ON x.g = y.g
+---- 2
+10|1
+11|3
+11|8
+13|6
+14|2
+14|4
+14|5
+1|3
+1|8
+2|2
+2|4
+2|5
+3|3
+3|8
+4|3
+4|8
+5|1
+6|2
+6|4
+6|5
+7|2
+7|4
+7|5
+8|10
+9|2
+9|4
+9|5
+
+query u LEFT
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.f = y.f
+---- 2
+10|1
+10|2
+10|8
+11|\N
+12|\N
+13|6
+14|1
+14|2
+14|8
+1|10
+2|7
+3|3
+4|3
+5|\N
+6|4
+7|1
+7|2
+7|8
+8|1
+8|2
+8|8
+9|\N
+
+query u RIGHT
+SELECT x.id, y.id FROM x RIGHT JOIN y ON x.f = y.f
+---- 2
+10|1
+10|2
+10|8
+13|6
+14|1
+14|2
+14|8
+1|10
+2|7
+3|3
+4|3
+6|4
+7|1
+7|2
+7|8
+8|1
+8|2
+8|8
+\N|5
+\N|9
+
+query u FULL
+SELECT x.id, y.id FROM x FULL JOIN y ON x.f = y.f
+---- 2
+10|1
+10|2
+10|8
+11|\N
+12|\N
+13|6
+14|1
+14|2
+14|8
+1|10
+2|7
+3|3
+4|3
+5|\N
+6|4
+7|1
+7|2
+7|8
+8|1
+8|2
+8|8
+9|\N
+\N|5
+\N|9
+
+query u LEFT, NOT NULL keys
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.g = y.g
+---- 2
+10|1
+11|3
+11|8
+12|\N
+13|6
+14|2
+14|4
+14|5
+1|3
+1|8
+2|2
+2|4
+2|5
+3|3
+3|8
+4|3
+4|8
+5|1
+6|2
+6|4
+6|5
+7|2
+7|4
+7|5
+8|10
+9|2
+9|4
+9|5
+
+query u FULL, NOT NULL keys
+SELECT x.id, y.id FROM x FULL JOIN y ON x.g = y.g
+---- 2
+10|1
+11|3
+11|8
+12|\N
+13|6
+14|2
+14|4
+14|5
+1|3
+1|8
+2|2
+2|4
+2|5
+3|3
+3|8
+4|3
+4|8
+5|1
+6|2
+6|4
+6|5
+7|2
+7|4
+7|5
+8|10
+9|2
+9|4
+9|5
+\N|7
+\N|9
+
+query u USING
+SELECT f, x.id, y.id FROM x JOIN y USING (f)
+---- 3
+-0.0000000000000000|3|3
+-1.5000000000000000|2|7
+-inf|1|10
+0.0000000000000000|4|3
+7.0000000000000000|13|6
+inf|6|4
+nan|10|1
+nan|10|2
+nan|10|8
+nan|14|1
+nan|14|2
+nan|14|8
+nan|7|1
+nan|7|2
+nan|7|8
+nan|8|1
+nan|8|2
+nan|8|8
+
+query u FULL with USING
+SELECT f, x.id, y.id FROM x FULL JOIN y USING (f)
+---- 3
+-0.0000000000000000|3|3
+-1.5000000000000000|2|7
+-inf|1|10
+0.0000000000000000|4|3
+1.5000000000000000|12|\N
+1.5000000000000000|5|\N
+2.5000000000000000|\N|9
+7.0000000000000000|13|6
+\N|11|\N
+\N|9|\N
+\N|\N|5
+inf|6|4
+nan|10|1
+nan|10|2
+nan|10|8
+nan|14|1
+nan|14|2
+nan|14|8
+nan|7|1
+nan|7|2
+nan|7|8
+nan|8|1
+nan|8|2
+nan|8|8
+
+query u NATURAL over f
+SELECT a.i, b.j, f FROM (SELECT id AS i, f FROM x) a NATURAL JOIN (SELECT id AS j, f FROM y) b
+---- 3
+10|1|nan
+10|2|nan
+10|8|nan
+13|6|7.0000000000000000
+14|1|nan
+14|2|nan
+14|8|nan
+1|10|-inf
+2|7|-1.5000000000000000
+3|3|-0.0000000000000000
+4|3|0.0000000000000000
+6|4|inf
+7|1|nan
+7|2|nan
+7|8|nan
+8|1|nan
+8|2|nan
+8|8|nan
+
+query u two double keys
+SELECT x.id, y.id FROM x JOIN y ON x.f = y.f AND x.g = y.g
+---- 2
+10|1
+13|6
+14|2
+3|3
+4|3
+6|4
+7|2
+
+query u a second key
+SELECT x.id, y.id FROM x JOIN y ON x.k = y.k AND x.f = y.f
+---- 2
+14|1
+14|8
+6|4
+
+query u a second key, LEFT
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.k = y.k AND x.f = y.f
+---- 2
+10|\N
+11|\N
+12|\N
+13|\N
+14|1
+14|8
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+6|4
+7|\N
+8|\N
+9|\N
+
+query u a second key, FULL
+SELECT x.id, y.id FROM x FULL JOIN y ON x.k = y.k AND x.f = y.f
+---- 2
+10|\N
+11|\N
+12|\N
+13|\N
+14|1
+14|8
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+6|4
+7|\N
+8|\N
+9|\N
+\N|10
+\N|2
+\N|3
+\N|5
+\N|6
+\N|7
+\N|9
+
+query u a residual <>
+SELECT x.id, y.id FROM x JOIN y ON x.k = y.k AND x.f <> y.f
+---- 2
+10|6
+12|6
+1|1
+1|8
+2|1
+2|8
+3|2
+3|9
+4|2
+4|9
+6|3
+7|3
+7|4
+8|10
+
+query u a residual <>, LEFT
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.f = y.f AND x.g <> y.g
+---- 2
+10|2
+10|8
+11|\N
+12|\N
+13|\N
+14|1
+14|8
+1|10
+2|7
+3|\N
+4|\N
+5|\N
+6|\N
+7|1
+7|8
+8|1
+8|2
+8|8
+9|\N
+
+query u a residual <
+SELECT x.id, y.id FROM x JOIN y ON x.k = y.k AND x.f < y.f
+---- 2
+12|6
+1|1
+1|8
+2|1
+2|8
+3|2
+3|9
+4|2
+4|9
+
+query u a residual <, LEFT
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.f = y.f AND x.g < y.g
+---- 2
+10|2
+11|\N
+12|\N
+13|\N
+14|\N
+1|10
+2|\N
+3|\N
+4|\N
+5|\N
+6|\N
+7|\N
+8|2
+9|\N
+
+query u a residual <=
+SELECT x.id, y.id FROM x JOIN y ON x.k = y.k AND x.f <= y.f
+---- 2
+12|6
+14|1
+14|8
+1|1
+1|8
+2|1
+2|8
+3|2
+3|9
+4|2
+4|9
+6|4
+
+query u a residual <=, LEFT
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.f = y.f AND x.g <= y.g
+---- 2
+10|1
+10|2
+11|\N
+12|\N
+13|6
+14|2
+1|10
+2|\N
+3|3
+4|3
+5|\N
+6|4
+7|2
+8|2
+9|\N
+
+query u a residual >
+SELECT x.id, y.id FROM x JOIN y ON x.k = y.k AND x.f > y.f
+---- 2
+10|6
+6|3
+7|3
+7|4
+8|10
+
+query u a residual >, LEFT
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.f = y.f AND x.g > y.g
+---- 2
+10|8
+11|\N
+12|\N
+13|\N
+14|1
+14|8
+1|\N
+2|7
+3|\N
+4|\N
+5|\N
+6|\N
+7|1
+7|8
+8|1
+8|8
+9|\N
+
+query u a residual >=
+SELECT x.id, y.id FROM x JOIN y ON x.k = y.k AND x.f >= y.f
+---- 2
+10|6
+14|1
+14|8
+6|3
+6|4
+7|3
+7|4
+8|10
+
+query u a residual >=, LEFT
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.f = y.f AND x.g >= y.g
+---- 2
+10|1
+10|8
+11|\N
+12|\N
+13|6
+14|1
+14|2
+14|8
+1|\N
+2|7
+3|3
+4|3
+5|\N
+6|4
+7|1
+7|2
+7|8
+8|1
+8|8
+9|\N
+
+query u no key
+SELECT x.id, y.id FROM x JOIN y ON x.f >= y.f AND x.g <= y.g
+---- 2
+10|1
+10|10
+10|2
+10|4
+10|6
+10|9
+12|10
+12|3
+13|10
+13|6
+14|2
+14|4
+1|10
+3|10
+3|3
+4|10
+4|3
+5|10
+6|4
+7|2
+7|4
+8|10
+8|2
+8|4
+
+query u no key, LEFT
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.f > y.f AND x.g < y.g
+---- 2
+10|10
+10|4
+10|6
+10|9
+11|\N
+12|10
+12|3
+13|10
+14|\N
+1|\N
+2|\N
+3|10
+4|10
+5|10
+6|\N
+7|\N
+8|4
+9|\N
+
+query u an equality no hash join takes
+SELECT x.id, y.id FROM x JOIN y ON x.f + 0 = y.f + 0
+---- 2
+10|1
+10|2
+10|8
+13|6
+14|1
+14|2
+14|8
+1|10
+2|7
+3|3
+4|3
+6|4
+7|1
+7|2
+7|8
+8|1
+8|2
+8|8
+
+query u a NUMERIC key
+SELECT x.id, y.id FROM x JOIN y ON x.f = y.m
+---- 2
+12|1
+13|4
+13|6
+2|2
+2|7
+3|3
+4|3
+5|1
+
+query u an INTEGER key
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.k = y.f
+---- 2
+10|\N
+11|\N
+12|\N
+13|6
+14|\N
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+
+query u three tables
+SELECT a.id, b.id, c.id FROM x a JOIN y b ON a.f = b.f JOIN x c ON c.g = b.g AND c.f >= a.f
+---- 3
+10|1|10
+10|2|14
+10|2|7
+13|6|13
+14|1|10
+14|2|14
+14|2|7
+1|10|8
+3|3|3
+3|3|4
+4|3|3
+4|3|4
+6|4|14
+6|4|6
+6|4|7
+7|1|10
+7|2|14
+7|2|7
+8|1|10
+8|2|14
+8|2|7
+
+query u WHERE makes an outer join inner
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.k = y.k WHERE y.f >= x.f
+---- 2
+12|6
+14|1
+14|8
+1|1
+1|8
+2|1
+2|8
+3|2
+3|9
+4|2
+4|9
+6|4
+
+# Subqueries.
+
+query u IN
+SELECT id FROM x WHERE f IN (SELECT f FROM y)
+---- 1
+1
+10
+13
+14
+2
+3
+4
+6
+7
+8
+
+query u NOT IN
+SELECT id FROM x WHERE f NOT IN (SELECT f FROM y WHERE f IS NOT NULL)
+---- 1
+12
+5
+
+query u NOT IN over a NULL
+SELECT id FROM x WHERE f NOT IN (SELECT f FROM y)
+---- 1
+
+query u NOT IN, NOT NULL both sides
+SELECT id FROM x WHERE g NOT IN (SELECT g FROM y)
+---- 1
+12
+
+query o IN as a value
+SELECT id, f IN (SELECT f FROM y), f IN (SELECT g FROM y), g IN (SELECT f FROM y WHERE id > 2) FROM x ORDER BY id
+---- 4
+1|1|1|1
+2|1|0|1
+3|1|1|1
+4|1|1|1
+5|\N|1|\N
+6|1|1|1
+7|1|1|1
+8|1|1|1
+9|\N|\N|1
+10|1|1|\N
+11|\N|\N|1
+12|\N|1|1
+13|1|1|1
+14|1|1|1
+
+query u EXISTS
+SELECT id FROM x WHERE EXISTS (SELECT 1 FROM y WHERE y.f = x.f)
+---- 1
+1
+10
+13
+14
+2
+3
+4
+6
+7
+8
+
+query u NOT EXISTS
+SELECT id FROM x WHERE NOT EXISTS (SELECT 1 FROM y WHERE y.f = x.f)
+---- 1
+11
+12
+5
+9
+
+query u EXISTS without a key
+SELECT id FROM x WHERE EXISTS (SELECT 1 FROM y WHERE y.f < x.f AND y.g > x.g)
+---- 1
+10
+12
+13
+3
+4
+5
+8
+
+query o EXISTS as a value
+SELECT id, EXISTS (SELECT 1 FROM y WHERE y.f = x.f AND y.g >= x.g) FROM x ORDER BY id
+---- 2
+1|1
+2|0
+3|1
+4|1
+5|0
+6|1
+7|1
+8|1
+9|0
+10|1
+11|0
+12|0
+13|1
+14|1
+
+query o = ANY
+SELECT id, f = ANY (SELECT f FROM y), f = ANY (SELECT g FROM y), g = ANY (SELECT f FROM y WHERE id IN (1, 2, 8)), g = ANY (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|1|1|0|0
+2|1|0|1|0
+3|1|1|0|0
+4|1|1|0|0
+5|\N|1|0|0
+6|1|1|1|0
+7|1|1|1|0
+8|1|1|0|0
+9|\N|\N|1|0
+10|1|1|0|0
+11|\N|\N|0|0
+12|\N|1|0|0
+13|1|1|0|0
+14|1|1|1|0
+
+query o <> ANY
+SELECT id, f <> ANY (SELECT f FROM y), f <> ANY (SELECT g FROM y), g <> ANY (SELECT f FROM y WHERE id IN (1, 2, 8)), g <> ANY (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|1|1|1|0
+2|1|1|0|0
+3|1|1|1|0
+4|1|1|1|0
+5|1|1|1|0
+6|1|1|0|0
+7|1|1|0|0
+8|1|1|1|0
+9|\N|\N|0|0
+10|1|1|1|0
+11|\N|\N|1|0
+12|1|1|1|0
+13|1|1|1|0
+14|1|1|0|0
+
+query o < ANY
+SELECT id, f < ANY (SELECT f FROM y), f < ANY (SELECT g FROM y), g < ANY (SELECT f FROM y WHERE id IN (1, 2, 8)), g < ANY (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|1|1|1|0
+2|1|1|0|0
+3|1|1|1|0
+4|1|1|1|0
+5|1|1|1|0
+6|1|1|0|0
+7|\N|0|0|0
+8|\N|0|1|0
+9|\N|\N|0|0
+10|\N|0|1|0
+11|\N|\N|1|0
+12|1|1|1|0
+13|1|1|1|0
+14|\N|0|0|0
+
+query o <= ANY
+SELECT id, f <= ANY (SELECT f FROM y), f <= ANY (SELECT g FROM y), g <= ANY (SELECT f FROM y WHERE id IN (1, 2, 8)), g <= ANY (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|1|1|1|0
+2|1|1|1|0
+3|1|1|1|0
+4|1|1|1|0
+5|1|1|1|0
+6|1|1|1|0
+7|1|1|1|0
+8|1|1|1|0
+9|\N|\N|1|0
+10|1|1|1|0
+11|\N|\N|1|0
+12|1|1|1|0
+13|1|1|1|0
+14|1|1|1|0
+
+query o > ANY
+SELECT id, f > ANY (SELECT f FROM y), f > ANY (SELECT g FROM y), g > ANY (SELECT f FROM y WHERE id IN (1, 2, 8)), g > ANY (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|\N|0|0|0
+2|1|1|0|0
+3|1|1|0|0
+4|1|1|0|0
+5|1|1|0|0
+6|1|1|0|0
+7|1|1|0|0
+8|1|1|0|0
+9|\N|\N|0|0
+10|1|1|0|0
+11|\N|\N|0|0
+12|1|1|0|0
+13|1|1|0|0
+14|1|1|0|0
+
+query o >= ANY
+SELECT id, f >= ANY (SELECT f FROM y), f >= ANY (SELECT g FROM y), g >= ANY (SELECT f FROM y WHERE id IN (1, 2, 8)), g >= ANY (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|1|1|0|0
+2|1|1|1|0
+3|1|1|0|0
+4|1|1|0|0
+5|1|1|0|0
+6|1|1|1|0
+7|1|1|1|0
+8|1|1|0|0
+9|\N|\N|1|0
+10|1|1|0|0
+11|\N|\N|0|0
+12|1|1|0|0
+13|1|1|0|0
+14|1|1|1|0
+
+query o = ALL
+SELECT id, f = ALL (SELECT f FROM y), f = ALL (SELECT g FROM y), g = ALL (SELECT f FROM y WHERE id IN (1, 2, 8)), g = ALL (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|0|0|0|1
+2|0|0|1|1
+3|0|0|0|1
+4|0|0|0|1
+5|0|0|0|1
+6|0|0|1|1
+7|0|0|1|1
+8|0|0|0|1
+9|\N|\N|1|1
+10|0|0|0|1
+11|\N|\N|0|1
+12|0|0|0|1
+13|0|0|0|1
+14|0|0|1|1
+
+query o <> ALL
+SELECT id, f <> ALL (SELECT f FROM y), f <> ALL (SELECT g FROM y), g <> ALL (SELECT f FROM y WHERE id IN (1, 2, 8)), g <> ALL (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|0|0|1|1
+2|0|1|0|1
+3|0|0|1|1
+4|0|0|1|1
+5|\N|0|1|1
+6|0|0|0|1
+7|0|0|0|1
+8|0|0|1|1
+9|\N|\N|0|1
+10|0|0|1|1
+11|\N|\N|1|1
+12|\N|0|1|1
+13|0|0|1|1
+14|0|0|0|1
+
+query o < ALL
+SELECT id, f < ALL (SELECT f FROM y), f < ALL (SELECT g FROM y), g < ALL (SELECT f FROM y WHERE id IN (1, 2, 8)), g < ALL (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|0|0|1|1
+2|0|0|0|1
+3|0|0|1|1
+4|0|0|1|1
+5|0|0|1|1
+6|0|0|0|1
+7|0|0|0|1
+8|0|0|1|1
+9|\N|\N|0|1
+10|0|0|1|1
+11|\N|\N|1|1
+12|0|0|1|1
+13|0|0|1|1
+14|0|0|0|1
+
+query o <= ALL
+SELECT id, f <= ALL (SELECT f FROM y), f <= ALL (SELECT g FROM y), g <= ALL (SELECT f FROM y WHERE id IN (1, 2, 8)), g <= ALL (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|\N|1|1|1
+2|0|0|1|1
+3|0|0|1|1
+4|0|0|1|1
+5|0|0|1|1
+6|0|0|1|1
+7|0|0|1|1
+8|0|0|1|1
+9|\N|\N|1|1
+10|0|0|1|1
+11|\N|\N|1|1
+12|0|0|1|1
+13|0|0|1|1
+14|0|0|1|1
+
+query o > ALL
+SELECT id, f > ALL (SELECT f FROM y), f > ALL (SELECT g FROM y), g > ALL (SELECT f FROM y WHERE id IN (1, 2, 8)), g > ALL (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|0|0|0|1
+2|0|0|0|1
+3|0|0|0|1
+4|0|0|0|1
+5|0|0|0|1
+6|0|0|0|1
+7|0|0|0|1
+8|0|0|0|1
+9|\N|\N|0|1
+10|0|0|0|1
+11|\N|\N|0|1
+12|0|0|0|1
+13|0|0|0|1
+14|0|0|0|1
+
+query o >= ALL
+SELECT id, f >= ALL (SELECT f FROM y), f >= ALL (SELECT g FROM y), g >= ALL (SELECT f FROM y WHERE id IN (1, 2, 8)), g >= ALL (SELECT f FROM y WHERE id > 20)
+FROM x ORDER BY id
+---- 5
+1|0|0|0|1
+2|0|0|1|1
+3|0|0|0|1
+4|0|0|0|1
+5|0|0|0|1
+6|0|0|1|1
+7|\N|1|1|1
+8|\N|1|0|1
+9|\N|\N|1|1
+10|\N|1|0|1
+11|\N|\N|0|1
+12|0|0|0|1
+13|0|0|0|1
+14|\N|1|1|1
+
+query u ANY and ALL filter
+SELECT id FROM x WHERE f > ANY (SELECT g FROM y) AND f <= ALL (SELECT f FROM y WHERE id IN (1, 8))
+---- 1
+10
+12
+13
+14
+2
+3
+4
+5
+6
+7
+8
+
+query o correlated ANY and ALL
+SELECT id, f >= ALL (SELECT y.f FROM y WHERE y.k = x.k), f < ANY (SELECT y.g FROM y WHERE y.k = x.k) FROM x ORDER BY id
+---- 3
+1|0|1
+2|0|1
+3|0|1
+4|0|1
+5|1|0
+6|1|1
+7|1|0
+8|\N|0
+9|\N|\N
+10|1|0
+11|1|0
+12|0|1
+13|1|0
+14|1|0
+
+query o a correlated count
+SELECT id, (SELECT count(*) FROM y WHERE y.f = x.f), (SELECT max(y.id) FROM y WHERE y.f = x.f AND y.g = x.g) FROM x ORDER BY id
+---- 3
+1|1|\N
+2|1|\N
+3|1|3
+4|1|3
+5|0|\N
+6|1|4
+7|3|2
+8|3|\N
+9|0|\N
+10|3|1
+11|0|\N
+12|0|\N
+13|1|6
+14|3|2
+
+query o a correlated count, no key
+SELECT id, (SELECT count(*) FROM y WHERE y.f <= x.f), (SELECT count(*) FROM y WHERE y.f > x.g) FROM x ORDER BY id
+---- 3
+1|1|6
+2|2|0
+3|3|6
+4|3|6
+5|3|6
+6|6|0
+7|9|0
+8|9|3
+9|0|0
+10|9|6
+11|0|6
+12|3|7
+13|5|4
+14|9|0
+
+query o a correlated scalar
+SELECT id, (SELECT y.id FROM y WHERE y.g = x.g AND y.id IN (2, 3, 7)) FROM x ORDER BY 1
+---- 2
+1|3
+2|2
+3|3
+4|3
+5|\N
+6|2
+7|2
+8|\N
+9|2
+10|\N
+11|3
+12|\N
+13|\N
+14|2
+
+query o two outer doubles, no key
+SELECT id, (SELECT count(*) FROM y WHERE y.f <> x.f OR y.g > x.g) FROM x ORDER BY id
+---- 2
+1|10
+2|8
+3|9
+4|9
+5|10
+6|8
+7|6
+8|8
+9|0
+10|8
+11|7
+12|10
+13|9
+14|6
+
+query u an uncorrelated scalar
+SELECT id FROM x WHERE f = (SELECT max(f) FROM y)
+---- 1
+10
+14
+7
+8
+
+query o a correlated window
+SELECT id, 1 IN (SELECT rank() OVER (ORDER BY y.g) + y.id - 1 FROM y WHERE y.f = x.f) FROM x ORDER BY id
+---- 2
+1|0
+2|0
+3|0
+4|0
+5|0
+6|0
+7|0
+8|0
+9|0
+10|0
+11|0
+12|0
+13|0
+14|0
+
+# Groups, DISTINCT, set operations, order and windows.
+
+query u GROUP BY
+SELECT f, count(*), min(id), max(id) FROM x GROUP BY f
+---- 4
+-0.0000000000000000|2|3|4
+-1.5000000000000000|1|2|2
+-inf|1|1|1
+1.5000000000000000|2|5|12
+7.0000000000000000|1|13|13
+\N|2|9|11
+inf|1|6|6
+nan|4|7|14
+
+query u GROUP BY two
+SELECT f, g, count(*), sum(id) FROM x GROUP BY f, g
+---- 4
+-0.0000000000000000|0.0000000000000000|2|7
+-1.5000000000000000|nan|1|2
+-inf|0.0000000000000000|1|1
+1.5000000000000000|-1.5000000000000000|1|12
+1.5000000000000000|1.5000000000000000|1|5
+7.0000000000000000|7.0000000000000000|1|13
+\N|0.0000000000000000|1|11
+\N|nan|1|9
+inf|nan|1|6
+nan|1.5000000000000000|1|10
+nan|inf|1|8
+nan|nan|2|21
+
+query u HAVING
+SELECT f, count(*) FROM x GROUP BY f HAVING f > 1.5 AND max(g) >= f
+---- 2
+7.0000000000000000|1
+inf|1
+nan|4
+
+query u HAVING over aggregates
+SELECT k FROM x GROUP BY k HAVING max(f) > min(g)
+---- 1
+1
+4
+5
+\N
+
+query u a DISTINCT count
+SELECT count(DISTINCT f), min(f), max(f), sum(f) FROM x
+---- 4
+7|-inf|nan|nan
+
+query u aggregates
+SELECT min(f), max(g), sum(f), avg(g), min(f - f), max(f - f) FROM x
+---- 6
+-inf|nan|nan|nan|0.0000000000000000|nan
+
+query u min and max of a group
+SELECT k, min(f), max(f), count(DISTINCT f) FROM x GROUP BY k
+---- 4
+1|-inf|nan|3
+2|-0.0000000000000000|-0.0000000000000000|1
+3|inf|nan|2
+4|nan|nan|1
+5|1.5000000000000000|nan|2
+7|7.0000000000000000|7.0000000000000000|1
+\N|1.5000000000000000|1.5000000000000000|1
+
+query u DISTINCT
+SELECT DISTINCT f FROM x
+---- 1
+-0.0000000000000000
+-1.5000000000000000
+-inf
+1.5000000000000000
+7.0000000000000000
+\N
+inf
+nan
+
+query u DISTINCT two
+SELECT DISTINCT f, g FROM y
+---- 2
+-1.5000000000000000|-inf
+-inf|inf
+0.0000000000000000|0.0000000000000000
+2.5000000000000000|2.5000000000000000
+7.0000000000000000|7.0000000000000000
+\N|nan
+inf|nan
+nan|-0.0000000000000000
+nan|1.5000000000000000
+nan|nan
+
+query u UNION
+SELECT f FROM x UNION SELECT g FROM y
+---- 1
+-0.0000000000000000
+-1.5000000000000000
+-inf
+1.5000000000000000
+2.5000000000000000
+7.0000000000000000
+\N
+inf
+nan
+
+query u INTERSECT
+SELECT f FROM x INTERSECT SELECT f FROM y
+---- 1
+-0.0000000000000000
+-1.5000000000000000
+-inf
+7.0000000000000000
+\N
+inf
+nan
+
+query u INTERSECT ALL
+SELECT f FROM x INTERSECT ALL SELECT g FROM y
+---- 1
+-0.0000000000000000
+-0.0000000000000000
+-inf
+1.5000000000000000
+7.0000000000000000
+inf
+nan
+nan
+nan
+
+query u EXCEPT
+SELECT f FROM x EXCEPT SELECT f FROM y
+---- 1
+1.5000000000000000
+
+query u EXCEPT ALL
+SELECT f FROM x EXCEPT ALL SELECT f FROM y
+---- 1
+-0.0000000000000000
+1.5000000000000000
+1.5000000000000000
+\N
+nan
+
+query o ORDER BY
+SELECT f FROM x WHERE f <> 0 ORDER BY f
+---- 1
+-inf
+-1.5000000000000000
+1.5000000000000000
+1.5000000000000000
+7.0000000000000000
+inf
+nan
+nan
+nan
+nan
+
+query o ORDER BY DESC
+SELECT f FROM x WHERE f <> 0 OR f IS NULL ORDER BY f DESC
+---- 1
+\N
+\N
+nan
+nan
+nan
+nan
+inf
+7.0000000000000000
+1.5000000000000000
+1.5000000000000000
+-1.5000000000000000
+-inf
+
+query o ORDER BY a comparison
+SELECT id FROM x ORDER BY f > 1.5, id DESC
+---- 1
+12
+5
+4
+3
+2
+1
+14
+13
+10
+8
+7
+6
+11
+9
+
+query o window keys
+SELECT id, rank() OVER (ORDER BY f), dense_rank() OVER (ORDER BY f DESC), count(*) OVER (PARTITION BY f), count(*) OVER (PARTITION BY g ORDER BY f) FROM x ORDER BY id
+---- 5
+1|1|8|1|1
+2|2|7|1|1
+3|3|6|2|3
+4|3|6|2|3
+5|5|5|2|1
+6|8|3|1|2
+7|9|2|4|4
+8|9|2|4|1
+9|13|1|2|5
+10|9|2|4|2
+11|13|1|2|4
+12|5|5|2|1
+13|7|4|1|1
+14|9|2|4|4
+
+query u a window's value compared
+SELECT id FROM (SELECT id, f, max(f) OVER (PARTITION BY k) AS top FROM x) q WHERE f = top
+---- 1
+10
+13
+14
+3
+4
+5
+7
+8
+
+query u a derived table's double
+SELECT id FROM (SELECT id, f * 2 AS d FROM x) q WHERE d >= 3
+---- 1
+10
+12
+13
+14
+5
+6
+7
+8
+
+# NaNs of both signs tie as sort keys, so the next key decides among them.
+
+query o ORDER BY: a NaN of either sign, then id
+SELECT id FROM x ORDER BY f, id
+---- 1
+1
+2
+3
+4
+5
+12
+13
+6
+7
+8
+10
+14
+9
+11
+
+query o ORDER BY: DESC
+SELECT id FROM x ORDER BY f DESC, id
+---- 1
+9
+11
+7
+8
+10
+14
+6
+13
+5
+12
+3
+4
+2
+1
+
+query o ORDER BY: a NOT NULL key
+SELECT id, f FROM x ORDER BY g, id
+---- 2
+12|1.5000000000000000
+1|-inf
+3|-0.0000000000000000
+4|0.0000000000000000
+11|\N
+5|1.5000000000000000
+10|nan
+13|7.0000000000000000
+8|nan
+2|-1.5000000000000000
+6|inf
+7|nan
+9|\N
+14|nan
+
+query o ORDER BY: NULLS FIRST
+SELECT id FROM x ORDER BY f NULLS FIRST, id
+---- 1
+9
+11
+1
+2
+3
+4
+5
+12
+13
+6
+7
+8
+10
+14
+
+query o ORDER BY: DESC NULLS LAST, id DESC
+SELECT id FROM x ORDER BY f DESC NULLS LAST, id DESC
+---- 1
+14
+10
+8
+7
+6
+13
+12
+5
+4
+3
+2
+1
+11
+9
+
+query o ORDER BY: two double keys
+SELECT id FROM x ORDER BY f, g, id
+---- 1
+1
+2
+3
+4
+12
+5
+13
+6
+10
+8
+7
+14
+11
+9
+
+query o ORDER BY: the second DESC
+SELECT id FROM x ORDER BY f, g DESC, id
+---- 1
+1
+2
+3
+4
+5
+12
+13
+6
+7
+14
+8
+10
+9
+11
+
+query o ORDER BY: the first DESC, the second NULLS FIRST
+SELECT id FROM x ORDER BY g DESC, f NULLS FIRST, id
+---- 1
+9
+2
+6
+7
+14
+8
+13
+5
+10
+11
+1
+3
+4
+12
+
+query o ORDER BY: an INTEGER between a double and id
+SELECT id FROM x ORDER BY g, k DESC, id
+---- 1
+12
+11
+3
+4
+1
+5
+10
+13
+8
+9
+6
+7
+2
+14
+
+query o ORDER BY: a LIMIT before the NaNs end
+SELECT id FROM x ORDER BY f, id LIMIT 11
+---- 1
+1
+2
+3
+4
+5
+12
+13
+6
+7
+8
+10
+
+query o ORDER BY: a LIMIT past the NaNs
+SELECT id FROM x ORDER BY f, id LIMIT 13
+---- 1
+1
+2
+3
+4
+5
+12
+13
+6
+7
+8
+10
+14
+9
+
+query o ORDER BY: a LIMIT behind a filter
+SELECT id FROM x WHERE f > 7 ORDER BY f, id LIMIT 3
+---- 1
+6
+7
+8
+
+query o ORDER BY: DESC, a LIMIT among the NaNs
+SELECT id FROM x ORDER BY f DESC, id LIMIT 4
+---- 1
+9
+11
+7
+8
+
+query o ORDER BY: an OFFSET among the NaNs
+SELECT id FROM x ORDER BY f, id OFFSET 10
+---- 1
+10
+14
+9
+11
+
+query o ORDER BY: a page inside the NaNs
+SELECT id FROM x ORDER BY f, id LIMIT 2 OFFSET 9
+---- 1
+8
+10
+
+query o ORDER BY: DESC, a page inside the NaNs
+SELECT id FROM x ORDER BY f DESC, id LIMIT 2 OFFSET 3
+---- 1
+8
+10
+
+query o ORDER BY: FETCH FIRST
+SELECT id FROM x ORDER BY g DESC NULLS LAST, id DESC FETCH FIRST 3 ROWS ONLY
+---- 1
+14
+9
+7
+
+query o DISTINCT ON a double
+SELECT DISTINCT ON (f) f, id FROM x ORDER BY f, id
+---- 2
+-inf|1
+-1.5000000000000000|2
+-0.0000000000000000|3
+1.5000000000000000|5
+7.0000000000000000|13
+inf|6
+nan|7
+\N|9
+
+query o DISTINCT ON, DESC
+SELECT DISTINCT ON (f) f, id FROM x ORDER BY f DESC, id DESC
+---- 2
+\N|11
+nan|14
+inf|6
+7.0000000000000000|13
+1.5000000000000000|12
+0.0000000000000000|4
+-1.5000000000000000|2
+-inf|1
+
+query o DISTINCT ON a key it doesn't show
+SELECT DISTINCT ON (f) id FROM x ORDER BY f NULLS FIRST, id
+---- 1
+9
+1
+2
+3
+5
+13
+6
+7
+
+query o DISTINCT ON, then another double
+SELECT DISTINCT ON (f) f, g, id FROM x ORDER BY f, g DESC, id
+---- 3
+-inf|0.0000000000000000|1
+-1.5000000000000000|nan|2
+-0.0000000000000000|0.0000000000000000|3
+1.5000000000000000|1.5000000000000000|5
+7.0000000000000000|7.0000000000000000|13
+inf|nan|6
+nan|nan|7
+\N|nan|9
+
+query o DISTINCT ON two doubles
+SELECT DISTINCT ON (f, g) f, g, id FROM x ORDER BY f, g, id
+---- 3
+-inf|0.0000000000000000|1
+-1.5000000000000000|nan|2
+-0.0000000000000000|0.0000000000000000|3
+1.5000000000000000|-1.5000000000000000|12
+1.5000000000000000|1.5000000000000000|5
+7.0000000000000000|7.0000000000000000|13
+inf|nan|6
+nan|1.5000000000000000|10
+nan|inf|8
+nan|nan|7
+\N|0.0000000000000000|11
+\N|nan|9
+
+query o DISTINCT ON two doubles, DESC
+SELECT DISTINCT ON (g, f) g, f, id FROM x ORDER BY g DESC, f, id DESC
+---- 3
+nan|-1.5000000000000000|2
+nan|inf|6
+nan|nan|14
+nan|\N|9
+inf|nan|8
+7.0000000000000000|7.0000000000000000|13
+1.5000000000000000|1.5000000000000000|5
+1.5000000000000000|nan|10
+0.0000000000000000|-inf|1
+-0.0000000000000000|0.0000000000000000|4
+0.0000000000000000|\N|11
+-1.5000000000000000|1.5000000000000000|12
+
+query o DISTINCT ON an INTEGER and a double
+SELECT DISTINCT ON (k, g) k, g, id FROM x ORDER BY k, g, id
+---- 3
+1|0.0000000000000000|1
+1|nan|2
+2|0.0000000000000000|3
+3|nan|6
+4|inf|8
+4|nan|9
+5|-1.5000000000000000|12
+5|1.5000000000000000|10
+7|7.0000000000000000|13
+\N|0.0000000000000000|11
+\N|1.5000000000000000|5
+
+query o DISTINCT ON with a page
+SELECT DISTINCT ON (f) f, id FROM x ORDER BY f, id LIMIT 2 OFFSET 6
+---- 2
+nan|7
+\N|9
+
+query o DISTINCT ON a worked-out key
+SELECT DISTINCT ON (-f) id FROM x ORDER BY -f, id
+---- 1
+6
+13
+5
+3
+2
+1
+7
+9
+
+query o DISTINCT ON a sum
+SELECT DISTINCT ON (f + g) id FROM x ORDER BY f + g, id
+---- 1
+1
+3
+5
+13
+2
+9
+
+query o ORDER BY: a negated key
+SELECT id FROM x WHERE id IN (1, 6, 7, 8) ORDER BY -f, id
+---- 1
+6
+1
+7
+8
+
+query o ORDER BY: a negated key, DESC
+SELECT id FROM x ORDER BY -g DESC, id
+---- 1
+2
+6
+7
+9
+14
+12
+1
+3
+4
+11
+5
+10
+13
+8
+
+query o ORDER BY: a sum
+SELECT id FROM x ORDER BY f + 0, id
+---- 1
+1
+2
+3
+4
+5
+12
+13
+6
+7
+8
+10
+14
+9
+11
+
+query o ORDER BY: NaNs worked out
+SELECT id FROM x ORDER BY f - f, id
+---- 1
+2
+3
+4
+5
+12
+13
+1
+6
+7
+8
+10
+14
+9
+11
+
+query o ORDER BY: a CASE
+SELECT id FROM x ORDER BY CASE WHEN id > 7 THEN f ELSE -f END, id
+---- 1
+6
+5
+3
+4
+2
+12
+13
+1
+7
+8
+10
+14
+9
+11
+
+query o ORDER BY: an output's name
+SELECT id, -f AS n FROM x ORDER BY n, id
+---- 2
+6|-inf
+13|-7.0000000000000000
+5|-1.5000000000000000
+12|-1.5000000000000000
+3|0.0000000000000000
+4|-0.0000000000000000
+2|1.5000000000000000
+1|inf
+7|nan
+8|nan
+10|nan
+14|nan
+9|\N
+11|\N
+
+query o ORDER BY: a top n in a derived table
+SELECT id FROM (SELECT id, f FROM x ORDER BY f DESC, id LIMIT 5) q ORDER BY f, id
+---- 1
+7
+8
+10
+9
+11
+
+query o ORDER BY: a top n in an IN list
+SELECT id FROM x WHERE id IN (SELECT id FROM y ORDER BY f DESC, id LIMIT 4) ORDER BY id
+---- 1
+1
+2
+5
+8
+
+query o ORDER BY: a top one as a value
+SELECT id, (SELECT y.id FROM y WHERE y.f > 7 ORDER BY y.f DESC, y.id LIMIT 1) AS top FROM x WHERE f > 7 ORDER BY f, id
+---- 2
+6|1
+7|1
+8|1
+10|1
+14|1
+
+query o ORDER BY: over a join
+SELECT x.id, y.id FROM x JOIN y ON x.k = y.k ORDER BY x.f, y.f DESC, x.id, y.id
+---- 2
+1|1
+1|8
+2|1
+2|8
+3|2
+4|2
+3|9
+4|9
+12|6
+6|4
+6|3
+8|5
+14|1
+14|8
+7|4
+10|6
+7|3
+8|10
+9|5
+9|10
+
+query o ORDER BY: over a LEFT join
+SELECT x.id, y.id FROM x LEFT JOIN y ON x.f = y.f AND y.id < 3 ORDER BY y.f, x.f, x.id, y.id
+---- 2
+7|1
+7|2
+8|1
+8|2
+10|1
+10|2
+14|1
+14|2
+1|\N
+2|\N
+3|\N
+4|\N
+5|\N
+12|\N
+13|\N
+6|\N
+9|\N
+11|\N
+
+query o ORDER BY: over a set operation
+SELECT id, f FROM x UNION ALL SELECT id + 20, f FROM y ORDER BY 2, 1
+---- 2
+1|-inf
+30|-inf
+2|-1.5000000000000000
+27|-1.5000000000000000
+3|-0.0000000000000000
+4|0.0000000000000000
+23|0.0000000000000000
+5|1.5000000000000000
+12|1.5000000000000000
+29|2.5000000000000000
+13|7.0000000000000000
+26|7.0000000000000000
+6|inf
+24|inf
+7|nan
+8|nan
+10|nan
+14|nan
+21|nan
+22|nan
+28|nan
+9|\N
+11|\N
+25|\N
+
+query o ORDER BY: over groups
+SELECT k, max(f) + 0 FROM x GROUP BY k ORDER BY max(f), k
+---- 2
+2|0.0000000000000000
+\N|1.5000000000000000
+7|7.0000000000000000
+1|nan
+3|nan
+4|nan
+5|nan
+
+query o ORDER BY: beside a window
+SELECT id, rank() OVER (ORDER BY f) FROM x ORDER BY f DESC, id LIMIT 6
+---- 2
+9|13
+11|13
+7|9
+8|9
+10|9
+14|9

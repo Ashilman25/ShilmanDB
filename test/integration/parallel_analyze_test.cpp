@@ -100,6 +100,7 @@ std::string NameOf(const PlanNode* node) {
             const char* kind = op->kind == SetOpKind::UNION ? "UNION" : op->kind == SetOpKind::INTERSECT ? "INTERSECT" : "EXCEPT";
             return std::string("SetOp ") + kind + (op->all ? " ALL" : "");
         }
+        case PlanNodeType::WINDOW: return "Window";
     }
     return "Unknown";
 }
@@ -361,6 +362,23 @@ TEST_F(ParallelAnalyzeTest, EarlyLimitRowsAtLeastReference) {
             EXPECT_GE(ops[i].rows, want.operators[i].rows) << ops[i].name;
         }
         EXPECT_GT(ops.back().rows, want.operators.back().rows) << "the scan counts its whole first morsel";
+        ExpectTimesAddUp(ops);
+    }
+}
+
+// The reference has no windows, so the rows are known: each window hands up what it takes.
+// One nothing reads isn't computed, and passes its rows through.
+TEST_F(ParallelAnalyzeTest, WindowsAreNamedAndCounted) {
+    Database& db = NeedWide();
+    const std::string sql = "SELECT max(r), max(s) FROM (SELECT rank() OVER (PARTITION BY w_grp ORDER BY w_id) AS r, sum(w_amt) OVER (PARTITION BY w_tag) AS s, count(*) OVER () AS n FROM wide40 WHERE w_id < 200000) q";
+    for (unsigned threads : {1u, 8u}) {
+        SCOPED_TRACE(std::to_string(threads) + " threads");
+        const auto ops = Analyze(db, sql, threads).profile.operators;
+        const std::vector<std::string> names = {"Projection", "Aggregate", "Projection", "Window", "Window", "Window", "Filter", "SeqScan wide40"};
+        ASSERT_EQ(ops.size(), names.size()) << Describe(ops);
+        for (size_t i = 0; i < names.size(); ++i) EXPECT_EQ(ops[i].name, names[i]);
+        for (size_t i = 2; i < 7; ++i) EXPECT_EQ(ops[i].rows, ops[6].rows) << Describe(ops);
+        EXPECT_GT(ops[6].rows, 65536u);
         ExpectTimesAddUp(ops);
     }
 }

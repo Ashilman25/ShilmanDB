@@ -1,7 +1,7 @@
 #pragma once
 // The SQL harness: .test files of queries with Postgres 17's recorded rows or error codes,
-// over the small tables in test/sql/fixtures/ or, when a file says so, SF=0.01's TPC-H tables
-// (the benchmark's 7, or all 8 with partsupp).
+// over the small tables in test/sql/fixtures/ or, when a file says so, the ones in
+// test/sql/doubles/ or SF=0.01's TPC-H tables (the benchmark's 7, or all 8 with partsupp).
 // bench/sql_check/record_postgres.py records them, and test/sql/README.md describes the format.
 // Rows compare under the NULL oracle's rule (test/integration/null_oracle.hpp); errors compare by SQLSTATE.
 
@@ -24,6 +24,7 @@ namespace shilmandb::test {
 
 // The tables a file's cases run over, as its "tables <name>" line names them.
 inline const std::string kFixtureTables = "fixtures";  // test/sql/fixtures/, when a file names none
+inline const std::string kDoubleTables = "doubles";    // test/sql/doubles/: NaNs, infinities, both zeros
 inline const std::string kTpchTables = "tpch_sf0.01";  // TPC-H's tables from bench/tpch_data/sf0.01/
 inline const std::string kTpchAllTables = "tpch_sf0.01_all";  // the same 7 and partsupp
 
@@ -210,8 +211,8 @@ inline const std::string kEmptyRow = "\\E";  // a row of one empty string
         if (sql_file_detail::StartsWith(line, "tables")) {
             const std::string where = path + ":" + std::to_string(i + 1);
             const std::string name = line.substr(std::min(line.size(), std::string("tables ").size()));
-            if (!sql_file_detail::StartsWith(line, "tables ") || (name != kFixtureTables && name != kTpchTables && name != kTpchAllTables)) {
-                throw std::runtime_error(where + ": a tables line reads 'tables " + kFixtureTables + "', 'tables " + kTpchTables + "' or 'tables " +
+            if (!sql_file_detail::StartsWith(line, "tables ") || (name != kFixtureTables && name != kDoubleTables && name != kTpchTables && name != kTpchAllTables)) {
+                throw std::runtime_error(where + ": a tables line reads 'tables " + kFixtureTables + "', 'tables " + kDoubleTables + "', 'tables " + kTpchTables + "' or 'tables " +
                                          kTpchAllTables + "'");
             }
             if (named) throw std::runtime_error(where + ": a file has at most one tables line");

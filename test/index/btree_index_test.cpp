@@ -14,8 +14,11 @@
 #include <utility>
 #include <vector>
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <numeric>
 #include <random>
+#include <set>
 
 namespace shilmandb {
 
@@ -1158,6 +1161,84 @@ TEST_F(BTreeIndexTest, ForEachEntryReadsWhatTheIteratorReads) {
     });
     EXPECT_THROW(index.ForEachEntry(Value(int32_t(600)), [](const Value&, const RID&) -> bool { throw DatabaseException("stop"); }), DatabaseException);
     ExpectNoPins(*bundle.bpm, "a throwing fn");
+}
+
+TEST_F(BTreeIndexTest, NaNKeysOfBothSignsSortLast) {
+    // A fifth of the keys are NaN, of both signs, so copies of it cross leaves.
+    // Then every bound, by every road, against a list sorted without the code under test.
+    auto bundle = MakeBPM();
+    BTreeIndex index(bundle.bpm.get(), TypeId::DECIMAL);
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::nan("");
+    const auto less = [](double a, double b) { return !std::isnan(a) && (std::isnan(b) || a < b); };
+    std::mt19937 rng(5);
+    std::vector<std::pair<double, page_id_t>> entries;
+    for (page_id_t i = 0; i < 6000; ++i) {
+        const double odd[] = {nan, -nan, -0.0, 0.0, inf, -inf};
+        const uint32_t pick = rng() % 100;
+        const double key = pick < 20 ? odd[pick % 2] : (pick < 30 ? odd[2 + pick % 4] : static_cast<double>(rng() % 400) * 0.5 - 100.0);
+        entries.emplace_back(key, i);
+        index.Insert(Value(key), RID(i, 0));
+    }
+
+    const auto rids_where = [&](const auto& keep) {
+        std::set<page_id_t> out;
+        for (const auto& [key, rid] : entries) {
+            if (keep(key)) out.insert(rid);
+        }
+        return out;
+    };
+    // Everything from `low` on up to `high`, as the index scan walks it: in one piece, then cut.
+    const auto walk = [&](const std::optional<double>& low, const std::optional<double>& high, size_t pieces) {
+        const Value from = low ? Value(*low) : Value();
+        const std::vector<Value> cuts = index.SplitKeys(from, high ? Value(*high) : Value(), pieces);
+        std::set<page_id_t> out;
+        size_t seen = 0;
+        for (size_t i = 0; i <= cuts.size(); ++i) {
+            index.ForEachEntry(i == 0 ? from : cuts[i - 1], [&](const Value& key, const RID& rid) {
+                if (i < cuts.size() ? key >= cuts[i] : high && key > Value(*high)) return false;
+                out.insert(rid.page_id);
+                ++seen;
+                return true;
+            });
+        }
+        EXPECT_EQ(seen, out.size()) << "an entry came twice";
+        return out;
+    };
+
+    std::vector<double> scanned;
+    for (auto it = index.Begin(); !it.IsEnd(); ++it) scanned.push_back((*it).first.decimal_);
+    EXPECT_EQ(scanned.size(), entries.size());
+    EXPECT_TRUE(std::is_sorted(scanned.begin(), scanned.end(), less));
+
+    const std::vector<double> bounds = {-inf, -100.0, -0.25, -0.0, 0.0, 1.5, 99.5, 100.0, inf, nan, -nan};
+    for (const double low : bounds) {
+        SCOPED_TRACE("from " + std::to_string(low));
+        const auto found = index.PointLookup(Value(low));
+        std::set<page_id_t> equal;
+        for (const RID& rid : found) equal.insert(rid.page_id);
+        EXPECT_EQ(found.size(), equal.size());
+        EXPECT_EQ(equal, rids_where([&](double key) { return !less(key, low) && !less(low, key); }));
+
+        std::set<page_id_t> on;
+        for (auto it = index.Begin(Value(low)); !it.IsEnd(); ++it) on.insert((*it).second.page_id);
+        EXPECT_EQ(on, rids_where([&](double key) { return !less(key, low); }));
+
+        for (const size_t pieces : {size_t{1}, size_t{2}, size_t{5}, size_t{64}}) {
+            EXPECT_EQ(walk(low, std::nullopt, pieces), rids_where([&](double key) { return !less(key, low); })) << pieces << " pieces";
+            EXPECT_EQ(walk(std::nullopt, low, pieces), rids_where([&](double key) { return !less(low, key); })) << pieces << " pieces, up to it";
+            for (const double high : bounds) {
+                EXPECT_EQ(walk(low, high, pieces), rids_where([&](double key) { return !less(key, low) && !less(high, key); })) << "to " << high << ", " << pieces << " pieces";
+            }
+        }
+    }
+
+    // Any NaN deletes the entry its RID names, whatever its sign.
+    const auto nans = rids_where([](double key) { return std::isnan(key); });
+    ASSERT_GT(nans.size(), 1000u);
+    index.Delete(Value(-nan), RID(*nans.begin(), 0));
+    index.Delete(Value(nan), RID(*nans.rbegin(), 0));
+    EXPECT_EQ(index.PointLookup(Value(nan)).size(), nans.size() - 2);
 }
 
 TEST_F(BTreeIndexTest, ForEachEntryRefusesADamagedChain) {

@@ -115,6 +115,7 @@ shilmandb_add_test(like_test parser/like_test.cpp)
 shilmandb_add_test(query_parser_test parser/query_parser_test.cpp)
 shilmandb_add_test(join_syntax_test parser/join_syntax_test.cpp)
 shilmandb_add_test(subquery_parser_test parser/subquery_parser_test.cpp)
+shilmandb_add_test(window_syntax_test parser/window_syntax_test.cpp)
 
 # Planner tests
 shilmandb_add_test(join_order_optimizer_test planner/join_order_optimizer_test.cpp)
@@ -142,6 +143,9 @@ shilmandb_add_test(left_join_placement_test planner/left_join_placement_test.cpp
 target_compile_definitions(left_join_placement_test PRIVATE JOIN_MODEL_PATH="${CMAKE_SOURCE_DIR}/ml/join_optimizer/models/join_order_model.pt")
 shilmandb_add_test(name_resolver_test planner/name_resolver_test.cpp)
 shilmandb_add_test(correlated_names_test planner/correlated_names_test.cpp)
+shilmandb_add_test(window_names_test planner/window_names_test.cpp)
+shilmandb_add_test(window_plan_test planner/window_plan_test.cpp)
+target_compile_definitions(window_plan_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}")
 shilmandb_add_test(subquery_plan_test planner/subquery_plan_test.cpp)
 target_compile_definitions(subquery_plan_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}")
 shilmandb_add_test(using_natural_test planner/using_natural_test.cpp)
@@ -195,6 +199,9 @@ shilmandb_add_test(parallel_semi_join_test executor/parallel/parallel_semi_join_
 shilmandb_add_test(parallel_mark_join_test executor/parallel/parallel_mark_join_test.cpp)
 shilmandb_add_test(parallel_domain_join_test executor/parallel/parallel_domain_join_test.cpp)
 target_compile_definitions(parallel_domain_join_test PRIVATE SQL_TEST_DIR="${SQL_TEST_DIR}")
+shilmandb_add_test(parallel_nan_test executor/parallel/parallel_nan_test.cpp)
+shilmandb_add_test(parallel_window_test executor/parallel/parallel_window_test.cpp)
+shilmandb_add_test(parallel_window_spill_test executor/parallel/parallel_window_spill_test.cpp)
 
 # Integration tests
 shilmandb_add_test(end_to_end_test integration/end_to_end_test.cpp)

@@ -3,11 +3,13 @@
 
 #include "engine/database.hpp"
 #include "executor/parallel/hash_join.hpp"
+#include "executor/parallel/window.hpp"
 #include "sql/sql_test_file.hpp"
 #include "tpch/tpch_workload.hpp"
 
 #include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -35,11 +37,12 @@ constexpr int kShownFailures = 25;
 
 // How a file's cases run. The fixtures and SF=0.01's TPC-H tables are one row group
 // each, so a scan runs on one worker at any thread count; spilling reaches the merges.
-// The last two spill everything with every hash join's loads capped at 2 build rows
+// Two spill everything with every hash join's loads capped at 2 build rows
 // (so splits and chunked pieces), building the left child or the right one.
-enum class Config { kOneThread, kEighteenThreads, kSpilled, kBuildLeftCapped, kBuildRightCapped };
+// The last cuts windows as finely as it can, a row a range, since no table here is big enough to be cut.
+enum class Config { kOneThread, kEighteenThreads, kSpilled, kBuildLeftCapped, kBuildRightCapped, kOneRowRanges };
 
-constexpr Config kConfigs[] = {Config::kOneThread, Config::kEighteenThreads, Config::kSpilled, Config::kBuildLeftCapped, Config::kBuildRightCapped};
+constexpr Config kConfigs[] = {Config::kOneThread, Config::kEighteenThreads, Config::kSpilled, Config::kBuildLeftCapped, Config::kBuildRightCapped, Config::kOneRowRanges};
 
 // Forces the side every hash join builds while alive, then puts the old one back.
 class BuildSideScope {
@@ -62,6 +65,15 @@ public:
     LoadCapScope& operator=(const LoadCapScope&) = delete;
 };
 
+// Sets how finely windows are cut while alive; the defaults again afterwards.
+class WindowSizesScope {
+public:
+    explicit WindowSizesScope(parallel::WindowSizes sizes) { parallel::SetWindowSizesForTest(sizes); }
+    ~WindowSizesScope() { parallel::SetWindowSizesForTest(parallel::WindowSizes{}); }
+    WindowSizesScope(const WindowSizesScope&) = delete;
+    WindowSizesScope& operator=(const WindowSizesScope&) = delete;
+};
+
 // One file run one way.
 struct SqlRun {
     std::string file;  // relative to test/sql
@@ -76,6 +88,7 @@ std::string ConfigName(Config config) {
         case Config::kSpilled: return "Spilled";
         case Config::kBuildLeftCapped: return "BuildLeftCapped";
         case Config::kBuildRightCapped: return "BuildRightCapped";
+        case Config::kOneRowRanges: return "OneRowRanges";
     }
     return "Unknown";
 }
@@ -93,7 +106,18 @@ std::string RunName(const SqlRun& run) {
 // Prints the run as its name, so ctest shows /errors_OneThread.
 void PrintTo(const SqlRun& run, std::ostream* os) { *os << RunName(run); }
 
-// Every file CMake found (a comma-separated list), each in every configuration.
+bool CallsWindow(const std::string& sql) { return sql.find(" OVER ") != std::string::npos; }
+
+// True when a line of the file, comments aside, calls a window function.
+bool HoldsWindow(const std::string& file) {
+    std::ifstream in(kSqlDir + "/" + file);
+    for (std::string line; std::getline(in, line);) {
+        if (line.compare(0, 1, "#") != 0 && CallsWindow(line)) return true;
+    }
+    return false;
+}
+
+// Every file CMake found (a comma-separated list), each in every configuration that means something for it.
 std::vector<SqlRun> SqlRuns() {
     std::vector<SqlRun> runs;
     const std::string list = SQL_TEST_FILES;
@@ -102,8 +126,9 @@ std::vector<SqlRun> SqlRuns() {
         const size_t comma = list.find(',', start);
         const size_t end = comma == std::string::npos ? list.size() : comma;
         if (end > start) {
+            const std::string file = list.substr(start, end - start);
             for (const Config config : kConfigs) {
-                runs.push_back(SqlRun{list.substr(start, end - start), config});
+                if (config != Config::kOneRowRanges || HoldsWindow(file)) runs.push_back(SqlRun{file, config});
             }
         }
         start = end + 1;
@@ -111,10 +136,11 @@ std::vector<SqlRun> SqlRuns() {
     return runs;
 }
 
-// The fixture tables, loaded once for the suite; TPC-H's, once a file asks for them.
+// The fixture tables, loaded once for the suite; the others, once a file asks for them.
 class ParallelSqlFileTest : public ::testing::TestWithParam<SqlRun> {
 protected:
     static std::unique_ptr<Database> db_;
+    static std::unique_ptr<Database> doubles_db_;
     static std::unique_ptr<Database> tpch_db_;
     static std::unique_ptr<Database> tpch_all_db_;  // the 7 and partsupp
     static std::string file_;
@@ -127,15 +153,29 @@ protected:
         LoadSqlFixtures(*db_, kSqlDir + "/fixtures");
     }
 
-    // Also runs when the setup threw part way, so either database may be empty.
+    // Also runs when the setup threw part way, so any database may be empty.
     static void TearDownTestSuite() {
         db_.reset();
+        doubles_db_.reset();
         tpch_db_.reset();
         tpch_all_db_.reset();
-        for (const std::string& name : {file_, file_ + "_tpch", file_ + "_tpch_all"}) {
+        for (const std::string& name : {file_, file_ + "_doubles", file_ + "_tpch", file_ + "_tpch_all"}) {
             std::filesystem::remove(name);
             std::filesystem::remove_all(name + "_spill");
         }
+    }
+
+    // The tables in test/sql/doubles, loaded on first use.
+    static Database& DoublesDatabase() {
+        if (!doubles_db_) {
+            const std::string name = file_ + "_doubles";
+            std::filesystem::remove(name);
+            auto db = std::make_unique<Database>(name, 1024);
+            db->SetTempDirectory(name + "_spill");
+            LoadSqlFixtures(*db, kSqlDir + "/doubles");
+            doubles_db_ = std::move(db);
+        }
+        return *doubles_db_;
     }
 
     // SF=0.01's TPC-H tables through the database's own loader, built on first use:
@@ -158,9 +198,27 @@ protected:
 };
 
 std::unique_ptr<Database> ParallelSqlFileTest::db_;
+std::unique_ptr<Database> ParallelSqlFileTest::doubles_db_;
 std::unique_ptr<Database> ParallelSqlFileTest::tpch_db_;
 std::unique_ptr<Database> ParallelSqlFileTest::tpch_all_db_;
 std::string ParallelSqlFileTest::file_;
+
+// Whether some window was cut into ranges, or none could be, each query that calls one being refused.
+// A range is a morsel, so a cut window takes more of them. A LIMIT may stop early, so I pass those by.
+bool CutsWindows(Database& db, const std::vector<SqlCase>& cases, const QueryOptions& options) {
+    const auto morsels = [&](const std::string& sql, size_t range_rows) {
+        const WindowSizesScope sizes(parallel::WindowSizes{1, range_rows, range_rows});
+        (void)db.ExecuteSQL(sql, options);
+        return db.LastParallelStats().morsels;
+    };
+    bool answers = false;
+    for (const SqlCase& c : cases) {
+        if (c.error_state || c.differs || !CallsWindow(c.sql) || c.sql.find("LIMIT") != std::string::npos) continue;
+        if (morsels(c.sql, 1) > morsels(c.sql, 0)) return true;
+        answers = true;
+    }
+    return !answers;
+}
 
 TEST_P(ParallelSqlFileTest, MatchesPostgres) {
     const auto& [file, config] = GetParam();
@@ -174,11 +232,13 @@ TEST_P(ParallelSqlFileTest, MatchesPostgres) {
         side.emplace(config == Config::kBuildLeftCapped ? 1 : 0);
         cap.emplace(2);
     }
+    std::optional<WindowSizesScope> sizes;
+    if (config == Config::kOneRowRanges) sizes.emplace(parallel::WindowSizes{1, 1, 1});
 
     std::string tables;
     const std::vector<SqlCase> cases = ReadSqlTestFile(kSqlDir + "/" + file, &tables);
     ASSERT_FALSE(cases.empty()) << file << " has no cases";
-    Database* db = db_.get();
+    Database* db = tables == kDoubleTables ? &DoublesDatabase() : db_.get();
     if (tables == kTpchTables || tables == kTpchAllTables) {
         const bool with_partsupp = tables == kTpchAllTables;
         if (!std::filesystem::exists(kTpchDir + (with_partsupp ? "/partsupp.tbl" : "/lineitem.tbl"))) {
@@ -193,6 +253,8 @@ TEST_P(ParallelSqlFileTest, MatchesPostgres) {
         if (++failures <= kShownFailures) ADD_FAILURE() << why;
     }
     EXPECT_EQ(failures, 0) << failures << " of " << cases.size() << " cases in " << file << " disagree";
+    sizes.reset();
+    if (config == Config::kOneRowRanges) EXPECT_TRUE(CutsWindows(*db, cases, options)) << "no window in " << file << " was cut into ranges";
 }
 
 INSTANTIATE_TEST_SUITE_P(Files, ParallelSqlFileTest, ::testing::ValuesIn(SqlRuns()),

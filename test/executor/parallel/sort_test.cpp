@@ -616,8 +616,8 @@ TEST_F(ParallelSortTest, DoubleTiesHaveATotalOrder) {
 
 TEST_F(ParallelSortTest, NanKeysSortAfterNumbersInOneOrder) {
     // A NaN key comes after every number in ASC (before in DESC),
-    // NaNs by their bits.
-    // That's one order, so sort and top n agree in any worker split.
+    // and NaNs tie whatever their bits.
+    // The kept columns settle the ties, so sort and top n agree in any worker split.
     const VType kDouble{Kind::DOUBLE, 0, false, TypeId::DECIMAL};
     const auto from_bits = [](uint64_t b) {
         double d = 0.0;
@@ -637,13 +637,12 @@ TEST_F(ParallelSortTest, NanKeysSortAfterNumbersInOneOrder) {
     std::mt19937 rng(20261118);
     for (int64_t id = 0; id < 3000; ++id) rows.emplace_back(pool[rng() % pool.size()], id);
 
-    // Written without the code under test: numbers by value (zeros tie), then NaNs by bits.
-    const auto key_order = [&](double a, double b) {
-        if (std::isnan(a) != std::isnan(b)) return std::isnan(a) ? 1 : -1;
-        if (std::isnan(a)) return bits(a) < bits(b) ? -1 : (bits(b) < bits(a) ? 1 : 0);
+    // Written without the code under test: numbers by value (zeros tie), then NaNs, all tied.
+    const auto key_order = [](double a, double b) {
+        if (std::isnan(a) || std::isnan(b)) return static_cast<int>(std::isnan(a)) - static_cast<int>(std::isnan(b));
         return a < b ? -1 : (b < a ? 1 : 0);
     };
-    // Ties go to the kept columns ascending: the key if kept (-0.0 first), then id.
+    // Ties go to the kept columns ascending: the key if kept (-0.0 first, NaNs by bits), then id.
     // A key that isn't kept shows as 0.
     const auto reference = [&](bool ascending, std::optional<int64_t> limit, bool keep_key) {
         std::vector<KeyRow> want = rows;
@@ -651,6 +650,7 @@ TEST_F(ParallelSortTest, NanKeysSortAfterNumbersInOneOrder) {
             const int c = key_order(a.first, b.first);
             if (c != 0) return ascending ? c < 0 : c > 0;
             if (keep_key && std::signbit(a.first) != std::signbit(b.first) && a.first == 0.0) return std::signbit(a.first);
+            if (keep_key && std::isnan(a.first) && bits(a.first) != bits(b.first)) return bits(a.first) < bits(b.first);
             return a.second < b.second;
         });
         if (limit) want.resize(std::min<size_t>(want.size(), static_cast<size_t>(*limit)));
@@ -1104,6 +1104,7 @@ struct SortCase {
     bool computed_keys{false};  // each key behind a CASE that gives it back unchanged
     bool nullable{false};       // every slot may hold NULLs
     std::vector<bool> nulls_first;  // one per key; empty: NULL last ascending, first descending
+    size_t offset{0};               // sorted rows dropped first; a limit counts them
 };
 
 // The spill input's slots as a layout, every slot nullable when asked.
@@ -1150,6 +1151,7 @@ SortSpec SpecFor(const SortCase& c) {
         spec.types.push_back(SpillTypes()[slot]);
     }
     spec.limit = c.limit;
+    spec.offset = c.offset;
     return spec;
 }
 
@@ -2311,10 +2313,11 @@ uint64_t BitsOf(double d) {
     return b;
 }
 
-// Doubles written without the code under test: numbers by value, then NaNs by bits.
-// Zeros tie, unless total is set: then -0.0 comes first.
+// Doubles written without the code under test: numbers by value, then NaNs.
+// Zeros tie and so do NaNs, unless total is set: then -0.0 comes first and NaNs go by bits.
 int DoubleOrder(double a, double b, bool total) {
-    if (std::isnan(a) || std::isnan(b)) return std::isnan(a) != std::isnan(b) ? (std::isnan(a) ? 1 : -1) : OrderOf(BitsOf(a), BitsOf(b));
+    if (std::isnan(a) != std::isnan(b)) return std::isnan(a) ? 1 : -1;
+    if (std::isnan(a)) return total ? OrderOf(BitsOf(a), BitsOf(b)) : 0;
     const int c = OrderOf(a, b);
     return c != 0 || !total ? c : OrderOf(!std::signbit(a), !std::signbit(b));
 }
@@ -2334,7 +2337,7 @@ int SlotOrder(const SpillRow& a, const SpillRow& b, uint32_t c, bool tie) {
     }
 }
 
-// The case's rows in order, cut at its limit, as ByteSink rows.
+// The case's rows in order, cut at its limit and past its offset, as ByteSink rows.
 // Keys first, then kept columns ascending.
 std::vector<std::string> ExpectedSort(const SortCase& c, uint32_t rows, const RowMaker& make) {
     std::vector<SpillRow> all;
@@ -2361,7 +2364,7 @@ std::vector<std::string> ExpectedSort(const SortCase& c, uint32_t rows, const Ro
     });
     if (c.limit) order.resize(std::min<size_t>(rows, static_cast<size_t>(std::max<int64_t>(*c.limit, 0))));
     std::vector<std::string> out;
-    for (const uint32_t r : order) out.push_back(EncodeRow(all[r], c.kept));
+    for (size_t i = c.offset; i < order.size(); ++i) out.push_back(EncodeRow(all[order[i]], c.kept));
     return out;
 }
 
@@ -2456,9 +2459,88 @@ TEST_F(ParallelSortTest, NullsFirstAndLastHoldAtAnyThreadCount) {
     std::filesystem::remove_all(dir);
 }
 
+// How many rows NaNRow makes, and how many of them hold a number, a NaN and a NULL in f.
+constexpr uint32_t kNaNRows = 12000;
+constexpr uint32_t kNaNRowNumbers = kNaNRows / 12 * 5;
+constexpr uint32_t kNaNRowNaNs = kNaNRows / 12 * 6;
+constexpr uint32_t kNaNRowNulls = kNaNRows / 12;
+
+// Half the f's are NaNs of four bit patterns, one in twelve is NULL with a NaN behind it.
+// id is unique and in no order, so it shows which of the NaNs came first.
+SpillRow NaNRow(uint32_t i) {
+    const auto nan = [](uint64_t bits) {
+        double d = 0.0;
+        std::memcpy(&d, &bits, sizeof(d));
+        return d;
+    };
+    const double inf = std::numeric_limits<double>::infinity();
+    const double values[] = {nan(0x7FF8000000000000ULL), 1.5, nan(0xFFF8000000000000ULL), inf, nan(0x7FF8000000000003ULL), -0.0,
+                             nan(0xFFF8000000000005ULL), nan(0xFFF8000000000000ULL), 0.0, nan(0x7FF8000000000000ULL), -inf, nan(0xFFF8000000000000ULL)};
+    SpillRow r;
+    r.k = (i / 5) % 3;
+    r.s = kWords[(i * 3) % 7];
+    r.f = values[i % 12];
+    r.w = static_cast<__int128>((i / 7) % 4) - 1;
+    r.id = (uint64_t{i} * 7919) % kNaNRows;
+    if (i % 12 == 11) r.nulls |= 1u << 2;
+    return r;
+}
+
+TEST_F(ParallelSortTest, NaNsOfAnyBitsTieHoweverTheSortRuns) {
+    // NaN keys tie, so the next key or kept column orders them: whole sorts, and a limit and
+    // an offset that land inside the NaNs. In memory, spilled, and merged two runs at a time.
+    constexpr size_t kMorsels = 36;
+    constexpr int64_t kMiddle = kNaNRowNumbers + kNaNRowNaNs / 2;   // inside the NaNs, ascending
+    constexpr int64_t kFromEnd = kNaNRowNulls + kNaNRowNaNs / 2;    // the same descending, past the NULLs
+    std::vector<SortCase> cases = {
+        {{{2, true}, {4, true}}, {0, 1, 2, 3, 4}, std::nullopt, "f, id"},
+        {{{2, false}, {4, true}}, {0, 1, 2, 3, 4}, std::nullopt, "f DESC, id"},
+        {{{2, true}, {4, false}}, {2, 4}, std::nullopt, "f NULLS FIRST, id DESC", false, true, {true, false}},
+        {{{2, false}, {4, true}}, {2, 4}, std::nullopt, "f DESC NULLS LAST, id", false, true, {false, false}},
+        {{{2, true}}, {4, 2}, std::nullopt, "f, then the kept id"},
+        {{{2, false}}, {2, 4}, std::nullopt, "f DESC, then the kept f by its bits"},
+        {{{0, false}, {2, true}, {3, false}, {4, true}}, {4}, std::nullopt, "k DESC, f, w DESC, id, keys not kept"},
+        {{{2, true}, {4, true}}, {4, 2}, kMiddle, "f, id LIMIT"},
+        {{{2, true}, {4, true}}, {4, 2}, kMiddle, "f, id, a page", false, true, {}, kNaNRowNumbers + 100},
+        {{{2, true}, {4, false}}, {4, 2}, std::nullopt, "f, id DESC OFFSET", false, true, {}, static_cast<size_t>(kMiddle)},
+        {{{2, false}, {4, true}}, {4, 2}, kFromEnd, "f DESC, id, a page", false, true, {}, kNaNRowNulls + 7},
+        {{{2, false}, {4, true}}, {4, 2}, 5, "f DESC NULLS LAST, id LIMIT 5", false, true, {false, false}},
+    };
+    SortCase computed = cases[8];
+    computed.computed_keys = true;
+    computed.label += ", computed keys";
+    cases.push_back(computed);
+
+    WorkerPool pool(18);
+    const std::string dir = TempPath("_nan_ties_dir");
+    std::filesystem::remove_all(dir);
+    for (SortCase c : cases) {
+        c.nullable = true;
+        const std::vector<std::string> want = ExpectedSort(c, kNaNRows, NaNRow);
+        ASSERT_FALSE(want.empty()) << c.label;
+        for (const unsigned threads : {1u, 18u}) {
+            const std::string where = c.label + ", " + std::to_string(threads) + " threads";
+            EXPECT_EQ(FirstDifference(RunSortIn(dir, &pool, c, kNaNRows, kMorsels, NaNRow, false, Unspilled(threads)).rows, want), "") << where;
+            for (const size_t fan_in : {size_t{0}, size_t{2}}) {
+                const FanInScope cap(fan_in);
+                // Files opened once the input is in are the merge's, one a pass.
+                std::atomic<size_t> opened{0};
+                size_t before_merge = 0;
+                SpillConfig cfg = Everything(threads);
+                cfg.on_open = [&opened](MemoryBudget*, const std::string&) { opened.fetch_add(1); };
+                const SpillResult got = RunSortIn(dir, &pool, c, kNaNRows, kMorsels, NaNRow, false, cfg, [&](MemoryBudget&) { before_merge = opened.load(); });
+                EXPECT_EQ(FirstDifference(got.rows, want), "") << where << ", spilled, fan-in " << fan_in;
+                EXPECT_GT(got.written, 0u) << where;
+                if (fan_in == 2) EXPECT_GT(opened.load() - before_merge, 1u) << where << ", passes";
+            }
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
 TEST_F(ParallelSortTest, NullAgainstNaN) {
-    // A NULL key comes after every NaN in ASC (before in DESC); NaNs keep
-    // their order by bits after every number. Behind the NULL flags: a NaN, -inf, 0.0.
+    // A NULL key comes after every NaN in ASC (before in DESC); NaNs tie after
+    // every number. Behind the NULL flags: a NaN, -inf, 0.0.
     const VType kDouble{Kind::DOUBLE, 0, false, TypeId::DECIMAL};
     const auto from_bits = [](uint64_t b) {
         double d = 0.0;

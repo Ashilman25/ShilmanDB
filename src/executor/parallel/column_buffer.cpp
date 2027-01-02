@@ -92,6 +92,35 @@ void AppendNullsAndFree(std::vector<uint8_t>& to, std::vector<uint8_t>& from, si
     }
 }
 
+// Appends from's rows[0..n) to `to`, each string as place(string) gives it.
+// One switch per call, then a plain loop over the rows.
+template <typename Place>
+void AddRows(const ColumnBuffer& from, ValueArray a, const uint32_t* rows, size_t n, ColumnBuffer& to, Place place) {
+    const auto copy = [&](auto member) {
+        const auto& in = from.*member;
+        auto& out = to.*member;
+        for (size_t i = 0; i < n; ++i) out.push_back(in[rows[i]]);
+    };
+
+    switch (a) {
+        case ValueArray::I64: copy(&ColumnBuffer::i64); break;
+        case ValueArray::I128: copy(&ColumnBuffer::i128); break;
+        case ValueArray::F64: copy(&ColumnBuffer::f64); break;
+        case ValueArray::STR:
+            for (size_t i = 0; i < n; ++i) to.str.push_back(place(from.str[rows[i]]));
+            break;
+    }
+    if (!from.nulls.empty() || !to.nulls.empty()) {
+        const size_t before = RowsIn(to) - n;
+        assert((from.nulls.empty() || from.nulls.size() == RowsIn(from)) && "NULL flags out of line with the rows copied from");
+        assert((to.nulls.empty() || to.nulls.size() == before) && "NULL flags out of line with the rows copied to");
+        to.nulls.resize(before + n, 0);
+        if (!from.nulls.empty()) {
+            for (size_t i = 0; i < n; ++i) to.nulls[before + i] = from.nulls[rows[i]];
+        }
+    }
+}
+
 }  // namespace
 
 // Clears every array; a buffer uses only one, but this needn't know which.
@@ -155,6 +184,22 @@ void Gather(const ColumnBuffer& buf, const uint32_t* rows, uint32_t n, Vector& o
     }
 }
 
+// Flags come up all zero when they're first used, so rows from buffers without any stay unflagged.
+void GatherMore(const ColumnBuffer& buf, const uint32_t* rows, uint32_t n, Vector& out, uint32_t at) {
+    assert(at + n <= kBatchSize && "gathered more rows than a vector holds");
+    if (at == 0) out.ClearNulls();
+    switch (ArrayOf(out.Type())) {
+        case ValueArray::STR:
+            out.SetDictionary(nullptr);
+            GatherArray(buf.str.data(), buf.str.size(), rows, n, out.Str() + at);
+            break;
+        case ValueArray::F64: GatherArray(buf.f64.data(), buf.f64.size(), rows, n, out.F64() + at); break;
+        case ValueArray::I128: GatherArray(buf.i128.data(), buf.i128.size(), rows, n, out.I128() + at); break;
+        case ValueArray::I64: GatherArray(buf.i64.data(), buf.i64.size(), rows, n, out.I64() + at); break;
+    }
+    if (!buf.nulls.empty()) GatherArray(buf.nulls.data(), buf.nulls.size(), rows, n, out.MutableNulls() + at);
+}
+
 // Reads strings through StrAt, so a dictionary vector gives plain strings.
 void Gather(const Vector& from, const uint32_t* rows, uint32_t n, Vector& out) {
     assert(n <= kBatchSize && "gathered more rows than a vector holds");
@@ -206,31 +251,14 @@ void Extend(ColumnBuffer& to, ColumnBuffer&& from) {
     MoveAfter(to.str, from.str);
 }
 
-// One switch per call, then a plain loop over the rows.
+// Each string goes into arena.
 void CopyRows(const ColumnBuffer& from, ValueArray a, const uint32_t* rows, size_t n, ColumnBuffer& to, StringArena& arena) {
-    const auto copy = [&](auto member) {
-        const auto& in = from.*member;
-        auto& out = to.*member;
-        for (size_t i = 0; i < n; ++i) out.push_back(in[rows[i]]);
-    };
-    
-    switch (a) {
-        case ValueArray::I64: copy(&ColumnBuffer::i64); break;
-        case ValueArray::I128: copy(&ColumnBuffer::i128); break;
-        case ValueArray::F64: copy(&ColumnBuffer::f64); break;
-        case ValueArray::STR:
-            for (size_t i = 0; i < n; ++i) to.str.push_back(arena.Copy(View(from.str[rows[i]])));
-            break;
-    }
-    if (!from.nulls.empty() || !to.nulls.empty()) {
-        const size_t before = RowsIn(to) - n;
-        assert((from.nulls.empty() || from.nulls.size() == RowsIn(from)) && "NULL flags out of line with the rows copied from");
-        assert((to.nulls.empty() || to.nulls.size() == before) && "NULL flags out of line with the rows copied to");
-        to.nulls.resize(before + n, 0);
-        if (!from.nulls.empty()) {
-            for (size_t i = 0; i < n; ++i) to.nulls[before + i] = from.nulls[rows[i]];
-        }
-    }
+    AddRows(from, a, rows, n, to, [&arena](StringRef s) { return arena.Copy(View(s)); });
+}
+
+// Each string stays where it is.
+void AppendRows(const ColumnBuffer& from, ValueArray a, const uint32_t* rows, size_t n, ColumnBuffer& to) {
+    AddRows(from, a, rows, n, to, [](StringRef s) { return s; });
 }
 
 // Only the array the type uses gets room, plus the NULL flags when kept.

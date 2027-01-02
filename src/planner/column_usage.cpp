@@ -58,6 +58,9 @@ void Walk(const Expression* expr, const Schema& schema, std::vector<uint32_t>& o
             // Its query reads its own columns; only the left operand is this level's.
             Walk(static_cast<const SubqueryExpr&>(*expr).lhs.get(), schema, out);
             break;
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<const WindowCall&>(*expr), [&](const auto& part) { Walk(part.get(), schema, out); });
+            break;
         case ExprType::LITERAL:
         case ExprType::STAR:
             break;
@@ -110,6 +113,16 @@ std::vector<uint32_t> ColumnsReadBy(const PlanNode& node) {
         case PlanNodeType::DISTINCT_ON:
             if (child_schema) {
                 for (const auto& e : static_cast<const DistinctOnPlanNode&>(node).on_exprs) CollectColumns(e.get(), *child_schema, out);
+            }
+            break;
+        case PlanNodeType::WINDOW:
+            if (child_schema) {
+                const auto& window = static_cast<const WindowPlanNode&>(node);
+                for (const auto& key : window.partition_by) CollectColumns(key.get(), *child_schema, out);
+                for (const auto& item : window.order_by) CollectColumns(item.expr.get(), *child_schema, out);
+                for (const auto& call : window.calls) {
+                    for (const auto& arg : call.args) CollectColumns(arg.get(), *child_schema, out);
+                }
             }
             break;
         case PlanNodeType::HASH_JOIN: {
@@ -173,6 +186,10 @@ std::vector<Source> CheckReads(const PlanNode& node, std::vector<UnlistedRead>& 
         case PlanNodeType::LIMIT:
         case PlanNodeType::DISTINCT_ON:
             if (!below.empty()) sources = below[0];
+            break;
+        case PlanNodeType::WINDOW:
+            // Its child's columns, then its own.
+            if (!below.empty()) std::copy(below[0].begin(), below[0].begin() + static_cast<std::ptrdiff_t>(std::min(width, below[0].size())), sources.begin());
             break;
         case PlanNodeType::HASH_JOIN:
         case PlanNodeType::NESTED_LOOP_JOIN:

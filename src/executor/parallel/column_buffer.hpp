@@ -73,6 +73,9 @@ void Append(const Vector& v, const Selection& sel, ColumnBuffer& buf, StringAren
 // NULL flags come along; out has none when buf has none.
 void Gather(const ColumnBuffer& buf, const uint32_t* rows, uint32_t n, Vector& out);
 
+// The same into out's rows from `at` on, keeping those before; at 0 out starts with no NULLs.
+void GatherMore(const ColumnBuffer& buf, const uint32_t* rows, uint32_t n, Vector& out, uint32_t at);
+
 // The same from a batch's vector: rows index from, plain or dictionary.
 // Strings come out plain, pointing where from's strings point; a NULL one is empty.
 void Gather(const Vector& from, const uint32_t* rows, uint32_t n, Vector& out);
@@ -87,6 +90,9 @@ void Extend(ColumnBuffer& to, ColumnBuffer&& from);
 // Appends from's rows[0..n), in that order, to `to`; strings are copied into arena.
 // NULL flags come along when either buffer has them.
 void CopyRows(const ColumnBuffer& from, ValueArray a, const uint32_t* rows, size_t n, ColumnBuffer& to, StringArena& arena);
+
+// The same, but strings keep pointing where from's do.
+void AppendRows(const ColumnBuffer& from, ValueArray a, const uint32_t* rows, size_t n, ColumnBuffer& to);
 
 // Room for n values in the array a's values sit in.
 void Reserve(ColumnBuffer& b, ValueArray a, size_t n);

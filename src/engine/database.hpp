@@ -81,7 +81,7 @@ struct ParallelQueryStats {
     uint64_t spill_bytes_read{0};
     uint64_t spill_files{0};
     // Summed over breakers: each hash join's level-0 partitions with rows on disk,
-    // each aggregate's level-0 partitions with runs. Sorts add nothing.
+    // each aggregate's with runs, each window's with rows on disk. Sorts add nothing.
     uint64_t spill_partitions{0};
     std::chrono::nanoseconds spill_time{0}; // writing and reading spill files, summed over workers
 };

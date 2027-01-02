@@ -315,6 +315,19 @@ TEST_F(CorrelatedNamesTest, CorrelatedTermIsNotColumnFree) {
     EXPECT_EQ(SlotsOf(out, ScanColumns{}), (std::unordered_set<int>{kOutsideLevel}));
 }
 
+// What sits outside the level has no slot, so it never becomes an index.
+TEST_F(CorrelatedNamesTest, ASlotOutsideTheLevelIsNoIndex) {
+    EXPECT_EQ(SlotIndex(0), 0u);
+    EXPECT_EQ(SlotIndex(3), 3u);
+    try {
+        (void)SlotIndex(kOutsideLevel);
+        FAIL() << "a negative slot became an index";
+    } catch (const DatabaseException& e) {
+        EXPECT_EQ(e.State(), sqlstate::kInternalError);
+        EXPECT_STREQ(e.what(), "a term among the joins reads outside its level");
+    }
+}
+
 TEST_F(CorrelatedNamesTest, CorrelatedColumnTakesTheOuterNullability) {
     auto query = Resolve("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND u.id = t.id)");
     const auto& terms = static_cast<const BinaryOp&>(*SubqueryOf(*query->body->select->where_clause).query->body->select->where_clause);

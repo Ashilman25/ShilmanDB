@@ -366,6 +366,7 @@ Maybe Fold(const Expression& e) {
         case ExprType::AGGREGATE:
         case ExprType::STAR:
         case ExprType::SUBQUERY:  // its value comes from running its query
+        case ExprType::WINDOW:    // and this one's from the rows around it, even over constants
             return std::nullopt;
     }
     return std::nullopt;

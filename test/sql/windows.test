@@ -1,0 +1,1686 @@
+# Window calls with the rest of a query: where one may stand, over joins, groups,
+# subqueries and set operations, and what works on its value after. Each window orders
+# its rows wholly, or asks something its ties don't change.
+
+query o in the select list
+SELECT id, row_number() OVER (ORDER BY id DESC) FROM t ORDER BY id
+---- 2
+1|12
+2|11
+3|10
+4|9
+5|8
+6|7
+7|6
+8|5
+9|4
+10|3
+11|2
+12|1
+
+query o only in ORDER BY
+SELECT id FROM t ORDER BY row_number() OVER (ORDER BY id DESC)
+---- 1
+12
+11
+10
+9
+8
+7
+6
+5
+4
+3
+2
+1
+
+query o in arithmetic
+SELECT id, 1 + 2 * row_number() OVER (ORDER BY id) AS e FROM t WHERE id < 4 ORDER BY id
+---- 2
+1|3
+2|5
+3|7
+
+query o in CASE, as a condition and as results
+SELECT id, CASE WHEN row_number() OVER (ORDER BY id) = 2 THEN rank() OVER (ORDER BY k) ELSE -1 END AS c FROM t WHERE id < 5 ORDER BY id
+---- 2
+1|-1
+2|1
+3|-1
+4|-1
+
+query o in comparisons, IS NULL, BETWEEN and an IN list
+SELECT id, lag(k) OVER (ORDER BY id) IS NULL AS a, rank() OVER (ORDER BY id) BETWEEN 2 AND 3 AS b, rank() OVER (ORDER BY id) IN (1, 4) AS c, sum(b) OVER (ORDER BY id) > avg(b) OVER () AS d FROM t WHERE id < 6 ORDER BY id
+---- 5
+1|1|0|1|1
+2|0|1|0|1
+3|0|1|0|1
+4|0|0|1|1
+5|0|0|0|1
+
+query o the same call written three times
+SELECT id, sum(qty) OVER (ORDER BY id) AS a, sum(qty) OVER (ORDER BY id) AS b, sum(qty) OVER (ORDER BY id) + 1 AS c FROM u ORDER BY id
+---- 4
+1|5|5|6
+2|8|8|9
+3|16|16|17
+4|17|17|18
+5|29|29|30
+6|29|29|30
+7|33|33|34
+8|42|42|43
+9|44|44|45
+10|50|50|51
+
+query u a query of one constant row
+SELECT row_number() OVER () AS r, count(*) OVER () AS n, sum(5) OVER () AS s
+---- 3
+1|1|5
+
+query u the same with a false WHERE
+SELECT row_number() OVER () AS r WHERE 1 = 0
+---- 1
+
+query u an empty table
+SELECT id, row_number() OVER (ORDER BY id) AS r, count(*) OVER () AS n, sum(b) OVER () AS s FROM e
+---- 4
+
+query u no rows by a false WHERE
+SELECT count(*) OVER () AS n FROM t WHERE 1 = 0
+---- 1
+
+query o WHERE filters before the window
+SELECT id, count(*) OVER () AS n, sum(b) OVER () AS s FROM t WHERE id < 4 ORDER BY id
+---- 3
+1|3|2999999993
+2|3|2999999993
+3|3|2999999993
+
+query u every column and a window
+SELECT v.*, count(*) OVER (PARTITION BY k, s) AS n FROM v
+---- 3
+1|a|2
+1|a|2
+2|b|3
+2|b|3
+2|b|3
+3|c|1
+4|\N|1
+\N|\N|2
+\N|\N|2
+\N|d|1
+
+# --- Several windows ---
+
+query o different keys
+SELECT id, rank() OVER (ORDER BY k) AS a, rank() OVER (ORDER BY d DESC) AS b, sum(qty) OVER (PARTITION BY k) AS s, count(*) OVER () AS n FROM (SELECT t.id, t.k, t.d, u.qty FROM t JOIN u ON u.id = t.id) j ORDER BY id
+---- 5
+1|1|9|8|10
+2|1|8|8|10
+3|3|6|9|10
+4|3|6|9|10
+5|5|1|16|10
+6|9|10|2|10
+7|5|5|16|10
+8|7|4|9|10
+9|9|1|2|10
+10|8|3|6|10
+
+query o one ORDER BY that starts another, partitions written in two orders
+SELECT id, grp, rank() OVER (PARTITION BY grp, tag ORDER BY amt) AS a, count(*) OVER (PARTITION BY tag, grp) AS b, row_number() OVER (PARTITION BY grp, tag ORDER BY amt, id) AS c FROM p WHERE id < 21 ORDER BY id
+---- 5
+1|2|1|2|1
+2|3|1|1|1
+3|4|1|1|1
+4|5|1|1|1
+5|6|1|2|1
+6|1|1|1|1
+7|2|2|2|2
+8|3|1|1|1
+9|4|1|1|1
+10|5|1|1|1
+11|6|2|2|2
+12|1|1|2|1
+13|2|1|1|1
+14|3|1|1|1
+15|4|1|1|1
+16|5|1|1|1
+17|6|1|1|1
+18|1|2|2|2
+19|2|1|1|1
+20|3|1|1|1
+
+query o the same keys in opposite directions
+SELECT id, rank() OVER (ORDER BY k) AS a, rank() OVER (ORDER BY k DESC) AS b, rank() OVER (ORDER BY k NULLS FIRST) AS c, rank() OVER (ORDER BY k DESC NULLS LAST) AS d FROM t ORDER BY id
+---- 5
+1|1|11|3|9
+2|1|11|3|9
+3|3|8|5|6
+4|3|8|5|6
+5|6|6|8|4
+6|11|1|1|11
+7|6|6|8|4
+8|8|4|10|2
+9|11|1|1|11
+10|10|3|12|1
+11|3|8|5|6
+12|8|4|10|2
+
+query o a window over a window's value
+SELECT id, r, sum(r) OVER (ORDER BY id) AS s FROM (SELECT id, rank() OVER (ORDER BY k) AS r FROM t) q ORDER BY id
+---- 3
+1|1|1
+2|1|2
+3|3|5
+4|3|8
+5|6|14
+6|11|25
+7|6|31
+8|8|39
+9|11|50
+10|10|60
+11|3|63
+12|8|71
+
+query u aggregates over windows
+SELECT max(r), count(DISTINCT r), sum(n) FROM (SELECT rank() OVER (ORDER BY k) AS r, count(*) OVER (PARTITION BY k) AS n FROM t) q
+---- 3
+11|6|26
+
+query o a window nothing reads
+SELECT id FROM (SELECT id, rank() OVER (ORDER BY k) AS r FROM t) q ORDER BY id
+---- 1
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+# --- Joins ---
+
+query o an inner join
+SELECT t.id, u.id AS uid, row_number() OVER (PARTITION BY t.k ORDER BY u.id, t.id) AS r FROM t JOIN u ON u.k = t.k WHERE t.id < 5 ORDER BY t.id, u.id
+---- 3
+1|1|1
+1|7|3
+2|1|2
+2|7|4
+3|2|1
+3|3|3
+4|2|2
+4|3|4
+
+query o a LEFT join, whose unmatched rows are rows
+SELECT t.id, u.id AS uid, count(*) OVER (PARTITION BY t.id) AS n, count(u.id) OVER (PARTITION BY t.id) AS m FROM t LEFT JOIN u ON u.k = t.k ORDER BY t.id, u.id
+---- 4
+1|1|2|2
+1|7|2|2
+2|1|2|2
+2|7|2|2
+3|2|2|2
+3|3|2|2
+4|2|2|2
+4|3|2|2
+5|4|2|2
+5|8|2|2
+6|\N|1|0
+7|4|2|2
+7|8|2|2
+8|10|1|1
+9|\N|1|0
+10|5|1|1
+11|2|2|2
+11|3|2|2
+12|10|1|1
+
+query o a LEFT join, windows over its right side
+SELECT t.id, u.id AS uid, count(*) OVER (PARTITION BY u.id) AS n, sum(u.qty) OVER (ORDER BY t.id) AS s, max(u.qty) OVER (PARTITION BY u.id) AS m, first_value(u.id) OVER (ORDER BY t.id) AS f FROM t LEFT JOIN u ON u.id = t.id + 5 ORDER BY t.id
+---- 6
+1|6|1|0|0|6
+2|7|1|4|4|6
+3|8|1|13|9|6
+4|9|1|15|2|6
+5|10|1|21|6|6
+6|\N|7|21|\N|6
+7|\N|7|21|\N|6
+8|\N|7|21|\N|6
+9|\N|7|21|\N|6
+10|\N|7|21|\N|6
+11|\N|7|21|\N|6
+12|\N|7|21|\N|6
+
+query u counts over values that are NULL only by a LEFT join
+SELECT count(*), count(s), count(f), count(l) FROM (SELECT sum(u.qty) OVER (PARTITION BY t.id) AS s, first_value(u.id) OVER (PARTITION BY t.id) AS f, last_value(u.name) OVER (PARTITION BY t.id) AS l FROM t LEFT JOIN u ON u.id = t.id + 5) q
+---- 4
+12|5|5|5
+
+query o a FULL join
+SELECT v.k, w.k AS wk, row_number() OVER (ORDER BY v.k, w.k, v.s, w.s) AS r FROM v FULL JOIN w ON v.k = w.k ORDER BY r
+---- 3
+1|1|1
+1|1|2
+2|2|3
+2|2|4
+2|2|5
+2|2|6
+2|2|7
+2|2|8
+3|\N|9
+4|4|10
+\N|5|11
+\N|\N|12
+\N|\N|13
+\N|\N|14
+\N|\N|15
+
+query o columns of the same name on both sides
+SELECT x.id, y.id AS yid, sum(x.qty) OVER (ORDER BY x.id, y.id) AS a, sum(y.qty) OVER (ORDER BY x.id, y.id) AS b FROM u x JOIN u y ON x.k = y.id ORDER BY x.id, y.id
+---- 4
+1|1|5|5
+2|2|8|8
+3|2|16|11
+4|3|17|19
+5|5|29|31
+6|6|29|31
+7|1|33|36
+8|3|42|44
+9|7|44|48
+10|4|50|49
+
+query o two derived tables joined on their row numbers
+SELECT a.id, b.id AS other FROM (SELECT id, row_number() OVER (ORDER BY id) AS r FROM u) a JOIN (SELECT id, row_number() OVER (ORDER BY id DESC) AS r FROM u) b ON a.r = b.r ORDER BY a.id
+---- 2
+1|10
+2|9
+3|8
+4|7
+5|6
+6|5
+7|4
+8|3
+9|2
+10|1
+
+# --- Groups ---
+
+query o a running total over groups
+SELECT grp, sum(amt) AS s, sum(sum(amt)) OVER (ORDER BY grp) AS running FROM p GROUP BY grp ORDER BY grp
+---- 3
+1|26.25|26.25
+2|41.25|67.50
+3|56.25|123.75
+4|71.25|195.00
+5|70.00|265.00
+6|32.50|297.50
+
+query o ranked by a count
+SELECT k, count(*) AS n, rank() OVER (ORDER BY count(*) DESC) AS r FROM t GROUP BY k ORDER BY k
+---- 3
+1|2|2
+2|3|1
+3|2|2
+4|2|2
+5|1|6
+\N|2|2
+
+query o a share of the total
+SELECT grp, 100.0 * sum(amt) / sum(sum(amt)) OVER () AS pct FROM p GROUP BY grp ORDER BY grp
+---- 2
+1|8.8235294117647059
+2|13.8655462184873950
+3|18.9075630252100840
+4|23.9495798319327731
+5|23.5294117647058824
+6|10.9243697478991597
+
+query o the change from the group before
+SELECT k, count(*) AS n, count(*) - lag(count(*)) OVER (ORDER BY k) AS d FROM t GROUP BY k ORDER BY k
+---- 3
+1|2|\N
+2|3|1
+3|2|-1
+4|2|0
+5|1|-1
+\N|2|1
+
+query u aggregates with no GROUP BY give one row
+SELECT count(*) AS n, sum(count(*)) OVER () AS s, row_number() OVER () AS r FROM t
+---- 3
+12|12|1
+
+query u the same over an empty table
+SELECT count(*) AS n, sum(count(*)) OVER () AS s, sum(sum(b)) OVER () AS b, row_number() OVER () AS r FROM e
+---- 4
+0|0|\N|1
+
+query o a window's aggregate alone groups nothing
+SELECT id, sum(qty) OVER () AS s FROM u WHERE id < 4 ORDER BY id
+---- 2
+1|16
+2|16
+3|16
+
+query o aggregates in both kinds of key
+SELECT k, count(*) AS n, row_number() OVER (PARTITION BY count(*) ORDER BY sum(id)) AS r FROM t GROUP BY k ORDER BY k
+---- 3
+1|2|1
+2|3|1
+3|2|2
+4|2|4
+5|1|1
+\N|2|3
+
+query o the groups HAVING keeps
+SELECT k, count(*) AS n, count(*) OVER () AS groups, sum(count(*)) OVER () AS total FROM t GROUP BY k HAVING count(*) > 1 ORDER BY k
+---- 4
+1|2|5|11
+2|3|5|11
+3|2|5|11
+4|2|5|11
+\N|2|5|11
+
+query o GROUP BY with no aggregate
+SELECT k, row_number() OVER (ORDER BY k) AS r FROM t GROUP BY k ORDER BY k
+---- 2
+1|1
+2|2
+3|3
+4|4
+5|5
+\N|6
+
+query o a grouped expression in the window's keys and argument
+SELECT k + 1 AS j, count(*) AS n, sum(count(*)) OVER (PARTITION BY k + 1) AS s, max(k + 1) OVER (ORDER BY k + 1) AS m FROM t GROUP BY k + 1 ORDER BY 1
+---- 4
+2|2|2|2
+3|3|3|3
+4|2|2|4
+5|2|2|5
+6|1|1|6
+\N|2|2|6
+
+query o an expression over a grouped column
+SELECT k, sum(count(*)) OVER (PARTITION BY k * 0) AS s FROM t GROUP BY k ORDER BY k
+---- 2
+1|10
+2|10
+3|10
+4|10
+5|10
+\N|2
+
+query o a key by position, and its expression in a window
+SELECT k * 2 AS j, rank() OVER (ORDER BY k * 2) AS r FROM t GROUP BY 1 ORDER BY 1
+---- 2
+2|1
+4|2
+6|3
+8|4
+10|5
+\N|6
+
+query o DISTINCT aggregates under a window
+SELECT grp, sum(count(DISTINCT tag)) OVER (ORDER BY grp) AS s FROM p GROUP BY grp ORDER BY grp
+---- 2
+1|5
+2|9
+3|14
+4|19
+5|24
+6|28
+
+query o sorted by a window over the groups
+SELECT k FROM t GROUP BY k ORDER BY rank() OVER (ORDER BY count(*) DESC), k
+---- 1
+2
+1
+3
+4
+\N
+5
+
+# --- DISTINCT, ordering and paging ---
+
+query o DISTINCT drops duplicates after the window
+SELECT DISTINCT k, count(*) OVER (PARTITION BY k) AS n FROM t ORDER BY k
+---- 2
+1|2
+2|3
+3|2
+4|2
+5|1
+\N|2
+
+query u DISTINCT beside a row number drops nothing
+SELECT count(*) FROM (SELECT DISTINCT k, row_number() OVER (ORDER BY id) AS r FROM t) s
+---- 1
+12
+
+query o DISTINCT sorted by the same window written again
+SELECT DISTINCT rank() OVER (ORDER BY k) AS r FROM t ORDER BY rank() OVER (ORDER BY k)
+---- 1
+1
+3
+6
+8
+10
+11
+
+query o DISTINCT over a default
+SELECT DISTINCT lag(k, 1, 0) OVER (ORDER BY id) AS l FROM t ORDER BY lag(k, 1, 0) OVER (ORDER BY id)
+---- 1
+0
+1
+2
+3
+4
+5
+\N
+
+query o DISTINCT ON a column, the window over every row
+SELECT DISTINCT ON (k) k, id, count(*) OVER () AS n FROM t ORDER BY k, id
+---- 3
+1|1|12
+2|3|12
+3|5|12
+4|8|12
+5|10|12
+\N|6|12
+
+query o DISTINCT ON a window
+SELECT DISTINCT ON (rank() OVER (ORDER BY k)) id, k FROM t ORDER BY rank() OVER (ORDER BY k), id
+---- 2
+1|1
+3|2
+5|3
+8|4
+10|5
+6|\N
+
+query o DISTINCT ON a window by alias
+SELECT DISTINCT ON (r) id, rank() OVER (ORDER BY k) AS r FROM t ORDER BY r, id
+---- 2
+1|1
+3|3
+5|6
+8|8
+10|10
+6|11
+
+query o DISTINCT ON a window by position
+SELECT DISTINCT ON (2) id, rank() OVER (ORDER BY k) AS r FROM t ORDER BY 2, 1
+---- 2
+1|1
+3|3
+5|6
+8|8
+10|10
+6|11
+
+query o LIMIT after the window
+SELECT id, count(*) OVER () AS n, sum(b) OVER () AS s FROM t ORDER BY id LIMIT 2
+---- 3
+1|12|5500000154
+2|12|5500000154
+
+query o OFFSET after the window
+SELECT id, row_number() OVER (ORDER BY id) AS r FROM t ORDER BY id OFFSET 10
+---- 2
+11|11
+12|12
+
+query u LIMIT 0
+SELECT id, count(*) OVER () AS n FROM t LIMIT 0
+---- 2
+
+query o sorted by the window's alias
+SELECT id, rank() OVER (ORDER BY d DESC, id) AS r FROM t ORDER BY r
+---- 2
+5|1
+9|2
+10|3
+8|4
+7|5
+12|6
+3|7
+4|8
+11|9
+2|10
+1|11
+6|12
+
+query o sorted by its position, with a limit
+SELECT id, rank() OVER (ORDER BY d DESC, id) AS r FROM t ORDER BY 2 LIMIT 3
+---- 2
+5|1
+9|2
+10|3
+
+query o sorted by the whole window again
+SELECT id, rank() OVER (ORDER BY d DESC, id) AS r FROM t ORDER BY rank() OVER (ORDER BY d DESC, id) LIMIT 3
+---- 2
+5|1
+9|2
+10|3
+
+query o sorted by an expression over a window
+SELECT id FROM t ORDER BY -rank() OVER (ORDER BY id) LIMIT 3
+---- 1
+12
+11
+10
+
+query o sorted by a window that isn't selected
+SELECT id FROM t ORDER BY count(*) OVER (PARTITION BY k) DESC, id
+---- 1
+3
+4
+11
+1
+2
+5
+6
+7
+8
+9
+12
+10
+
+query o numbered before the sort and the limit
+SELECT id, row_number() OVER (ORDER BY id DESC) AS r FROM t ORDER BY id LIMIT 3
+---- 2
+1|12
+2|11
+3|10
+
+# --- Queries inside queries ---
+
+query o the top row of each group
+SELECT grp, id, amt FROM (SELECT grp, id, amt, row_number() OVER (PARTITION BY grp ORDER BY amt DESC NULLS LAST, id) AS rn FROM p) q WHERE rn = 1 ORDER BY grp
+---- 3
+1|36|7.50
+2|7|15.00
+3|20|15.00
+4|33|15.00
+5|40|13.75
+6|35|10.00
+
+query o the top two, ties included
+SELECT grp, id, amt FROM (SELECT grp, id, amt, rank() OVER (PARTITION BY grp ORDER BY amt DESC NULLS LAST) AS r FROM p) q WHERE r <= 2 ORDER BY grp, id
+---- 3
+1|30|6.25
+1|36|7.50
+2|1|13.75
+2|7|15.00
+3|14|13.75
+3|20|15.00
+4|27|13.75
+4|33|15.00
+5|34|12.50
+5|40|13.75
+6|23|7.50
+6|35|10.00
+
+query o a filter on the partition key and one on another column
+SELECT id, s FROM (SELECT id, k, sum(id) OVER (PARTITION BY k) AS s FROM t) q WHERE k = 2 AND id > 3 ORDER BY id
+---- 2
+4|18
+11|18
+
+query o grouped by a derived table's window
+SELECT r, count(*) AS n FROM (SELECT rank() OVER (ORDER BY k) AS r FROM t) q GROUP BY r ORDER BY r
+---- 2
+1|2
+3|3
+6|2
+8|2
+10|1
+11|2
+
+query o a WITH query read once
+WITH q AS (SELECT id, rank() OVER (ORDER BY k) AS r FROM t) SELECT * FROM q WHERE r = 1 ORDER BY id
+---- 2
+1|1
+2|1
+
+query o a WITH query read twice
+WITH q AS (SELECT id, row_number() OVER (ORDER BY id DESC) AS r FROM u) SELECT a.id, b.id AS other FROM q a JOIN q b ON a.r = b.id ORDER BY a.id
+---- 2
+1|10
+2|9
+3|8
+4|7
+5|6
+6|5
+7|4
+8|3
+9|2
+10|1
+
+query o over a VALUES list
+SELECT x, sum(x) OVER (ORDER BY x) AS s FROM (VALUES (3), (1), (2)) q (x) ORDER BY x
+---- 2
+1|1
+2|3
+3|6
+
+query o over a set operation
+SELECT k, s, row_number() OVER (ORDER BY k, s) AS r FROM (SELECT k, s FROM v UNION SELECT k, s FROM w) q ORDER BY r
+---- 3
+1|a|1
+2|b|2
+2|x|3
+3|c|4
+4|\N|5
+5|e|6
+\N|d|7
+\N|\N|8
+
+query o over DISTINCT rows
+SELECT k, count(*) OVER () AS n FROM (SELECT DISTINCT k FROM t) q ORDER BY k
+---- 2
+1|6
+2|6
+3|6
+4|6
+5|6
+\N|6
+
+query o in each branch of UNION ALL
+SELECT id, row_number() OVER (ORDER BY id) AS r FROM u WHERE k < 4 UNION ALL SELECT id, row_number() OVER (ORDER BY id DESC) FROM u WHERE k < 4 ORDER BY 1, 2
+---- 2
+1|1
+1|6
+2|2
+2|5
+3|3
+3|4
+4|3
+4|4
+7|2
+7|5
+8|1
+8|6
+
+query o in one branch of UNION, duplicates dropped after
+SELECT count(*) OVER () AS n FROM t UNION SELECT 12 ORDER BY 1
+---- 1
+12
+
+query o in branches of INTERSECT and EXCEPT
+SELECT rank() OVER (ORDER BY k) AS r FROM t INTERSECT SELECT id FROM u EXCEPT SELECT row_number() OVER (ORDER BY id) FROM u WHERE id < 3 ORDER BY r
+---- 1
+3
+6
+8
+10
+
+query u in a scalar subquery
+SELECT (SELECT count(*) OVER () FROM t LIMIT 1) AS s
+---- 1
+12
+
+query o in a subquery of IN
+SELECT id FROM t WHERE id IN (SELECT row_number() OVER (ORDER BY id) FROM u WHERE id < 4) ORDER BY id
+---- 1
+1
+2
+3
+
+query u in a subquery of EXISTS
+SELECT count(*) FROM t WHERE EXISTS (SELECT rank() OVER () FROM u)
+---- 1
+12
+
+# --- Subqueries inside a window ---
+
+query o in the argument
+SELECT id, sum((SELECT max(qty) FROM u)) OVER (ORDER BY id) AS s FROM t WHERE id < 4 ORDER BY id
+---- 2
+1|12
+2|24
+3|36
+
+query o a correlated one in the argument
+SELECT t.id, sum((SELECT count(*) FROM u WHERE u.k = t.k)) OVER (ORDER BY t.id) AS s FROM t ORDER BY t.id
+---- 2
+1|2
+2|4
+3|6
+4|8
+5|10
+6|10
+7|12
+8|13
+9|13
+10|14
+11|16
+12|17
+
+query o in PARTITION BY
+SELECT t.id, count(*) OVER (PARTITION BY (SELECT count(*) FROM u WHERE u.k = t.k)) AS n FROM t ORDER BY t.id
+---- 2
+1|7
+2|7
+3|7
+4|7
+5|7
+6|2
+7|7
+8|3
+9|2
+10|3
+11|7
+12|3
+
+query o in ORDER BY
+SELECT t.id, rank() OVER (ORDER BY (SELECT sum(u.qty) FROM u WHERE u.k = t.k) DESC) AS r FROM t ORDER BY t.id
+---- 2
+1|9
+2|9
+3|4
+4|4
+5|7
+6|1
+7|7
+8|11
+9|1
+10|3
+11|4
+12|11
+
+query o EXISTS in PARTITION BY
+SELECT t.id, count(*) OVER (PARTITION BY EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND u.qty > 7)) AS n FROM t ORDER BY t.id
+---- 2
+1|6
+2|6
+3|6
+4|6
+5|6
+6|6
+7|6
+8|6
+9|6
+10|6
+11|6
+12|6
+
+query o as a distance and as a default
+SELECT id, lag(id, (SELECT min(k) FROM t)) OVER (ORDER BY id) AS a, lead(k, 1, (SELECT max(u.qty) FROM u WHERE u.k = t.k)) OVER (ORDER BY id) AS b FROM t ORDER BY id
+---- 3
+1|\N|1
+2|1|2
+3|2|2
+4|3|3
+5|4|\N
+6|5|3
+7|6|4
+8|7|\N
+9|8|5
+10|9|2
+11|10|4
+12|11|6
+
+# --- A window as a subquery's left operand ---
+
+query o IN
+SELECT id, rank() OVER (ORDER BY k) IN (SELECT qty FROM u) AS b FROM t ORDER BY id
+---- 2
+1|1
+2|1
+3|1
+4|1
+5|1
+6|0
+7|1
+8|1
+9|0
+10|0
+11|1
+12|1
+
+query o IN over a list with a NULL
+SELECT id, rank() OVER (ORDER BY k) IN (SELECT k FROM v) AS b FROM t ORDER BY id
+---- 2
+1|1
+2|1
+3|1
+4|1
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+10|\N
+11|1
+12|\N
+
+query o NOT IN
+SELECT id, rank() OVER (ORDER BY k) NOT IN (SELECT qty FROM u) AS b FROM t ORDER BY id
+---- 2
+1|0
+2|0
+3|0
+4|0
+5|0
+6|1
+7|0
+8|0
+9|1
+10|1
+11|0
+12|0
+
+query o NOT IN over a list with a NULL
+SELECT id, rank() OVER (ORDER BY k) NOT IN (SELECT k FROM v) AS b FROM t ORDER BY id
+---- 2
+1|0
+2|0
+3|0
+4|0
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+10|\N
+11|0
+12|\N
+
+query o = ANY and <> ALL
+SELECT id, rank() OVER (ORDER BY k) = ANY (SELECT qty FROM u) AS a, rank() OVER (ORDER BY k) <> ALL (SELECT qty FROM u) AS b FROM t ORDER BY id
+---- 3
+1|1|0
+2|1|0
+3|1|0
+4|1|0
+5|1|0
+6|0|1
+7|1|0
+8|1|0
+9|0|1
+10|0|1
+11|1|0
+12|1|0
+
+query o > ALL and <= ANY
+SELECT id, rank() OVER (ORDER BY k) > ALL (SELECT qty FROM u WHERE qty < 8) AS a, rank() OVER (ORDER BY k) <= ANY (SELECT k FROM v) AS b FROM t ORDER BY id
+---- 3
+1|0|1
+2|0|1
+3|0|1
+4|0|1
+5|0|\N
+6|1|\N
+7|0|\N
+8|1|\N
+9|1|\N
+10|1|\N
+11|0|1
+12|1|\N
+
+query o a scalar subquery beside it
+SELECT id, rank() OVER (ORDER BY k) > (SELECT avg(qty) FROM u) AS b FROM t ORDER BY id
+---- 2
+1|0
+2|0
+3|0
+4|0
+5|1
+6|1
+7|1
+8|1
+9|1
+10|1
+11|0
+12|1
+
+query o a value that may be NULL, and a default
+SELECT id, lag(k) OVER (ORDER BY id) IN (SELECT k FROM u) AS a, lag(k, 1, 9) OVER (ORDER BY id) NOT IN (SELECT k FROM u) AS b FROM t ORDER BY id
+---- 3
+1|\N|1
+2|1|0
+3|1|0
+4|1|0
+5|1|0
+6|1|0
+7|\N|\N
+8|1|0
+9|1|0
+10|\N|\N
+11|1|0
+12|1|0
+
+query o correlated by a key
+SELECT t.id, rank() OVER (ORDER BY t.k) IN (SELECT u.qty FROM u WHERE u.k = t.k) AS a, rank() OVER (ORDER BY t.k) NOT IN (SELECT u.qty FROM u WHERE u.k = t.k) AS b FROM t ORDER BY t.id
+---- 3
+1|0|1
+2|0|1
+3|1|0
+4|1|0
+5|0|1
+6|0|1
+7|0|1
+8|0|1
+9|0|1
+10|0|1
+11|1|0
+12|0|1
+
+query o correlated another way
+SELECT t.id, rank() OVER (ORDER BY t.k) IN (SELECT u.qty FROM u WHERE u.k < t.k OR u.id = t.id) AS b FROM t ORDER BY t.id
+---- 2
+1|0
+2|0
+3|0
+4|0
+5|0
+6|0
+7|0
+8|1
+9|0
+10|0
+11|0
+12|1
+
+query o over groups
+SELECT k, rank() OVER (ORDER BY count(*)) IN (SELECT qty FROM u) AS a, rank() OVER (ORDER BY count(*)) NOT IN (SELECT qty FROM u) AS b FROM t GROUP BY k ORDER BY k
+---- 3
+1|1|0
+2|1|0
+3|1|0
+4|1|0
+5|1|0
+\N|1|0
+
+query o below the groups, over them and above the window, all in one query
+SELECT t.k, sum((SELECT max(qty) FROM u)) AS s, rank() OVER (ORDER BY count(*), (SELECT max(u.qty) FROM u WHERE u.k = t.k)) IN (SELECT id FROM u WHERE id < 4) AS b FROM t GROUP BY t.k ORDER BY t.k
+---- 3
+1|24|1
+2|36|0
+3|24|0
+4|24|1
+5|12|1
+\N|24|0
+
+query o below the window, in its key, and above it
+SELECT t.id, sum((SELECT min(qty) + 1 FROM u)) OVER (ORDER BY t.id) AS s, rank() OVER (ORDER BY t.d, (SELECT max(u.id) FROM u WHERE u.k = t.k), t.id) IN (SELECT qty FROM u) AS b FROM t ORDER BY t.id
+---- 3
+1|1|1
+2|2|1
+3|3|1
+4|4|1
+5|5|0
+6|6|1
+7|7|1
+8|8|1
+9|9|1
+10|10|0
+11|11|1
+12|12|0
+
+query o in ORDER BY and CASE
+SELECT id, CASE WHEN row_number() OVER (ORDER BY id) IN (SELECT 2) THEN 'two' ELSE 'no' END AS c FROM t ORDER BY rank() OVER (ORDER BY k) IN (SELECT qty FROM u), id
+---- 2
+6|no
+9|no
+10|no
+1|no
+2|two
+3|no
+4|no
+5|no
+7|no
+8|no
+11|no
+12|no
+
+# --- Inside correlated subqueries ---
+
+query o a correlated key alone
+SELECT t.id FROM t WHERE t.id IN (SELECT row_number() OVER (ORDER BY u.qty, u.id) FROM u WHERE u.k = t.k) ORDER BY t.id
+---- 1
+1
+2
+
+query o a correlated window as a value
+SELECT t.id, 1 IN (SELECT row_number() OVER (ORDER BY u.qty, u.id) FROM u WHERE u.k = t.k) AS x FROM t ORDER BY t.id
+---- 2
+1|1
+2|1
+3|1
+4|1
+5|1
+6|0
+7|1
+8|1
+9|0
+10|1
+11|1
+12|1
+
+query o a term beside the key filters before the window
+SELECT t.id FROM t WHERE t.id IN (SELECT row_number() OVER (ORDER BY u.qty, u.id) FROM u WHERE u.k = t.k AND u.id <> t.id) ORDER BY t.id
+---- 1
+1
+2
+
+query o a count beside a term that reads out
+SELECT t.id, (SELECT DISTINCT count(*) OVER () FROM u WHERE u.k = t.k AND u.id <> t.id) AS n FROM t ORDER BY t.id
+---- 2
+1|1
+2|2
+3|1
+4|2
+5|2
+6|\N
+7|2
+8|1
+9|\N
+10|1
+11|2
+12|1
+
+query o no key at all
+SELECT t.id FROM t WHERE t.id IN (SELECT row_number() OVER (ORDER BY u.qty, u.id) FROM u WHERE u.qty > t.k) ORDER BY t.id
+---- 1
+1
+2
+3
+4
+5
+
+query o a count with no key
+SELECT t.id, (SELECT DISTINCT count(*) OVER () FROM u WHERE u.qty > t.k) AS n FROM t ORDER BY t.id
+---- 2
+1|8
+2|8
+3|7
+4|7
+5|6
+6|\N
+7|6
+8|5
+9|\N
+10|4
+11|7
+12|5
+
+query o a window that sorts by the outer row
+SELECT t.id, 1 IN (SELECT row_number() OVER (ORDER BY u.qty + t.k, u.id) FROM u WHERE u.k = t.k) AS x FROM t ORDER BY t.id
+---- 2
+1|1
+2|1
+3|1
+4|1
+5|1
+6|0
+7|1
+8|1
+9|0
+10|1
+11|1
+12|1
+
+query o a window partitioned by the outer row
+SELECT t.id FROM t WHERE t.id + 7 IN (SELECT sum(u.qty) OVER (PARTITION BY t.k ORDER BY u.id) FROM u WHERE u.k = t.k) ORDER BY t.id
+---- 1
+2
+4
+
+query o a window over the outer row alone
+SELECT t.id, (SELECT sum(t.id) OVER ()) AS s FROM t WHERE t.id < 4 ORDER BY t.id
+---- 2
+1|1
+2|2
+3|3
+
+query o an outer sum over a table of one row
+SELECT v.k, (SELECT DISTINCT count(v.k) OVER () FROM w) AS n FROM v ORDER BY v.k
+---- 2
+1|6
+1|6
+2|6
+2|6
+2|6
+3|6
+4|6
+\N|0
+\N|0
+\N|0
+
+query o NULL outer keys match nothing
+SELECT t.id, t.id IN (SELECT row_number() OVER (ORDER BY u.qty, u.id) FROM u WHERE u.k = t.k) AS x FROM t WHERE t.k IS NULL ORDER BY t.id
+---- 2
+6|0
+9|0
+
+query o NULL outer keys let in by an OR
+SELECT t.id, (SELECT DISTINCT count(*) OVER () FROM u WHERE u.k = t.k OR t.k IS NULL) AS n FROM t ORDER BY t.id
+---- 2
+1|2
+2|2
+3|2
+4|2
+5|2
+6|10
+7|2
+8|1
+9|10
+10|1
+11|2
+12|1
+
+query o EXISTS never reads the window
+SELECT t.id FROM t WHERE EXISTS (SELECT rank() OVER () FROM u WHERE u.k = t.k) ORDER BY t.id
+---- 1
+1
+2
+3
+4
+5
+7
+8
+10
+11
+12
+
+query o NOT IN over a correlated window
+SELECT t.id FROM t WHERE t.id NOT IN (SELECT row_number() OVER (ORDER BY u.id) FROM u WHERE u.k = t.k) ORDER BY t.id
+---- 1
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o more than all of a correlated rank
+SELECT t.id FROM t WHERE t.id > ALL (SELECT rank() OVER (ORDER BY u.qty) FROM u WHERE u.k = t.k) ORDER BY t.id
+---- 1
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+
+query o less than any of a running sum
+SELECT t.id FROM t WHERE t.k < ANY (SELECT sum(u.qty) OVER (ORDER BY u.id) FROM u WHERE u.k = t.k AND u.id > 4) ORDER BY t.id
+---- 1
+1
+2
+5
+7
+8
+10
+12
+
+query o a whole sum left once by DISTINCT
+SELECT t.id, (SELECT DISTINCT sum(u.qty) OVER () FROM u WHERE u.k = t.k) AS s FROM t ORDER BY t.id
+---- 2
+1|9
+2|9
+3|11
+4|11
+5|10
+6|\N
+7|10
+8|6
+9|\N
+10|12
+11|11
+12|6
+
+query o a window over a unique key
+SELECT t.id, (SELECT count(*) OVER () FROM u WHERE u.id = t.id) AS n FROM t ORDER BY t.id
+---- 2
+1|1
+2|1
+3|1
+4|1
+5|1
+6|1
+7|1
+8|1
+9|1
+10|1
+11|\N
+12|\N
+
+query o a correlated window over groups
+SELECT t.id, (SELECT DISTINCT count(*) OVER () FROM u WHERE u.k = t.k GROUP BY u.name) AS n FROM t ORDER BY t.id
+---- 2
+1|2
+2|2
+3|2
+4|2
+5|2
+6|\N
+7|2
+8|1
+9|\N
+10|1
+11|2
+12|1
+
+query o a correlated window over groups with no key
+SELECT t.id, (SELECT DISTINCT sum(count(*)) OVER () FROM u WHERE u.qty > t.k GROUP BY u.k) AS n FROM t ORDER BY t.id
+---- 2
+1|8
+2|8
+3|7
+4|7
+5|6
+6|\N
+7|6
+8|5
+9|\N
+10|4
+11|7
+12|5
+
+query o two correlated windows inside a CASE
+SELECT t.id, (SELECT DISTINCT CASE WHEN count(*) OVER () > 1 THEN sum(u.qty) OVER () + 100 ELSE -1 END FROM u WHERE u.k = t.k) AS x FROM t ORDER BY t.id
+---- 2
+1|109
+2|109
+3|111
+4|111
+5|110
+6|\N
+7|110
+8|-1
+9|\N
+10|-1
+11|111
+12|-1
+
+query o a correlated window tested for NULL
+SELECT t.id FROM t WHERE 1 = ALL (SELECT CASE WHEN lag(u.qty) OVER (ORDER BY u.id) IS NULL THEN 1 ELSE 0 END FROM u WHERE u.k = t.k) ORDER BY t.id
+---- 1
+6
+8
+9
+10
+12
+
+query o a correlated window under a minus
+SELECT t.id, (SELECT DISTINCT -sum(u.qty) OVER () FROM u WHERE u.k = t.k) AS n FROM t ORDER BY t.id
+---- 2
+1|-9
+2|-9
+3|-11
+4|-11
+5|-10
+6|\N
+7|-10
+8|-6
+9|\N
+10|-12
+11|-11
+12|-6
+
+query o a correlated window under NOT
+SELECT t.id, (SELECT DISTINCT NOT count(*) OVER () > 1 FROM u WHERE u.k = t.k) AS n FROM t ORDER BY t.id
+---- 2
+1|0
+2|0
+3|0
+4|0
+5|0
+6|\N
+7|0
+8|1
+9|\N
+10|1
+11|0
+12|1
+
+query o a correlated window in a CASE's ELSE
+SELECT t.id, (SELECT DISTINCT CASE WHEN u.qty < 0 THEN 0 ELSE sum(u.qty) OVER () END FROM u WHERE u.k = t.k) AS n FROM t ORDER BY t.id
+---- 2
+1|9
+2|9
+3|11
+4|11
+5|10
+6|\N
+7|10
+8|6
+9|\N
+10|12
+11|11
+12|6
+
+query o correlated lag and lead with defaults
+SELECT t.id, (SELECT lag(u.qty, 1, -1) OVER (ORDER BY u.id) + lead(u.qty, 1, 0) OVER (ORDER BY u.id) FROM u WHERE u.k = t.k AND u.id = t.id) AS x FROM t ORDER BY t.id
+---- 2
+1|-1
+2|\N
+3|-1
+4|\N
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+10|\N
+11|\N
+12|\N
+
+query o a correlated window as a left operand
+SELECT t.id, (SELECT DISTINCT max(u.qty) OVER () IN (SELECT w.k + 4 FROM w) FROM u WHERE u.k = t.k) AS x FROM t ORDER BY t.id
+---- 2
+1|1
+2|1
+3|1
+4|1
+5|1
+6|\N
+7|1
+8|1
+9|\N
+10|\N
+11|1
+12|1
+
+query o a correlated named window
+SELECT t.id, 2 IN (SELECT row_number() OVER w FROM u WHERE u.k = t.k WINDOW w AS (ORDER BY u.id)) AS x FROM t ORDER BY t.id
+---- 2
+1|1
+2|1
+3|1
+4|1
+5|1
+6|0
+7|1
+8|0
+9|0
+10|0
+11|1
+12|0
+
+query o an unused window that reads the outer row
+SELECT t.id, (SELECT DISTINCT count(*) OVER () FROM u WHERE u.k = t.k WINDOW w AS (PARTITION BY t.id)) AS n FROM t ORDER BY t.id
+---- 2
+1|2
+2|2
+3|2
+4|2
+5|2
+6|\N
+7|2
+8|1
+9|\N
+10|1
+11|2
+12|1
+
+query o a correlated window over a group key
+SELECT t.k, (SELECT DISTINCT count(*) OVER () FROM u WHERE u.k = t.k) AS n FROM t GROUP BY t.k ORDER BY t.k
+---- 2
+1|2
+2|2
+3|2
+4|1
+5|1
+\N|\N
+
+query o ordered by a correlated window
+SELECT t.id FROM t ORDER BY (SELECT DISTINCT sum(u.qty) OVER () FROM u WHERE u.k = t.k), t.id
+---- 1
+8
+12
+1
+2
+5
+7
+3
+4
+11
+10
+6
+9
+
+query o a correlated window in an ON
+SELECT t.id, w.k, w.s FROM t JOIN w ON w.k = t.k AND 2 IN (SELECT count(*) OVER () FROM u WHERE u.k = t.k) ORDER BY t.id, w.s
+---- 3
+1|1|a
+2|1|a
+3|2|b
+3|2|x
+4|2|b
+4|2|x
+11|2|b
+11|2|x
+
+query o a correlated window inside an aggregate and a window
+SELECT t.id, sum((SELECT DISTINCT sum(u.qty) OVER () FROM u WHERE u.k = t.k)) OVER (ORDER BY t.id) AS s FROM t ORDER BY t.id
+---- 2
+1|9
+2|18
+3|29
+4|40
+5|50
+6|50
+7|60
+8|66
+9|66
+10|78
+11|89
+12|95
+
+query o a key under a later RIGHT join
+SELECT t.id, (SELECT DISTINCT count(*) OVER () FROM v JOIN u ON u.k = t.k RIGHT JOIN w ON w.k = v.k) AS n FROM t ORDER BY t.id
+---- 2
+1|20
+2|20
+3|20
+4|20
+5|20
+6|6
+7|20
+8|11
+9|6
+10|11
+11|20
+12|11
+
+query o a key on a FULL join's merged column
+SELECT t.id, (SELECT DISTINCT count(*) OVER () FROM v FULL JOIN w USING (k) WHERE k = t.k) AS n FROM t ORDER BY t.id
+---- 2
+1|2
+2|2
+3|6
+4|6
+5|1
+6|\N
+7|1
+8|1
+9|\N
+10|1
+11|6
+12|1
+
+query o a key between two types
+SELECT t.id, (SELECT DISTINCT count(*) OVER () FROM p WHERE p.amt = t.f) AS n FROM t ORDER BY t.id
+---- 2
+1|\N
+2|\N
+3|\N
+4|2
+5|\N
+6|\N
+7|\N
+8|\N
+9|\N
+10|\N
+11|3
+12|\N
+
+query o a window over one correlated group
+differs 12-later 0A000: a window over a correlated subquery's one group isn't built
+SELECT t.id, (SELECT sum(sum(u.qty)) OVER () FROM u WHERE u.k = t.k) AS s FROM t ORDER BY t.id
+---- 2
+1|9
+2|9
+3|11
+4|11
+5|10
+6|\N
+7|10
+8|6
+9|\N
+10|12
+11|11
+12|6
+
+query o one correlated group in WHERE
+differs 12-later 0A000: a window over a correlated subquery's one group isn't built
+SELECT t.id FROM t WHERE t.id < (SELECT sum(sum(u.qty)) OVER () FROM u WHERE u.k = t.k) ORDER BY t.id
+---- 1
+1
+2
+3
+4
+5
+7
+10
+
+query o one correlated group in an ON
+differs 12-later 0A000: a window over a correlated subquery's one group isn't built
+SELECT t.id, w.k, w.s FROM t JOIN w ON w.k = t.k AND t.id < (SELECT sum(sum(u.qty)) OVER () FROM u WHERE u.k = t.k) ORDER BY t.id, w.s
+---- 3
+1|1|a
+2|1|a
+3|2|b
+3|2|x
+4|2|b
+4|2|x
+10|5|e
+
+query o one correlated group sorted by a window
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY rank() OVER (ORDER BY count(*))) AS n FROM t ORDER BY t.id
+---- 2
+1|2
+2|2
+3|2
+4|2
+5|2
+6|0
+7|2
+8|1
+9|0
+10|1
+11|2
+12|1
+
+query o one correlated group sorted by a window, above a LEFT join
+SELECT t.id, w.s FROM t LEFT JOIN w ON w.k = t.k WHERE t.id < (SELECT sum(u.qty) FROM u WHERE u.k = t.k ORDER BY rank() OVER (ORDER BY count(*))) ORDER BY t.id, w.s
+---- 2
+1|a
+2|a
+3|b
+3|x
+4|b
+4|x
+5|\N
+7|\N
+10|e
+
+query o EXISTS over one correlated group with a window, above a LEFT join
+SELECT t.id, w.s FROM t LEFT JOIN w ON w.k = t.k WHERE EXISTS (SELECT rank() OVER (ORDER BY max(u.qty)) FROM u WHERE u.k = t.k HAVING count(*) > 1) OR w.k IS NULL ORDER BY t.id, w.s
+---- 2
+1|a
+2|a
+3|b
+3|x
+4|b
+4|x
+5|\N
+6|\N
+7|\N
+9|\N
+11|b
+11|x
+
+query o a term beside the key inside IN
+SELECT t.id, 1 IN (SELECT count(*) OVER () FROM u WHERE u.k = t.k AND u.id <> t.id) AS x FROM t ORDER BY t.id
+---- 2
+1|1
+2|0
+3|1
+4|0
+5|0
+6|0
+7|0
+8|1
+9|0
+10|1
+11|0
+12|1
+
+# --- Inside a window ---
+
+query o a number is a constant, not a position
+SELECT id, rank() OVER (ORDER BY 1) AS a, rank() OVER (ORDER BY 99) AS b, rank() OVER (ORDER BY 'x') AS c, count(*) OVER (PARTITION BY 2) AS d FROM t ORDER BY id
+---- 5
+1|1|1|1|12
+2|1|1|1|12
+3|1|1|1|12
+4|1|1|1|12
+5|1|1|1|12
+6|1|1|1|12
+7|1|1|1|12
+8|1|1|1|12
+9|1|1|1|12
+10|1|1|1|12
+11|1|1|1|12
+12|1|1|1|12
+
+query o a name that is an output's alias and a column is the column
+SELECT id, -k AS k, rank() OVER (ORDER BY k) AS r FROM t ORDER BY id
+---- 3
+1|-1|1
+2|-1|1
+3|-2|3
+4|-2|3
+5|-3|6
+6|\N|11
+7|-3|6
+8|-4|8
+9|\N|11
+10|-5|10
+11|-2|3
+12|-4|8
+
+query o words of the window syntax as names
+SELECT rows, range, groups, over, partition, preceding, following, unbounded, exclude, ties, others, row_number, rank FROM (SELECT 1 AS rows, 2 AS range, 3 AS groups, 4 AS over, 5 AS partition, 6 AS preceding, 7 AS following, 8 AS unbounded, 9 AS exclude, 10 AS ties, 11 AS others, 12 AS row_number, 13 AS rank) s ORDER BY 1
+---- 13
+1|2|3|4|5|6|7|8|9|10|11|12|13
+
+query u window after AS, and over as a table's alias
+SELECT 1 AS window, over.k FROM w over
+---- 2
+1|1
+1|2
+1|2
+1|4
+1|5
+1|\N

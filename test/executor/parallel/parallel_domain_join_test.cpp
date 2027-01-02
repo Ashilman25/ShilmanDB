@@ -393,14 +393,16 @@ TEST_F(ParallelDomainJoinTest, BufferReadTwiceSpilled) {
     }
 }
 
-TEST_F(ParallelDomainJoinTest, NotEqualToItselfOnlyForNaN) {
-    // The domain's NULL-safe equalities lean on this: x <> x holds for NaN and for no
-    // other value, both zeros and inf included (IEEE, not Postgres's NaN = NaN).
-    EXPECT_EQ(EveryWay("SELECT id FROM d WHERE f <> f", false), Sorted({"2", "3", "4"}));
-    EXPECT_EQ(EveryWay("SELECT id FROM d WHERE NOT (f <> f)", false), Sorted({"1", "5", "7", "8", "9"}));
-    EXPECT_EQ(EveryWay("SELECT id, CASE WHEN f <> f THEN 1 ELSE 0 END AS n FROM d", false), Sorted({"1|0", "2|1", "3|1", "4|1", "5|0", "6|0", "7|0", "8|0", "9|0"}));
+TEST_F(ParallelDomainJoinTest, EveryDoubleEqualsItself) {
+    // The domain's NULL-safe equalities lean on this: x = x for every value, NaN, both
+    // zeros and inf included, and x <> x for none. Postgres's answers.
+    EXPECT_EQ(EveryWay("SELECT id FROM d WHERE f = f", false), Sorted({"1", "2", "3", "4", "5", "7", "8", "9"}));
+    EXPECT_EQ(EveryWay("SELECT id FROM d WHERE f <> f", false), std::vector<std::string>{});
+    EXPECT_EQ(EveryWay("SELECT id FROM d WHERE NOT (f <> f)", false), Sorted({"1", "2", "3", "4", "5", "7", "8", "9"}));
+    EXPECT_EQ(EveryWay("SELECT id, CASE WHEN f <> f THEN 1 WHEN f = f THEN 0 END AS n FROM d", false), Sorted({"1|0", "2|0", "3|0", "4|0", "5|0", "6|NULL", "7|0", "8|0", "9|0"}));
     // In a join's residual too, over the pair.
-    EXPECT_EQ(EveryWay("SELECT d.id, i.k FROM d JOIN i ON d.k = i.k AND (d.f <> d.f OR i.f <> i.f)", false), Sorted({"1|1", "2|2", "2|2"}));
+    EXPECT_EQ(EveryWay("SELECT d.id, i.k FROM d JOIN i ON d.k = i.k AND (d.f = d.f AND d.f >= i.f)", false), Sorted({"2|2", "2|2"}));
+    EXPECT_EQ(EveryWay("SELECT d.id, i.k FROM d JOIN i ON d.k = i.k AND (d.f <> d.f OR i.f <> i.f)", false), std::vector<std::string>{});
 }
 
 TEST_F(ParallelDomainJoinTest, NaNOuterValuesJoinBack) {

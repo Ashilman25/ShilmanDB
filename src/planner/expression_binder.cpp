@@ -83,6 +83,9 @@ void BindExpression(Expression* expr, const Schema& schema) {
             // Its query is planned and bound on its own; only the left operand reads this row.
             BindExpression(static_cast<SubqueryExpr*>(expr)->lhs.get(), schema);
             break;
+        case ExprType::WINDOW:
+            ForEachWindowPart(static_cast<WindowCall&>(*expr), [&](auto& part) { BindExpression(part.get(), schema); });
+            break;
         case ExprType::LITERAL:
         case ExprType::STAR:
             break;
@@ -97,7 +100,7 @@ void BindPlan(PlanNode* node) {
 
     // A hand-built node with no child has nothing to bind against; its expressions stay unbound.
     const bool needs_child = node->type == PlanNodeType::FILTER || node->type == PlanNodeType::AGGREGATE || node->type == PlanNodeType::PROJECTION ||
-                             node->type == PlanNodeType::SORT || node->type == PlanNodeType::DISTINCT_ON;
+                             node->type == PlanNodeType::SORT || node->type == PlanNodeType::DISTINCT_ON || node->type == PlanNodeType::WINDOW;
     if (needs_child && child_schema == nullptr) {
         return;
     }
@@ -141,6 +144,15 @@ void BindPlan(PlanNode* node) {
                 BindExpression(e.get(), *child_schema);
             }
             break;
+        case PlanNodeType::WINDOW: {
+            auto* window = static_cast<WindowPlanNode*>(node);
+            for (auto& key : window->partition_by) BindExpression(key.get(), *child_schema);
+            for (auto& item : window->order_by) BindExpression(item.expr.get(), *child_schema);
+            for (auto& call : window->calls) {
+                for (auto& arg : call.args) BindExpression(arg.get(), *child_schema);
+            }
+            break;
+        }
         case PlanNodeType::SEQ_SCAN:
         case PlanNodeType::INDEX_SCAN:
         case PlanNodeType::LIMIT:

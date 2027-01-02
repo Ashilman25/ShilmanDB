@@ -57,9 +57,11 @@ std::string Parser::ExpectLabel() {
     return label;
 }
 
-// The token after AS: a name as written, or any other token's text
+// The token after AS: a name as written, or any other token's text.
+// WINDOW comes out as written too, as it did before it was a keyword
 std::string Parser::TakeAlias() {
-    std::string alias = AtName() ? current_token_.word : current_token_.value;
+    const bool as_written = AtName() || current_token_.type == TokenType::WINDOW;
+    std::string alias = as_written ? current_token_.word : current_token_.value;
     Advance();
     return alias;
 }
@@ -202,6 +204,17 @@ std::unique_ptr<SubqueryExpr> Parser::ParseSubquery(SubqueryExpr::Kind kind, con
     throw ParseException(sqlstate::kSyntaxError, "syntax error at or near \"" + text + "\"", token.line, token.column);
 }
 
+// The same, where the text may also have run out
+[[noreturn]] static void SyntaxErrorAt(const Token& token) {
+    if (token.type == TokenType::END_OF_INPUT) throw ParseException(sqlstate::kSyntaxError, "syntax error at end of input", token.line, token.column);
+    SyntaxErrorNear(token);
+}
+
+// True when a is written before b
+static bool IsBefore(const Token& a, const Token& b) {
+    return a.line != b.line ? a.line < b.line : a.column < b.column;
+}
+
 // A join the reference's planner can't plan, named by its first word written
 static std::string NewJoinShape(const JoinClause& join) {
     if (join.natural) return "NATURAL JOIN";
@@ -256,9 +269,13 @@ std::unique_ptr<SelectStatement> SingleSelect(std::unique_ptr<QueryStatement> qu
     return std::move(body.select);
 }
 
-// The reference's planner plans no subquery in an expression: the first one written is refused
+// The reference's planner plans no subquery in an expression and no window:
+// the first one written is refused
 std::unique_ptr<SelectStatement> Parser::Parse() {
     auto query = ParseQuery();
+    if (first_window_ && (!first_subquery_ || IsBefore(*first_window_, *first_subquery_))) {
+        throw ParseException(sqlstate::kFeatureNotSupported, "window functions aren't supported yet", first_window_->line, first_window_->column);
+    }
     if (first_subquery_) RefuseSubquery(*first_subquery_);
     return SingleSelect(std::move(query));
 }
@@ -464,7 +481,7 @@ void Parser::AttachTail(QueryStatement& query, QueryTail tail, std::vector<Commo
 }
 
 
-// SELECT [DISTINCT ...] list [FROM ...] [WHERE] [GROUP BY] [HAVING];
+// SELECT [DISTINCT ...] list [FROM ...] [WHERE] [GROUP BY] [HAVING] [WINDOW];
 // ORDER BY and paging belong to the query around it
 std::unique_ptr<SelectStatement> Parser::ParseSelectCore() {
     Expect(TokenType::SELECT);
@@ -500,6 +517,9 @@ std::unique_ptr<SelectStatement> Parser::ParseSelectCore() {
     if (current_token_.type == TokenType::HAVING) {
         stmt->having = ParseHaving();
     }
+    if (current_token_.type == TokenType::WINDOW) {
+        stmt->windows = ParseWindowClause();
+    }
 
     return stmt;
 }
@@ -520,6 +540,8 @@ std::vector<SelectItem> Parser::ParseSelectList() {
 
         if (Match(TokenType::AS)) {
             item.alias = TakeAlias();
+        } else if (current_token_.type == TokenType::OVER) {
+            SyntaxErrorNear(current_token_);  // an alias only after AS, as in Postgres
         } else if (AtName()) {
             item.alias = ExpectName();
         }
@@ -915,6 +937,171 @@ static Aggregate::Func ToAggregateFunc(TokenType type) {
     }
 }
 
+static std::string Lowered(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });
+    return text;
+}
+
+// The window function with this name in any case, if there's one
+static std::optional<WindowFunc> ToWindowFunc(const std::string& name) {
+    const std::string lower = Lowered(name);
+    for (const WindowFunc func : {WindowFunc::ROW_NUMBER, WindowFunc::RANK, WindowFunc::DENSE_RANK, WindowFunc::PERCENT_RANK, WindowFunc::CUME_DIST, WindowFunc::NTILE, WindowFunc::LAG, WindowFunc::LEAD, WindowFunc::FIRST_VALUE, WindowFunc::LAST_VALUE, WindowFunc::NTH_VALUE}) {
+        if (lower == WindowFuncName(func)) return func;
+    }
+    return std::nullopt;
+}
+
+// ROWS, RANGE or GROUPS, which start a frame
+static bool StartsFrame(TokenType type) {
+    return type == TokenType::ROWS || type == TokenType::RANGE || type == TokenType::GROUPS;
+}
+
+// Remembers the first window written: an aggregate's is known only at its OVER,
+// after any window or subquery in its argument
+void Parser::NoteWindow(const Token& at) {
+    if (!first_window_ || IsBefore(at, *first_window_)) first_window_ = at;
+}
+
+// A call placed at its function's name, with nothing read into it yet
+std::unique_ptr<WindowCall> Parser::StartWindowCall(WindowFunc func, const Token& name) {
+    auto call = std::make_unique<WindowCall>();
+    call->func = func;
+    call->line = static_cast<int>(name.line);
+    call->column = static_cast<int>(name.column);
+    return call;
+}
+
+// Inside an aggregate's brackets: true when OVER follows the closing one.
+// Reads ahead on a copy of the lexer, so only a list no plain aggregate takes asks
+bool Parser::AtWindowedCall() {
+    try {
+        Lexer ahead = lexer_;
+        size_t depth = 1;
+        for (Token token = current_token_; token.type != TokenType::END_OF_INPUT; token = ahead.NextToken()) {
+            if (token.type == TokenType::LPAREN) ++depth;
+            if (token.type == TokenType::RPAREN && --depth == 0) return ahead.NextToken().type == TokenType::OVER;
+        }
+    } catch (const ParseException&) {
+        // A word that can't be read: the parse proper reports it where it is
+    }
+    return false;
+}
+
+// A window function's brackets, then its OVER if there's one. Which arguments
+// it takes, and that OVER must be there, are checked once names resolve
+std::unique_ptr<Expression> Parser::ParseWindowFunction(WindowFunc func, const Token& name) {
+    NoteWindow(name);
+    auto call = StartWindowCall(func, name);
+    Expect(TokenType::LPAREN);
+    
+    if (Match(TokenType::STAR)) {
+        call->star = true;
+    } else if (current_token_.type != TokenType::RPAREN) {
+        call->distinct = Match(TokenType::DISTINCT);
+        if (!call->distinct) (void)Match(TokenType::ALL);
+        do {
+            call->args.push_back(ParseExpression());
+        } while (Match(TokenType::COMMA));
+    }
+    Expect(TokenType::RPAREN);
+
+    if (current_token_.type == TokenType::OVER) ParseOver(*call);
+    return call;
+}
+
+// COUNT, SUM, AVG, MIN or MAX, a window call when OVER follows. Over a window it may list
+// nothing, several arguments or a star, refused once names resolve; else it fails here
+std::unique_ptr<Expression> Parser::ParseAggregate() {
+    const Token name = current_token_;
+    const Aggregate::Func func = ToAggregateFunc(name.type);
+    auto call = StartWindowCall(WindowFunc::AGGREGATE, name);
+    call->aggregate = func;
+    Advance();
+    Expect(TokenType::LPAREN);
+
+    if (current_token_.type == TokenType::STAR) {
+        // As in Postgres: SUM(*) asks for a SUM with no argument
+        if (func != Aggregate::Func::COUNT && !AtWindowedCall()) {
+            throw ParseException(sqlstate::kUndefinedFunction, "function " + Lowered(name.value) + "() does not exist", name.line, name.column);
+        }
+        Advance();
+        call->star = true;
+    } else if (current_token_.type != TokenType::RPAREN || !AtWindowedCall()) {
+        call->distinct = Match(TokenType::DISTINCT);
+        if (!call->distinct) (void)Match(TokenType::ALL);  // agg(ALL x) is agg(x)
+        call->args.push_back(ParseExpression());
+        const bool several = current_token_.type == TokenType::COMMA && AtWindowedCall();
+        while (several && Match(TokenType::COMMA)) call->args.push_back(ParseExpression());
+    }
+    Expect(TokenType::RPAREN);
+
+    if (current_token_.type == TokenType::OVER) {
+        NoteWindow(name);
+        ParseOver(*call);
+        return call;
+    }
+    auto node = std::make_unique<Aggregate>();
+    node->func = func;
+    node->distinct = call->distinct;
+    if (!call->args.empty()) node->arg = std::move(call->args.front());
+    return node;
+}
+
+// OVER w, or OVER (...). A window's name reads the same in any case, as Postgres folds it
+void Parser::ParseOver(WindowCall& call) {
+    Expect(TokenType::OVER);
+    call.has_over = true;
+    if (AtName()) {
+        call.window = Lowered(ExpectName());
+    } else {
+        call.def = ParseWindowDef();
+    }
+}
+
+// ([w] [PARTITION BY ...] [ORDER BY ...]), as OVER and the WINDOW clause take it
+WindowDef Parser::ParseWindowDef() {
+    if (!Match(TokenType::LPAREN)) SyntaxErrorAt(current_token_);
+
+    // In here PARTITION and a frame's words start a clause, so none names a window
+    WindowDef def;
+    if (AtName() && current_token_.type != TokenType::PARTITION && !StartsFrame(current_token_.type)) def.base = Lowered(ExpectName());
+
+    if (Match(TokenType::PARTITION)) {
+        if (!Match(TokenType::BY)) SyntaxErrorAt(current_token_);
+        do {
+            def.partition_by.push_back(ParseExpression());
+        } while (Match(TokenType::COMMA));
+    }
+    if (current_token_.type == TokenType::ORDER) def.order_by = ParseOrderBy();
+
+    if (StartsFrame(current_token_.type)) {
+        const Token frame = current_token_;
+        Advance();
+        // Alone the word is no frame, as in OVER (rows)
+        const TokenType next = current_token_.type;
+        if (next == TokenType::RPAREN || next == TokenType::ORDER || next == TokenType::END_OF_INPUT) SyntaxErrorAt(current_token_);
+        throw ParseException(sqlstate::kFeatureNotSupported, "a window frame isn't supported yet", frame.line, frame.column);
+    }
+    if (!Match(TokenType::RPAREN)) SyntaxErrorAt(current_token_);
+    return def;
+}
+
+// WINDOW w AS (...), ...
+std::vector<NamedWindow> Parser::ParseWindowClause() {
+    NoteWindow(current_token_);
+    Expect(TokenType::WINDOW);
+
+    std::vector<NamedWindow> windows;
+    do {
+        NamedWindow window;
+        window.name = Lowered(ExpectName());
+        Expect(TokenType::AS);
+        window.def = ParseWindowDef();
+        windows.push_back(std::move(window));
+    } while (Match(TokenType::COMMA));
+    return windows;
+}
+
 //parse literals, parens, aggs, col refs, DATE
 std::unique_ptr<Expression> Parser::ParsePrimary() {
     //int literal
@@ -1035,37 +1222,15 @@ std::unique_ptr<Expression> Parser::ParsePrimary() {
         return case_expr;
     }
 
-    // agg funcs: COUNT, SUM, AVG, MIN, MAX
-    if (IsAggregateFunc(current_token_.type)) {
-        const Token name = current_token_;
-        auto func = ToAggregateFunc(current_token_.type);
-        Advance();
-        Expect(TokenType::LPAREN);
+    if (IsAggregateFunc(current_token_.type)) return ParseAggregate();
 
-        auto node = std::make_unique<Aggregate>();
-        node->func = func;
-
-        if (func == Aggregate::Func::COUNT && current_token_.type == TokenType::STAR) {
-            Advance();
-            node->arg = nullptr;
-        } else if (current_token_.type == TokenType::STAR) {
-            // As in Postgres: SUM(*) asks for a SUM with no argument
-            std::string lower = name.value;
-            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
-            throw ParseException(sqlstate::kUndefinedFunction, "function " + lower + "() does not exist", name.line, name.column);
-        } else {
-            node->distinct = Match(TokenType::DISTINCT);
-            if (!node->distinct) (void)Match(TokenType::ALL);  // agg(ALL x) is agg(x)
-            node->arg = ParseExpression();
-        }
-
-        Expect(TokenType::RPAREN);
-        return node;
-    }
-
-    // col ref, identifier or table.column
+    // col ref, identifier or table.column, or a window function's name before a bracket
     if (AtName()) {
+        const Token word = current_token_;
         std::string name = ExpectName();
+        if (current_token_.type == TokenType::LPAREN) {
+            if (const auto func = ToWindowFunc(name)) return ParseWindowFunction(*func, word);
+        }
 
         if (current_token_.type == TokenType::DOT) {
             Advance();

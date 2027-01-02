@@ -30,13 +30,14 @@ def _load(module_name: str, file_name: str):
 
 sf = _load("sc_sql_file", "sql_file.py")
 gen = _load("sc_generate", "generate.py")
+rec = gen.fixtures  # the recorder
 
 # Shapes no generator may write yet: each arrives with the work that builds it.
 NOT_YET = re.compile(r"\bLATERAL\b", re.IGNORECASE)
-# The query shapes the names, shapes and outer_joins topics leave to the queries and subqueries topics.
+# The query shapes the names, shapes and outer_joins topics leave to the others.
 QUERY_SHAPES = re.compile(r"\b(UNION|INTERSECT|EXCEPT|WITH|VALUES)\b|\(\s*SELECT\b", re.IGNORECASE)
 # The topics that may write a query inside a query.
-NESTING_TOPICS = ("queries", "subqueries")
+NESTING_TOPICS = ("queries", "subqueries", "windows")
 
 
 @pytest.mark.parametrize("topic", sorted(gen.TOPICS))
@@ -141,8 +142,8 @@ def test_every_subquery_shape_appears():
     assert some(r" GROUP BY i\.\w+\)")  # a correlated scalar grouped inside
 
 
-# Every ordered subqueries and outer_joins block sorts by each output position.
-@pytest.mark.parametrize("topic", ["subqueries", "outer_joins"])
+# Every ordered subqueries, outer_joins and windows block sorts by each output position.
+@pytest.mark.parametrize("topic", ["subqueries", "outer_joins", "windows"])
 def test_ordered_blocks_sort_by_every_position(topic):
     make = gen.TOPICS[topic]
     rng = random.Random(5)
@@ -154,6 +155,46 @@ def test_ordered_blocks_sort_by_every_position(topic):
         tail = re.split(r" (?:LIMIT|OFFSET|FETCH) ", case.sql.rsplit(" ORDER BY ", 1)[1], maxsplit=1)[0]
         keys = [re.sub(r"( (ASC|DESC))?( NULLS (FIRST|LAST))?$", "", key.strip()) for key in tail.split(",")]
         assert sorted(int(k) for k in keys) == list(range(1, q.outputs + 1)), case.sql
+
+
+# Every function, kind of window and place the windows topic writes.
+def test_every_window_shape_appears():
+    cases = sf.cases_of(gen.generate("windows", seed=1, count=300))
+    sqls = [c.sql for c in cases]
+
+    def some(pattern: str) -> bool:
+        return any(re.search(pattern, sql) for sql in sqls)
+
+    assert all(c.kind == "query" and rec.has_window(c.sql) for c in cases)
+    assert sum(c.ordered for c in cases) >= 200
+    assert len(gen.WINDOW_FUNCS) == 16
+    for func in gen.WINDOW_FUNCS:
+        assert some(rf"\b{func}\([^()]*\) OVER"), func
+    assert {len(re.findall(r"\bOVER\b", sql)) for sql in sqls} == {1, 2}
+    # Named windows, alone and with an order of the call's own; both directions and places for NULLs.
+    assert some(r" OVER w\b.* WINDOW w AS \(") and some(r" OVER \(w ORDER BY .* WINDOW w AS \(PARTITION BY ")
+    assert some(r"OVER \([^()]* DESC") and some(r"OVER \([^()]* NULLS FIRST") and some(r"OVER \([^()]* NULLS LAST")
+    assert some(r"\b(lag|lead)\([^()]*, \d, ") and some(r"OVER \(\)") and some(r"OVER \(PARTITION BY [\w.]+, [\w.]+")
+    # Where they stand: joins, groups, under a filter, and inside correlated subqueries of each form.
+    assert some(r" OVER .* FROM \w+ a JOIN ") and some(r" OVER .* FROM \w+ a LEFT JOIN ")
+    assert some(r"\((count|sum|max|min)\([^()]*\)\) OVER .* GROUP BY ") and some(r"^SELECT x\..* FROM \(SELECT .* OVER .*\) x WHERE x\.c ")
+    assert some(r"\(SELECT DISTINCT [^()]*\([^()]*\) OVER \(\) FROM \w+ i WHERE ") and some(r" (NOT )?IN \(SELECT .* OVER .* FROM \w+ i WHERE ") and some(r" (ANY|SOME|ALL) \(SELECT .* OVER ")
+    assert some(r" OVER .* FROM \w+ i WHERE i\.\w+ = o\.\w+") and some(r" OVER .* FROM \w+ i WHERE i\.\w+ (<>|<|>|<=|>=) o\.\w+")
+
+
+# A function its ties can change sorts by every item's id (or the group's key), however its window is written.
+def test_windows_whose_ties_matter_sort_by_an_id():
+    checked = 0
+    for case in sf.cases_of(gen.generate("windows", seed=2, count=600)):
+        named = re.search(r" WINDOW w AS \((.*?)\)(?: ORDER BY|$)", case.sql)
+        group = re.search(r" GROUP BY (\w+)", case.sql)
+        ids = {group.group(1)} if group else {"a.id", "b.id"} if " a JOIN " in case.sql or " a LEFT JOIN " in case.sql else {"i.id"} if " i WHERE " in case.sql else {"id"}
+        for body in re.findall(r"\b(?:row_number|ntile|lag|lead|first_value|last_value|nth_value)\([^()]*\) OVER (w\b|\((?:[^()]|\([^()]*\))*\))", case.sql):
+            window = named.group(1) if body == "w" else body[1:-1]
+            keys = [re.sub(r"( (ASC|DESC))?( NULLS (FIRST|LAST))?$", "", key.strip()) for key in window.split("ORDER BY ")[1].split(",")]
+            assert ids <= set(keys), case.sql
+            checked += 1
+    assert checked > 200
 
 
 # Every join type, chain shape and WHERE strictness the outer_joins topic writes.

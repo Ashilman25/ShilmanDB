@@ -1,0 +1,309 @@
+# Named windows: OVER w, copies that add to one, and the WINDOW clause. The clause's
+# refused forms are in window_errors.test.
+
+query o one named window
+SELECT id, sum(qty) OVER w AS s FROM u WINDOW w AS (ORDER BY id) ORDER BY id
+---- 2
+1|5
+2|8
+3|16
+4|17
+5|29
+6|29
+7|33
+8|42
+9|44
+10|50
+
+query o its name in brackets
+SELECT id, sum(qty) OVER (w) AS s FROM u WINDOW w AS (ORDER BY id) ORDER BY id
+---- 2
+1|5
+2|8
+3|16
+4|17
+5|29
+6|29
+7|33
+8|42
+9|44
+10|50
+
+query o two windows, each used
+SELECT id, sum(qty) OVER a AS s, rank() OVER b AS r FROM u WINDOW a AS (ORDER BY id), b AS (ORDER BY k) ORDER BY id
+---- 3
+1|5|1
+2|8|3
+3|16|3
+4|17|5
+5|29|8
+6|29|9
+7|33|1
+8|42|5
+9|44|10
+10|50|7
+
+query o a copy that adds an order
+SELECT id, k, row_number() OVER (w ORDER BY id DESC) AS r FROM t WINDOW w AS (PARTITION BY k) ORDER BY id
+---- 3
+1|1|2
+2|1|1
+3|2|3
+4|2|2
+5|3|2
+6|\N|2
+7|3|1
+8|4|2
+9|\N|1
+10|5|1
+11|2|1
+12|4|1
+
+query o a copy of an empty window
+SELECT id, row_number() OVER (w ORDER BY id DESC) AS r FROM t WINDOW w AS () ORDER BY id
+---- 2
+1|12
+2|11
+3|10
+4|9
+5|8
+6|7
+7|6
+8|5
+9|4
+10|3
+11|2
+12|1
+
+query o a window built on an earlier one
+SELECT id, count(*) OVER a AS n, row_number() OVER b AS r, sum(id) OVER c AS s FROM t WINDOW a AS (PARTITION BY k), b AS (a ORDER BY id), c AS (b) ORDER BY id
+---- 4
+1|2|1|1
+2|2|2|3
+3|3|1|3
+4|3|2|7
+5|2|1|5
+6|2|1|6
+7|2|2|12
+8|2|1|8
+9|2|2|15
+10|1|1|10
+11|3|3|18
+12|2|2|20
+
+query o used by two calls, one of them in ORDER BY
+SELECT id, rank() OVER w AS r FROM t WHERE k IS NOT NULL WINDOW w AS (ORDER BY k DESC) ORDER BY dense_rank() OVER w, id
+---- 2
+10|1
+8|2
+12|2
+5|4
+7|4
+3|6
+4|6
+11|6
+1|9
+2|9
+
+query o used only by ORDER BY
+SELECT id FROM t WHERE id < 5 WINDOW w AS (ORDER BY id DESC) ORDER BY row_number() OVER w
+---- 1
+4
+3
+2
+1
+
+query u names in any case
+SELECT row_number() OVER W, count(*) OVER w FROM (SELECT 1 AS x) q WINDOW w AS ()
+---- 2
+1|1
+
+query o a window no call uses
+SELECT id FROM t WHERE id < 3 WINDOW w AS (PARTITION BY k ORDER BY d) ORDER BY id
+---- 1
+1
+2
+
+query u an aggregate in a window no call uses groups the query
+SELECT 1 AS c FROM t WINDOW w AS (ORDER BY count(*))
+---- 1
+1
+
+query o the same beside GROUP BY
+SELECT k FROM t GROUP BY k WINDOW w AS (PARTITION BY k, max(id) ORDER BY count(*)) ORDER BY k
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o a subquery in a window no call uses, reading a group key
+SELECT k FROM t GROUP BY k WINDOW w AS (ORDER BY (SELECT max(u.id) FROM u WHERE u.k = t.k)) ORDER BY k
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o the same by an inequality
+SELECT k FROM t GROUP BY k WINDOW w AS (ORDER BY (SELECT max(u.id) FROM u WHERE u.k < t.k)) ORDER BY k
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o in an EXISTS
+SELECT k FROM t GROUP BY k WINDOW w AS (PARTITION BY EXISTS (SELECT 1 FROM u WHERE u.k = t.k)) ORDER BY k
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o in an IN, on both sides
+SELECT k FROM t GROUP BY k WINDOW w AS (ORDER BY k IN (SELECT u.id FROM u WHERE u.k = t.k)) ORDER BY k
+---- 1
+1
+2
+3
+4
+5
+\N
+
+query o after GROUP BY and HAVING
+SELECT k, rank() OVER w AS r FROM t GROUP BY k HAVING count(*) > 1 WINDOW w AS (ORDER BY count(*) DESC) ORDER BY k
+---- 2
+1|2
+2|1
+3|2
+4|2
+\N|2
+
+query o before ORDER BY and LIMIT
+SELECT id, rank() OVER w AS r FROM t WINDOW w AS (ORDER BY id DESC) ORDER BY id LIMIT 2
+---- 2
+1|12
+2|11
+
+query u with no FROM
+SELECT row_number() OVER w AS r WINDOW w AS ()
+---- 1
+1
+
+query o a window named as a column
+SELECT id, sum(qty) OVER id AS s FROM u WHERE id < 4 WINDOW id AS (ORDER BY id) ORDER BY id
+---- 2
+1|5
+2|8
+3|16
+
+query o a window named as the table
+SELECT id, sum(qty) OVER u AS s FROM u WHERE id < 4 WINDOW u AS (ORDER BY id) ORDER BY id
+---- 2
+1|5
+2|8
+3|16
+
+query o windows named by words of the syntax
+SELECT id, sum(qty) OVER rows AS s, count(*) OVER partition AS n FROM u WHERE id < 4 WINDOW rows AS (ORDER BY id), partition AS (ORDER BY id DESC) ORDER BY id
+---- 3
+1|5|3
+2|8|2
+3|16|1
+
+query o each branch of UNION ALL has its own
+SELECT row_number() OVER w AS r FROM u WHERE id < 3 WINDOW w AS (ORDER BY id) UNION ALL SELECT 5 + rank() OVER w FROM u WHERE id < 3 WINDOW w AS (ORDER BY id DESC) ORDER BY r
+---- 1
+1
+2
+6
+7
+
+query o each query level has its own
+SELECT id, r, count(*) OVER w AS n FROM (SELECT id, k, rank() OVER w AS r FROM t WINDOW w AS (ORDER BY id DESC)) q WINDOW w AS (PARTITION BY k) ORDER BY id
+---- 3
+1|12|2
+2|11|2
+3|10|3
+4|9|3
+5|8|2
+6|7|2
+7|6|2
+8|5|2
+9|4|2
+10|3|1
+11|2|3
+12|1|2
+
+query o a subquery in a named window's key, used twice
+SELECT t.id, rank() OVER w AS a, count(*) OVER w AS b FROM t WINDOW w AS (ORDER BY (SELECT count(*) FROM u WHERE u.k = t.k)) ORDER BY t.id
+---- 3
+1|6|12
+2|6|12
+3|6|12
+4|6|12
+5|6|12
+6|1|2
+7|6|12
+8|3|5
+9|1|2
+10|3|5
+11|6|12
+12|3|5
+
+query o a window no call uses, in a correlated subquery, reading the query around it
+SELECT t.id, (SELECT max(u.qty) FROM u WHERE u.k = t.k WINDOW w AS (ORDER BY t.id)) AS m FROM t ORDER BY t.id
+---- 2
+1|5
+2|5
+3|8
+4|8
+5|9
+6|\N
+7|9
+8|6
+9|\N
+10|12
+11|8
+12|6
+
+query o the same where the subquery reads out nowhere else
+SELECT t.id, (SELECT u.qty FROM u WHERE u.id = 3 WINDOW w AS (ORDER BY t.k)) AS m FROM t ORDER BY t.id
+---- 2
+1|8
+2|8
+3|8
+4|8
+5|8
+6|8
+7|8
+8|8
+9|8
+10|8
+11|8
+12|8
+
+query o one that makes a correlated subquery one group
+SELECT t.id, (SELECT 5 FROM u WHERE u.k = t.k WINDOW w AS (ORDER BY count(*))) AS m FROM t ORDER BY t.id
+---- 2
+1|5
+2|5
+3|5
+4|5
+5|5
+6|5
+7|5
+8|5
+9|5
+10|5
+11|5
+12|5

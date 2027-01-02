@@ -1,0 +1,565 @@
+# Window calls Postgres refuses, and the few it answers another way than here for now.
+
+# --- Where no window may stand ---
+
+error 42P20 WHERE
+SELECT id FROM t WHERE row_number() OVER () = 1
+
+error 42P20 an aggregate's window in WHERE
+SELECT id FROM t WHERE sum(b) OVER () > 1
+
+error 42703 a window's alias in WHERE
+SELECT id, row_number() OVER () AS rn FROM t WHERE rn = 1
+
+error 42P20 GROUP BY
+SELECT count(*) FROM t GROUP BY row_number() OVER ()
+
+error 42P20 GROUP BY its position
+SELECT row_number() OVER (), count(*) FROM t GROUP BY 1
+
+error 42P20 GROUP BY its alias
+SELECT row_number() OVER () AS rn, count(*) FROM t GROUP BY rn
+
+error 42P20 HAVING
+SELECT k FROM t GROUP BY k HAVING row_number() OVER () = 1
+
+error 42P20 HAVING with no GROUP BY
+SELECT 1 FROM t HAVING count(*) OVER () = 1
+
+error 42703 a window's alias in HAVING
+SELECT k, rank() OVER (ORDER BY k) AS r FROM t GROUP BY k HAVING r = 1
+
+error 42P20 an inner join's ON
+SELECT t.id FROM t JOIN u ON row_number() OVER () = u.id
+
+error 42P20 a LEFT join's ON
+SELECT t.id FROM t LEFT JOIN u ON rank() OVER () = u.id
+
+error 42P20 LIMIT
+SELECT id FROM t LIMIT row_number() OVER ()
+
+error 42P20 OFFSET
+SELECT id FROM t OFFSET row_number() OVER ()
+
+error 42P20 FETCH
+SELECT id FROM t FETCH FIRST (row_number() OVER ()) ROWS ONLY
+
+error 42P20 VALUES
+VALUES (row_number() OVER ())
+
+error 42P20 VALUES in FROM
+SELECT * FROM (VALUES (rank() OVER ())) s
+
+error 42803 an aggregate's argument
+SELECT sum(row_number() OVER ()) FROM t
+
+error 42803 an expression in one
+SELECT max(1 + sum(b) OVER ()) FROM t
+
+error 42803 the same in a grouped query
+SELECT k, sum(sum(b) OVER ()) FROM t GROUP BY k
+
+error 42P20 another window's argument
+SELECT sum(row_number() OVER ()) OVER () FROM t
+
+error 42P20 a value function's
+SELECT lag(rank() OVER ()) OVER () FROM t
+
+error 42P20 PARTITION BY
+SELECT count(*) OVER (PARTITION BY row_number() OVER ()) FROM t
+
+error 42P20 a window's ORDER BY
+SELECT count(*) OVER (ORDER BY row_number() OVER ()) FROM t
+
+error 42P20 the WINDOW clause
+SELECT count(*) OVER w FROM t WINDOW w AS (ORDER BY rank() OVER ())
+
+error 0A000 ORDER BY over a set operation
+SELECT id FROM t UNION SELECT id FROM u ORDER BY row_number() OVER ()
+
+# --- Which comes first ---
+
+error 42P20 the place before the window's keys
+SELECT id FROM t WHERE rank() OVER (ORDER BY nope) = 1
+
+error 42703 the argument before the place
+SELECT id FROM t WHERE sum(nope) OVER () = 1
+
+error 42P20 the place before the window's name
+SELECT id FROM t WHERE rank() OVER nope = 1
+
+error 42883 the function before the place
+SELECT id FROM t WHERE row_number(1) OVER () = 1
+
+error 42703 an argument before the window's name
+SELECT sum(nope1) OVER nope2 FROM t
+
+error 42703 a column in ORDER BY, where the window's name is unknown too
+SELECT nope1 FROM t WINDOW w AS (ORDER BY nope2)
+
+# --- DISTINCT ---
+
+error 42P10 DISTINCT ON a window, sorted by a column
+SELECT DISTINCT ON (rank() OVER (ORDER BY k)) id FROM t ORDER BY id
+
+error 42P10 DISTINCT ON a column, sorted by a window
+SELECT DISTINCT ON (k) k, id FROM t ORDER BY rank() OVER (ORDER BY id)
+
+error 42P10 DISTINCT sorted by a window that isn't selected
+SELECT DISTINCT k FROM t ORDER BY rank() OVER (ORDER BY k)
+
+# --- Named windows ---
+
+error 42704 a window defined later
+SELECT id, row_number() OVER b FROM t WINDOW b AS (a ORDER BY id), a AS (PARTITION BY k)
+
+error 42704 a window built on itself
+SELECT id, row_number() OVER a FROM t WINDOW a AS (a ORDER BY id)
+
+error 42P20 a name defined twice
+SELECT id, row_number() OVER w FROM t WINDOW w AS (ORDER BY id), w AS (ORDER BY k)
+
+error 42P20 twice, in another case, unused
+SELECT id FROM t WINDOW w AS (), W AS ()
+
+error 42704 an unknown name
+SELECT row_number() OVER nope FROM t
+
+error 42704 an unknown name in brackets
+SELECT row_number() OVER (nope) FROM t
+
+error 42704 a copy of one
+SELECT row_number() OVER (nope ORDER BY id) FROM t
+
+error 42704 a copy in the clause
+SELECT id FROM t WINDOW w AS (nope ORDER BY id)
+
+error 42704 a column's name in brackets
+SELECT sum(b) OVER (id) FROM t
+
+error 42704 the outer query's window
+SELECT (SELECT row_number() OVER w FROM u) FROM t WINDOW w AS (ORDER BY id)
+
+error 42704 another branch's window
+SELECT row_number() OVER w FROM t UNION ALL SELECT 5 FROM u WINDOW w AS ()
+
+error 42P20 a copy that adds a partition
+SELECT row_number() OVER (w PARTITION BY k) FROM t WINDOW w AS (ORDER BY id)
+
+error 42P20 the same partition again
+SELECT row_number() OVER (w PARTITION BY k) FROM t WINDOW w AS (PARTITION BY k)
+
+error 42P20 a partition added to an empty window
+SELECT row_number() OVER (w PARTITION BY k) FROM t WINDOW w AS ()
+
+error 42P20 a second order
+SELECT row_number() OVER (w ORDER BY k) FROM t WINDOW w AS (ORDER BY id)
+
+error 42P20 both
+SELECT row_number() OVER (w PARTITION BY k ORDER BY k) FROM t WINDOW w AS (ORDER BY id)
+
+error 42703 an unknown column in a window no call uses
+SELECT id FROM t WINDOW w AS (ORDER BY nope)
+
+# --- Groups ---
+
+error 42803 an ungrouped column in a window's ORDER BY
+SELECT k, rank() OVER (ORDER BY id) FROM t GROUP BY k
+
+error 42803 in its PARTITION BY
+SELECT k, count(*) OVER (PARTITION BY d) FROM t GROUP BY k
+
+error 42803 in its argument
+SELECT k, sum(b) OVER () FROM t GROUP BY k
+
+error 42803 in a default
+SELECT k, lag(k, 1, id) OVER (ORDER BY k) FROM t GROUP BY k
+
+error 42803 beside an aggregate with no GROUP BY
+SELECT sum(b), rank() OVER (ORDER BY id) FROM t
+
+error 42803 in a named window
+SELECT k, rank() OVER w FROM t GROUP BY k WINDOW w AS (ORDER BY id)
+
+error 42803 in one no call uses
+SELECT k FROM t GROUP BY k WINDOW w AS (ORDER BY id)
+
+error 42803 a query grouped only by such a window
+SELECT id FROM t WINDOW w AS (ORDER BY count(*))
+
+error 42803 a column when only its expression is grouped
+SELECT k + 1, count(*) OVER (PARTITION BY k) FROM t GROUP BY k + 1
+
+error 42803 in a subquery of a window no call uses
+SELECT k FROM t GROUP BY k WINDOW w AS (ORDER BY (SELECT max(u.id) FROM u WHERE u.k = t.id))
+
+error 42803 in such a subquery's left operand
+SELECT k FROM t GROUP BY k WINDOW w AS (ORDER BY id IN (SELECT u.id FROM u WHERE u.k = t.k))
+
+error 42803 in a subquery inside the window
+SELECT k, sum((SELECT max(u.qty) FROM u WHERE u.id = t.id)) OVER () FROM t GROUP BY k
+
+error 42803 nested aggregates under a window
+SELECT sum(sum(sum(b))) OVER () FROM t
+
+# --- Names inside a window ---
+
+error 42703 a group key's alias
+SELECT k + 1 AS j, count(*) OVER (PARTITION BY j) FROM t GROUP BY j
+
+error 42703 an output's alias in ORDER BY
+SELECT id, id * 2 AS q, rank() OVER (ORDER BY q) FROM t
+
+error 42703 in the WINDOW clause
+SELECT id * 2 AS q, rank() OVER w FROM t WINDOW w AS (ORDER BY q)
+
+error 42703 another window's alias
+SELECT rank() OVER (ORDER BY id) AS r, sum(id) OVER (ORDER BY r) FROM t
+
+error 42703 an expression over the window's alias in ORDER BY
+SELECT id, rank() OVER (ORDER BY id) AS r FROM t ORDER BY -r
+
+error 42702 a name two tables have
+SELECT rank() OVER (ORDER BY id) FROM t, u
+
+# --- Wrong calls ---
+
+error 42809 no OVER
+SELECT row_number() FROM t
+
+error 42809 lag with no OVER
+SELECT lag(b) FROM t
+
+error 42809 no OVER, in WHERE
+SELECT id FROM t WHERE ntile(2) = 1
+
+error 42883 an argument too many
+SELECT row_number(1) OVER () FROM t
+
+error 42883 ntile of two
+SELECT ntile(1, 2) OVER () FROM t
+
+error 42883 four for lead
+SELECT lead(k, 1, 2, 3) OVER (ORDER BY id) FROM t
+
+error 42883 none for lag
+SELECT lag() OVER (ORDER BY id) FROM t
+
+error 42883 none for first_value
+SELECT first_value() OVER (ORDER BY id) FROM t
+
+error 42883 one for nth_value
+SELECT nth_value(k) OVER (ORDER BY id) FROM t
+
+error 42883 a star for lag
+SELECT lag(*) OVER (ORDER BY id) FROM t
+
+error 42883 a star for sum
+SELECT sum(*) OVER () FROM t
+
+error 42883 none for sum
+SELECT sum() OVER () FROM t
+
+error 42883 two for sum
+SELECT sum(b, b) OVER () FROM t
+
+error 42809 none for count
+SELECT count() OVER () FROM t
+
+error 42809 rank of a value
+SELECT rank(k) OVER (ORDER BY id) FROM t
+
+error 42809 cume_dist of two
+SELECT cume_dist(1, 2) OVER (ORDER BY k) FROM t
+
+error 42883 a sum of dates
+SELECT sum(d) OVER () FROM t
+
+error 42883 an average of text
+SELECT avg(name) OVER () FROM t
+
+error 42883 a BIGINT distance
+SELECT lag(k, b) OVER (ORDER BY id) FROM t
+
+error 42883 a decimal distance
+SELECT lag(k, 1.0) OVER (ORDER BY id) FROM t
+
+error 42883 a text bucket count
+SELECT ntile(name) OVER (ORDER BY id) FROM t
+
+error 42883 a BIGINT bucket count
+SELECT ntile(b) OVER (ORDER BY id) FROM t
+
+error 42883 a decimal place
+SELECT nth_value(k, 1.0) OVER (ORDER BY id) FROM t
+
+error 42883 a number for a text value's default
+SELECT lag(name, 1, 0) OVER (ORDER BY id) FROM t
+
+error 42883 a number for a date's
+SELECT lag(d, 1, 0) OVER (ORDER BY id) FROM t
+
+error 42883 a date for a number's
+SELECT lead(k, 1, DATE '2000-01-01') OVER (ORDER BY id) FROM t
+
+error 22P02 a string that isn't a number, as a default
+SELECT lag(k, 1, 'x') OVER (ORDER BY id) FROM t
+
+error 22P02 as a bucket count
+SELECT ntile('x') OVER (ORDER BY id) FROM t
+
+error 42804 an untyped string as the value
+SELECT lag('x') OVER (ORDER BY id) FROM t
+
+error 42804 an untyped NULL
+SELECT first_value(NULL) OVER () FROM t
+
+error 42725 a sum of an untyped NULL
+SELECT sum(NULL) OVER () FROM t
+
+error 42725 a minus before an untyped NULL
+SELECT lag(id, -NULL) OVER (ORDER BY id) FROM t
+
+error 42725 two untyped NULLs added
+SELECT lag(id, NULL + NULL) OVER (ORDER BY id) FROM t
+
+error 42883 the largest of untyped NULLs, which is text, as a distance
+SELECT lag(id, max(NULL)) OVER (ORDER BY id) FROM t GROUP BY id
+
+error 0A000 DISTINCT in an aggregate's window
+SELECT count(DISTINCT k) OVER () FROM t
+
+error 0A000 DISTINCT in a value function
+SELECT lag(DISTINCT k) OVER (ORDER BY id) FROM t
+
+# --- While it runs ---
+
+error 22014 no buckets
+SELECT ntile(0) OVER (ORDER BY id) FROM t
+
+error 22014 fewer than none
+SELECT ntile(-1) OVER (ORDER BY id) FROM t
+
+error 22016 no such place
+SELECT nth_value(k, 0) OVER (ORDER BY id) FROM t
+
+error 22016 a place below zero
+SELECT nth_value(k, -1) OVER (ORDER BY id) FROM t
+
+error 22012 an argument on a row in every frame
+SELECT id, sum(10 / qty) OVER (ORDER BY id) FROM u
+
+error 22012 a distance
+SELECT id, lag(qty, 10 / qty) OVER (ORDER BY id) FROM u
+
+error 22012 a partition key
+SELECT id, count(*) OVER (PARTITION BY 10 / qty) FROM u
+
+error 22012 a sort key
+SELECT id, count(*) OVER (ORDER BY 10 / qty) FROM u
+
+error 22012 a CASE around a window doesn't guard it
+SELECT id, CASE WHEN id < 0 THEN sum(10 / qty) OVER (ORDER BY id) END AS s FROM u
+
+error 22012 arithmetic over a window
+SELECT id, 10 / (rank() OVER (ORDER BY id) - 3) AS s FROM u
+
+error 22012 a default that is used
+SELECT id, lag(id, 1, 1 / (id - 1)) OVER (ORDER BY id) AS l FROM u
+
+error 21000 a subquery of two rows in a key
+SELECT id, rank() OVER (ORDER BY (SELECT k FROM w)) FROM t
+
+# --- Syntax ---
+
+error 42601 OVER and nothing
+SELECT row_number() OVER FROM t
+
+error 42601 ORDER BY before PARTITION BY
+SELECT row_number() OVER (ORDER BY id PARTITION BY k) FROM t
+
+error 42601 PARTITION with no BY
+SELECT row_number() OVER (PARTITION k) FROM t
+
+error 42601 PARTITION BY nothing
+SELECT row_number() OVER (PARTITION BY) FROM t
+
+error 42601 a direction on a partition key
+SELECT row_number() OVER (PARTITION BY k DESC) FROM t
+
+error 42601 a LIMIT inside
+SELECT row_number() OVER (ORDER BY id LIMIT 1) FROM t
+
+error 42601 OVER on a column
+SELECT k OVER () FROM t
+
+error 42601 OVER twice
+SELECT sum(b) OVER () OVER () FROM t
+
+error 42601 over as a bare alias
+SELECT 1 over
+
+error 42601 window as a bare alias
+SELECT 1 window
+
+error 42601 window as a column
+SELECT window FROM t
+
+error 42601 IGNORE NULLS
+SELECT lag(k) IGNORE NULLS OVER (ORDER BY id) FROM t
+
+error 42601 WINDOW before HAVING
+SELECT k FROM t GROUP BY k WINDOW w AS (ORDER BY k) HAVING count(*) > 1
+
+error 42601 WINDOW after ORDER BY
+SELECT id, rank() OVER w FROM t ORDER BY id WINDOW w AS (ORDER BY id)
+
+error 42601 WINDOW before WHERE
+SELECT id FROM t WINDOW w AS (ORDER BY id) WHERE id = 1
+
+error 42601 a definition with no brackets
+SELECT row_number() OVER w FROM t WINDOW w AS id
+
+error 42601 two WINDOW clauses
+SELECT row_number() OVER w FROM t WINDOW w AS () WINDOW x AS ()
+
+error 42601 a word that starts a clause, as a window's name in brackets
+SELECT sum(b) OVER (partition) FROM t WINDOW partition AS (ORDER BY id)
+
+# --- Postgres answers, or fails another way ---
+
+query o lag never reaches the bad row
+differs 12-later 22012: a window's argument is computed for every row
+SELECT id, lag(10 / qty) OVER (ORDER BY id) AS l FROM u WHERE id < 7 ORDER BY id
+---- 2
+1|\N
+2|2
+3|3
+4|1
+5|10
+6|0
+
+query o nor does first_value
+differs 12-later 22012: a window's argument is computed for every row
+SELECT id, first_value(10 / qty) OVER (ORDER BY id) AS f FROM u ORDER BY id
+---- 2
+1|2
+2|2
+3|2
+4|2
+5|2
+6|2
+7|2
+8|2
+9|2
+10|2
+
+query o nor nth_value
+differs 12-later 22012: a window's argument is computed for every row
+SELECT id, nth_value(10 / qty, 2) OVER (ORDER BY id) AS f FROM u ORDER BY id
+---- 2
+1|\N
+2|3
+3|3
+4|3
+5|3
+6|3
+7|3
+8|3
+9|3
+10|3
+
+query o ntile reads its argument on the first row alone
+differs 12-later 22012: a window's argument is computed for every row
+SELECT id, ntile(10 / qty) OVER (ORDER BY id) AS n FROM u ORDER BY id
+---- 2
+1|1
+2|1
+3|1
+4|1
+5|1
+6|2
+7|2
+8|2
+9|2
+10|2
+
+query o a filter on the partition key keeps the bad row out
+differs 12-later 22012: a filter above a window doesn't move below it, so the argument is computed for every row
+SELECT id, s FROM (SELECT id, k, sum(10 / qty) OVER (PARTITION BY k) AS s FROM u) q WHERE k = 2 ORDER BY id
+---- 2
+2|4
+3|4
+
+error 22012 a window no call uses is computed there
+differs 12-later answers: a window no call uses is checked, never computed
+SELECT id FROM t WINDOW w AS (ORDER BY 1 / (id - id))
+
+error 22012 a partition key nothing above reads
+differs 12-later answers: a window whose value nothing reads isn't computed
+SELECT id FROM (SELECT id, count(*) OVER (PARTITION BY 10 / qty) AS n FROM u) q
+
+error 22014 a window EXISTS never reads
+differs 12-later answers: EXISTS drops its select list, windows and all, since no value there changes its answer
+SELECT EXISTS (SELECT ntile(0) OVER () FROM t)
+
+query o dividing a sum of integers
+differs 12a answers: a sum of integers is NUMERIC here, so the division keeps its fraction
+SELECT id, sum(qty) OVER (ORDER BY id) / 2 AS h FROM u ORDER BY id
+---- 2
+1|2
+2|4
+3|8
+4|8
+5|14
+6|14
+7|16
+8|21
+9|22
+10|25
+
+query o FILTER
+differs 12b 42601: FILTER isn't read yet
+SELECT id, count(*) FILTER (WHERE qty > 4) OVER (ORDER BY id) AS n FROM u ORDER BY id
+---- 2
+1|1
+2|1
+3|2
+4|2
+5|3
+6|3
+7|3
+8|4
+9|4
+10|5
+
+error 0A000 FILTER on a window function
+differs 12b 42601: FILTER isn't read yet
+SELECT row_number() FILTER (WHERE k > 4) OVER () FROM t
+
+error 42809 OVER on a plain function
+differs 12b 42601: the only functions so far are the aggregates and the window functions
+SELECT lower(name) OVER () FROM t
+
+error 42883 an unknown function
+differs 12b 42601: the only functions so far are the aggregates and the window functions
+SELECT nosuch(k) OVER () FROM t
+
+error 0A000 an ORDER BY inside the aggregate
+differs 12-later 42601: an aggregate's own ORDER BY isn't read yet
+SELECT sum(k ORDER BY id) OVER () FROM t
+
+query u a row as a partition key
+differs 12-later 0A000: a row constructor isn't supported yet
+SELECT k, s, count(*) OVER (PARTITION BY (k, s)) AS n FROM v
+---- 3
+1|a|2
+1|a|2
+2|b|3
+2|b|3
+2|b|3
+3|c|1
+4|\N|1
+\N|\N|2
+\N|\N|2
+\N|d|1

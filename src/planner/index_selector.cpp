@@ -206,6 +206,8 @@ void CollectNames(const Expression* expr, std::unordered_set<std::string>& names
             CollectNames(result.get(), names);
         }
         CollectNames(ce->else_clause.get(), names);
+    } else if (const auto* call = dynamic_cast<const WindowCall*>(expr)) {
+        ForEachWindowPart(*call, [&](const auto& part) { CollectNames(part.get(), names); });
     }
 }
 

@@ -8,11 +8,11 @@
 #include "executor/parallel/spill_partitions.hpp"
 #include "executor/parallel/temp_file.hpp"
 #include "storage/columnar/string_arena.hpp"
+#include "types/double_order.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
-#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <numeric>
@@ -101,14 +101,14 @@ struct BatchKeys {
     std::vector<double> f64;
     std::vector<StringRef> str;
     std::vector<uint64_t> hashes;
-    std::vector<uint8_t> valid;  // 0: the key equals nothing (NULL, a NaN, or past 38 digits once rescaled)
+    std::vector<uint8_t> valid;  // 0: the key equals nothing (NULL, or past 38 digits once rescaled)
     bool all_valid{true};
     std::vector<uint8_t> diverted;  // 1: the row went to disk for the spill phase
     bool any_diverted{false};
     std::vector<uint64_t> entry_hashes;  // a string key's dictionary entries, hashed
     const uint8_t* nulls{nullptr};       // the key vector's NULL flags, or null when it has none
     const Selection* sel{nullptr};       // the batch's selection the keys were read through
-    bool null_safe{false};               // NULL meets NULL and NaN meets NaN, so every such key is valid
+    bool null_safe{false};               // NULL meets NULL, so a NULL key is valid
 
     // Room for a batch in the form's array.
     explicit BatchKeys(KeyForm form, bool safe = false) : hashes(kBatchSize), valid(kBatchSize, 1), diverted(kBatchSize, 0), null_safe(safe) {
@@ -126,7 +126,7 @@ struct BatchKeys {
     // True when active row k went to disk, so the in-memory walk skips it.
     [[nodiscard]] bool Diverted(uint32_t k) const { return any_diverted && diverted[k] != 0; }
 
-    // True when active row k's key is NULL; a NaN or too-wide key isn't.
+    // True when active row k's key is NULL; a too-wide key isn't.
     [[nodiscard]] bool IsNull(uint32_t k) const { return nulls != nullptr && nulls[(*sel)[k]] != 0; }
 
     // How many of the first n keys are NULL.
@@ -158,7 +158,7 @@ constexpr StringRef kNullKey{"", 0};
 // Moves v's active rows into the rule's form, hashed; position k is active row k.
 // A small dictionary's entries are hashed once each. With kNulls, a NULL row gets a
 // placeholder and kNullKeyHash and is marked not valid; its value is never read.
-// With kNullSafe, a NULL row stays valid with kNullSafeKeyHash, and so does a NaN.
+// With kNullSafe, a NULL row stays valid with kNullSafeKeyHash.
 template <bool kNulls, bool kNullSafe>
 void NormalizeRows(const Vector& v, const uint8_t* nulls, const Selection& sel, uint32_t n, const KeyRule& rule, BatchKeys& out) {
     out.all_valid = true;
@@ -220,12 +220,8 @@ void NormalizeRows(const Vector& v, const uint8_t* nulls, const Selection& sel, 
                     out.f64[k] = 0.0;
                     continue;
                 }
-                const double d = AsDouble(v, sel[k]);
-                const bool number = kNullSafe || !std::isnan(d);
-                out.f64[k] = d;
-                out.valid[k] = number ? 1 : 0;
-                out.all_valid = out.all_valid && number;
-                out.hashes[k] = FoldKey(0, DoubleBits(d));
+                out.f64[k] = AsDouble(v, sel[k]);
+                out.hashes[k] = FoldKey(0, DoubleBits(out.f64[k]));
             }
             break;
         case KeyForm::STR:
@@ -300,11 +296,6 @@ void PushKeyNull(ColumnBuffer& buf, KeyForm form, bool null) {
 // True when a kept key is NULL; only NULL-safe keys keep flags.
 inline bool NullKey(const ColumnBuffer& buf, uint32_t g) {
     return !buf.nulls.empty() && buf.nulls[g] != 0;
-}
-
-// Doubles as NULL-safe keys meet: by value, and NaN meets NaN.
-inline bool SameDoubleKey(double a, double b) {
-    return a == b || (std::isnan(a) && std::isnan(b));
 }
 
 // Appends the valid keys among positions 0..n-1; strings are copied into arena.
@@ -1096,7 +1087,7 @@ private:
     bool flag_rows_;                  // each row gets a matched flag
     bool count_keys_;                 // the rows and NULL keys are counted
     bool mark_nulls_;                 // unmatchable rows note a NULL key in their hash column
-    bool null_safe_;                  // NULL-safe keys: NULL and NaN keys are kept like any other
+    bool null_safe_;                  // NULL-safe keys: NULL keys are kept like any other
     size_t row_bytes_;                // a row's estimated bytes beside its strings
     size_t unmatched_row_bytes_;      // the same for a row kept aside
     SharedOutput<BuildTable> table_;
@@ -1707,13 +1698,13 @@ private:
         switch (rule_.form) {
             case KeyForm::I64: return Walk(sel, active, l, [&](uint32_t g, uint32_t k) { return built.i64[g] == keys.i64[k]; });
             case KeyForm::I128: return Walk(sel, active, l, [&](uint32_t g, uint32_t k) { return built.i128[g] == keys.i128[k]; });
-            case KeyForm::F64: return Walk(sel, active, l, [&](uint32_t g, uint32_t k) { return built.f64[g] == keys.f64[k]; });
+            case KeyForm::F64: return Walk(sel, active, l, [&](uint32_t g, uint32_t k) { return SameDouble(built.f64[g], keys.f64[k]); });
             case KeyForm::STR: return Walk(sel, active, l, [&](uint32_t g, uint32_t k) { return View(built.str[g]) == View(keys.str[k]); });
         }
         return 0;
     }
 
-    // The same for NULL-safe keys: NULL meets NULL, NaN meets NaN, a value never meets NULL.
+    // The same for NULL-safe keys: NULL meets NULL, a value never meets NULL.
     uint32_t SafePairs(const Selection& sel, uint32_t active, ProbeLocal& l, const ColumnBuffer& built) const {
         const BatchKeys& keys = l.keys;
         const auto walk = [&](auto equal) {
@@ -1725,7 +1716,7 @@ private:
         switch (rule_.form) {
             case KeyForm::I64: return walk([&](uint32_t g, uint32_t k) { return built.i64[g] == keys.i64[k]; });
             case KeyForm::I128: return walk([&](uint32_t g, uint32_t k) { return built.i128[g] == keys.i128[k]; });
-            case KeyForm::F64: return walk([&](uint32_t g, uint32_t k) { return SameDoubleKey(built.f64[g], keys.f64[k]); });
+            case KeyForm::F64: return walk([&](uint32_t g, uint32_t k) { return SameDouble(built.f64[g], keys.f64[k]); });
             case KeyForm::STR: return walk([&](uint32_t g, uint32_t k) { return View(built.str[g]) == View(keys.str[k]); });
         }
         return 0;
@@ -2079,7 +2070,7 @@ private:
         switch (rule_.form) {
             case KeyForm::I64: return WalkBlock(l, [&](uint32_t g, uint32_t i) { return built.i64[g] == probe.i64[i]; });
             case KeyForm::I128: return WalkBlock(l, [&](uint32_t g, uint32_t i) { return built.i128[g] == probe.i128[i]; });
-            case KeyForm::F64: return WalkBlock(l, [&](uint32_t g, uint32_t i) { return built.f64[g] == probe.f64[i]; });
+            case KeyForm::F64: return WalkBlock(l, [&](uint32_t g, uint32_t i) { return SameDouble(built.f64[g], probe.f64[i]); });
             case KeyForm::STR: return WalkBlock(l, [&](uint32_t g, uint32_t i) { return View(built.str[g]) == View(probe.str[i]); });
         }
         return 0;
@@ -2097,7 +2088,7 @@ private:
         switch (rule_.form) {
             case KeyForm::I64: return walk([&](uint32_t g, uint32_t i) { return built.i64[g] == probe.i64[i]; });
             case KeyForm::I128: return walk([&](uint32_t g, uint32_t i) { return built.i128[g] == probe.i128[i]; });
-            case KeyForm::F64: return walk([&](uint32_t g, uint32_t i) { return SameDoubleKey(built.f64[g], probe.f64[i]); });
+            case KeyForm::F64: return walk([&](uint32_t g, uint32_t i) { return SameDouble(built.f64[g], probe.f64[i]); });
             case KeyForm::STR: return walk([&](uint32_t g, uint32_t i) { return View(built.str[g]) == View(probe.str[i]); });
         }
         return 0;

@@ -200,3 +200,216 @@ SELECT id FROM t WHERE name = id
 
 error 42883 join keys of two types
 SELECT u.id FROM t JOIN u ON t.d = u.qty
+
+# 42803: columns outside a correlated subquery's groups. Its level is checked as it's
+# written: a key the WHERE compares isn't one of its groups, and an ORDER BY that changes
+# nothing still counts.
+
+error 42803 one group, a column in ORDER BY
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty) FROM t
+
+error 42803 the same inside an expression, after a term that's fine
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY sum(u.qty), u.qty + 1) FROM t
+
+error 42803 the key itself
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.k) FROM t
+
+error 42803 through the domain join
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k > t.k ORDER BY u.qty) FROM t
+
+error 42803 under HAVING alone
+SELECT t.id, (SELECT 1 FROM u WHERE u.k = t.k HAVING true ORDER BY u.qty) FROM t
+
+error 42803 an aggregate only in ORDER BY
+SELECT t.id, (SELECT 1 FROM u WHERE u.k = t.k ORDER BY count(*), u.qty) FROM t
+
+error 42803 in a window's keys there
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY rank() OVER (ORDER BY u.qty)) FROM t
+
+error 42803 in a window's argument there
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY sum(u.qty) OVER ()) FROM t
+
+error 42803 in a subquery's left operand there
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty IN (SELECT v.k FROM v)) FROM t
+
+error 42803 groups, a column in ORDER BY
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.name ORDER BY u.qty) FROM t WHERE t.id = 10
+
+error 42803 groups by an expression, its column in ORDER BY
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.k + 1 ORDER BY u.k) FROM t
+
+error 42803 under IN
+SELECT t.id FROM t WHERE t.id IN (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.name ORDER BY u.qty)
+
+error 42803 under ALL
+SELECT t.id FROM t WHERE t.id > ALL (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty)
+
+error 42803 under EXISTS over one group
+SELECT t.id FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty)
+
+error 42803 in a HAVING and a join's ON
+SELECT t.k FROM t JOIN v ON v.k = t.k AND v.k < (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty) GROUP BY t.k HAVING count(*) > 1
+
+error 42803 in a WITH query nothing reads
+WITH c AS (SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty) AS n FROM t) SELECT 1
+
+error 42803 behind a false term
+SELECT t.id FROM t WHERE false AND (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty) > 1
+
+error 42803 a compared key isn't a group key
+SELECT t.id, (SELECT u.k FROM u WHERE u.k = t.k GROUP BY u.name) FROM t WHERE t.id = 10
+
+error 42803 inside an expression
+SELECT t.id, (SELECT u.k + 1 FROM u WHERE u.k = t.k GROUP BY u.name) FROM t WHERE t.id = 10
+
+error 42803 a key compared in an ON
+SELECT t.id, (SELECT u.k FROM u JOIN v ON v.k = u.k AND u.k = t.k GROUP BY u.name) FROM t WHERE t.id = 10
+
+error 42803 in HAVING
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.name HAVING u.k > 1) FROM t WHERE t.id = 10
+
+error 42803 in HAVING under EXISTS
+SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k GROUP BY u.name HAVING u.k > 1)
+
+error 42803 in ORDER BY
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.name ORDER BY u.k) FROM t WHERE t.id = 10
+
+error 42803 under DISTINCT
+SELECT t.id, (SELECT DISTINCT u.k FROM u WHERE u.k = t.k GROUP BY u.name) FROM t
+
+error 42803 in a window's PARTITION BY
+SELECT t.id, (SELECT rank() OVER (PARTITION BY u.k) FROM u WHERE u.k = t.k GROUP BY u.name) FROM t WHERE t.id = 10
+
+error 42803 in a window no call uses
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.name WINDOW w AS (ORDER BY u.k)) FROM t WHERE t.id = 10
+
+error 42803 under IN and ANY
+SELECT t.id FROM t WHERE t.id IN (SELECT u.k FROM u WHERE u.k = t.k GROUP BY u.name) OR t.id > ANY (SELECT u.k FROM u WHERE u.k = t.k GROUP BY u.name)
+
+error 42803 a FULL join's merged key, grouped by one side
+SELECT t.id, (SELECT k FROM u a FULL JOIN u b USING (k) WHERE k = t.k GROUP BY a.k) FROM t WHERE t.id = 10
+
+query o grouped by both its sides
+SELECT t.id, (SELECT k FROM u a FULL JOIN u b USING (k) WHERE k = t.k GROUP BY a.k, b.k) AS k FROM t ORDER BY t.id
+---- 2
+1|1
+2|1
+3|2
+4|2
+5|3
+6|\N
+7|3
+8|4
+9|\N
+10|5
+11|2
+12|4
+
+query o grouped by the merged key
+SELECT t.id, (SELECT k + count(*) FROM u a FULL JOIN u b USING (k) WHERE k = t.k GROUP BY k ORDER BY k) AS n FROM t ORDER BY t.id
+---- 2
+1|5
+2|5
+3|6
+4|6
+5|7
+6|\N
+7|7
+8|5
+9|\N
+10|6
+11|6
+12|5
+
+query o keys that are group keys: by position, by alias, as an expression, or the outer column
+SELECT t.id, (SELECT u.k FROM u WHERE u.k = t.k GROUP BY 1 ORDER BY u.k) AS a, (SELECT u.k AS g FROM u WHERE u.k = t.k GROUP BY g ORDER BY u.k) AS b, (SELECT u.k + 1 FROM u WHERE u.k = t.k GROUP BY u.k + 1 ORDER BY u.k + 1) AS c, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY t.k) AS d, (SELECT max(u.qty) FROM u WHERE u.k = t.k GROUP BY u.k ORDER BY u.k + t.id, sum(u.qty)) AS e FROM t ORDER BY t.id
+---- 6
+1|1|1|2|2|5
+2|1|1|2|2|5
+3|2|2|3|2|8
+4|2|2|3|2|8
+5|3|3|4|2|9
+6|\N|\N|\N|0|\N
+7|3|3|4|2|9
+8|4|4|5|1|6
+9|\N|\N|\N|0|\N
+10|5|5|6|1|12
+11|2|2|3|2|8
+12|4|4|5|1|6
+
+query o a dropped ORDER BY that reads its groups alone
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY sum(u.qty), 1, max(u.price) - t.id) AS n, (SELECT count(*) AS c FROM u WHERE u.k = t.k ORDER BY c) AS m FROM t ORDER BY t.id
+---- 3
+1|2|2
+2|2|2
+3|2|2
+4|2|2
+5|2|2
+6|0|0
+7|2|2
+8|1|1
+9|0|0
+10|1|1
+11|2|2
+12|1|1
+
+error 42803 a FULL join's merged column, neither a key nor compared
+SELECT t.id, (SELECT k FROM u a FULL JOIN u b USING (k) WHERE a.id = t.id GROUP BY a.k) FROM t
+
+error 42803 the same in HAVING
+SELECT t.id, (SELECT count(*) FROM u a FULL JOIN u b USING (k) WHERE a.id = t.id GROUP BY a.k HAVING k > 1) FROM t
+
+query o a window no call uses, its key a group key that reads the query around
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.k + t.id WINDOW w AS (ORDER BY u.k + t.id)) AS n, (SELECT max(u.qty) FROM u WHERE u.k < t.k GROUP BY u.k - u.k + t.k HAVING count(*) > 1 WINDOW w AS (PARTITION BY u.k - u.k + t.k ORDER BY sum(u.qty))) AS m FROM t ORDER BY t.id
+---- 3
+1|2|\N
+2|2|\N
+3|2|5
+4|2|5
+5|2|8
+6|\N|\N
+7|2|8
+8|1|9
+9|\N|\N
+10|1|9
+11|2|5
+12|1|9
+
+error 42803 such a window whose key isn't one
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k GROUP BY u.k + t.id WINDOW w AS (ORDER BY u.k + t.b)) FROM t
+
+# The same beside another mistake: the one Postgres names
+
+error 42883 a type error beside the ungrouped column
+differs 12a 42803: types are checked after the groups until the planner has them
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k AND u.name + 1 = 2 ORDER BY u.qty) FROM t
+
+error 42883 a type error in the query around, written first
+differs 12a 42803: types are checked after the groups until the planner has them
+SELECT t.name + 1, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty) FROM t
+
+error 42703 a missing name after it
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty, nope) FROM t
+
+error 42P20 a window in WHERE
+SELECT t.id, (SELECT u.k FROM u WHERE u.k = t.k AND rank() OVER () = 1 GROUP BY u.name) FROM t
+
+error 42803 a value that can't be computed
+SELECT t.id, (SELECT count(*) FROM u WHERE u.k = t.k AND 1 / 0 = 1 ORDER BY u.qty) FROM t
+
+error 42803 the same in the rows
+SELECT t.id / (t.id - t.id), (SELECT count(*) FROM u WHERE u.k = t.k AND u.qty / (u.qty - u.qty) = 1 ORDER BY u.qty) FROM t
+
+error 42803 more than one row
+SELECT (SELECT u.name FROM u WHERE u.k = t.k), (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty) FROM t
+
+error 42883 a sum over text
+differs 12a 42803: types are checked after the groups until the planner has them
+SELECT t.id, (SELECT sum(u.name) FROM u WHERE u.k = t.k ORDER BY u.qty) FROM t
+
+error 42803 a LIMIT below zero
+SELECT (SELECT count(*) FROM u WHERE u.k = t.k ORDER BY u.qty) FROM t LIMIT -1
+
+error 42883 a sum over text with no rows
+differs 12a 42803: types are checked after the groups until the planner has them
+SELECT t.id, (SELECT sum(u.name) FROM u WHERE u.k = t.k AND u.id > 100 ORDER BY u.qty) FROM t

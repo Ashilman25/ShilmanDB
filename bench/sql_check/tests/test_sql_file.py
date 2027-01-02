@@ -457,6 +457,178 @@ def test_recorder_reruns_distinct_on_blocks_and_stops_when_they_keep_other_rows(
     assert rec.order_sensitive(sf.cases_of(sf.parse("query u\nselect distinct\non (k) k from t\n", "e.test"))[0])
 
 
+TIED = r"the answer changes when the tables' rows come in reverse order, so its window's order leaves ties that decide the answer"
+
+
+def test_recorder_stops_when_a_windows_ties_decide_the_answer():
+    # Rows 1 and 2 tie on k, so which is numbered first is the storage order's choice.
+    tied = ([INT4, INT8], [["1", "1"], ["2", "2"]])
+    other = ([INT4, INT8], [["1", "2"], ["2", "1"]])
+    blocks = [("u", "SELECT id, row_number() OVER (ORDER BY k) FROM t"), ("o", "SELECT id, row_number() OVER (ORDER BY k) FROM t ORDER BY id"),
+              ("u", "select id, rank() over w from t window w as (order by k)"), ("o", "SELECT id, lag(id)\nOVER w AS r FROM t WINDOW w AS (ORDER BY k) ORDER BY id LIMIT 2")]
+    for order, sql in blocks:
+        items = sf.parse(f"query {order} ties\n{sql}\n", "w.test")
+        with pytest.raises(rec.Stop, match=rf"w\.test:1 \(ties\): {TIED}"):
+            rec.record_items(_fake_run({sql: tied}), items, "w.test", _fake_run({sql: other}))
+
+
+def test_recorder_takes_a_window_whose_answer_has_no_ties():
+    sql = "SELECT id, row_number() OVER (ORDER BY id) FROM t"
+    rows = ([INT4, INT8], [["1", "1"], ["2", "2"]])
+    items = sf.parse(f"query u\n{sql}\n", "w.test")
+    assert rec.order_sensitive(sf.cases_of(items)[0])
+    # Reversed tables may hand the same rows up in another order.
+    out = rec.record_items(_fake_run({sql: rows}), items, "w.test", _fake_run({sql: ([INT4, INT8], [["2", "2"], ["1", "1"]])}))
+    assert sf.cases_of(out)[0].rows == [["1", "1"], ["2", "2"]]
+
+    # An ordered block whose rows only trade places blames its own ORDER BY.
+    sql = "SELECT id, rank() OVER (ORDER BY id) FROM t ORDER BY k"
+    items = sf.parse(f"query o\n{sql}\n", "w.test")
+    with pytest.raises(rec.Stop, match="so its ORDER BY isn't a total order"):
+        rec.record_items(_fake_run({sql: rows}), items, "w.test", _fake_run({sql: ([INT4, INT8], [["2", "2"], ["1", "1"]])}))
+
+
+# Rows of one key, their ids 1, 2 and 3 in storage order: nth_value(id, 2) is the middle one's.
+def _middle_of(tables) -> tuple:
+    ids = [r[0] for t in tables if t.name == "t" for r in t.rows]
+    return [INT4], [[ids[1]]] * 3
+
+
+def test_a_tie_that_reads_the_same_both_ways_stops_on_a_shuffled_table():
+    sql = "SELECT nth_value(id, 2) OVER (PARTITION BY k ORDER BY k) FROM t"
+    items = sf.parse(f"query u middle\n{sql}\n", "w.test")
+    tables = [rec.nc.cases.Table("t", "fixture", [], [("1", "7"), ("2", "7"), ("3", "7")])]
+    run = _fake_run({sql: _middle_of(tables)})
+    reversed_run = _fake_run({sql: _middle_of(rec.reversed_fixtures(tables))})
+    # Backwards the middle row is still the second, so the reversed tables alone let it through.
+    rec.record_items(run, items, "w.test", reversed_run)
+    shuffled = [_fake_run({sql: _middle_of(rec.shuffled_fixtures(tables, n))}) for n in range(1, rec.SHUFFLES + 1)]
+    with pytest.raises(rec.Stop, match=r"w\.test:1 \(middle\): the answer changes when the tables' rows come in a random order, so its window's order leaves ties"):
+        rec.record_items(run, items, "w.test", reversed_run, shuffled)
+
+
+def test_shuffled_tables_keep_their_rows_and_repeat():
+    tables = rec.read_fixtures()
+    for n in range(1, rec.SHUFFLES + 1):
+        shuffled = rec.shuffled_fixtures(tables, n)
+        assert [sorted(map(str, t.rows)) for t in shuffled] == [sorted(map(str, t.rows)) for t in tables]
+        assert [t.rows for t in shuffled] == [t.rows for t in rec.shuffled_fixtures(tables, n)]
+        assert any(a.rows != b.rows and a.rows != list(reversed(b.rows)) for a, b in zip(shuffled, tables))
+
+
+def test_an_outer_order_that_isnt_total_stops_when_its_outputs_break_the_ties():
+    # The window hands its rows on by id, so rows that tie on k keep that order in every table.
+    sql = "SELECT k, rank() OVER (ORDER BY id) FROM t ORDER BY k"
+    items = sf.parse(f"query o\n{sql}\n", "w.test")
+    rows = ([INT4, INT8], [["7", "1"], ["7", "2"]])
+    rising, falling = f"{sql}, 1, 2", f"{sql}, 1 DESC, 2 DESC"
+    same = _fake_run({sql: rows})
+    with pytest.raises(rec.Stop, match=r"w\.test:1: the answer changes when its outputs break its ORDER BY's ties, so its ORDER BY isn't a total order"):
+        rec.record_items(_fake_run({sql: rows, rising: rows, falling: ([INT4, INT8], [["7", "2"], ["7", "1"]])}), items, "w.test", same, [same])
+
+    # With no ties both answers are the block's own, and rows alike in every output may trade places.
+    out = rec.record_items(_fake_run({sql: rows, rising: rows, falling: rows}), items, "w.test", same, [same])
+    assert sf.cases_of(out)[0].rows == [["7", "1"], ["7", "2"]]
+
+
+RANKED = "SELECT k, rank() OVER (ORDER BY id) FROM t"
+
+
+# Answers sql one way, and other once a query's outputs are added to its keys, falling.
+def _tied(sql: str, answer, other):
+    return lambda asked: answer if asked == sql or not asked.rstrip().endswith(("2 DESC", "2 DESC LIMIT 1")) else other
+
+
+@pytest.mark.parametrize("kind, sql, why", [
+    ("o", f"({RANKED} ORDER BY k)", "its ORDER BY isn't a total order"),
+    ("o", f"(({RANKED} ORDER BY k));", "its ORDER BY isn't a total order"),
+    ("u", f"{RANKED} ORDER BY k LIMIT 1", "its LIMIT or OFFSET picks rows the query doesn't fix"),
+    ("u", f"({RANKED} LIMIT 1)", "its LIMIT or OFFSET picks rows the query doesn't fix"),
+    ("u", f"SELECT DISTINCT ON (k){RANKED[6:]} ORDER BY k", "its DISTINCT ON keeps rows the query doesn't fix"),
+    ("u", f"SELECT DISTINCT ON (k){RANKED[6:]}", "its DISTINCT ON keeps rows the query doesn't fix"),
+])
+def test_every_tie_at_the_top_that_decides_the_answer_stops(kind, sql, why):
+    rows = ([INT4, INT8], [["7", "1"]])
+    run = _tied(sql, rows, ([INT4, INT8], [["7", "2"]]))
+    same = lambda _: rows
+    items = sf.parse(f"query {kind}\n{sql}\n", "w.test")
+    with pytest.raises(rec.Stop, match=rf"w\.test:1: the answer changes when its outputs break its ORDER BY's ties, so {why}"):
+        rec.record_items(run, items, "w.test", same, [same])
+    # The same answer both ways: nothing was tied.
+    assert sf.cases_of(rec.record_items(same, items, "w.test", same, [same]))[0].rows == [["7", "1"]]
+
+
+def test_a_blocks_outputs_go_after_its_own_sort_keys():
+    window = "SELECT id, rank() OVER (ORDER BY k) AS r FROM t"
+    assert rec.tie_broken(f"{window} ORDER BY id", 2, False) == f"{window} ORDER BY id, 1, 2"
+    assert rec.tie_broken(f"{window} ORDER BY r DESC\nLIMIT 2 OFFSET 1;", 2, True) == f"{window} ORDER BY r DESC, 1 DESC, 2 DESC LIMIT 2 OFFSET 1"
+    assert rec.tie_broken(f"{window} WINDOW w AS (ORDER BY id) ORDER BY CASE WHEN id = 1 THEN ' LIMIT ' END;", 1, False).endswith("' LIMIT ' END, 1")
+    # Brackets around the whole query come off; those of a set operation's branches stay.
+    assert rec.tie_broken(f"(({window} ORDER BY id) );", 2, False) == f"{window} ORDER BY id, 1, 2"
+    assert rec.tie_broken(f"({window}) UNION ALL ({window}) ORDER BY 1", 2, True) == f"({window}) UNION ALL ({window}) ORDER BY 1, 1 DESC, 2 DESC"
+    # Paging with no order gets one, so LIMIT 0 and a LIMIT over everything give the same both ways.
+    assert rec.tie_broken(f"{window} LIMIT 0", 2, False) == f"{window} ORDER BY 1, 2 LIMIT 0"
+    # DISTINCT ON's own list goes first, as Postgres wants its keys.
+    assert rec.tie_broken(f"SELECT DISTINCT ON (k, (id + 1)) k, {window[7:]}", 3, False) == f"SELECT DISTINCT ON (k, (id + 1)) k, {window[7:]} ORDER BY k, (id + 1), 1, 2, 3"
+    assert rec.tie_broken(f"SELECT DISTINCT ON (k) {window[7:]} ORDER BY k, id LIMIT 3", 2, True) == f"SELECT DISTINCT ON (k) {window[7:]} ORDER BY k, id, k, 1 DESC, 2 DESC LIMIT 3"
+
+
+def test_a_comment_hides_neither_a_tie_nor_the_keys_that_break_it():
+    # The keys go after the query's own, never into a comment behind them.
+    assert rec.tie_broken(f"{RANKED} ORDER BY k -- id", 2, False) == f"{RANKED} ORDER BY k, 1, 2"
+    assert " ".join(rec.tie_broken(f"{RANKED} ORDER BY k -- by key\nLIMIT 1 -- one", 2, True).split()) == f"{RANKED} ORDER BY k, 1 DESC, 2 DESC LIMIT 1"
+    assert " ".join(rec.tie_broken(f"({RANKED} -- ORDER BY k\n) -- LIMIT 2", 2, False).split()) == f"{RANKED} ORDER BY 1, 2"
+    # A -- inside a string is text, and a quote in a comment opens no string.
+    assert rec.tie_broken(f"{RANKED} WHERE name <> '-- LIMIT 1' ORDER BY k", 1, False) == f"{RANKED} WHERE name <> '-- LIMIT 1' ORDER BY k, 1"
+    assert " ".join(rec.tie_broken(f"{RANKED} -- it's by k\nORDER BY k -- can't tie", 1, False).split()) == f"{RANKED} ORDER BY k, 1"
+    assert rec.has_window("SELECT id -- don't\n, rank() OVER () FROM t -- it's one")
+    assert not rec.has_window("SELECT id FROM t -- OVER here")
+
+    rows = ([INT4, INT8], [["7", "1"]])
+    same = lambda _: rows
+    # Only the run with the outputs added answers another way, so they must reach Postgres.
+    for sql in (f"{RANKED} ORDER BY k -- id", f"{RANKED} -- first by k's order\nORDER BY k -- isn't total"):
+        items = sf.parse(f"query o\n{sql}\n", "w.test")
+        run = lambda asked: ([INT4, INT8], [["7", "2"]]) if rec.without_comments(asked).endswith("2 DESC") else rows
+        with pytest.raises(rec.Stop, match="so its ORDER BY isn't a total order"):
+            rec.record_items(run, items, "w.test", same, [same])
+    # An ORDER BY that's only in a comment orders nothing.
+    with pytest.raises(rec.Stop, match="a 'query o' block needs an ORDER BY"):
+        rec.record_items(same, sf.parse(f"query o\n{RANKED} -- ORDER BY k\n", "w.test"), "w.test", same, [same])
+
+
+def test_a_query_whose_ties_cant_be_broken_stops():
+    # Brackets that don't match hide where the outermost level ends.
+    with pytest.raises(rec.Stop, match="can't find where its outermost level ends"):
+        rec.tie_broken(f"({RANKED} ORDER BY k", 2, False)
+    # Postgres refusing the query with the outputs added stops the block too.
+    rows = ([INT4, INT8], [["7", "1"]])
+    items = sf.parse(f"query o\n{RANKED} ORDER BY k\n", "w.test")
+    same = lambda _: rows
+    with pytest.raises(rec.Stop, match=r"w\.test:1: with its outputs added to its ORDER BY Postgres gave no answer"):
+        rec.record_items(_fake_run({f"{RANKED} ORDER BY k": rows}, {f"{RANKED} ORDER BY k, 1, 2": "42P10"}), items, "w.test", same, [same])
+
+
+def test_unordered_blocks_with_no_paging_at_the_top_are_left_alone():
+    asked = []
+
+    def run(sql):
+        asked.append(sql)
+        return [INT4, INT8], [["7", "1"]]
+
+    for sql in (RANKED, f"{RANKED} ORDER BY k", f"SELECT * FROM ({RANKED} ORDER BY k LIMIT 1) x", f"{RANKED} WHERE name = ' LIMIT '"):
+        asked.clear()
+        rec.record_items(run, sf.parse(f"query u\n{sql}\n", "w.test"), "w.test", run, [run])
+        assert set(asked) == {sql}, sql
+
+
+def test_recorder_reruns_blocks_with_a_window_only():
+    sensitive = {"SELECT id, count(*) OVER () FROM t": True, "SELECT id FROM t WINDOW w AS (ORDER BY k)": True, "SELECT 'over the moon' FROM t": False,
+                 "SELECT id FROM t WHERE name = 'a window'": False, "SELECT overt, windows FROM t": False}
+    for sql, expected in sensitive.items():
+        assert rec.order_sensitive(sf.cases_of(sf.parse(f"query u\n{sql}\n", "w.test"))[0]) is expected, sql
+
+
 def test_recorder_stops_when_the_reversed_tables_refuse_a_block():
     sql = "SELECT id FROM t ORDER BY id"
     items = sf.parse(f"query o\n{sql}\n", "x.test")
@@ -496,6 +668,16 @@ def test_record_loads_a_second_database_in_reverse_row_order(monkeypatch, tmp_pa
     assert asked[flipped][0] == "SELECT set_config('enable_hashagg', 'off', false)"
     assert not any("enable_hashagg" in sql for sql in asked[plain])
 
+    # A window block brings the shuffled ones, which run it and no other block.
+    loaded.clear()
+    path.write_text("query u\nSELECT id FROM t LIMIT 1\n\nquery u\nSELECT rank() OVER () FROM t\n")
+    monkeypatch.setattr(rec, "check_row_order", lambda *args: None)
+    rec.record(5434, [path])
+    shuffled = [name for name in loaded if "_shuffled" in name]
+    assert len(loaded) == 2 + rec.SHUFFLES and len(shuffled) == rec.SHUFFLES
+    assert [t.rows for t in loaded[shuffled[0]]] == [t.rows for t in rec.shuffled_fixtures(loaded[min(loaded, key=len)], 1)]
+    assert all(asked[name] == ["SELECT set_config('enable_hashagg', 'off', false)"] for name in shuffled)
+
 
 TPCH_TABLES = ["region", "nation", "part", "supplier", "customer", "orders", "lineitem"]
 
@@ -510,7 +692,7 @@ def test_a_tables_line_names_the_tables_a_file_runs_over():
     assert sf.tables_of(sf.parse("tables tpch_sf0.01\nquery u\nSELECT 1 FROM customer\n")) == "tpch_sf0.01"
     assert sf.tables_of(sf.parse("tables fixtures\n\nquery u\nSELECT 1 FROM t\n")) == "fixtures"
     assert sf.tables_of(sf.parse(SAMPLE)) == "fixtures"
-    assert sf.TABLE_SETS == ("fixtures", "tpch_sf0.01", "tpch_sf0.01_all")
+    assert sf.TABLE_SETS == ("fixtures", "doubles", "tpch_sf0.01", "tpch_sf0.01_all")
     assert sf.tables_of(sf.parse("tables tpch_sf0.01_all\n\nquery u\nSELECT 1 FROM partsupp\n")) == "tpch_sf0.01_all"
 
 
@@ -570,7 +752,7 @@ def test_all_tpch_tables_add_partsupp(tmp_path):
         assert [t.name for t in rec.read_tables("tpch_sf0.01_all")] == TPCH_TABLES + ["partsupp"]
     finally:
         rec.TPCH_DIR = monkey_dir
-    assert rec.DATABASE_SUFFIX == {"fixtures": "", "tpch_sf0.01": "_tpch", "tpch_sf0.01_all": "_tpch_all"}
+    assert rec.DATABASE_SUFFIX == {"fixtures": "", "doubles": "_doubles", "tpch_sf0.01": "_tpch", "tpch_sf0.01_all": "_tpch_all"}
     # Without partsupp's file the 7 still read, and all 8 stop on it.
     _tiny_tpch(tmp_path / "seven")
     assert len(rec.read_tpch_tables(tmp_path / "seven")) == 7
